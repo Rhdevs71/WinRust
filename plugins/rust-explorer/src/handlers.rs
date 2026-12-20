@@ -132,6 +132,7 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     unsafe { PostMessageW(hw as HWND, ui::WM_UI, 7, 0) };
                 });
             }
+            20 if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::CLOUD) => crate::cloud::open(h),
             20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { open_path(h, p); } } } // a folder in the left pane
             23 => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
             24 => new_menu(h, ui::new_menu_anchor()), // the New button's drop-down

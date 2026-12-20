@@ -37,6 +37,7 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod pins;
+mod cloud; // Fase 5: the Cloud node panel (own Telegram as a drive, off by default; helper is rs-cloud)
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps
 mod desk_alpha; // unified 32-bit ARGB dirty-rect desktop compositor (live wallpapers + static)
@@ -1425,7 +1426,7 @@ mod sh {
             if self.own == nav {
                 unsafe { ScreenToClient(nav as _, &mut p) };
                 // a folder dropped on an empty part of the pane is pinned to Quick access, like Explorer
-                if let Some(h) = super::ui::nav_at(p.y).filter(|(_, path)| path.as_os_str() != super::ui::MAPDRIVE) {
+                if let Some(h) = super::ui::nav_at(p.y).filter(|(_, path)| !super::ui::nav_sentinel(path)) {
                     self.pin.set(false);
                     super::ui::nav_pin_hot(false);
                     super::ui::nav_hot(h.0 as i32);

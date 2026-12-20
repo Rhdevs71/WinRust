@@ -256,7 +256,7 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
             },
             WM_POWERBROADCAST if w == PBT_POWERSETTINGCHANGE && l != 0 => {
                 // POWERBROADCAST_SETTING { GUID, DataLength, Data[] }
-                let data = *(l as *const u8).add(size_of::<windows_sys::core::GUID>() + 4) as *const u32;
+                let data = (l as *const u8).add(size_of::<windows_sys::core::GUID>() + 4) as *const u32;
                 DISPLAY_OFF.store(*data == 0, Ordering::Relaxed);
             }
             _ => {}
@@ -591,8 +591,9 @@ fn main() -> windows_core::Result<()> {
                 WM_LOADED if m.hwnd.is_null() => apply_all(&surfaces, &effective(&live, &mut rotation)),
                 WM_TIMER if m.hwnd.is_null() && m.wParam == 1 => {
                     // overlay tick: skipped entirely while locked/off/covered, so a hidden desktop costs nothing
+                    let front = if live.pause && !overlays.is_empty() { covering() } else { vec![] };
                     let hidden = LOCKED.load(Ordering::Relaxed) || DISPLAY_OFF.load(Ordering::Relaxed)
-                        || (live.pause && !overlays.is_empty() && overlays.iter().all(|o| covering().iter().any(|&w| covers(w, o.display.rect))));
+                        || (live.pause && !overlays.is_empty() && overlays.iter().all(|o| front.iter().any(|&w| covers(w, o.display.rect))));
                     if live.overlay_on() && !hidden {
                         OVERLAY_T.set(OVERLAY_T.get() + 0.066);
                         let t = OVERLAY_T.get();

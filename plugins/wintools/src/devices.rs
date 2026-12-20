@@ -101,18 +101,66 @@ fn selected_dev() -> Option<Dev> {
 }
 
 fn problem_text(code: u32) -> String {
-    match code {
-        0 => t!("Работает нормально", "Working properly").into(),
-        22 => t!("Отключено (код 22)", "Disabled (code 22)").into(),
-        28 => t!("Нет драйвера (код 28)", "No driver (code 28)").into(),
-        c => tf!("Ошибка, код {c}", "Problem, code {c}"),
+    // the codes a person actually meets, in the words of the original Device Manager
+    let text = match code {
+        0 => t!("Работает нормально", "Working properly"),
+        1 => t!("Устройство настроено неправильно (код 1)", "This device is not configured correctly (code 1)"),
+        3 => t!("Драйвер повреждён (код 3)", "The driver for this device might be corrupted (code 3)"),
+        10 => t!("Устройство не запускается (код 10)", "This device cannot start (code 10)"),
+        12 => t!("Недостаточно свободных ресурсов (код 12)", "This device cannot find enough free resources (code 12)"),
+        14 => t!("Нужна перезагрузка (код 14)", "This device cannot work properly until you restart the computer (code 14)"),
+        18 => t!("Переустановите драйверы (код 18)", "Reinstall the drivers for this device (code 18)"),
+        19 => t!("Сведения о конфигурации в реестре неполны или повреждены (код 19)", "Configuration information in the registry is incomplete or damaged (code 19)"),
+        21 => t!("Устройство удаляется (код 21)", "Windows is removing this device (code 21)"),
+        22 => t!("Отключено (код 22)", "Disabled (code 22)"),
+        24 => t!("Устройство отсутствует или работает неправильно (код 24)", "This device is not present, not working properly, or does not have all its drivers installed (code 24)"),
+        28 => t!("Нет драйвера (код 28)", "The drivers for this device are not installed (code 28)"),
+        29 => t!("Отключено прошивкой (код 29)", "This device is disabled because the firmware did not give it the required resources (code 29)"),
+        31 => t!("Windows не удаётся загрузить драйверы (код 31)", "This device is not working properly because Windows cannot load the drivers required (code 31)"),
+        32 => t!("Служба драйвера отключена (код 32)", "A driver (service) for this device has been disabled (code 32)"),
+        37 => t!("Windows не удаётся инициализировать драйвер (код 37)", "Windows cannot initialize the device driver (code 37)"),
+        38 => t!("Предыдущий экземпляр драйвера ещё в памяти (код 38)", "Windows cannot load the device driver because a previous instance is still in memory (code 38)"),
+        39 => t!("Драйвер повреждён или отсутствует (код 39)", "Windows cannot load the device driver; it may be corrupted or missing (code 39)"),
+        41 => t!("Драйвер загружен, но устройство не найдено (код 41)", "Windows loaded the driver but cannot find the hardware device (code 41)"),
+        43 => t!("Устройство остановлено: оно сообщило о неполадках (код 43)", "Windows has stopped this device because it has reported problems (code 43)"),
+        45 => t!("Устройство не подключено (код 45)", "This hardware device is not connected to the computer (code 45)"),
+        48 => t!("Драйвер заблокирован (код 48)", "The software for this device has been blocked from starting (code 48)"),
+        52 => t!("Не удаётся проверить цифровую подпись драйвера (код 52)", "Windows cannot verify the digital signature for the drivers required (code 52)"),
+        c => return tf!("Ошибка, код {c}", "Problem, code {c}"),
+    };
+    text.into()
+}
+
+/// Driver version/date/provider/inf from the device's driver key
+/// (`HKLM\SYSTEM\CurrentControlSet\Control\Class\<SPDRP_DRIVER>`), read on selection only.
+fn driver_info(d: &Dev) -> Vec<String> {
+    let key = property(SET.get(), &d.data, SPDRP_DRIVER);
+    if key.is_empty() {
+        return vec![format!("{}: {}", t!("Драйвер", "Driver"), t!("не установлен", "not installed"))];
     }
+    let path = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{key}");
+    let fields = [
+        (t!("Поставщик драйвера", "Driver provider"), "ProviderName"),
+        (t!("Дата драйвера", "Driver date"), "DriverDate"),
+        (t!("Версия драйвера", "Driver version"), "DriverVersion"),
+        (t!("Файл INF", "INF file"), "InfPath"),
+    ];
+    fields.iter().filter_map(|(label, name)| winrust_common::reg::get_text(&path, name).filter(|v| !v.is_empty()).map(|v| format!("{label}: {v}"))).collect()
 }
 
 fn describe() {
     let s = selected_dev().map_or(String::new(), |d| {
         let status = if d.absent { t!("Не подключено", "Not connected").into() } else { problem_text(d.problem) };
-        format!("{}\r\n\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\nID: {}", d.name, t!("Состояние", "Status"), status, t!("Изготовитель", "Manufacturer"), d.maker, t!("Класс", "Class"), d.class, d.hwid)
+        let mut lines = vec![
+            d.name.clone(),
+            String::new(),
+            format!("{}: {}", t!("Состояние", "Status"), status),
+            format!("{}: {}", t!("Изготовитель", "Manufacturer"), d.maker),
+            format!("{}: {}", t!("Класс", "Class"), d.class),
+        ];
+        lines.extend(driver_info(&d));
+        lines.push(format!("ID: {}", d.hwid));
+        lines.join("\r\n")
     });
     set_text(ctl_h(1), &s);
 }
@@ -186,6 +234,67 @@ fn driver(h: HWND, what: Driver) {
     load();
 }
 
+/// Right-click on the tree: select the node under the cursor, then the Action menu's commands
+/// (same ids, so WM_COMMAND does the work), greyed where they do not apply to this device.
+fn context_menu(h: HWND, lp: LPARAM) {
+    let tree = ctl_h(0);
+    let (mut x, mut y) = (lp as i32 as i16 as i32, (lp >> 16) as i32 as i16 as i32);
+    if (x, y) == (-1, -1) {
+        // keyboard (Menu key / Shift+F10): at the selected node, else the tree's corner
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        // TVM_GETITEMRECT takes the item handle in the rectangle's first field, pointer-wide
+        unsafe { *(&mut r as *mut RECT as *mut HTREEITEM) = tree_next(tree, TVGN_CARET, 0) };
+        if send(tree, TVM_GETITEMRECT, 1, &mut r as *mut _ as isize) != 0 {
+            x = r.left;
+            y = r.bottom;
+        } else {
+            x = 0;
+            y = 0;
+        }
+        let mut pt = POINT { x, y };
+        unsafe { ClientToScreen(tree, &mut pt) };
+        x = pt.x;
+        y = pt.y;
+    } else {
+        let mut pt = POINT { x, y };
+        unsafe { ScreenToClient(tree, &mut pt) };
+        let mut hit: TVHITTESTINFO = unsafe { std::mem::zeroed() };
+        hit.pt = pt;
+        send(tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
+        if hit.hItem != 0 {
+            send(tree, TVM_SELECTITEM, TVGN_CARET as usize, hit.hItem);
+        }
+    }
+    let dev = selected_dev();
+    let (present, disabled) = dev.as_ref().map_or((false, false), |d| (!d.absent, d.problem == 22));
+    let items: [(usize, &str, bool); 11] = [
+        (1, t!("Включить", "Enable"), present && disabled),
+        (2, t!("Отключить…", "Disable…"), present && !disabled),
+        (0, "", true),
+        (6, t!("Обновить драйвер…", "Update driver…"), present),
+        (7, t!("Откатить драйвер…", "Roll back driver…"), present),
+        (8, t!("Удалить устройство…", "Uninstall device…"), dev.is_some()),
+        (0, "", true),
+        (9, t!("Показать или скрыть отсутствующие", "Show or hide absent devices"), true),
+        (3, t!("Искать новое оборудование", "Scan for hardware changes"), true),
+        (4, t!("Обновить\tF5", "Refresh\tF5"), true),
+        (5, t!("Перезапустить от администратора", "Restart as administrator"), true),
+    ];
+    unsafe {
+        let m = CreatePopupMenu();
+        for (id, label, enabled) in items {
+            let kind = MF_OWNERDRAW | if id == 0 { MF_SEPARATOR } else if enabled { 0 } else { MF_GRAYED };
+            AppendMenuW(m, kind, id, crate::theme::add_menu_label(label) as *const u16);
+        }
+        crate::theme::menu_bg(m);
+        let cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, x, y, 0, h, null());
+        DestroyMenu(m);
+        if cmd != 0 {
+            PostMessageW(h, WM_COMMAND, cmd as usize, 0);
+        }
+    }
+}
+
 fn rescan() {
     let mut root = 0;
     unsafe {
@@ -226,6 +335,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             if notification(lp) == (1, TVN_SELCHANGEDW) {
                 describe();
             }
+        }
+        WM_CONTEXTMENU if wp as HWND == ctl_h(0) => {
+            context_menu(h, lp);
+            0
         }
         // menu and keys only: a control with the same id (the path field, the details box) sends WM_COMMAND too
         WM_COMMAND if lp == 0 => match wp & 0xffff {

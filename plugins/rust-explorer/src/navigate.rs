@@ -109,6 +109,80 @@ pub(super) fn icon_of(p: &PathBuf, dir: bool) -> i32 {
     fi.iIcon
 }
 
+/// Files that carry their own icon: asking the shell reads the file itself (an exe's resources, a shortcut's
+/// target), which on a slow or busy disk stalls whoever asks (#1005). Pure: the extension decides.
+fn needs_own_icon(ext: &str, dir: bool) -> bool {
+    !dir && matches!(ext, "exe" | "lnk" | "ico" | "url" | "scr")
+}
+
+thread_local! {
+    /// Extension -> generic system icon index, so the placeholder (and every plain file type) is asked once.
+    static GENERIC_ICONS: RefCell<std::collections::HashMap<String, i32>> = RefCell::new(std::collections::HashMap::new());
+    /// Own-icons already asked of the workers: a repaint must not queue the same file twice.
+    static ICON_PENDING: RefCell<std::collections::HashSet<PathBuf>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// The file type's generic icon (no disk access: SHGFI_USEFILEATTRIBUTES), cached per extension.
+fn generic_icon(ext: &str, dir: bool) -> i32 {
+    let key = if dir { String::new() } else { ext.to_string() };
+    if let Some(i) = GENERIC_ICONS.with_borrow(|m| m.get(&key).copied()) { return i; }
+    let name = if dir { "folder".to_string() } else { format!("file.{ext}") };
+    let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let attr = if dir { 0x10 } else { 0x80 };
+    unsafe { SHGetFileInfoW(w(&name).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) };
+    GENERIC_ICONS.with_borrow_mut(|m| { m.insert(key, fi.iIcon); });
+    fi.iIcon
+}
+
+type IconJob = (isize, PathBuf, usize, String, bool); // root window, folder, row, name, is_dir
+static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<IconJob>> = std::sync::OnceLock::new();
+
+fn queue_own_icon(list: HWND, dir: &Path, i: usize, name: &str, is_dir: bool) {
+    let path = dir.join(name);
+    if !ICON_PENDING.with_borrow_mut(|s| s.insert(path)) { return; }
+    let root = unsafe { GetAncestor(list, GA_ROOT) } as isize;
+    let tx = ICON_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<IconJob>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            std::thread::spawn(move || {
+                unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+                loop {
+                    let next = rx.lock().map(|r| r.recv());
+                    let Ok(Ok((root, dir, row, name, is_dir))) = next else { break };
+                    let icon = icon_of(&dir.join(&name), is_dir);
+                    let b = Box::new((dir, row, name, is_dir, icon));
+                    if unsafe { PostMessageW(root as HWND, WM_ICON, Box::into_raw(b) as usize, 0) } == 0 {
+                        break; // the window is gone
+                    }
+                }
+            });
+        }
+        tx
+    });
+    let _ = tx.send((root, dir.to_path_buf(), i, name.to_string(), is_dir));
+}
+
+/// The worker delivered (or the window went away): the file may be queued again by a later listing.
+pub(super) fn icon_arrived(path: &Path) {
+    ICON_PENDING.with_borrow_mut(|s| { s.remove(path); });
+}
+
+/// The icon to paint for a row right now, without waiting on the disk (#1005): plain types resolve at once from
+/// the extension cache; a file with its own icon paints the generic one first and the real one is fetched on a
+/// worker, stored on the row and repainted when it lands (WM_ICON). The placeholder is never stored on the row.
+pub(super) fn paint_icon(list: HWND, dir: &Path, i: usize, name: &str, is_dir: bool) -> (i32, bool) {
+    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if needs_own_icon(&ext, is_dir) {
+        queue_own_icon(list, dir, i, name, is_dir);
+        return (generic_icon(&ext, is_dir), false);
+    }
+    let icon = icon_of(&dir.join(name), is_dir);
+    store_row_icon(dir, i, name, is_dir, icon);
+    (icon, true)
+}
+
 fn apply_row_icon(st: &mut State, dir: &std::path::Path, i: usize, name: &str, is_dir: bool, icon: i32) {
     if st.dir != dir { return; }
     if let Some(r) = st.rows.get_mut(i).filter(|r| r.name == name && r.dir == is_dir && r.icon < 0) {
@@ -123,7 +197,7 @@ pub(super) fn store_row_icon(dir: &std::path::Path, i: usize, name: &str, is_dir
     });
 }
 
-fn row_icon_with(cell: &RefCell<State>, i: usize, resolve: impl FnOnce(&PathBuf, bool) -> i32) -> i32 {
+fn row_icon_with(cell: &RefCell<State>, i: usize, resolve: impl FnOnce(&PathBuf, bool) -> (i32, bool)) -> i32 {
     let snap = cell.try_borrow().ok().and_then(|st| {
         let r = st.rows.get(i)?;
         if r.hdr { return Some(Err(I_IMAGENONE)); }
@@ -135,16 +209,22 @@ fn row_icon_with(cell: &RefCell<State>, i: usize, resolve: impl FnOnce(&PathBuf,
         Some(Err(idx)) => return idx,
         None => return -1,
     };
-    let idx = resolve(&dir.join(&name), is_dir);
-    if let Ok(mut st) = cell.try_borrow_mut() {
-        apply_row_icon(&mut st, &dir, i, &name, is_dir, idx);
+    let (idx, real) = resolve(&dir.join(&name), is_dir);
+    if real {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            apply_row_icon(&mut st, &dir, i, &name, is_dir, idx);
+        }
     }
     idx
 }
 
 /// Returns the cached system icon index for row `i`, resolving it outside `ST`'s borrow so Shell COM re-entrancy cannot panic (#722).
 pub(super) fn row_icon(i: usize) -> i32 {
-    ST.with(|c| row_icon_with(c, i, icon_of))
+    let list = ST.with_borrow(|st| st.list);
+    ST.with(|c| row_icon_with(c, i, |p, is_dir| {
+        let (dir, name) = (p.parent().map_or_else(PathBuf::new, Path::to_path_buf), p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+        paint_icon(list, &dir, i, &name, is_dir)
+    }))
 }
 
 /// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.
@@ -255,6 +335,7 @@ pub(super) fn toggle_view(h: HWND) {
     if this_pc(&cur_dir()) && !ui::searching() { return; }
     let on = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; st.thumbs });
     THUMBS.store(on, Relaxed);
+    remember_folder_view(&cur_dir());
     let f = thumbs_marker();
     if on {
         if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
@@ -339,6 +420,18 @@ mod address_cmd_tests {
 }
 
 #[cfg(test)]
+mod own_icon_tests {
+    use super::*;
+
+    #[test]
+    fn only_own_icon_files_are_deferred() {
+        for ext in ["exe", "lnk", "ico", "url", "scr"] { assert!(needs_own_icon(ext, false), "{ext}"); }
+        for ext in ["txt", "png", "mp4", "zip", ""] { assert!(!needs_own_icon(ext, false), "{ext}"); }
+        assert!(!needs_own_icon("exe", true), "a folder named x.exe is a folder");
+    }
+}
+
+#[cfg(test)]
 mod icon_reentrancy_tests {
     use super::*;
 
@@ -357,7 +450,7 @@ mod icon_reentrancy_tests {
         let idx = row_icon_with(&cell, 0, |_, _| {
             // Simulates a Shell COM message pump re-entering the window proc and borrowing ST mutably.
             assert_eq!(cell.borrow_mut().rows.len(), 1);
-            42
+            (42, true)
         });
         assert_eq!(idx, 42);
         assert_eq!(cell.borrow().rows[0].icon, 42);
@@ -366,11 +459,18 @@ mod icon_reentrancy_tests {
     }
 
     #[test]
+    fn a_placeholder_icon_is_not_stored_on_the_row() {
+        let cell = sample_state(r"C:\Desktop", &["app.exe"]);
+        assert_eq!(row_icon_with(&cell, 0, |_, _| (5, false)), 5);
+        assert_eq!(cell.borrow().rows[0].icon, -1, "the real icon must still be able to land via WM_ICON");
+    }
+
+    #[test]
     fn row_icon_ignores_stale_write_after_reentrant_reload() {
         let cell = sample_state(r"C:\Desktop", &["old.lnk"]);
         let idx = row_icon_with(&cell, 0, |_, _| {
             cell.borrow_mut().rows[0].name = "new.lnk".into();
-            7
+            (7, true)
         });
         assert_eq!(idx, 7);
         assert_eq!(cell.borrow().rows[0].icon, -1, "renamed/replaced row must not get stale icon");
@@ -378,7 +478,7 @@ mod icon_reentrancy_tests {
         let moved = sample_state(r"C:\Desktop", &["app.lnk"]);
         row_icon_with(&moved, 0, |_, _| {
             moved.borrow_mut().dir = PathBuf::from(r"C:\Other");
-            9
+            (9, true)
         });
         assert_eq!(moved.borrow().rows[0].icon, -1, "different folder must not get stale icon");
     }

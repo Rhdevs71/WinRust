@@ -495,10 +495,81 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
     }
 }
 
+/// One folder's remembered view: thumbnails or details, and its sort. Explorer remembers these per folder;
+/// WinRust had one global view for every folder.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct FolderView { pub thumbs: bool, pub col: usize, pub asc: bool }
+
+fn folder_views_file() -> PathBuf { mixed_marker().with_file_name("folder-views.txt") }
+
+/// Lines of `thumbs col asc<TAB>path`, newest last. Pure, so the format is testable.
+fn parse_folder_views(text: &str) -> Vec<(String, FolderView)> {
+    text.lines().filter_map(|line| {
+        let (head, path) = line.split_once('\t')?;
+        let mut f = head.split_whitespace();
+        let view = FolderView { thumbs: f.next()? == "1", col: f.next()?.parse().ok()?, asc: f.next()? == "1" };
+        (!path.is_empty() && view.col <= 3).then(|| (path.to_string(), view))
+    }).collect()
+}
+
+fn recall_from(text: &str, dir: &Path) -> Option<FolderView> {
+    parse_folder_views(text).into_iter().rev().find(|(p, _)| same_path(p, &dir.to_string_lossy())).map(|(_, v)| v)
+}
+
+/// `text` with `dir`'s view recorded (moved to the end, capped so the file cannot grow forever).
+fn remember_in(text: &str, dir: &Path, view: FolderView) -> String {
+    let mut all: Vec<(String, FolderView)> = parse_folder_views(text).into_iter().filter(|(p, _)| !same_path(p, &dir.to_string_lossy())).collect();
+    all.push((dir.to_string_lossy().into_owned(), view));
+    if all.len() > 200 { all.drain(..all.len() - 200); }
+    all.iter().map(|(p, v)| format!("{} {} {}\t{}", v.thumbs as u8, v.col, v.asc as u8, p)).collect::<Vec<_>>().join("\n")
+}
+
+pub(super) fn recall_folder_view(dir: &Path) -> Option<FolderView> {
+    if cfg!(test) { return None; }
+    recall_from(&fs::read_to_string(folder_views_file()).unwrap_or_default(), dir)
+}
+
+/// Records the view the user just picked for `dir` (toggle view / sort click).
+pub(super) fn remember_folder_view(dir: &Path) {
+    if cfg!(test) || desk() || this_pc(dir) { return; }
+    let view = FolderView { thumbs: ST.with_borrow(|st| st.thumbs), col: SORT_COL.load(Relaxed), asc: SORT_ASC.load(Relaxed) };
+    let f = folder_views_file();
+    if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
+    let _ = fs::write(&f, remember_in(&fs::read_to_string(&f).unwrap_or_default(), dir, view));
+}
+
+#[cfg(test)]
+mod folder_view_tests {
+    use super::*;
+
+    #[test]
+    fn a_folders_view_round_trips_and_is_capped() {
+        let dir = Path::new(r"C:\Photos");
+        let text = remember_in("", dir, FolderView { thumbs: true, col: 2, asc: false });
+        assert_eq!(recall_from(&text, dir), Some(FolderView { thumbs: true, col: 2, asc: false }));
+        assert_eq!(recall_from(&text, Path::new(r"c:\photos\")), Some(FolderView { thumbs: true, col: 2, asc: false }), "case and trailing slash aside");
+        assert_eq!(recall_from(&text, Path::new(r"C:\Docs")), None);
+        let text = remember_in(&text, dir, FolderView { thumbs: false, col: 0, asc: true });
+        assert_eq!(parse_folder_views(&text).len(), 1, "re-remembering replaces, not duplicates");
+        let mut many = String::new();
+        for i in 0..250 { many = remember_in(&many, &PathBuf::from(format!(r"C:\f{i}")), FolderView { thumbs: false, col: 0, asc: true }); }
+        assert_eq!(parse_folder_views(&many).len(), 200);
+        assert_eq!(recall_from("junk line\n1 9 1\tC:\\x", Path::new(r"C:\x")), None, "bad lines are skipped");
+    }
+}
+
 pub(super) fn load(h: HWND, dir: PathBuf) {
     let from = cur_dir(); // going up from it selects the folder we were in (#879)
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
     if !desk() { ui::set_search(None); } // a folder again: the pill shows its path, and rows group again
+    if !desk() && !this_pc(&dir) {
+        if let Some(v) = recall_folder_view(&dir) {
+            SORT_COL.store(v.col, Relaxed);
+            SORT_ASC.store(v.asc, Relaxed);
+            THUMBS.store(v.thumbs, Relaxed);
+            ST.with_borrow_mut(|st| st.thumbs = v.thumbs);
+        }
+    }
     let Some(mut rows) = rows_of(&dir) else { return };
     sync_group_state(); // the icon list's own folds are about to be rebuilt or hidden
     let (same, thumbs, prev_collapsed, old_active) = ST.with_borrow(|st| (st.dir == dir, st.thumbs, st.collapsed, st.list));

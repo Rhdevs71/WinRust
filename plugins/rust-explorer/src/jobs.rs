@@ -375,6 +375,51 @@ pub(crate) fn seek_penalty(p: &Path) -> bool {
 
 const BIG: u64 = 256 << 20;
 
+/// How many files copy at once: one on a spinning or removable disk (parallel streams there thrash the
+/// device and starve the rest of the system, #1109/#1015), a few on an SSD. Pure, so it is testable.
+fn copy_threads(slow_src: bool, slow_dst: bool, parallelism: usize) -> usize {
+    if slow_src || slow_dst { 1 } else { parallelism.clamp(2, 4) }
+}
+
+/// A removable volume (SD card, USB stick): seek-penalty probing often fails on these and reported them as
+/// SSDs, so they got the full parallel treatment. Treat them as slow regardless.
+fn removable(p: &Path) -> bool {
+    let Some(slot) = drive_slot(p) else { return false };
+    let root: Vec<u16> = format!("{}:\\", (b'A' + slot as u8) as char).encode_utf16().chain([0]).collect();
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == 2 } // DRIVE_REMOVABLE
+}
+
+fn slow_volume(p: &Path) -> bool {
+    seek_penalty(p) || removable(p)
+}
+
+/// Copy workers run in background mode: low CPU, I/O and memory priority, so a big copy stops making the
+/// whole system lag (#1109) while still using idle bandwidth at full speed.
+fn background_priority(on: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+    unsafe { SetThreadPriority(GetCurrentThread(), if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END }); }
+}
+
+/// FAT32 cannot hold a file of 4 GiB or more: a move onto an SD card used to die halfway through the copy
+/// (#1015). Checked before anything is written, so the error names the real cause and the source stays put.
+fn fat32_too_big(fs_name: &str, size: u64) -> bool {
+    fs_name.eq_ignore_ascii_case("FAT32") && size >= 4 * 1024 * 1024 * 1024
+}
+
+fn volume_fs_name(p: &Path) -> String {
+    let Some(slot) = drive_slot(p) else { return String::new() };
+    let root: Vec<u16> = format!("{}:\\", (b'A' + slot as u8) as char).encode_utf16().chain([0]).collect();
+    let mut fs = [0u16; 32];
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), fs.as_mut_ptr(), fs.len() as u32) } != 0;
+    if ok { String::from_utf16_lossy(&fs).trim_end_matches('\0').to_string() } else { String::new() }
+}
+
+/// An unbuffered copy that failed for a reason other than cancel gets one buffered retry: some volumes and
+/// removable media refuse COPY_FILE_NO_BUFFERING outright, and the move used to abort there (#1015).
+fn retry_buffered(size: u64, cancelled: bool) -> bool {
+    size >= BIG && !cancelled
+}
+
 /// CopyFileExW; big files without the cache (faster for them, and they do not push everything else out of memory).
 fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, CopyFileExW};
@@ -387,8 +432,18 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
     }
     let w = |p: &Path| -> Vec<u16> { std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain([0]).collect() };
     let mut state: (&Progress, u64) = (p, 0);
-    let flags = COPY_FILE_FAIL_IF_EXISTS | if size >= BIG { COPY_FILE_NO_BUFFERING } else { 0 };
-    let ok = unsafe { CopyFileExW(w(src).as_ptr(), w(dst).as_ptr(), Some(cb), &mut state as *mut _ as _, std::ptr::null_mut(), flags) } != 0;
+    let run = |state: &mut (&Progress, u64), unbuffered: bool| {
+        let flags = COPY_FILE_FAIL_IF_EXISTS | if unbuffered { COPY_FILE_NO_BUFFERING } else { 0 };
+        (unsafe { CopyFileExW(w(src).as_ptr(), w(dst).as_ptr(), Some(cb), state as *mut _ as _, std::ptr::null_mut(), flags) }) != 0
+    };
+    let mut ok = run(&mut state, size >= BIG);
+    if !ok && retry_buffered(size, p.cancelled()) {
+        // the partial destination would block the retry (FAIL_IF_EXISTS) and its bytes were already counted
+        let _ = fs::remove_file(dst);
+        p.bytes.fetch_sub(state.1, Relaxed);
+        state.1 = 0;
+        ok = run(&mut state, false);
+    }
     p.bytes.fetch_add(size.saturating_sub(state.1), Relaxed); // empty files and anything the callback did not report
     if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
@@ -467,6 +522,10 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
     }
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
     p.total_bytes.store(entries.iter().filter_map(|e| e.2).sum(), Relaxed);
+    let dst_fs = volume_fs_name(to);
+    if let Some(e) = entries.iter().find(|e| e.2.is_some_and(|size| fat32_too_big(&dst_fs, size))) {
+        return Err(tf!("{} больше 4 ГБ: на FAT32 такой файл не помещается.", "{} is over 4 GB: it does not fit on a FAT32 volume.", ja: "{} は 4 GB を超えています。FAT32 ボリュームには入りません。", pt: "{} tem mais de 4 GB: não cabe em um volume FAT32.", zh: "{} 超过 4 GB，无法放入 FAT32 卷。", es: "{} supera los 4 GB: no cabe en un volumen FAT32.", de: "{} ist größer als 4 GB: passt nicht auf ein FAT32-Volume.", fr: "{} dépasse 4 Go : il ne tient pas sur un volume FAT32.", tr: "{} 4 GB\'tan büyük: FAT32 birimine sığmaz.", tw: "{} 超過 4 GB，無法放入 FAT32 磁碟區。", e.0.display()) + t!("\nИз источника ничего не удалено.", "\nNothing was deleted from the source.", ja: "\nコピー元からは何も削除されていません。", pt: "\nNada foi excluído da origem.", zh: "\n源位置未删除任何内容。", es: "\nNo se eliminó nada del origen.", de: "\nAus der Quelle wurde nichts gelöscht.", fr: "\nRien n’a été supprimé de la source.", tr: "\nKaynaktan hiçbir şey silinmedi.", tw: "\n來源未刪除任何項目。"));
+    }
     for (_, rel, size) in &entries {
         if !p.wait() {
             rollback_tops(&tops);
@@ -479,12 +538,13 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
     }
     let mut files: Vec<&Entry> = entries.iter().filter(|e| e.2.is_some()).collect();
     files.sort_by_key(|e| std::cmp::Reverse(e.2)); // big ones first: the small ones fill the gaps at the end
-    let threads = if seek_penalty(&from[0]) || seek_penalty(to) { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8) };
+    let threads = copy_threads(slow_volume(&from[0]), slow_volume(to), std::thread::available_parallelism().map_or(4, |n| n.get()));
     let next = AtomicU64::new(0);
     let errors: Mutex<Vec<String>> = Mutex::new(vec![]);
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
+                background_priority(true);
                 while p.wait() {
                     let Some(e) = files.get(next.fetch_add(1, Relaxed) as usize) else { break; };
                     if !p.wait() { break; }
@@ -504,6 +564,7 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
                         }
                     }
                 }
+                background_priority(false);
             });
         }
     });
@@ -762,6 +823,29 @@ mod tests {
         fs::write(root.join("src/one.txt"), "hello").unwrap();
         fs::write(root.join("src/a/two.bin"), vec![7u8; 300_000]).unwrap();
         fs::write(root.join("src/a/b/empty"), "").unwrap();
+    }
+
+    #[test]
+    fn copy_thread_count_respects_slow_volumes() {
+        assert_eq!(copy_threads(true, false, 16), 1, "spinning/removable source");
+        assert_eq!(copy_threads(false, true, 16), 1, "spinning/removable destination");
+        assert_eq!(copy_threads(false, false, 16), 4, "SSD both sides, capped");
+        assert_eq!(copy_threads(false, false, 1), 2, "at least two on SSD");
+    }
+
+    #[test]
+    fn fat32_limit_is_checked_before_copying() {
+        assert!(fat32_too_big("FAT32", 4 * 1024 * 1024 * 1024));
+        assert!(!fat32_too_big("FAT32", 4 * 1024 * 1024 * 1024 - 1));
+        assert!(!fat32_too_big("exFAT", 8 * 1024 * 1024 * 1024));
+        assert!(!fat32_too_big("NTFS", 8 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn unbuffered_failure_retries_buffered_unless_cancelled() {
+        assert!(retry_buffered(BIG, false));
+        assert!(!retry_buffered(BIG, true), "cancel is not a failure to retry");
+        assert!(!retry_buffered(BIG - 1, false), "small files were buffered already");
     }
 
     #[test]

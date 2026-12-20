@@ -13,7 +13,7 @@ const WM_IMAGE: u32 = WM_APP + 20; // worker -> list: wp = which hover asked, lp
 const SIZE: i32 = 400;
 
 static LATEST: AtomicUsize = AtomicUsize::new(0);
-static PREVIEW_TX: OnceLock<mpsc::Sender<(usize, usize, PathBuf)>> = OnceLock::new();
+static PREVIEW_TX: OnceLock<mpsc::Sender<(usize, usize, PathBuf, i32)>> = OnceLock::new();
 
 fn should_decode(asked: usize, latest: &AtomicUsize) -> bool {
     asked == latest.load(Relaxed)
@@ -96,23 +96,45 @@ unsafe fn ask(list: HWND) {
     let Some(path) = path.filter(|p| is_media(p)) else { return };
     ROW.set(row);
     let (asked, to) = (ASKED.get(), list as usize);
+    send_preview(asked, to, path, SIZE);
+}
+
+fn send_preview(asked: usize, to: usize, path: PathBuf, size: i32) {
     let tx = PREVIEW_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(usize, usize, PathBuf)>();
+        let (tx, rx) = mpsc::channel::<(usize, usize, PathBuf, i32)>();
         std::thread::spawn(move || {
-            for (asked, to, path) in rx {
+            for (asked, to, path, size) in rx {
                 if !should_decode(asked, &LATEST) || !local_file(&path) {
                     continue;
                 }
-                if let Some(bmp) = super::sh::image(&path, SIZE) {
-                    if !should_decode(asked, &LATEST) || PostMessageW(to as HWND, WM_IMAGE, asked, bmp) == 0 {
-                        DeleteObject(bmp as _);
+                if let Some(bmp) = super::sh::image(&path, size) {
+                    if !should_decode(asked, &LATEST) || unsafe { PostMessageW(to as HWND, WM_IMAGE, asked, bmp) } == 0 {
+                        unsafe { DeleteObject(bmp as _) };
                     }
                 }
             }
         });
         tx
     });
-    let _ = tx.send((asked, to, path));
+    let _ = tx.send((asked, to, path, size));
+}
+
+/// Space (Quick Look): a big preview of the selected file, Space again (or Esc / any key) hides it. Any local
+/// file the shell can picture (pictures, video frames, PDF and Office thumbnails); false = nothing to show,
+/// the caller falls back to opening the file. Arrows move the selection and hide the preview for now.
+pub unsafe fn quick_look(list: HWND, path: &Path) -> bool {
+    let row = SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+    if row < 0 || !local_file(path) {
+        return false;
+    }
+    if POPUP.get() != 0 && IsWindowVisible(POPUP.get() as HWND) != 0 && ROW.get() == row {
+        hide();
+        return true;
+    }
+    hide();
+    ROW.set(row);
+    send_preview(ASKED.get(), list as usize, path.to_path_buf(), 720);
+    true
 }
 
 unsafe fn show(list: HWND, bmp: isize) {

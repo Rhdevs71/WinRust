@@ -79,7 +79,7 @@ pub(crate) fn save_cfg(c: &Cfg) {
     crate::set_opt(Opt::GpuWidget, on(BarWidget::Gpu) as u32);
     crate::set_opt(Opt::NetWidget, on(BarWidget::Net) as u32);
     poll();
-    crate::desk::sync();
+    unsafe { crate::desk::sync() };
 }
 
 pub(crate) fn bar_on(w: BarWidget) -> bool {

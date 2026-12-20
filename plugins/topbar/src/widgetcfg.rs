@@ -433,7 +433,7 @@ pub(crate) fn photo_files(names: impl Iterator<Item = String>) -> Vec<String> {
 
 /// The next picture index, wrapping; None when the folder has none.
 pub(crate) fn next_photo(at: usize, count: usize) -> Option<usize> {
-    (count > 0).then_some((at + 1) % count)
+    if count == 0 { None } else { Some((at + 1) % count) }
 }
 
 #[cfg(test)]

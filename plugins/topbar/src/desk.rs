@@ -81,7 +81,7 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
     }
     // the note is typed in, so it gets a real EDIT child (only reachable while unlocked)
     let edit = if kind == DeskWidget::Note {
-        let e = CreateWindowExW(
+        CreateWindowExW(
             0,
             wide("EDIT").as_ptr(),
             wide(&note_text()).as_ptr(),
@@ -94,8 +94,7 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
             1 as HMENU,
             GetModuleHandleW(null()),
             null(),
-        );
-        e
+        )
     } else {
         null_mut()
     };

@@ -59,8 +59,8 @@ pub(crate) fn ensure_fresh(loc: &str) {
 }
 
 fn fetch(loc: &str) -> Option<Weather> {
-    let (lat, lon, place) = match parse_coords(loc) {
-        Some((lat, lon)) => (lat, lon, loc.to_string()),
+    let (lat, lon, _name) = match parse_coords(loc) {
+        Some((lat, lon)) => (lat, lon, String::new()),
         None => {
             let url = format!("/v1/search?name={}&count=1&language=en&format=json", url_encode(loc));
             parse_geocode(&get("geocoding-api.open-meteo.com", &url)?)?
@@ -68,11 +68,7 @@ fn fetch(loc: &str) -> Option<Weather> {
     };
     let url = format!("/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code&timezone=auto");
     // the cache keeps the typed place, so editing it is what makes the next reading "due" above
-    let mut w = parse_forecast(&get("api.open-meteo.com", &url)?, unix_now(), loc)?;
-    if place != loc && !place.is_empty() {
-        w.place = loc.to_string();
-    }
-    Some(w)
+    parse_forecast(&get("api.open-meteo.com", &url)?, unix_now(), loc)
 }
 
 /// One HTTPS GET with WinHTTP, capped in time and size: a hung network must not hold the thread.

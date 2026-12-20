@@ -17,7 +17,7 @@ fn write_denied_note() {
 /// The icons' variant and the rows of the bar's settings, `Op::Look(N)`.
 pub(super) fn bar_rows() -> Vec<Row> {
     fn row(label: &str, value: fn() -> String, id: u8) -> Row {
-        Row::Cycle(label.into(), value, Op::Look(id))
+        Row::Cycle(label.into(), value(), Op::Look(id))
     }
     vec![
         row(t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标", es: "Iconos de las apps", de: "App-Symbole", fr: "Icônes des applications", tr: "Uygulama simgeleri", tw: "應用程式圖示", ko: "앱 아이콘"), value::<7>, 7),
@@ -290,7 +290,7 @@ fn interval_text(secs: u32) -> String {
 pub(super) fn theme_rows() -> Vec<Row> {
     fn cycle(label: &str, id: u8) -> Row {
         // the value is read live through choices(), like the bar rows
-        Row::Cycle(label.into(), match id { 8 => value::<8>, 9 => value::<9>, _ => value::<4> }, Op::Look(id))
+        Row::Cycle(label.into(), match id { 8 => value::<8>(), 9 => value::<9>(), _ => value::<4>() }, Op::Look(id))
     }
     vec![
         Row::Header(t!("Темы (.wrtheme)", "Themes (.wrtheme)", ja: "テーマ (.wrtheme)", pt: "Temas (.wrtheme)", zh: "主题 (.wrtheme)", tw: "佈景主題 (.wrtheme)", ko: "테마 (.wrtheme)").into()),
@@ -310,11 +310,11 @@ pub(super) fn theme_rows() -> Vec<Row> {
 pub(super) fn wallpaper_rows() -> Vec<Row> {
     let sh = Slideshow::load();
     vec![
-        Row::Cycle(t!("Размещение картинки", "Picture fit", ja: "画像の表示方法", pt: "Ajuste da imagem", zh: "图片契合度", tw: "圖片顯示方式", ko: "사진 맞춤").into(), value::<11>, Op::Look(11)),
-        Row::Cycle(t!("Экран картинки", "Picture display", ja: "画像のディスプレイ", pt: "Tela da imagem", zh: "图片显示器", tw: "圖片顯示器", ko: "사진 디스플레이").into(), value::<12>, Op::Look(12)),
+        Row::Cycle(t!("Размещение картинки", "Picture fit", ja: "画像の表示方法", pt: "Ajuste da imagem", zh: "图片契合度", tw: "圖片顯示方式", ko: "사진 맞춤").into(), value::<11>(), Op::Look(11)),
+        Row::Cycle(t!("Экран картинки", "Picture display", ja: "画像のディスプレイ", pt: "Tela da imagem", zh: "图片显示器", tw: "圖片顯示器", ko: "사진 디스플레이").into(), value::<12>(), Op::Look(12)),
         Row::Item(t!("Слайд-шоу из папки…", "Slideshow from a folder…", ja: "フォルダーからスライドショー…", pt: "Apresentação de uma pasta…", zh: "从文件夹放映幻灯片…", tw: "從資料夾放映投影片…", ko: "폴더에서 슬라이드 쇼…").into(),
                   if sh.active() { sh.folder.clone() } else { String::new() }, Cmd::SlideshowFolder),
-        Row::Cycle(t!("Интервал слайд-шоу", "Slideshow interval", ja: "スライドショーの間隔", pt: "Intervalo da apresentação", zh: "幻灯片间隔", tw: "投影片間隔", ko: "슬라이드 쇼 간격").into(), value::<13>, Op::Look(13)),
+        Row::Cycle(t!("Интервал слайд-шоу", "Slideshow interval", ja: "スライドショーの間隔", pt: "Intervalo da apresentação", zh: "幻灯片间隔", tw: "投影片間隔", ko: "슬라이드 쇼 간격").into(), value::<13>(), Op::Look(13)),
         Row::Item(t!("Выключить слайд-шоу", "Turn slideshow off", ja: "スライドショーを停止", pt: "Desativar apresentação", zh: "关闭幻灯片", tw: "關閉投影片放映", ko: "슬라이드 쇼 끄기").into(), String::new(), Cmd::SlideshowOff),
     ]
 }

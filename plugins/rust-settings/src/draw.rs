@@ -47,10 +47,25 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
         GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
         GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
         GdipClosePathFigure(path);
-        let mut br = null_mut();
-        GdipCreateSolidFill(0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255), &mut br);
+        // brushes are cached by colour: a hover animation paints dozens of shapes a frame
+        thread_local! { static BRUSHES: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) } }
+        let br = BRUSHES.with_borrow_mut(|cache| {
+            if let Some(&(_, br)) = cache.iter().find(|&&(c, _)| c == color) {
+                return br;
+            }
+            if cache.len() >= 64 {
+                // hover blends make endless colours: start over instead of growing for good
+                for &(_, old) in cache.iter() {
+                    GdipDeleteBrush(old as *mut GpBrush);
+                }
+                cache.clear();
+            }
+            let mut br = null_mut();
+            GdipCreateSolidFill(0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255), &mut br);
+            cache.push((color, br as usize));
+            br as usize
+        });
         GdipFillPath(g, br as *mut GpBrush, path);
-        GdipDeleteBrush(br as *mut GpBrush);
         GdipDeletePath(path);
         GdipDeleteGraphics(g);
     }
@@ -362,7 +377,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             let top_row = (target / ROW_H) as usize;
             let n = pg.rows.len();
             let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
-            let playing = winrust_common::live_wallpaper::Live::load();
+            // the live-wallpaper file is read only on the page that shows it, not on every paint of every page
+            let live_page = pg.rows.iter().any(|r| matches!(r, Row::Preview(_) | Row::Item(_, _, Cmd::Video(_))));
+            let playing = if live_page { winrust_common::live_wallpaper::Live::load() } else { Default::default() };
+            let shown = if live_page { live::shown(&playing).unwrap_or_else(winrust_common::wallpaper::stamp) } else { (None, None) };
+            let arrange_sel = if a.page == 0 { display::selected_index() } else { 0 };
             for (i, row) in pg.rows.iter().enumerate().skip(((scroll - p(8)) / p(ROW_H).max(1)).max(0) as usize) {
                 let y = p(ROWS_TOP + ROW_H * i as i32) - scroll;
                 if y > band.1 {
@@ -416,14 +435,13 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         text(mem, body, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(i, inner, r, Some(*on));
                     }
-                    Row::Toggle { label, key, name, on_when, default } => {
+                    Row::Toggle { label, on, .. } => {
                         text(mem, body, label, inner, t.fg, DT_LEFT);
-                        switch(i, inner, r, Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default)));
+                        switch(i, inner, r, Some(*on));
                     }
-                    Row::Switch(label, value, _) => {
-                        let v = value();
+                    Row::Switch(label, v, _) => {
                         text(mem, body, label, inner, if v.is_some() { t.fg } else { t.dim }, DT_LEFT);
-                        switch(i, inner, r, v);
+                        switch(i, inner, r, *v);
                     }
                     Row::Info(label, value) => {
                         // the label keeps what it needs (up to half the row), the value gets the rest
@@ -433,13 +451,13 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     }
                     Row::Cycle(label, value, op) => {
                         text(mem, body, label, inner, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, DT_LEFT);
-                        let chev = !matches!(op, Op::Nop | Op::Hidden) && (listed(*op) || !matches!(op, Op::Topology));
+                        let chev = !matches!(op, Op::Nop | Op::Hidden);
                         let vr = RECT { right: inner.right - if chev { p(22) } else { 0 }, ..inner };
                         let open = a.pick.as_ref().is_some_and(|pk| pk.row == i);
-                        text(mem, body, &value(), vr, if open { t.accent } else { t.dim }, DT_RIGHT);
+                        text(mem, body, value, vr, if open { t.accent } else { t.dim }, DT_RIGHT);
                         if chev {
                             // a list opens (chevron down, up while open); other rows act on a click
-                            let g = if !listed(*op) { "\u{E76C}" } else if open { "\u{E70E}" } else { "\u{E70D}" };
+                            let g = if !listed_static(*op) { "\u{E76C}" } else if open { "\u{E70E}" } else { "\u{E70D}" };
                             text(mem, icon_s, g, inner, if open { t.accent } else { t.dim }, DT_RIGHT);
                         }
                     }
@@ -522,7 +540,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         let w = (h * GetSystemMetrics(SM_CXSCREEN) / GetSystemMetrics(SM_CYSCREEN).max(1)).min(r.right - r.left - p(32));
                         let sv = SaveDC(mem);
                         IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
-                        picture(mem, RECT { left: mid - w / 2, top: top + p(10), right: mid - w / 2 + w, bottom: top + p(10) + h }, rd(12), live::shown(&playing).unwrap_or_else(winrust_common::wallpaper::stamp));
+                        picture(mem, RECT { left: mid - w / 2, top: top + p(10), right: mid - w / 2 + w, bottom: top + p(10) + h }, rd(12), shown.clone());
                         RestoreDC(mem, sv);
                     }
                     Row::Styles(k) | Row::Swatches(k) | Row::ThemePreview(k) => {
@@ -551,7 +569,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
                         shape(mem, RECT { left: r.left, top, right: r.right, bottom: top + p(ROW_H * 4) }, t.card, 0);
                         let map = arr_map(&a.layout, bx);
-                        let sel = display::selected_index();
+                        let sel = arrange_sel;
                         for (j, m) in a.layout.iter().enumerate() {
                             let (x, y) = match &a.arr {
                                 Some(d) if d.idx == j => d.cur,

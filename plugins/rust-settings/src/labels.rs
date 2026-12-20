@@ -116,12 +116,21 @@ pub(super) fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 pub(super) fn listed(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::Look(_))
-        || (matches!(op, Op::Topology) && display::connected() > 1)
+    listed_static(op) && (!matches!(op, Op::Topology) || display::connected() > 1)
+}
+
+/// `listed` without asking the system: paint uses this (the topology row only opens its list
+/// with a second display, but paint must not run QueryDisplayConfig to draw a chevron).
+pub(super) fn listed_static(op: Op) -> bool {
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::Look(_) | Op::Topology)
+        || extra::listed(op)
 }
 
 /// The values a list offers and the index of the current one. None when there is nothing to choose.
 pub(super) fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
+    if let Some(list) = extra::choices(op) {
+        return (!list.0.is_empty()).then_some(list);
+    }
     let list = match op {
         Op::UiLang => (LANGS.iter().map(|l| l.name().to_string()).collect(), LANGS.iter().position(|l| *l == lang!())),
         Op::Look(id) => look::choices(id),
@@ -164,6 +173,11 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         APP.with_borrow_mut(|a| a.pending = CONFIRM_SECS);
         SetTimer(hwnd, 1, 1000, None);
     };
+    if extra::listed(op) {
+        extra::choose(op, i);
+        unsafe { refresh_page(hwnd) };
+        return;
+    }
     let (modes, cur) = (display::modes(), display::current());
     match (op, cur) {
         (Op::Res, Some(c)) => {
@@ -231,6 +245,11 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         (Op::Screen, _) => power::set_timeout(power::Timeout::Screen, i),
         (Op::Sleep, _) => power::set_timeout(power::Timeout::Sleep, i),
         _ => {}
+    }
+    if !matches!(op, Op::UiLang) {
+        // the row's value was read when it was built: read the page again after the pick
+        // (UiLang already rebuilt the titles and refreshed above)
+        unsafe { refresh_page(hwnd) };
     }
 }
 

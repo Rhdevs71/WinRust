@@ -106,7 +106,10 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
                 SetTimer(hwnd, 2, 1500, None);
             }
             Some(Act::Do(Op::Hidden)) => open_prompt(hwnd, Prompt::Ssid),
-            Some(Act::Do(op)) => display_or_mute(hwnd, op),
+            Some(Act::Do(op)) => {
+                display_or_mute(hwnd, op);
+                refresh_page(hwnd); // the row's value was read when it was built: read it again after the click
+            }
             Some(Act::Pick(op, row)) => open_pick(hwnd, op, row),
             Some(Act::Volume(v, src)) => {
                 audio::set_volume(src, v);
@@ -145,12 +148,28 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
             }
             Some(Act::Home) => go_home(hwnd),
             Some(Act::Flip(k, n, v)) => {
-                if sys::set_hkcu_dword(k, n, v) {
+                backup::record_old(&k, n); // the value before WinRust touched it, for the uninstaller
+                if sys::set_hkcu_dword(&k, n, v) {
+                    // update the row in place: rebuilding the page would re-read everything
+                    // (Personalization re-scans the live videos) for one switch
+                    APP.with_borrow_mut(|a| {
+                        let page = a.page;
+                        if let Some(p) = a.pages.get_mut(page) {
+                            for row in &mut p.rows {
+                                if let Row::Toggle { key, name, on_when, on, .. } = row {
+                                    if *key == k && *name == n {
+                                        *on = v == *on_when;
+                                    }
+                                }
+                            }
+                        }
+                    });
                     if k == PERSONALIZE {
                         sys::announce_theme();
                     } else if k == ext::INET {
                         ext::proxy_changed();
                     }
+                    InvalidateRect(hwnd, null(), 0);
                 }
             }
             Some(Act::Menu(clsid, on)) => {

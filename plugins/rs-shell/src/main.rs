@@ -103,33 +103,45 @@ fn exe_exists(p: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(p).exists()))
 }
 
-/// Everything the shell should start at logon (Run commands and Startup folder entries).
-fn autostart() -> Vec<String> {
+/// Every logon entry with where it registered and whether Settings/Task Manager left it on: (name, source, command, enabled).
+/// The verdict list is what the log prints, so "it started although I turned it off" can be checked entry by entry:
+/// scheduled tasks and services are not in here at all, Settings' Startup list does not control those.
+fn autostart_entries() -> Vec<(String, &'static str, String, bool)> {
     let mut v = vec![];
     let off = |key: String| parse_disabled(&reg::values(&key));
     // each Run key with the StartupApproved list Task Manager keeps for it; 32-bit programs register under WOW6432Node
     let runs = [
-        (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", format!(r"HKLM\{APPROVED}\Run")),
-        (r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", format!(r"HKLM\{APPROVED}\Run32")),
-        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", format!(r"HKCU\{APPROVED}\Run")),
+        (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", format!(r"HKLM\{APPROVED}\Run"), "HKLM Run"),
+        (r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", format!(r"HKLM\{APPROVED}\Run32"), "HKLM Run32"),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", format!(r"HKCU\{APPROVED}\Run"), "HKCU Run"),
     ];
-    for (key, approved) in runs {
+    for (key, approved, source) in runs {
         let disabled = off(approved);
-        v.extend(parse_run_named(&reg::values(key)).into_iter().filter(|(n, _)| !disabled.contains(&n.to_lowercase())).map(|(_, c)| c));
+        v.extend(parse_run_named(&reg::values(key)).into_iter().map(|(n, c)| {
+            let on = !disabled.contains(&n.to_lowercase());
+            (n, source, c, on)
+        }));
     }
     let dirs = [
-        (std::env::var("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Startup")), format!(r"HKCU\{APPROVED}\StartupFolder")),
-        (std::env::var("ProgramData").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\StartUp")), format!(r"HKLM\{APPROVED}\StartupFolder")),
+        (std::env::var("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Startup")), format!(r"HKCU\{APPROVED}\StartupFolder"), "Startup folder"),
+        (std::env::var("ProgramData").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\StartUp")), format!(r"HKLM\{APPROVED}\StartupFolder"), "Common Startup folder"),
     ];
-    for (d, approved) in dirs {
+    for (d, approved, source) in dirs {
         let Ok(d) = d else { continue };
         let disabled = off(approved); // Startup folder items are listed by file name
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if name == "desktop.ini" || disabled.contains(&name) { continue; }
-            v.push(format!("\"{}\"", e.path().display()));
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("desktop.ini") { continue; }
+            let on = !disabled.contains(&name.to_lowercase());
+            v.push((name, source, format!("\"{}\"", e.path().display()), on));
         }
     }
+    v
+}
+
+/// Everything the shell should start at logon (Run commands and Startup folder entries).
+fn autostart() -> Vec<String> {
+    let mut v: Vec<String> = autostart_entries().into_iter().filter(|(_, _, _, on)| *on).map(|(_, _, c, _)| c).collect();
     // the same program in the 64- and 32-bit keys starts once
     let mut seen = std::collections::HashSet::new();
     v.retain(|c| seen.insert(c.to_lowercase()));
@@ -487,6 +499,8 @@ fn expected_autostart(list: &[String]) -> (Vec<String>, usize) {
                 exe_path(c)
                     .and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_lowercase()))
                     .or_else(|| lnk_target_name(c))
+                    // a Startup folder .ahk script stays up as the AutoHotkey interpreter
+                    .or_else(|| lc.trim_matches('"').ends_with(".ahk").then(|| "autohotkey64.exe".to_string()))
             }?;
             (!transient(&name)).then_some(name)
         })
@@ -505,13 +519,16 @@ fn missing_autostart<'a>(expected: &'a [String], seen: &std::collections::HashSe
     expected.iter().filter(|e| !seen.contains(e.as_str())).map(String::as_str).collect()
 }
 
-/// Explorer may go once it has started the autostart: its markers say so (older builds), or every program we expect is
-/// running and Explorer had its startup delay (~10 s; 30 s when there are entries we cannot watch, such as Startup
-/// folder shortcuts, which it runs in the same pass), or the grace time ran out (an app that starts and quits at once).
+/// Explorer may go once it has started the autostart: its markers say so (older builds), or it had its startup
+/// delay (~10 s; 30 s when there are entries we cannot watch, such as Startup folder shortcuts, which it runs in
+/// the same pass), or the grace time ran out (an app that starts and quits at once). Waiting for every expected
+/// program to be seen running held the boot for the full grace whenever Explorer never started one (#1043: the
+/// enabled apps then only came up 90 s after sign-in, started by us): past the settle time a quiet Explorer has
+/// finished its pass or is not going to run it, and the caller starts whatever is still missing itself.
 /// In every case Explorer must have started nothing new for `quiet`: ending it in the middle of a pass loses the rest (#159).
-fn may_end_explorer(markers: bool, since_start: Duration, all_running: bool, untracked: usize, quiet: Duration) -> bool {
+fn may_end_explorer(markers: bool, since_start: Duration, _all_running: bool, untracked: usize, quiet: Duration) -> bool {
     let settle = Duration::from_secs(if untracked > 0 { 30 } else { 15 });
-    quiet >= AUTOSTART_QUIET && (markers || since_start >= AUTOSTART_GRACE || (all_running && since_start >= settle))
+    quiet >= AUTOSTART_QUIET && (markers || since_start >= AUTOSTART_GRACE || since_start >= settle)
 }
 
 /// When Explorer last started a program: `kids` are its children now, `seen` the ones of the last look. Returns the
@@ -590,7 +607,12 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
     let began = Instant::now();
     // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
     let (expected, untracked) = if replace { expected_autostart(&autostart()) } else { (vec![], 0) };
-    if replace { log(&format!("autostart to wait for: {} exe(s) {:?}, {} other entr(ies)", expected.len(), expected, untracked)); }
+    if replace {
+        for (name, source, _, on) in autostart_entries() {
+            log(&format!("autostart entry: {name} [{source}] {}", if on { "enabled" } else { "disabled in Settings/Task Manager" }));
+        }
+        log(&format!("autostart to wait for: {} exe(s) {:?}, {} other entr(ies)", expected.len(), expected, untracked));
+    }
     // what the shell Explorer has started so far, and when it last started something (Startup folder shortcuts and Store
     // apps' startup tasks are its children too, even though we cannot name them in advance)
     let (mut kids, mut last) = (vec![], began);
@@ -684,7 +706,7 @@ fn main() {
         ["--dry-run"] => {
             println!("desktop policy: {:?}", DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1)));
             println!("wallpaper: {:?}", reg::get_text(r"HKCU\Control Panel\Desktop", "WallPaper"));
-            autostart().iter().for_each(|c| println!("autostart: {c}"));
+            autostart_entries().iter().for_each(|(n, s, c, on)| println!("autostart: {n} [{s}] {}: {c}", if *on { "enabled" } else { "disabled" }));
             println!("topbar: {} ({})", find_exe("topbar.exe").display(), if find_exe("topbar.exe").exists() { "found" } else { "MISSING" });
             println!("explorer ran this session's autostart: {}", startup_run());
             0
@@ -727,13 +749,14 @@ mod tests {
     fn ends_explorer_on_markers_or_after_grace() {
         let (s, q) = (Duration::from_secs, Duration::from_secs(8)); // q: Explorer has started nothing new for 8 s
         assert!(may_end_explorer(true, s(9), false, 0, q));
-        assert!(!may_end_explorer(false, s(30), false, 0, q)); // something still missing
         assert!(may_end_explorer(false, s(90), false, 3, q)); // grace over, whatever is missing
-        // everything we watch is running: after Explorer's startup delay, longer with shortcuts we cannot watch
+        // after Explorer's startup delay, longer with shortcuts we cannot watch; a program Explorer never
+        // started no longer holds the boot to the grace time, the caller starts it itself (#1043)
         assert!(!may_end_explorer(false, s(9), true, 0, q));
         assert!(may_end_explorer(false, s(15), true, 0, q));
-        assert!(!may_end_explorer(false, s(20), true, 1, q));
-        assert!(may_end_explorer(false, s(30), true, 1, q));
+        assert!(may_end_explorer(false, s(15), false, 0, q)); // still missing, but Explorer is quiet: take over
+        assert!(!may_end_explorer(false, s(20), false, 1, q)); // untracked entries get their longer settle
+        assert!(may_end_explorer(false, s(30), false, 1, q));
     }
     #[test]
     fn waits_while_explorer_still_starts_programs() {
@@ -771,6 +794,9 @@ mod tests {
         // script hosts and shells exit after their script: counted as untracked, not as apps that must keep running
         let scripts = [r#"wscript.exe "C:\x\a.vbs""#.to_string(), r#"powershell.exe -File C:\x\b.ps1"#.to_string(), r#""C:\Windows\System32\cmd.exe" /c C:\x\c.cmd"#.to_string()];
         assert_eq!(super::expected_autostart(&scripts), (vec![], 3));
+        // a Startup folder AutoHotkey script stays up as its interpreter, so it is watchable
+        let ahk = [r#""C:\Users\u\Startup\win+d.ahk""#.to_string()];
+        assert_eq!(super::expected_autostart(&ahk), (vec!["autohotkey64.exe".to_string()], 0));
     }
     #[test]
     fn finds_the_exe_in_run_commands() {

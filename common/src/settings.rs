@@ -353,6 +353,7 @@ fn own_page(uri: &str) -> Option<Own> {
         "ms-settings:network-status" | "ms-settings:network-wifi" | "ms-settings:network-wifisettings" | "ms-settings:network-vpn" | "ms-settings:network-proxy" | "ms-settings:network-mobilehotspot" => Some(Own::Page("network")),
         "ms-settings:bluetooth" | "ms-settings:network-airplanemode" => Some(Own::Page("bluetooth")),
         "ms-settings:appsfeatures" => Some(Own::Page("apps")),
+        "ms-settings:startupapps" => Some(Own::Page("startupapps")),
         "ms-settings:windowsupdate" => Some(Own::Page("update")),
         "ms-settings:about" => Some(Own::Page("about")),
         "ms-settings:shortcuts" | "ms-settings:keyboardshortcuts" => Some(Own::Page("shortcuts")),
@@ -439,6 +440,7 @@ mod tests {
         assert_eq!(own_page("ms-settings:bluetooth"), Some(Own::Page("bluetooth")));
         assert_eq!(own_page("ms-settings:network-mobilehotspot"), Some(Own::Page("network")));
         assert_eq!(own_page("ms-settings:windowsupdate"), Some(Own::Page("update")));
+        assert_eq!(own_page("ms-settings:startupapps"), Some(Own::Page("startupapps")));
         assert_eq!(own_page("ms-settings:shortcuts"), Some(Own::Page("shortcuts")));
         assert_eq!(own_page("ms-settings:easeofaccess"), None);
         assert_eq!(own_page("ms-settings:sound; calc"), None);

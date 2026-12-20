@@ -404,6 +404,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(i, inner, r, Some(e.on));
                     }
+                    Row::Startup(e) => {
+                        let right = inner.right - p(60);
+                        text(mem, body, &e.name, RECT { top: r.top + p(7), right, bottom: r.top + p(29), ..inner }, if e.on { t.fg } else { t.dim }, DT_LEFT);
+                        text(mem, small, &format!("{} \u{00B7} {}{}", e.source, e.detail, if e.writable { "" } else { " \u{00B7} needs administrator" }), RECT { top: r.top + p(27), right, bottom: r.bottom - p(7), ..inner }, t.dim, DT_LEFT);
+                        switch(i, inner, r, e.writable.then_some(e.on));
+                    }
                     Row::Optional(_, title, on) => {
                         text(mem, body, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(i, inner, r, Some(*on));

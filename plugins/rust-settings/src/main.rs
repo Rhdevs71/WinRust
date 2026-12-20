@@ -3,12 +3,13 @@
 // Pages: Display (resolution, refresh rate, scale, orientation, HDR, night light, arrangement of several displays by dragging), Sound (output/input
 // device, volume, mute, volume per app), Power & storage (battery, power plan, drives, disk cleanup), Network (adapters, Wi-Fi on every adapter:
 // radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; mobile hotspot; VPN; proxy), Bluetooth (radio,
-// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About.
+// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About,
+// Startup apps (Run keys and Startup folders with their StartupApproved switch).
 // Without `page` (or with a bare ms-settings:, Win+I) it opens the home grid of pages. `page` is a name or an ms-settings: address;
 // anything unknown opens the first page. Esc goes back to the grid and closes from it, Up/Down change the page.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
 // Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
-// written are the HKCU values in `pages()`, the proxy values, the display mode and layout, the audio volume/mute/default device,
+// written are the HKCU values in `pages()`, the StartupApproved words of the Startup page, the proxy values, the display mode and layout, the audio volume/mute/default device,
 // Wi-Fi profiles through the WLAN API (a password typed here goes only into the profile Windows stores), the night-light setting;
 // started: a program's own uninstaller after a second click, this exe again for the night-light filter, and on the Security page
 // Defender's MpCmdRun.exe and wevtutil.exe with fixed arguments (plus the folder picked for a scan). No shell, no strings run as commands.
@@ -37,6 +38,7 @@ mod live;
 mod look;
 mod rows;
 mod security;
+mod startup;
 mod draw;
 mod input;
 mod prompts;
@@ -97,6 +99,8 @@ enum Row {
     Swatches(u8),
     /// One of the four slots of the wallpaper's picture, drawn like `Arrange`.
     Preview(u8),
+    /// A startup app: its switch writes the StartupApproved word.
+    Startup(startup::Entry),
 }
 
 #[derive(Clone, Copy)]
@@ -265,7 +269,7 @@ enum Prompt {
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 12] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["about"]];
+const PAGE_KEYS: [&[&str]; 13] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["about"], &["startupapps", "autostart"]];
 
 const NET_PAGE: usize = 3;
 const BT_PAGE: usize = 4;
@@ -274,6 +278,7 @@ const WU_PAGE: usize = 6;
 const MENU_PAGE: usize = 8;
 const SECURITY_PAGE: usize = 9;
 const SHORTCUTS_PAGE: usize = 10;
+const STARTUP_PAGE: usize = 12;
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -298,7 +303,7 @@ struct Theme {
 use winrust_common::style::rgb;
 
 /// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 12] = [
+const ICONS: [(&str, u32); 13] = [
     ("\u{E7F4}", rgb(10, 132, 255)),
     ("\u{E767}", rgb(255, 55, 95)),
     ("\u{E7E8}", rgb(48, 209, 88)),
@@ -311,6 +316,7 @@ const ICONS: [(&str, u32); 12] = [
     ("\u{E83D}", rgb(48, 176, 199)),
     ("\u{E765}", rgb(50, 173, 230)),
     ("\u{E946}", rgb(142, 142, 147)),
+    ("\u{E768}", rgb(255, 159, 10)),
 ];
 
 const ROW_H: i32 = 52;
@@ -337,6 +343,7 @@ impl Map {
 
 enum Act {
     Menu(String, bool),
+    Startup(startup::Entry),
     Home,
     Flip(&'static str, &'static str, u32),
     Do(Op),
@@ -727,6 +734,7 @@ mod tests {
         assert_eq!(gb(16 << 30), "16.0 GB");
         assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (11, 0, 0, 0));
         assert_eq!(page_for("ms-settings:windowsdefender"), SECURITY_PAGE);
+        assert_eq!((page_for("ms-settings:startupapps"), page_for("startupapps"), page_for("ms-settings:appsfeatures")), (STARTUP_PAGE, STARTUP_PAGE, APPS_PAGE));
         assert_eq!(page_for("ms-settings:shortcuts"), SHORTCUTS_PAGE);
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));

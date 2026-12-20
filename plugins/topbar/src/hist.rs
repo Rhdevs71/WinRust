@@ -524,9 +524,25 @@ unsafe fn read_format(fmt: u32, cap: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The Clipboard page of rust-settings shares its switch through a file (common::clipboard):
+/// history off keeps nothing, a newer clear stamp empties the unpinned entries. Returns whether
+/// history is on. Read on a copy and on Win+V — user-paced, never per frame.
+fn sync_settings() -> bool {
+    thread_local! { static SEEN_CLEAR: Cell<u64> = const { Cell::new(0) } }
+    let clip = winrust_common::clipboard::Clip::load();
+    if clip.clear > SEEN_CLEAR.get() {
+        SEEN_CLEAR.set(clip.clear);
+        HIST.with_borrow_mut(clear);
+    }
+    clip.history
+}
+
 /// WM_CLIPBOARDUPDATE: keeps the new files, text or image, unless the copying app asked clipboard
 /// history not to keep it (ExcludeClipboardContentFromMonitorProcessing / CanIncludeInClipboardHistory).
 pub unsafe fn on_update(bar: HWND) {
+    if !sync_settings() {
+        return;
+    }
     let excluded = ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|f| IsClipboardFormatAvailable(format(f)) != 0);
     let has_files = IsClipboardFormatAvailable(CF_HDROP) != 0;
     let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
@@ -967,6 +983,7 @@ unsafe fn paste_index(idx: usize) {
 
 /// Win+V: opens (or toggles closed) the Windows 11-style clipboard history panel near the mouse cursor.
 pub unsafe fn show(bar: HWND, _cx: i32) {
+    sync_settings(); // a clear / switch-off in Settings shows here at once
     if PANEL.with_borrow(|p| p.is_some()) {
         close_panel();
         return;

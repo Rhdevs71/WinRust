@@ -4,7 +4,10 @@
 // device, volume, mute, volume per app), Power & storage (battery, power plan, drives, disk cleanup), Network (adapters, Wi-Fi on every adapter:
 // radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; mobile hotspot; VPN; proxy), Bluetooth (radio,
 // airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About,
-// Startup apps (Run keys and Startup folders with their StartupApproved switch).
+// Startup apps (Run keys and Startup folders with their StartupApproved switch), Notifications (master, sound and per-sender switches),
+// Accounts, Time & language, Accessibility, Gaming, Clipboard. What only Windows' own Settings can do (Do not disturb, PIN/Hello,
+// contrast themes, clipboard sync) is a row that opens that page and says so; every HKCU value written here first records its old
+// value in %APPDATA%\WinRust\settings-backup.txt (backup.rs) so the uninstaller can put it back.
 // Without `page` (or with a bare ms-settings:, Win+I) it opens the home grid of pages. `page` is a name or an ms-settings: address;
 // anything unknown opens the first page. Esc goes back to the grid and closes from it, Up/Down change the page.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
@@ -23,6 +26,8 @@ mod handlers;
 mod home;
 use handlers::*;
 mod audio;
+mod backup;
+mod extra;
 mod bt;
 mod display;
 mod ext;
@@ -69,11 +74,12 @@ const STORAGE_SENSE: &str = r"Software\Microsoft\Windows\CurrentVersion\StorageS
 const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
 enum Row {
-    /// On when the DWORD equals `on_when`; a missing value counts as `default`.
-    Toggle { label: String, key: &'static str, name: &'static str, on_when: u32, default: u32 },
+    /// On when the DWORD equals `on_when`; a missing value counts as `default`. `on` is read when the row is built:
+    /// paint never touches the registry (a hover animation repaints at the display's rate).
+    Toggle { label: String, key: String, name: &'static str, on_when: u32, on: bool },
     Info(String, String),
-    /// A click does `Op`; the value shown is read live.
-    Cycle(String, fn() -> String, Op),
+    /// A click does `Op`; the value shown was read when the row was built (refresh_page re-reads it).
+    Cycle(String, String, Op),
     /// The volume of the speakers, the microphone or one app.
     Slider(String, audio::Src),
     /// A row that does `Cmd` on a click; the value is shown dim on the right.
@@ -84,8 +90,8 @@ enum Row {
     Adapter(net::Adapter, bool),
     /// A section title above a group of rows (not clickable).
     Header(String),
-    /// A switch whose state is read live (None: no such device, drawn disabled); a click does `Op`.
-    Switch(String, fn() -> Option<bool>, Op),
+    /// A switch whose state was read when the row was built (None: no such device, drawn disabled); a click does `Op`.
+    Switch(String, Option<bool>, Op),
     /// A visible Wi-Fi network and its status text: a click connects (asking for a password when it has no profile),
     /// a right click disconnects or forgets a saved one.
     Wifi(wifi::Net, String),
@@ -159,6 +165,18 @@ enum Op {
     EdgePua,
     Cfa,
     MemoryIntegrity,
+    // extra.rs: the Notifications/Accounts/Time/Accessibility/Gaming/Clipboard pages
+    GameMode,
+    GameOverlay,
+    GameCapture,
+    ClipHistory,
+    AnimFx,
+    StickyKeys,
+    FilterKeys,
+    DelayLock,
+    TextScale,
+    DateFmt,
+    TimeFmt,
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -215,6 +233,12 @@ enum Cmd {
     AddExclusion,
     /// Removes a Defender path exclusion after a second click.
     RemoveExclusion(String),
+    /// Opens this page of Windows' own Settings (never routed back here).
+    OpenSettings(&'static str),
+    /// Clears the Win+V history (pinned items stay).
+    ClearClip,
+    /// Starts a Windows tool by name (osk.exe, narrator.exe, magnify.exe).
+    Launch(&'static str),
 }
 
 const CONFIRM_SECS: u32 = 15;
@@ -292,7 +316,7 @@ enum Prompt {
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 13] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["about"], &["startupapps", "autostart"]];
+const PAGE_KEYS: [&[&str]; 19] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["about"], &["startupapps", "autostart"], &["notifications", "notification"], &["accounts", "signinoptions", "yourinfo", "account"], &["timelanguage", "dateandtime", "regionlanguage", "language"], &["accessibility", "easeofaccess"], &["gaming", "gamemode", "gamebar", "gamedvr"], &["clipboard"]];
 
 const NET_PAGE: usize = 3;
 const BT_PAGE: usize = 4;
@@ -302,6 +326,12 @@ const MENU_PAGE: usize = 8;
 const SECURITY_PAGE: usize = 9;
 const SHORTCUTS_PAGE: usize = 10;
 const STARTUP_PAGE: usize = 12;
+const NOTIF_PAGE: usize = 13;
+const ACCOUNTS_PAGE: usize = 14;
+const TIME_PAGE: usize = 15;
+const ACCESS_PAGE: usize = 16;
+const GAMING_PAGE: usize = 17;
+const CLIP_PAGE: usize = 18;
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -326,7 +356,7 @@ struct Theme {
 use winrust_common::style::rgb;
 
 /// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 13] = [
+const ICONS: [(&str, u32); 19] = [
     ("\u{E7F4}", rgb(10, 132, 255)),
     ("\u{E767}", rgb(255, 55, 95)),
     ("\u{E7E8}", rgb(48, 209, 88)),
@@ -340,6 +370,12 @@ const ICONS: [(&str, u32); 13] = [
     ("\u{E765}", rgb(50, 173, 230)),
     ("\u{E946}", rgb(142, 142, 147)),
     ("\u{E768}", rgb(255, 159, 10)),
+    ("\u{E7E7}", rgb(255, 69, 58)),
+    ("\u{E77B}", rgb(100, 210, 255)),
+    ("\u{E787}", rgb(255, 214, 10)),
+    ("\u{E776}", rgb(48, 209, 88)),
+    ("\u{E7FC}", rgb(94, 92, 230)),
+    ("\u{E77F}", rgb(255, 159, 10)),
 ];
 
 const ROW_H: i32 = 52;
@@ -368,7 +404,7 @@ enum Act {
     Menu(String, bool),
     Startup(startup::Entry),
     Home,
-    Flip(&'static str, &'static str, u32),
+    Flip(String, &'static str, u32),
     Do(Op),
     Pick(Op, usize), // open the list of values of the row at this index
     Volume(f32, audio::Src),
@@ -542,9 +578,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if page == BT_PAGE {
                     bt::refresh(ping);
                 }
-                // not in the middle of a scroll: reading the rows would stall a frame
-                if page != APPS_PAGE && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
-                    refresh_page(hwnd); // the pages whose values change by themselves
+                // Only the pages whose values change by themselves are re-read (Personalization would
+                // re-scan the live videos, About/Accounts/Gaming/Clipboard have nothing to re-read),
+                // not in the middle of a scroll and not while minimized.
+                let live = matches!(page, 0..=4 | WU_PAGE | MENU_PAGE | SECURITY_PAGE | SHORTCUTS_PAGE | STARTUP_PAGE | NOTIF_PAGE | TIME_PAGE);
+                if live && IsIconic(hwnd) == 0 && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
+                    refresh_page(hwnd);
                 }
                 SetTimer(hwnd, 2, 4000, None);
                 0
@@ -762,6 +801,10 @@ mod tests {
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
+        assert_eq!((page_for("ms-settings:notifications"), page_for("ms-settings:signinoptions"), page_for("ms-settings:yourinfo")), (NOTIF_PAGE, ACCOUNTS_PAGE, ACCOUNTS_PAGE));
+        assert_eq!((page_for("ms-settings:dateandtime"), page_for("ms-settings:regionlanguage"), page_for("timelanguage")), (TIME_PAGE, TIME_PAGE, TIME_PAGE));
+        assert_eq!((page_for("ms-settings:easeofaccess"), page_for("ms-settings:easeofaccess-keyboard")), (ACCESS_PAGE, ACCESS_PAGE));
+        assert_eq!((page_for("ms-settings:gaming-gamemode"), page_for("ms-settings:gaming-gamebar"), page_for("ms-settings:clipboard")), (GAMING_PAGE, GAMING_PAGE, CLIP_PAGE));
         assert_eq!((start_page(None), start_page(Some("")), start_page(Some("  ")), start_page(Some("ms-settings:")), start_page(Some(" MS-Settings: "))), (None, None, None, None, None));
         assert_eq!((start_page(Some("ms-settings:display")), start_page(Some("sound"))), (Some(0), Some(1)));
     }

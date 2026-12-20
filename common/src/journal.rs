@@ -12,7 +12,7 @@ pub enum Entry {
 }
 
 /// Types reg.exe writes back exactly from what `reg query` printed (DWORD data is kept as decimal).
-const TYPES: [&str; 3] = ["REG_SZ", "REG_EXPAND_SZ", "REG_DWORD"];
+const TYPES: [&str; 4] = ["REG_SZ", "REG_EXPAND_SZ", "REG_DWORD", "REG_BINARY"];
 
 impl Entry {
     /// The journal line; None when the entry cannot be stored faithfully (then the change must not be made).
@@ -26,7 +26,8 @@ impl Entry {
                 }
                 match old {
                     None => Some(format!("reg|{key}|{name}|-")),
-                    Some((ty, d)) if TYPES.contains(&ty.as_str()) && ok(d) => Some(format!("reg|{key}|{name}|{ty}|{d}")),
+                    // REG_BINARY data is hex (what `reg add /t REG_BINARY /d` takes back)
+                    Some((ty, d)) if TYPES.contains(&ty.as_str()) && ok(d) && (ty != "REG_BINARY" || (!d.is_empty() && d.len() % 2 == 0 && d.bytes().all(|c| c.is_ascii_hexdigit()))) => Some(format!("reg|{key}|{name}|{ty}|{d}")),
                     Some(_) => None,
                 }
             }
@@ -74,6 +75,63 @@ pub fn svc_mode(start: Option<u32>, delayed: Option<u32>) -> Option<&'static str
     }
 }
 
+/// The HKCU values rust-settings' own pages write (key, name). Its backup file lives in the
+/// user's profile, so the elevated uninstaller restores only these: anything else in that file
+/// is ignored, never written. Per-app notification switches are the one pattern entry
+/// (`Notifications\Settings\<app>` + `Enabled`), checked in `settings_restorable`.
+const SETTINGS_VALUES: &[(&str, &str)] = &[
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency"),
+    (r"HKCU\Software\Microsoft\Windows\DWM", "ColorPrevalence"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings", "ProxyEnable"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy", "01"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings", "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND"),
+    (r"HKCU\Software\Microsoft\GameBar", "AutoGameModeEnabled"),
+    (r"HKCU\Software\Microsoft\GameBar", "AllowAutoGameMode"),
+    (r"HKCU\Software\Microsoft\GameBar", "UseNexusForGameBarEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"),
+    (r"HKCU\System\GameConfigStore", "GameDVR_Enabled"),
+    (r"HKCU\Software\Microsoft\Clipboard", "EnableClipboardHistory"),
+    (r"HKCU\Control Panel\Desktop", "DelayLockInterval"),
+    (r"HKCU\Control Panel\Desktop", "UserPreferencesMask"),
+    (r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "RestartApps"),
+    (r"HKCU\Software\Microsoft\Accessibility", "TextScaleFactor"),
+    (r"HKCU\Control Panel\Accessibility", "DynamicScrollbars"),
+    (r"HKCU\Control Panel\Accessibility\StickyKeys", "Flags"),
+    (r"HKCU\Control Panel\Accessibility\Keyboard Response", "Flags"),
+    (r"HKCU\Control Panel\International", "sShortDate"),
+    (r"HKCU\Control Panel\International", "sTimeFormat"),
+    (r"HKCU\Control Panel\International", "iTime"),
+];
+
+/// Whether the elevated uninstaller may restore this entry from rust-settings' user-writable
+/// backup file: an exact allowlisted HKCU value (or a per-app notification switch), with data
+/// of the shape that value holds. Everything else is refused.
+pub fn settings_restorable(e: &Entry) -> bool {
+    let Entry::Reg { key, name, old } = e else { return false };
+    let per_app = name.eq_ignore_ascii_case("Enabled")
+        && key.len() > r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\".len()
+        && key.to_ascii_lowercase().starts_with(r"hkcu\software\microsoft\windows\currentversion\notifications\settings\")
+        && !key[r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\".len()..].contains('\\');
+    let listed = SETTINGS_VALUES.iter().any(|(k, n)| k.eq_ignore_ascii_case(key) && n.eq_ignore_ascii_case(name));
+    if !listed && !per_app {
+        return false;
+    }
+    // the type each value actually holds: a planted entry of another type is refused too
+    let text_value = ["sShortDate", "sTimeFormat", "iTime", "Flags"].iter().any(|n| n.eq_ignore_ascii_case(name));
+    match old {
+        None => true,
+        Some((ty, d)) => match ty.as_str() {
+            "REG_DWORD" => !text_value && d.parse::<u32>().is_ok(),
+            "REG_BINARY" => name.eq_ignore_ascii_case("UserPreferencesMask") && e.line().is_some(),
+            "REG_SZ" | "REG_EXPAND_SZ" => text_value && e.line().is_some(),
+            _ => false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,12 +165,14 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_restore() {
-        assert_eq!(reg(Some(("REG_BINARY", "00ff"))).line(), None);
+        assert_eq!(reg(Some(("REG_BINARY", "00ff"))).line().as_deref(), Some(r"reg|HKLM\SOFTWARE\X|Debugger|REG_BINARY|00ff")); // hex, for UserPreferencesMask
+        assert_eq!(reg(Some(("REG_BINARY", "0f0"))).line(), None); // odd length is not bytes
+        assert_eq!(reg(Some(("REG_BINARY", "zz"))).line(), None);
         assert_eq!(reg(Some(("REG_SZ", "a\nb"))).line(), None);
         assert_eq!(Entry::Reg { key: "K".into(), name: "".into(), old: None }.line(), None);
         assert_eq!(Entry::Svc { name: "S".into(), mode: "boot".into() }.line(), None);
         assert_eq!(Entry::parse("svc|S|boot"), None);
-        assert_eq!(Entry::parse("reg|K|V|REG_BINARY|00"), None);
+        assert_eq!(Entry::parse("reg|K|V|REG_BINARY|00").and_then(|e| e.line()).as_deref(), Some("reg|K|V|REG_BINARY|00"));
     }
 
     #[test]
@@ -129,5 +189,21 @@ mod tests {
         assert_eq!(svc_mode(Some(4), Some(1)), Some("disabled"));
         assert_eq!(svc_mode(Some(1), None), None);
         assert_eq!(svc_mode(None, None), None);
+    }
+
+    #[test]
+    fn settings_backup_restores_only_allowlisted_values() {
+        let ok = |key: &str, name: &str, old: Option<(&str, &str)>| settings_restorable(&Entry::Reg { key: key.into(), name: name.into(), old: old.map(|(t, d)| (t.into(), d.into())) });
+        assert!(ok(r"HKCU\Software\Microsoft\GameBar", "AutoGameModeEnabled", Some(("REG_DWORD", "1"))));
+        assert!(ok(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Microsoft.WindowsStore_8wekyb3d8bbwe!App", "Enabled", None));
+        assert!(ok(r"HKCU\Control Panel\Desktop", "UserPreferencesMask", Some(("REG_BINARY", "9e3e"))));
+        assert!(!ok(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "Shell", Some(("REG_SZ", "calc.exe"))));
+        assert!(!ok(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "Evil", Some(("REG_SZ", "calc.exe"))));
+        assert!(!ok(r"HKCU\Software\Microsoft\GameBar", "AutoGameModeEnabled", Some(("REG_SZ", "1"))));
+        assert!(!ok(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\a\b", "Enabled", None));
+        assert!(!settings_restorable(&Entry::Svc { name: "WSearch".into(), mode: "auto".into() }));
+        // a binary journal line round-trips
+        let e = Entry::Reg { key: r"HKCU\Control Panel\Desktop".into(), name: "UserPreferencesMask".into(), old: Some(("REG_BINARY".into(), "9e3e".into())) };
+        assert_eq!(Entry::parse(&e.line().unwrap()), Some(e));
     }
 }

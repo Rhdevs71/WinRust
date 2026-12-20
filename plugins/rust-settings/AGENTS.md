@@ -22,5 +22,12 @@ shell, no strings run as commands.
 | `live.rs` | video wallpapers from the Wallpaper Engine Workshop (played by `plugins/rs-wallpaper`) |
 | `ext.rs`, `menu.rs` | proxy, VPN, disk cleanup; the right-click menu extensions |
 | `startup.rs` | startup apps: Run keys and Startup folders, the StartupApproved on/off word |
+| `extra.rs` | Notifications, Accounts, Time & language, Accessibility, Gaming, Clipboard pages |
+| `backup.rs` | old HKCU values before a change (`%APPDATA%\WinRust\settings-backup.txt`), restored by the uninstaller |
+
+Row values are read when a page is built (`dynamic()`), never in paint: a hover/scroll animation
+repaints at the display's rate, and the old paint-time reads (QueryDisplayConfig, COM endpoint
+activation, registry, the live-wallpaper file) were the lag. `pages()` is titles only; the 4 s
+timer re-reads only the pages that change by themselves.
 
 A page that has no own implementation opens Windows' Settings page (`common::settings`), which works only while Explorer is the shell.

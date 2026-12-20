@@ -2763,9 +2763,9 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             if NAV_DRAG.get().is_none() && !nav_on_grip(h, x) {
+                let mut at = POINT { x, y };
+                ClientToScreen(h, &mut at);
                 if let Some((i, path)) = nav_at(y).filter(|(_, p)| !nav_sentinel(p)) {
-                    let mut at = POINT { x, y };
-                    ClientToScreen(h, &mut at);
                     crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), at);
                 } else {
                     // a heading or empty pane: the Frequent/Recent switches live here

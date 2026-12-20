@@ -10,6 +10,7 @@ static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static TILE_VK: AtomicU32 = AtomicU32::new(0);
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
 static WIN_HELD: AtomicU32 = AtomicU32::new(0); // Win+key still down: auto-repeat must not re-fire the action
+static WIN_EATEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // Win keys (LWin 1, RWin 2) whose chord this hook ate: their release is swallowed too (#1068)
 static PREV_DESKTOP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// The Win keys Windows still holds down although their release already went by.
@@ -24,6 +25,11 @@ fn win_down_after(seen: u8, vk: u32, down: bool) -> u8 {
     }
     let bit = match vk as u16 { VK_LWIN => 1, VK_RWIN => 2, _ => return seen };
     if down { seen | bit } else { seen & !bit }
+}
+
+/// The bit of a Win key in the WIN_DOWN / WIN_EATEN masks; 0 for any other key.
+fn win_bit(vk: u32) -> u8 {
+    match vk as u16 { VK_LWIN => 1, VK_RWIN => 2, _ => 0 }
 }
 
 /// True when the foreground window is a remote desktop or VM session that owns Win / Alt+Tab keys (#771).
@@ -243,6 +249,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             WIN_DOWN.store(next_win, Relaxed);
             if k.vkCode == b'L' as u32 && down0 {
                 WIN_ALONE.store(false, Relaxed); // Win+L release goes to the Secure Desktop
+                WIN_EATEN.store(0, Relaxed); // that release is never seen here: a stale mark would eat the next one
             }
         } else if !matches!(k.vkCode as u16, VK_LWIN | VK_RWIN) && down0 && k.flags & LLKHF_INJECTED == 0 {
             // a lost release leaves Win held: typing G then opened the Game Bar (#308)
@@ -261,6 +268,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Let remote desktop / VM clients handle Win, Win+<key>, and Alt+Tab themselves (#771).
             if REMOTE_FG.load(Relaxed) && !SWITCHING.load(Relaxed) {
                 WIN_ALONE.store(false, Relaxed);
+                WIN_EATEN.store(0, Relaxed); // the remote session owns the release too
                 return CallNextHookEx(null_mut(), n, w, l);
             }
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
@@ -275,6 +283,12 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // a key between Win/Alt down and up: no Start menu or window menu bar on release
             let eat_win = || {
                 WIN_ALONE.store(false, Relaxed);
+                if cur & sc::MOD_WIN != 0 {
+                    // The E8 below is queued behind a Win release that is already queued (a fast Win+E tap), so
+                    // Explorer can see Win down and up with nothing between and open its Start (#1068). Mark the
+                    // held Win keys: their real release is swallowed and replaced, as for a lone Win press.
+                    WIN_EATEN.store(WIN_DOWN.load(Relaxed), Relaxed);
+                }
                 if cur & (sc::MOD_ALT | sc::MOD_WIN) != 0 {
                     keybd_event(0xE8, 0, 0, 0);
                     keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
@@ -304,12 +318,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             );
             if let Some(capture) = capture {
                 if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
-                    WIN_ALONE.store(false, Relaxed);
-                    if cur & (sc::MOD_ALT | sc::MOD_WIN) != 0 {
-                        // a key between Win/Alt down and up, so Windows does not open Start or the window's menu on release
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    }
+                    eat_win();
                     let wp = match capture {
                         crate::snip::Snip::Region => 0,
                         crate::snip::Snip::Screen => 1,
@@ -322,9 +331,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+1..9: the n-th app button of the bar (Windows 11 taskbar behaviour)
             if (0x31..=0x39).contains(&k.vkCode) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                 if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    eat_win();
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_NUM, k.vkCode as usize - 0x31, 0);
                 }
                 return 1;
@@ -350,9 +357,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // bar (UIPI drops it), so it is done here too (#105).
             if (!system_switcher() || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
                 if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    eat_win();
                     PostMessageW(BAR.load(Relaxed) as HWND, NEXT_LANG, held(VK_SHIFT) as usize, 0);
                 }
                 return 1;
@@ -475,6 +480,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32 {
                 if down {
                     WIN_ALONE.store(true, Relaxed);
+                } else if WIN_EATEN.fetch_and(!win_bit(k.vkCode), Relaxed) & win_bit(k.vkCode) != 0 {
+                    // A chord with this Win key was eaten above: swallow the real release and hand the shell an
+                    // E8 and a synthetic Win-up instead, so it cannot open Start behind our action (#1068).
+                    WIN_ALONE.store(false, Relaxed);
+                    if win_release(k.vkCode as u16) {
+                        return 1; // not sent (UIPI, secure desktop): the real release must get through
+                    }
                 } else if WIN_ALONE.swap(false, Relaxed) {
                     // A lone Win *release* is what opens Windows' own Start. An E8 sent from here used to be queued behind
                     // the release already being dispatched, so the shell sometimes saw no other key in time and opened its
@@ -560,7 +572,7 @@ fn matches_emoji_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32, explore
 
 #[cfg(test)]
 mod tests {
-    use super::{index_in, is_remote_desktop_window, stuck_win, touchpad_search_tap, win_down_after};
+    use super::{index_in, is_remote_desktop_window, stuck_win, touchpad_search_tap, win_bit, win_down_after};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
     #[test]
@@ -589,6 +601,17 @@ mod tests {
         assert_eq!(win_down_after(0, b'L' as u32, true), 0);
         let both = win_down_after(m, VK_RWIN as u32, true);
         assert_eq!(win_down_after(both, VK_LWIN as u32, false), 2);
+    }
+
+    #[test]
+    fn win_bit_matches_the_win_down_mask() {
+        assert_eq!(win_bit(VK_LWIN as u32), 1);
+        assert_eq!(win_bit(VK_RWIN as u32), 2);
+        assert_eq!(win_bit(b'E' as u32), 0);
+        // the eaten mark is the WIN_DOWN mask at chord time, cleared per key on release
+        let eaten = win_down_after(0, VK_LWIN as u32, true);
+        assert_eq!(eaten & win_bit(VK_LWIN as u32), 1);
+        assert_eq!(eaten & !win_bit(VK_LWIN as u32), 0);
     }
 
     #[test]

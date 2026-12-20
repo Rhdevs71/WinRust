@@ -38,7 +38,8 @@ pub struct Entry {
 impl Entry {
     /// Sum of chunk lengths; must equal `size` for a complete entry.
     pub fn chunked_bytes(&self) -> u64 {
-        self.chunks.iter().map(|c| c.len).sum()
+        // Saturating: a hostile record must not overflow-panic the helper.
+        self.chunks.iter().fold(0u64, |acc, c| acc.saturating_add(c.len))
     }
 
     pub fn complete(&self) -> bool {
@@ -113,10 +114,17 @@ fn parse_entry(line: &str, at: usize) -> Result<Entry, MetaError> {
     if !f[7].is_empty() {
         for part in f[7].split(',') {
             let (id, len) = part.split_once(':').ok_or_else(bad)?;
-            chunks.push(ChunkRef {
+            let chunk = ChunkRef {
                 message_id: id.parse().map_err(|_| bad())?,
                 len: len.parse().map_err(|_| bad())?,
-            });
+            };
+            // Telegram message ids are positive i32 and a planned chunk is never empty;
+            // anything else is a corrupt or hostile record, refused here rather than
+            // truncated into acting on a different message later.
+            if chunk.message_id <= 0 || chunk.message_id > i64::from(i32::MAX) || chunk.len == 0 {
+                return Err(bad());
+            }
+            chunks.push(chunk);
         }
     }
     let entry = Entry {
@@ -132,7 +140,7 @@ fn parse_entry(line: &str, at: usize) -> Result<Entry, MetaError> {
         },
         chunks,
     };
-    if entry.id == 0 || !entry.complete() {
+    if entry.id == 0 || entry.id > (1 << 62) || !entry.complete() {
         return Err(MetaError::SizeMismatch);
     }
     Ok(entry)
@@ -198,7 +206,7 @@ mod tests {
     fn roundtrip_including_awkward_names_and_trash() {
         let mut trashed = entry(3, "old name (copy).txt", 10);
         trashed.trashed = true;
-        trashed.chunks = vec![ChunkRef { message_id: -100123, len: 4 }, ChunkRef { message_id: 7, len: 6 }];
+        trashed.chunks = vec![ChunkRef { message_id: 100123, len: 4 }, ChunkRef { message_id: 7, len: 6 }];
         let entries = vec![trashed, entry(1, "файл ☁.txt", 5), entry(2, "empty", 0)];
         let text = serialize(&entries).unwrap();
         let back = parse(&text).unwrap();
@@ -206,7 +214,7 @@ mod tests {
         assert_eq!(back[0].id, 1); // written in id order
         assert_eq!(back[2].name, "old name (copy).txt");
         assert!(back[2].trashed);
-        assert_eq!(back[2].chunks[0].message_id, -100123);
+        assert_eq!(back[2].chunks[0].message_id, 100123);
         assert_eq!(serialize(&back).unwrap(), text); // stable
     }
 
@@ -221,6 +229,11 @@ mod tests {
         assert_eq!(serialize(&[e]), Err(MetaError::SizeMismatch));
         let line = format!("{HEADER}\nentry\t1\ta\t10\t{}\t0\t0\t42:9\n", hash::hex(&sha256(b"a")));
         assert_eq!(parse(&line), Err(MetaError::SizeMismatch));
+        // Impossible chunk references are refused, not truncated into other messages.
+        for chunks in ["-100123:10", "0:10", "4294967296:10", "42:0"] {
+            let line = format!("{HEADER}\nentry\t1\ta\t10\t{}\t0\t0\t{chunks}\n", hash::hex(&sha256(b"a")));
+            assert!(parse(&line).is_err(), "{chunks}");
+        }
         // Duplicate ids.
         let one = serialize(&[entry(1, "a", 1)]).unwrap();
         let dup = format!("{one}{}", one.lines().nth(1).unwrap());

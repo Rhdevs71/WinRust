@@ -1,21 +1,27 @@
-//! WinRust Cloud: the user's own Telegram account used as a file drive (Fase 5).
+//! WinRust Cloud: the user's own Telegram account used as a file drive (Fase 5 + 7).
 //!
 //! Shape of the feature, and why:
 //! - The drive is off by default. Nothing here runs, polls or opens a socket until the user turns
 //!   the Cloud node on in rust-explorer and signs in with their own api_id/api_hash.
-//! - The Telegram (MTProto) client will live in the separate `rs-cloud` helper process, started
+//! - The Telegram (MTProto) client lives in the separate `rs-cloud` helper process, started
 //!   only while the Cloud node is open, so the file manager stays light and a network stack crash
 //!   cannot take the shell down. This crate is the shared, dependency-free logic both sides use:
-//!   chunk planning, the transfer queue, drive metadata, content hashing for dedup, the line
-//!   protocol between explorer and helper, and the DPAPI credential store.
-//! - Credentials (api_id/api_hash now, the Telegram session later) are stored DPAPI-encrypted for
-//!   the current Windows user, are never logged, and are never sent anywhere except Telegram.
-//!   They also never travel over the explorer<->helper protocol: the helper reads the store itself.
+//!   the sign-in state machine (`auth`), drive index rules (`drive`), chunk planning, the
+//!   transfer queue, drive metadata, content hashing for dedup, the line protocol between
+//!   explorer and helper, and the DPAPI credential store. The grammers client itself is behind
+//!   the helper's `telegram` feature (off by default) and connects lazily on explicit requests.
+//! - Credentials (api_id/api_hash, the Telegram session, the drive channel id) are stored
+//!   DPAPI-encrypted for the current Windows user, are never logged, and are never sent anywhere
+//!   except Telegram. They also never travel over the explorer<->helper protocol: the helper
+//!   reads the store itself. Only the phone/code/2FA password cross that local pipe, once,
+//!   from the panel that collected them.
 //!
-//! Not in this stage: the MTProto connection itself, AES-256-GCM file encryption, automatic
-//! backup. The helper answers the protocol and reports `telegram=not-connected` until then.
+//! Not in this stage: per-drive AES-256-GCM file encryption and automatic backup. Both wait
+//! until the connected basics have proven out with a real sign-in.
 
+pub mod auth;
 pub mod creds;
+pub mod drive;
 pub mod hash;
 pub mod ipc;
 pub mod meta;

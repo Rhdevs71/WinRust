@@ -104,9 +104,10 @@ impl Queue {
     }
 
     /// Pause keeps `done`, so resume continues from the chunk boundary already reached.
+    /// A queued job can pause too, before it ever starts.
     pub fn pause(&mut self, id: u64) -> Result<(), QueueError> {
         let job = self.get_mut(id)?;
-        if job.state != State::Active {
+        if job.state != State::Active && job.state != State::Queued {
             return Err(QueueError::BadTransition);
         }
         job.state = State::Paused;
@@ -123,7 +124,9 @@ impl Queue {
         Ok(())
     }
 
-    /// Report bytes moved so far. Reaching the total finishes the job.
+    /// Report bytes moved so far. Reaching the total does not finish the job by itself:
+    /// the last chunk still has to be recorded (upload) or verified and renamed (download),
+    /// and that step can fail. `finish` is the explicit end.
     pub fn progress(&mut self, id: u64, done: u64) -> Result<(), QueueError> {
         let job = self.get_mut(id)?;
         if job.state != State::Active {
@@ -133,9 +136,30 @@ impl Queue {
             return Err(QueueError::BadProgress);
         }
         job.done = done;
-        if done == job.total {
-            job.state = State::Done;
+        Ok(())
+    }
+
+    /// Finish an active job whose bytes are all moved and whose final step succeeded.
+    pub fn finish(&mut self, id: u64) -> Result<(), QueueError> {
+        let job = self.get_mut(id)?;
+        if job.state != State::Active || job.done != job.total {
+            return Err(QueueError::BadTransition);
         }
+        job.state = State::Done;
+        Ok(())
+    }
+
+    /// The transfer itself reported success. Unlike `finish`, this also accepts a job the
+    /// user paused in the final moments (state already `Paused`, last progress report
+    /// refused) — the bytes are moved and verified, so the job is done, not stuck paused.
+    pub fn complete(&mut self, id: u64) -> Result<(), QueueError> {
+        let job = self.get_mut(id)?;
+        if job.state.terminal() || job.state == State::Failed {
+            return Err(QueueError::BadTransition);
+        }
+        job.done = job.total;
+        job.state = State::Done;
+        job.error = None;
         Ok(())
     }
 
@@ -200,7 +224,9 @@ mod tests {
         q.start(ids[0]).unwrap();
         q.start(ids[1]).unwrap();
         assert_eq!(q.runnable(), Vec::<u64>::new());
-        q.progress(ids[0], 100).unwrap(); // finishes, frees a slot
+        q.progress(ids[0], 100).unwrap();
+        assert_eq!(q.get(ids[0]).unwrap().state, State::Active); // bytes done, not yet recorded
+        q.finish(ids[0]).unwrap(); // frees a slot
         assert_eq!(q.get(ids[0]).unwrap().state, State::Done);
         assert_eq!(q.runnable(), vec![ids[2]]);
     }
@@ -219,6 +245,7 @@ mod tests {
         assert_eq!(q.progress(ids[0], 30), Err(QueueError::BadProgress)); // never backwards
         assert_eq!(q.progress(ids[0], 101), Err(QueueError::BadProgress)); // never past total
         q.progress(ids[0], 100).unwrap();
+        q.finish(ids[0]).unwrap();
         assert_eq!(q.pause(ids[0]), Err(QueueError::BadTransition)); // done is terminal
         assert_eq!(q.cancel(ids[0]), Err(QueueError::BadTransition));
     }
@@ -239,12 +266,34 @@ mod tests {
     }
 
     #[test]
-    fn zero_byte_job_finishes_on_first_progress() {
+    fn complete_accepts_a_job_paused_at_the_last_moment() {
+        let (mut q, ids) = queue_with(1);
+        q.start(ids[0]).unwrap();
+        q.progress(ids[0], 90).unwrap();
+        q.pause(ids[0]).unwrap(); // user paused while the last bytes were in flight
+        q.complete(ids[0]).unwrap(); // but the transfer verified and finished
+        assert_eq!(q.get(ids[0]).unwrap().state, State::Done);
+        assert_eq!(q.get(ids[0]).unwrap().done, 100);
+        assert_eq!(q.complete(ids[0]), Err(QueueError::BadTransition));
+    }
+
+    #[test]
+    fn zero_byte_job_finishes_explicitly() {
         let mut q = Queue::default();
         let id = q.push(Kind::Download, 7, "empty".into(), 0);
+        assert_eq!(q.finish(id), Err(QueueError::BadTransition)); // not started
         q.start(id).unwrap();
-        q.progress(id, 0).unwrap();
+        q.finish(id).unwrap();
         assert_eq!(q.get(id).unwrap().state, State::Done);
+    }
+
+    #[test]
+    fn queued_job_can_pause_before_starting() {
+        let (mut q, ids) = queue_with(1);
+        q.pause(ids[0]).unwrap();
+        assert!(q.runnable().is_empty());
+        q.resume(ids[0]).unwrap();
+        assert_eq!(q.runnable(), ids);
     }
 
     #[test]
@@ -252,6 +301,7 @@ mod tests {
         let (mut q, ids) = queue_with(3);
         q.start(ids[0]).unwrap();
         q.progress(ids[0], 100).unwrap();
+        q.finish(ids[0]).unwrap();
         q.cancel(ids[1]).unwrap();
         assert_eq!(q.totals(), (100, 200));
         q.clear_finished();

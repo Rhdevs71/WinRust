@@ -16,8 +16,15 @@ use std::path::PathBuf;
 pub struct Creds {
     pub api_id: i32,
     pub api_hash: String,
-    /// Opaque Telegram session bytes as hex; empty until sign-in exists.
+    /// Opaque Telegram session bytes as hex (the MTProto auth keys live in here, which is
+    /// why this whole record is DPAPI-encrypted and the session is never a plaintext file).
+    /// Empty until sign-in.
     pub session_hex: String,
+    /// The private drive channel, once found or created; 0 = not yet. Stored here, inside
+    /// the DPAPI blob, because the access hash is a capability: whoever holds it can address
+    /// the channel. It is not a password, but it does not belong in a plain settings file.
+    pub channel_id: i64,
+    pub channel_access_hash: i64,
 }
 
 impl std::fmt::Debug for Creds {
@@ -40,15 +47,15 @@ pub enum CredError {
 
 impl Creds {
     pub fn new(api_id: i32, api_hash: &str) -> Result<Creds, CredError> {
-        let creds = Creds { api_id, api_hash: api_hash.trim().to_lowercase(), session_hex: String::new() };
+        let creds = Creds { api_id, api_hash: api_hash.trim().to_lowercase(), session_hex: String::new(), channel_id: 0, channel_access_hash: 0 };
         creds.validate()?;
         Ok(creds)
     }
 
     pub fn validate(&self) -> Result<(), CredError> {
         let hash_ok = self.api_hash.len() == 32 && self.api_hash.bytes().all(|b| b.is_ascii_hexdigit());
-        let session_ok = self.session_hex.len() & 1 == 0 && self.session_hex.bytes().all(|b| b.is_ascii_hexdigit());
-        if self.api_id <= 0 || !hash_ok || !session_ok {
+        let session_ok = self.session_hex.len() <= 1_000_000 && self.session_hex.len() & 1 == 0 && self.session_hex.bytes().all(|b| b.is_ascii_hexdigit());
+        if self.api_id <= 0 || !hash_ok || !session_ok || self.channel_id < 0 {
             return Err(CredError::Invalid);
         }
         Ok(())
@@ -56,22 +63,72 @@ impl Creds {
 
     /// The plaintext form that DPAPI encrypts. Never written to disk as-is.
     fn encode(&self) -> Vec<u8> {
-        format!("v1\n{}\n{}\n{}\n", self.api_id, self.api_hash, self.session_hex).into_bytes()
+        format!(
+            "v2\n{}\n{}\n{}\n{}\n{}\n",
+            self.api_id, self.api_hash, self.session_hex, self.channel_id, self.channel_access_hash
+        )
+        .into_bytes()
     }
 
     fn decode(bytes: &[u8]) -> Result<Creds, CredError> {
         let text = std::str::from_utf8(bytes).map_err(|_| CredError::Unreadable)?;
         let mut lines = text.lines();
-        if lines.next() != Some("v1") {
+        // v1 (Fase 5) has no channel fields; it still decodes, channel unknown.
+        let version = lines.next();
+        if version != Some("v1") && version != Some("v2") {
             return Err(CredError::Unreadable);
         }
         let creds = Creds {
             api_id: lines.next().and_then(|s| s.parse().ok()).ok_or(CredError::Unreadable)?,
             api_hash: lines.next().ok_or(CredError::Unreadable)?.to_string(),
             session_hex: lines.next().unwrap_or("").to_string(),
+            channel_id: if version == Some("v2") {
+                lines.next().and_then(|s| s.parse().ok()).ok_or(CredError::Unreadable)?
+            } else {
+                0
+            },
+            channel_access_hash: if version == Some("v2") {
+                lines.next().and_then(|s| s.parse().ok()).ok_or(CredError::Unreadable)?
+            } else {
+                0
+            },
         };
         creds.validate().map_err(|_| CredError::Unreadable)?;
         Ok(creds)
+    }
+}
+
+impl Creds {
+    /// Whether a Telegram session is stored. Says nothing about whether Telegram still
+    /// accepts it; only a connection can prove that.
+    pub fn has_session(&self) -> bool {
+        !self.session_hex.is_empty()
+    }
+
+    pub fn session_bytes(&self) -> Option<Vec<u8>> {
+        let hex = self.session_hex.as_bytes();
+        if hex.len() & 1 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.chunks(2) {
+            let hi = char::from(pair[0]).to_digit(16)?;
+            let lo = char::from(pair[1]).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        }
+        Some(out)
+    }
+
+    pub fn set_session_bytes(&mut self, bytes: &[u8]) {
+        self.session_hex = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+
+    /// Forget the session and channel (sign-out locally); api_id/api_hash stay so signing
+    /// back in does not mean re-typing them. Deleting everything is `delete()`.
+    pub fn clear_session(&mut self) {
+        self.session_hex.clear();
+        self.channel_id = 0;
+        self.channel_access_hash = 0;
     }
 }
 
@@ -191,8 +248,25 @@ mod tests {
         c.session_hex = "deadbeef".into();
         assert_eq!(Creds::decode(&c.encode()).unwrap(), c);
         assert_eq!(Creds::decode(b""), Err(CredError::Unreadable));
+        assert_eq!(Creds::decode(b"v3\n42\n"), Err(CredError::Unreadable));
         assert_eq!(Creds::decode(b"v2\n42\n"), Err(CredError::Unreadable));
         assert_eq!(Creds::decode(&[0xff, 0xfe]), Err(CredError::Unreadable));
+    }
+
+    #[test]
+    fn v1_records_still_decode_and_session_bytes_roundtrip() {
+        let old = format!("v1\n42\n{HASH}\ndeadbeef\n");
+        let c = Creds::decode(old.as_bytes()).unwrap();
+        assert_eq!(c.channel_id, 0);
+        assert_eq!(c.session_bytes().unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        let mut c = Creds::new(42, HASH).unwrap();
+        assert!(!c.has_session());
+        c.set_session_bytes(&[0, 1, 254, 255]);
+        c.channel_id = 123;
+        c.channel_access_hash = -456;
+        assert_eq!(Creds::decode(&c.encode()).unwrap(), c);
+        c.clear_session();
+        assert!(!c.has_session() && c.channel_id == 0 && c.api_id == 42);
     }
 
     #[test]

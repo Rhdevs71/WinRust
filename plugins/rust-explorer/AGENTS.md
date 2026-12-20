@@ -4,6 +4,9 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 
 | File under `src/` | What |
 |---|---|
+| `fase6.rs` | Fase 6 pure logic, unit-tested: batch-rename planning, in-folder search matching (name/content), job-queue ordering, split layout, slideshow due step, listing icon priority. |
+| `split.rs` | Fase 6 two-pane split view: the active pane is `State`, the other a snapshot with its own list; F6 swaps, Ctrl+Shift+D toggles, layout saved. |
+| `batch.rs` | Fase 6 batch rename dialog: pattern rules + live preview with per-row conflicts, two-phase rename, one undo for the batch. |
 | `actions.rs` | open, new, rename, paste, properties and ZIP handling. |
 | `appchooser.rs` | the "Choose an app" window of "Open with…" (#667): search field, every app that can open the file (Windows' handlers + Start menu programs), "Browse…" last. |
 | `cloud.rs` | Fase 5 Cloud panel: own Telegram as a drive, off by default, DPAPI credentials, starts the rs-cloud helper only while open+enabled. |

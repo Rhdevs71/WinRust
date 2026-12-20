@@ -38,6 +38,7 @@ struct Snap {
     paused: bool,
     speed: u64,
     eta: Option<u64>,
+    queue: Vec<jobs::JobInfo>, // waiting jobs, each pausable/cancellable by clicking its row
 }
 
 thread_local! {
@@ -59,7 +60,7 @@ unsafe fn bring_to_front(h: HWND) {
 
 /// Show the dialog for a new job. Resets the completed state and brings the window to the front.
 pub(super) unsafe fn show(what: &str) {
-    SNAP.replace(Some(Snap { what: what.to_string(), current: String::new(), files: 0, total_files: 0, bytes: 0, total_bytes: 0, pct: 0, done: false, cancelled: false, paused: false, speed: 0, eta: None }));
+    SNAP.replace(Some(Snap { what: what.to_string(), current: String::new(), files: 0, total_files: 0, bytes: 0, total_bytes: 0, pct: 0, done: false, cancelled: false, paused: false, speed: 0, eta: None, queue: vec![] }));
     HOVER.set(0);
     DONE_AT.set(None);
     let old = WINDOW.get();
@@ -100,10 +101,12 @@ unsafe fn tick() -> bool {
         let changed = SNAP.with_borrow(|old| old.as_ref().is_none_or(|o| {
             o.pct != s.pct || o.files != s.files || o.bytes != s.bytes || o.done || o.paused != s.paused
                 || o.eta != s.eta || o.speed != s.speed || o.current != s.current
+                || o.queue.len() != s.queue.len()
+                || o.queue.iter().zip(&s.queue).any(|(a, b)| a.id != b.id || a.paused != b.paused || a.running != b.running)
         }));
         SNAP.replace(Some(Snap {
             what: s.what, current: s.current, files: s.files, total_files: s.total_files, bytes: s.bytes, total_bytes: s.total_bytes,
-            pct: s.pct, done: false, cancelled: false, paused: s.paused, speed: s.speed, eta: s.eta,
+            pct: s.pct, done: false, cancelled: false, paused: s.paused, speed: s.speed, eta: s.eta, queue: s.queue,
         }));
         changed
     } else {
@@ -116,6 +119,7 @@ unsafe fn tick() -> bool {
                     if cancelled { snap.cancelled = true; } else { snap.pct = 100; } // keep the stopped percentage when cancelled
                     snap.paused = false;
                     snap.current.clear();
+                    snap.queue.clear();
                     snap.eta = None;
                     snap.speed = 0;
                     changed = true;
@@ -124,6 +128,25 @@ unsafe fn tick() -> bool {
         });
         changed
     }
+}
+
+/// Rows of waiting jobs above the buttons (at most four shown): click toggles pause, right-click cancels.
+fn queue_rows(w: i32, h: i32, count: usize) -> Vec<RECT> {
+    let shown = count.min(4);
+    let bottom = h - ui::sc(22) - ui::sc(32) - ui::sc(10);
+    (0..shown).map(|i| {
+        let top = bottom - ui::sc(22) * (shown - i) as i32;
+        RECT { left: ui::sc(24), top, right: w - ui::sc(24), bottom: top + ui::sc(22) }
+    }).collect()
+}
+
+fn waiting(snap: &Snap) -> Vec<jobs::JobInfo> {
+    snap.queue.iter().filter(|j| !j.running).cloned().collect()
+}
+
+/// Dialog height for `waiting` queue rows (the base dialog plus one row each).
+fn dialog_h(waiting: usize) -> i32 {
+    ui::sc(236) + ui::sc(22) * waiting.min(4) as i32 + if waiting > 0 { ui::sc(6) } else { 0 }
 }
 
 struct Lay { pause: RECT, cancel: RECT }
@@ -195,7 +218,7 @@ unsafe fn paint(hw: HWND) {
     ui::fill(dc, rc, p.bg, 0);
     let (f_head, f_body, f_small) = (ui::font(17, 600, ui::ui_face()) as HFONT, ui::font(13, 400, ui::ui_face()) as HFONT, ui::font(12, 400, ui::ui_face()) as HFONT);
     let snap = SNAP.with_borrow(|s| s.clone()).unwrap_or(Snap {
-        what: t!("Выполнение операции", "Working…", ja: "処理中…", pt: "Trabalhando…", zh: "正在执行操作…", es: "Trabajando…", de: "Arbeiten…", fr: "Opération en cours…", tr: "Çalışılıyor…", tw: "正在執行操作…").to_string(),
+        queue: vec![], what: t!("Выполнение операции", "Working…", ja: "処理中…", pt: "Trabalhando…", zh: "正在执行操作…", es: "Trabajando…", de: "Arbeiten…", fr: "Opération en cours…", tr: "Çalışılıyor…", tw: "正在執行操作…").to_string(),
         current: String::new(), files: 0, total_files: 0, bytes: 0, total_bytes: 0, pct: 0, done: false, cancelled: false, paused: false, speed: 0, eta: None,
     });
     let pad = ui::sc(24);
@@ -257,9 +280,28 @@ unsafe fn paint(hw: HWND) {
         let line2 = format!("{} / {}", super::size_text(snap.bytes), super::size_text(snap.total_bytes));
         ui::text(dc, &line2, RECT { left: pad, top: dy, right: rc.right - pad, bottom: dy + ui::sc(18) }, p.dim, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     }
+    let wait = waiting(&snap);
+    let rows = queue_rows(rc.right, rc.bottom, wait.len());
     if !snap.done && !snap.current.is_empty() {
         let cur = tf!("Текущий файл: {}", "Current file: {}", ja: "現在のファイル: {}", pt: "Arquivo atual: {}", zh: "当前文件：{}", es: "Archivo actual: {}", de: "Aktuelle Datei: {}", fr: "Fichier actuel : {}", tr: "Geçerli dosya: {}", tw: "目前檔案：{}", snap.current);
-        ui::text(dc, &cur, RECT { left: pad, top: rc.bottom - ui::sc(52), right: rc.right - pad, bottom: rc.bottom - ui::sc(30) }, p.dim, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let bottom = rows.first().map_or(rc.bottom - ui::sc(30), |r| r.top - ui::sc(2));
+        ui::text(dc, &cur, RECT { left: pad, top: bottom - ui::sc(22), right: rc.right - pad, bottom }, p.dim, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    // Waiting jobs: each row is its own pause/resume (click) and cancel (right-click).
+    for (job, r) in wait.iter().zip(&rows) {
+        let state = if job.paused {
+            t!("пауза", "paused", ja: "一時停止中", pt: "pausado", zh: "已暂停", es: "en pausa", de: "angehalten", fr: "en pause", tr: "duraklatıldı", tw: "已暫停")
+        } else {
+            t!("в очереди", "queued", ja: "キュー内", pt: "na fila", zh: "排队中", es: "en cola", de: "in der Warteschlange", fr: "en file", tr: "kuyrukta", tw: "佇列中")
+        };
+        let line = format!("{} {} \u{00B7} {}", if job.paused { "\u{23F8}" } else { "\u{2022}" }, job.what, state);
+        ui::text(dc, &line, *r, if job.paused { p.accent } else { p.dim }, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    if wait.len() > rows.len() {
+        let more = tf!("и ещё {}", "and {} more", ja: "他 {} 件", pt: "e mais {}", zh: "另有 {} 个", es: "y {} más", de: "und {} weitere", fr: "et {} de plus", tr: "ve {} tane daha", tw: "另有 {} 個", wait.len() - rows.len());
+        if let Some(r) = rows.last() {
+            ui::text(dc, &more, RECT { right: rc.right - pad, ..*r }, p.dim, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        }
     }
 
     // Buttons: Pause/Resume (running) and Cancel/Close.
@@ -290,6 +332,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> LRES
         WM_TIMER => {
             if tick() {
                 InvalidateRect(hw, ptr::null(), 0);
+            }
+            // the dialog grows/shrinks with the queue, keeping its top-left corner
+            let want_h = SNAP.with_borrow(|s| s.as_ref().map_or(dialog_h(0), |s| dialog_h(waiting(s).len())));
+            let mut rc: RECT = zeroed();
+            GetClientRect(hw, &mut rc);
+            if rc.bottom != want_h {
+                let mut wr: RECT = zeroed();
+                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hw, &mut wr);
+                SetWindowPos(hw, ptr::null_mut(), 0, 0, wr.right - wr.left, want_h + (wr.bottom - wr.top - rc.bottom), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             if SNAP.with_borrow(|s| s.as_ref().is_some_and(|s| s.done)) {
                 let since = match DONE_AT.get() {
@@ -325,9 +376,16 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> LRES
             if HOVER.replace(0) != 0 { InvalidateRect(hw, ptr::null(), 0); }
             0
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | 0x0204 => { // WM_RBUTTONDOWN: cancel that waiting job
             let mut rc: RECT = zeroed();
             GetClientRect(hw, &mut rc);
+            let wait = SNAP.with_borrow(|s| s.as_ref().map_or(vec![], waiting));
+            if let Some((job, _)) = wait.iter().zip(queue_rows(rc.right, rc.bottom, wait.len())).find(|(_, r)| inside(r)) {
+                if msg == 0x0204 { jobs::cancel_job(job.id); } else { jobs::toggle_job_pause(job.id); }
+                InvalidateRect(hw, ptr::null(), 0);
+                return 0;
+            }
+            if msg == 0x0204 { return 0; }
             let l = lay(rc.right, rc.bottom);
             let done = SNAP.with_borrow(|s| s.as_ref().is_some_and(|s| s.done));
             if inside(&l.cancel) {

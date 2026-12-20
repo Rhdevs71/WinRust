@@ -223,11 +223,12 @@ pub(super) fn paste(h: HWND, dir: &PathBuf) {
     // A copy into the folder the file is already in is not a clash: our copier makes "name (2)" instead of the shell's
     // "source and destination names are the same" box.
     let fast = direct_copy(&paths, dir, cut);
-    if fast && !jobs::busy() {
+    if fast {
+        // The job queue runs one copy at a time; a paste made during another job waits its
+        // turn there (pausable on its own) instead of racing the same folder through the shell.
         jobs::copy(h as isize, paths, dir.clone(), cut);
-    } else if fast {
-        // One job runs at a time: hold this paste until the running one finishes. Falling through to the shell would
-        // start a second copy of the same folder onto itself — "the destination folder is the same as the source folder".
+    } else if jobs::busy() {
+        // A shell paste must not race a running/queued job on the same files: hold it.
         QUEUED.with_borrow_mut(|q| q.push(Queued { paths, dir: dir.clone(), cut }));
     } else {
         shell_paste(h, cut, &paths, dir);

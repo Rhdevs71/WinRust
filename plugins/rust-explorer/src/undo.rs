@@ -237,6 +237,7 @@ pub(super) fn delete_in_background(h: HWND, paths: &[PathBuf]) {
 
 /// The last window closed while files are still being deleted: the process stays until they are done.
 pub(super) fn wait_for_deletes() {
+    jobs::resume_all(); // a paused queue must not strand the closing process
     while jobs::busy() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

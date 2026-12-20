@@ -48,6 +48,7 @@ thread_local! {
 /// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
 pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
 pub fn searching() -> bool { SEARCHING.with_borrow(|query| query.is_some()) }
+pub fn search_query() -> Option<String> { SEARCHING.with_borrow(|query| query.clone()) }
 
 thread_local! { static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// The address box is taking a search (Ctrl+F, the magnifier button): what is typed is a query, not a path.
@@ -618,9 +619,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let st = c.try_borrow().ok()?;
                 let r = st.rows.get(i)?;
                 let fetch = (r.icon < 0 && !r.hdr).then(|| (st.dir.clone(), r.name.clone(), r.dir));
-                Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr, r.grp, fetch))
+                Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr, r.grp, fetch, st.dir.clone()))
             });
-            let Some((name, is_dir, time, size, mut icon, hdr, grp, fetch)) = row else { return CDRF_DODEFAULT as isize };
+            let Some((name, is_dir, time, size, mut icon, hdr, grp, fetch, row_dir)) = row else { return CDRF_DODEFAULT as isize };
             if let Some((dir, fname, fdir)) = fetch {
                 icon = paint_icon(list, &dir, i, &fname, fdir).0; // own-icons land later via WM_ICON, paint never waits (#1005)
             }
@@ -660,7 +661,11 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 && clip == clipcue::CUT { draw_dimmed(himl, icon, dc, x[0] + sc(16), (pill.top + pill.bottom - ih) / 2, iw, ih); } // a cut file waits half-faded, like in Explorer
+            // Fase 6: a user custom icon (then a WinRust variant) wins over the shell icon
+            let custom = if drives { None } else { custom_bitmap(list, &row_dir.join(&name), is_dir, ih) };
+            if let Some(bmp) = custom {
+                draw_custom_bitmap(dc, bmp, x[0] + sc(16), (pill.top + pill.bottom - ih) / 2, ih, if clip == clipcue::CUT { 128 } else { 255 });
+            } else if icon >= 0 && clip == clipcue::CUT { draw_dimmed(himl, icon, dc, x[0] + sc(16), (pill.top + pill.bottom - ih) / 2, iw, ih); } // a cut file waits half-faded, like in Explorer
             else if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (pill.top + pill.bottom - ih) / 2, ILD_TRANSPARENT); }
             let (f_name, f_det) = list_fonts();
             SetBkMode(dc, TRANSPARENT as i32);
@@ -1878,6 +1883,11 @@ pub unsafe fn paint_status(h: HWND) {
             (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
         };
         let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
+        // Fase 6 split view: which pane is active and where the other one stands
+        let left = match crate::split::other_dir() {
+            Some(other) if crate::split::is_on() => format!("{}  \u{00B7}  {}: {}", left, t!("вторая панель", "other pane", ja: "もう一方のパネル", pt: "outro painel", zh: "另一个窗格", es: "otro panel", de: "anderes Fenster", fr: "autre volet", tr: "diğer bölme", tw: "另一個窗格", ko: "다른 창"), other.display()),
+            _ => left,
+        };
         let by = [
             t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"),
             t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期", es: "Fecha", de: "Datum", tr: "Tarih", tw: "日期", ko: "날짜"),
@@ -2511,6 +2521,21 @@ unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
     let lx = nw + sc(LIST_MARGIN);
     let new_list_w = (cw - lx).max(0);
     let new_client_w = (new_list_w - nc_w).max(0);
+    // Fase 6 split view: the two panes share the list area with a divider gap; the grouped
+    // list overlays the left pane (it belongs to it), whichever pane is active.
+    if let Some((left, right, left_glist, ratio, _)) = crate::split::layout_info() {
+        let (lx2, lw, rx, rw) = crate::fase6::split_rects(lx, new_list_w, ratio, sc(6));
+        MoveWindow(nav, 0, top, nw, h, 1);
+        if !left.is_null() { MoveWindow(left, lx2, top, lw, h, 1); }
+        if !left_glist.is_null() { MoveWindow(left_glist, lx2, top, lw, h, 1); }
+        if !right.is_null() { MoveWindow(right, rx, top, rw, h, 1); }
+        if !main_list.is_null() {
+            let mut lr: RECT = std::mem::zeroed();
+            GetClientRect(main_list, &mut lr);
+            fit_browser_columns_w(main_list, lr.right);
+        }
+        return;
+    }
     let live = NAV_DRAG.get().is_some() || NAV_ANIM_ON.get();
     if live && NAV_LAST_NW.replace(nw) == nw {
         return;

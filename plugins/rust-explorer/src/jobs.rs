@@ -1,6 +1,7 @@
 //! Background file jobs, faster than the shell's: copying (several files at once on SSDs, unbuffered I/O for big files),
 //! ZIP packing (files compressed on all cores, by our own deflate) and unpacking ZIP / 7z. Progress shows in the status line (`status_text`),
-//! the end comes to the window as WM_JOB.
+//! the end comes to the window as WM_JOB. Jobs run one at a time (the disk is the bottleneck, parallel jobs only
+//! thrash it); later jobs wait in a queue where each can be paused, resumed or cancelled on its own (Fase 6).
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -14,6 +15,7 @@ use winrust_common::{t, tf};
 use super::undo::UndoAction;
 
 pub struct Progress {
+    pub id: u64,
     pub what: String, // "Copying", "Packing x.zip"...
     pub current: Mutex<String>, // the file being worked on now
     pub files: Arc<AtomicU64>,
@@ -28,9 +30,9 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn new(what: String) -> Arc<Progress> {
+    fn new(id: u64, what: String) -> Arc<Progress> {
         Arc::new(Progress {
-            what, current: Mutex::new(String::new()),
+            id, what, current: Mutex::new(String::new()),
             files: Arc::new(0.into()), total_files: Arc::new(0.into()),
             bytes: 0.into(), total_bytes: 0.into(),
             cancel: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)),
@@ -73,11 +75,45 @@ impl Progress {
 
 static JOB: Mutex<Option<Arc<Progress>>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A job waiting its turn. Paused jobs keep their place and are passed by later ones.
+struct Queued {
+    id: u64,
+    h: isize,
+    what: String,
+    paused: bool,
+    f: Box<dyn FnOnce(&Progress) -> Result<JobProduct, JobError> + Send>,
+}
+static QUEUE: Mutex<std::collections::VecDeque<Queued>> = Mutex::new(std::collections::VecDeque::new());
+
+/// One job as the progress dialog lists it: the running one first, then the queue.
+#[derive(Clone)]
+pub struct JobInfo {
+    pub id: u64,
+    pub what: String,
+    pub paused: bool,
+    pub running: bool,
+}
+
+pub fn job_list() -> Vec<JobInfo> {
+    let mut out = Vec::new();
+    if let Some(p) = JOB.lock().unwrap().as_ref() {
+        out.push(JobInfo { id: p.id, what: p.what.clone(), paused: p.is_paused(), running: true });
+    }
+    out.extend(QUEUE.lock().unwrap().iter().map(|q| JobInfo { id: q.id, what: q.what.clone(), paused: q.paused, running: false }));
+    out
+}
 static LAST_CANCELLED: AtomicBool = AtomicBool::new(false); // the last finished job was cancelled: the dialog says so
 
 /// The status line text while a job runs.
 pub fn status_text() -> Option<String> {
-    let p = JOB.lock().unwrap().clone()?;
+    let Some(p) = JOB.lock().unwrap().clone() else {
+        // nothing running: a queue held by paused jobs still says so, instead of looking idle
+        let q = QUEUE.lock().unwrap();
+        let first = q.front()?;
+        return Some(tf!("{} — пауза (в очереди: {})", "{} — paused ({} in queue)", ja: "{} — 一時停止中 (キューに {})", pt: "{} — pausado ({} na fila)", zh: "{} — 已暂停（队列中 {} 个）", es: "{} — en pausa ({} en cola)", de: "{} — angehalten ({} in der Warteschlange)", fr: "{} — en pause ({} en file)", tr: "{} — duraklatıldı (kuyrukta {})", tw: "{} — 已暫停（佇列中 {} 個）", first.what, q.len()));
+    };
     let (b, tb, f, tf) = (p.bytes.load(Relaxed), p.total_bytes.load(Relaxed), p.files.load(Relaxed), p.total_files.load(Relaxed));
     let secs = p.active_secs().max(0.1);
     let mut s = p.what.clone();
@@ -91,11 +127,16 @@ pub fn status_text() -> Option<String> {
     if p.is_paused() {
         s += &format!("  \u{00B7}  {}", t!("пауза", "Paused", ja: "一時停止中", pt: "Pausado", zh: "已暂停", es: "En pausa", de: "Angehalten", fr: "En pause", tr: "Duraklatıldı", tw: "已暫停"));
     }
+    let queued = QUEUE.lock().unwrap().len();
+    if queued > 0 {
+        s += &format!("  \u{00B7}  {}", tf!("в очереди: {}", "{} in queue", ja: "キューに {}", pt: "{} na fila", zh: "队列中 {} 个", es: "{} en cola", de: "{} in der Warteschlange", fr: "{} en file", tr: "kuyrukta {}", tw: "佇列中 {} 個", queued));
+    }
     Some(s + "\u{2026}")
 }
 
+/// A job is running or waiting: callers that must not race file work check this.
 pub fn busy() -> bool {
-    RUNNING.load(Relaxed)
+    RUNNING.load(Relaxed) || !QUEUE.lock().unwrap().is_empty()
 }
 
 /// What the progress dialog shows: operation, current file, counts, speed and remaining time.
@@ -111,12 +152,21 @@ pub struct Snapshot {
     pub paused: bool,
     pub speed: u64, // bytes per second
     pub eta: Option<u64>, // seconds
+    pub queue: Vec<JobInfo>, // running first, then waiting (each pausable on its own)
 }
 
-/// A snapshot of the running job for the progress dialog; None while nothing runs.
+/// A snapshot of the running job for the progress dialog; None only when nothing runs or waits.
 pub fn progress() -> Option<Snapshot> {
+    let queue = job_list();
     let j = JOB.lock().unwrap();
-    let p = j.as_ref()?;
+    let Some(p) = j.as_ref() else {
+        // only paused jobs waiting: the dialog stays up so they can be resumed or cancelled
+        let first = queue.first()?;
+        return Some(Snapshot {
+            what: first.what.clone(), current: String::new(), files: 0, total_files: 0, bytes: 0, total_bytes: 0,
+            pct: 0, paused: true, speed: 0, eta: None, queue,
+        });
+    };
     let (b, tb) = (p.bytes.load(Relaxed), p.total_bytes.load(Relaxed));
     let (f, tf) = (p.files.load(Relaxed), p.total_files.load(Relaxed));
     let pct = if tb > 0 { (b * 100 / tb) as u32 } else if tf > 0 { (f * 100 / tf) as u32 } else { 0 };
@@ -135,14 +185,32 @@ pub fn progress() -> Option<Snapshot> {
         what: p.what.clone(),
         current: p.current.lock().ok().map(|s| s.clone()).unwrap_or_default(),
         files: f, total_files: tf, bytes: b, total_bytes: tb,
-        pct: pct.min(100), paused: p.is_paused(), speed, eta,
+        pct: pct.min(100), paused: p.is_paused(), speed, eta, queue,
     })
 }
 
 /// Asks the running job to stop (copy/move, delete, pack, unpack). Half-made files or archives are cleaned up.
+/// With nothing running, the first waiting job is dropped from the queue instead.
 pub fn cancel() {
     if let Some(p) = JOB.lock().unwrap().as_ref() {
         p.cancel.store(true, Relaxed);
+        return;
+    }
+    if QUEUE.lock().unwrap().pop_front().is_some() {
+        LAST_CANCELLED.store(true, Relaxed);
+    }
+}
+
+/// Cancels one job by id: the running one stops at its next step, a waiting one leaves the queue.
+pub fn cancel_job(id: u64) {
+    if let Some(p) = JOB.lock().unwrap().as_ref().filter(|p| p.id == id) {
+        p.cancel.store(true, Relaxed);
+        return;
+    }
+    let before = QUEUE.lock().unwrap().len();
+    QUEUE.lock().unwrap().retain(|q| q.id != id);
+    if QUEUE.lock().unwrap().len() != before {
+        LAST_CANCELLED.store(true, Relaxed);
     }
 }
 
@@ -151,31 +219,63 @@ pub fn last_cancelled() -> bool {
     LAST_CANCELLED.load(Relaxed)
 }
 
-/// Whether the running job is paused.
-pub fn paused() -> bool {
-    JOB.lock().unwrap().as_ref().is_some_and(|p| p.is_paused())
+/// Pauses or resumes one job by id. A waiting job that is resumed starts at once when
+/// nothing is running; a paused waiting job is passed by the jobs behind it.
+pub fn set_job_paused(id: u64, on: bool) {
+    {
+        let j = JOB.lock().unwrap();
+        if let Some(p) = j.as_ref().filter(|p| p.id == id) {
+            let was = p.pause.swap(on, Relaxed);
+            let elapsed = p.started.elapsed().as_millis() as u64;
+            if on && !was {
+                p.paused_at_ms.store(elapsed, Relaxed);
+            } else if !on && was {
+                let at = p.paused_at_ms.load(Relaxed);
+                p.paused_total_ms.fetch_add(elapsed.saturating_sub(at), Relaxed);
+                p.paused_at_ms.store(0, Relaxed);
+            }
+            return;
+        }
+    }
+    if let Some(q) = QUEUE.lock().unwrap().iter_mut().find(|q| q.id == id) {
+        q.paused = on;
+    }
+    if !on {
+        pump();
+    }
 }
 
-/// Pauses or resumes the running job.
+/// Flips pause on one job and returns its new state.
+pub fn toggle_job_pause(id: u64) -> bool {
+    let on = !job_list().iter().find(|j| j.id == id).is_some_and(|j| j.paused);
+    set_job_paused(id, on);
+    on
+}
+
+/// Pauses or resumes the running job (or the first waiting one, when only paused jobs wait).
 pub fn set_paused(on: bool) {
-    let j = JOB.lock().unwrap();
-    let Some(p) = j.as_ref() else { return };
-    let was = p.pause.swap(on, Relaxed);
-    let elapsed = p.started.elapsed().as_millis() as u64;
-    if on && !was {
-        p.paused_at_ms.store(elapsed, Relaxed);
-    } else if !on && was {
-        let at = p.paused_at_ms.load(Relaxed);
-        p.paused_total_ms.fetch_add(elapsed.saturating_sub(at), Relaxed);
-        p.paused_at_ms.store(0, Relaxed);
+    if let Some(first) = job_list().first() {
+        set_job_paused(first.id, on);
     }
 }
 
 /// Flips pause on the running job and returns the new state.
 pub fn toggle_pause() -> bool {
-    let on = !paused();
+    let on = !job_list().first().is_some_and(|j| j.paused);
     set_paused(on);
     on
+}
+
+/// Resumes everything (the process is closing: queued work must not be stranded paused).
+pub fn resume_all() {
+    for q in QUEUE.lock().unwrap().iter_mut() {
+        q.paused = false;
+    }
+    let running = JOB.lock().unwrap().as_ref().map(|p| p.id);
+    if let Some(id) = running {
+        set_job_paused(id, false);
+    }
+    pump();
 }
 
 /// What a job posts back to the window as WM_JOB: the error (if any), an undo record for a finished file
@@ -190,20 +290,48 @@ impl From<String> for JobError {
     fn from(message: String) -> Self { Self { message, invalidate_undo: false } }
 }
 
-/// Runs `f` on a worker thread; its error and undo record are posted to `h` as WM_JOB (wp = Box<JobDone>).
+/// Queues `f` as a job and starts it at once when nothing else runs. Its error and undo
+/// record are posted to `h` as WM_JOB (wp = Box<JobDone>) when it finishes. Always accepted:
+/// a second copy/delete/pack waits in the queue instead of being refused or racing the disk.
 fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<JobProduct, JobError> + Send + 'static) -> bool {
+    let id = NEXT_ID.fetch_add(1, Relaxed);
+    QUEUE.lock().unwrap().push_back(Queued { id, h, what: what.clone(), paused: false, f: Box::new(f) });
+    unsafe { super::progress::show(&what); } // the progress dialog reads the queue on its own timer
+    pump();
+    true
+}
+
+/// Starts the first waiting job that is not paused, when none is running.
+fn pump() {
     if RUNNING.swap(true, Relaxed) {
-        return false;
+        return;
     }
-    let p = Progress::new(what);
+    let next = {
+        let mut q = QUEUE.lock().unwrap();
+        let paused: Vec<bool> = q.iter().map(|j| j.paused).collect();
+        super::fase6::next_runnable(&paused).and_then(|i| q.remove(i))
+    };
+    let Some(job) = next else {
+        RUNNING.store(false, Relaxed);
+        // a job queued between the swap and here saw RUNNING set and did not pump: look again
+        if QUEUE.lock().unwrap().iter().any(|j| !j.paused) {
+            pump();
+        }
+        return;
+    };
+    start(job);
+}
+
+fn start(job: Queued) {
+    let Queued { id, h, what, f, .. } = job;
+    let p = Progress::new(id, what);
     LAST_CANCELLED.store(false, Relaxed);
     *JOB.lock().unwrap() = Some(p.clone());
-    unsafe { super::progress::show(&p.what); } // the progress dialog reads JOB on its own timer
     let ticker = std::thread::spawn({
         let p = p.clone();
         move || {
-            // repaint the status line a few times a second while the job runs
-            while RUNNING.load(Relaxed) {
+            // repaint the status line a few times a second while this job runs
+            while JOB.lock().unwrap().as_ref().is_some_and(|j| j.id == p.id) {
                 unsafe { super::ui::status_dirty(h as _) };
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
@@ -229,8 +357,8 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<JobProduct,
                 drop(Box::from_raw(raw)); // the window is gone: reclaim the payload instead of leaking it
             }
         }
+        pump(); // the next waiting job starts without waiting for the window to ask
     });
-    true
 }
 
 // ---------- walking ----------
@@ -832,7 +960,7 @@ pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
 /// Entry names that would land outside `out` are refused (zip-slip).
 #[cfg(test)]
 fn extract_one(archive: &Path, out: &Path) -> Result<(), String> {
-    extract_with(archive, out, &Progress::new(String::new()))
+    extract_with(archive, out, &Progress::new(0, String::new()))
 }
 
 fn extract_with(archive: &Path, out: &Path, p: &Progress) -> Result<(), String> {
@@ -922,7 +1050,7 @@ mod tests {
         fs::write(d.join("b.txt"), "y").unwrap();
         let from = vec![d.join("a.txt"), d.join("b.txt")];
         assert!(!clashes(&from, &d));
-        copy_now(&from, &d, false, &Progress::new(String::new())).unwrap();
+        copy_now(&from, &d, false, &Progress::new(0, String::new())).unwrap();
         assert_eq!((fs::read_to_string(d.join("a.txt")).unwrap(), fs::read_to_string(d.join("b.txt")).unwrap()), ("x".into(), "y".into()));
         assert_eq!((fs::read_to_string(d.join("a (2).txt")).unwrap(), fs::read_to_string(d.join("b (2).txt")).unwrap()), ("x".into(), "y".into()));
         let _ = fs::remove_dir_all(&d);
@@ -933,7 +1061,7 @@ mod tests {
         let d = tmp("copy");
         tree(&d);
         fs::create_dir(d.join("dst")).unwrap();
-        let p = Progress::new(String::new());
+        let p = Progress::new(0, String::new());
         copy_now(&[d.join("src")], &d.join("dst"), false, &p).unwrap();
         assert_eq!(fs::read_to_string(d.join("dst/src/one.txt")).unwrap(), "hello");
         assert_eq!(fs::read(d.join("dst/src/a/two.bin")).unwrap().len(), 300_000);
@@ -941,7 +1069,7 @@ mod tests {
         assert_eq!((p.files.load(Relaxed), p.total_files.load(Relaxed)), (3, 3));
         assert_eq!(p.bytes.load(Relaxed), p.total_bytes.load(Relaxed));
         // again: the existing name gets " (2)", and as a move the source goes away
-        copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(String::new())).unwrap();
+        copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(0, String::new())).unwrap();
         assert!(d.join("dst/src (2)/a/two.bin").is_file() && !d.join("src").exists());
         assert!(!can_fast_copy(&[d.join("dst")], &d.join("dst/src")), "into itself");
         let _ = fs::remove_dir_all(&d);
@@ -961,7 +1089,7 @@ mod tests {
         fs::write(dst.join("src1/a.txt"), "a").unwrap();
         fs::write(dst.join("src2/b.txt"), "b").unwrap();
         let tops = vec![(src1.clone(), dst.join("src1")), (src2.clone(), dst.join("src2"))];
-        let p = Progress::new(String::new());
+        let p = Progress::new(0, String::new());
         // let the first item finish, then cancel before the second
         let mut calls = 0;
         let outcome = finish_move_with(&tops, &p, || { calls += 1; calls == 1 }).unwrap();
@@ -979,7 +1107,7 @@ mod tests {
         fs::create_dir_all(dst.join("src1")).unwrap();
         fs::write(dst.join("src1/a.txt"), "a").unwrap();
         let tops = vec![(src1.clone(), dst.join("src1"))];
-        match finish_move_with(&tops, &Progress::new(String::new()), || false).unwrap() {
+        match finish_move_with(&tops, &Progress::new(0, String::new()), || false).unwrap() {
             Copied::Cancelled => {}
             _ => panic!("expected a cancelled move"),
         }
@@ -995,7 +1123,7 @@ mod tests {
         fs::create_dir_all(d.join("elsewhere")).unwrap();
         let ok = std::process::Command::new("cmd").creation_flags(0x0800_0000).args(["/c", "mklink", "/J"]).arg(d.join("src").join("a").join("link")).arg(d.join("elsewhere")).output().unwrap().status.success();
         assert!(ok, "mklink /J");
-        let failed = copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(String::new())).unwrap_err();
+        let failed = copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(0, String::new())).unwrap_err();
         assert!(failed.1, "a partial copy must invalidate older undo entries");
         assert!(d.join("src/one.txt").is_file() && d.join("dst/src/one.txt").is_file());
         let _ = fs::remove_dir(d.join("src/a/link"));
@@ -1007,7 +1135,7 @@ mod tests {
         let d = tmp("zip");
         tree(&d);
         let z = d.join("out.zip");
-        zip_now(&[d.join("src")], &z, &Progress::new(String::new())).unwrap();
+        zip_now(&[d.join("src")], &z, &Progress::new(0, String::new())).unwrap();
         extract_one(&z, &d.join("back")).unwrap();
         assert_eq!(fs::read_to_string(d.join("back/src/one.txt")).unwrap(), "hello");
         assert_eq!(fs::read(d.join("back/src/a/two.bin")).unwrap(), vec![7u8; 300_000]);
@@ -1023,7 +1151,7 @@ mod tests {
         let d = tmp("xzip");
         tree(&d);
         let z = d.join("ours.zip");
-        zip_now(&[d.join("src")], &z, &Progress::new(String::new())).unwrap();
+        zip_now(&[d.join("src")], &z, &Progress::new(0, String::new())).unwrap();
         let mut a = zip::ZipArchive::new(fs::File::open(&z).unwrap()).unwrap();
         let mut two = vec![];
         a.by_name("src/a/two.bin").unwrap().read_to_end(&mut two).unwrap(); // the crate checks the CRC itself
@@ -1078,7 +1206,7 @@ mod tests {
         let d = tmp("live");
         let z = d.join("live.zip");
         let t = Instant::now();
-        zip_now(std::slice::from_ref(&src), &z, &Progress::new(String::new())).unwrap();
+        zip_now(std::slice::from_ref(&src), &z, &Progress::new(0, String::new())).unwrap();
         let mut files = vec![];
         walk(&src, PathBuf::new(), &mut files).unwrap();
         let raw: u64 = files.iter().filter_map(|e| e.2).sum();
@@ -1149,12 +1277,12 @@ mod tests {
             assert!(matches!(super::super::sh::fileop(std::ptr::null_mut(), super::super::sh::Op::Copy, std::slice::from_ref(src), &dst_old), super::super::sh::Outcome::Done));
             let old = t.elapsed();
             let t = Instant::now();
-            copy_now(std::slice::from_ref(src), &dst_new, false, &Progress::new(String::new())).unwrap();
+            copy_now(std::slice::from_ref(src), &dst_new, false, &Progress::new(0, String::new())).unwrap();
             let new = t.elapsed();
             println!("BENCH copy {}: IFileOperation {:.2} s, ours {:.2} s", src.file_name().unwrap().to_string_lossy(), old.as_secs_f64(), new.as_secs_f64());
         }
         let t = Instant::now();
-        zip_now(std::slice::from_ref(&small), &root.join("ours.zip"), &Progress::new(String::new())).unwrap();
+        zip_now(std::slice::from_ref(&small), &root.join("ours.zip"), &Progress::new(0, String::new())).unwrap();
         println!("BENCH zip small: ours {:.2} s", t.elapsed().as_secs_f64());
     }
 

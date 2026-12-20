@@ -383,7 +383,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
             }
             if live.audio_react {
                 if let Ok(bars) = BARS.lock() {
-                    let brush = CreateSolidBrush(0x0066CCFF) // COLORREF is 0x00BBGGRR: amber;
+                    let brush = CreateSolidBrush(0x0066CCFF); // COLORREF is 0x00BBGGRR: amber
                     let bw = (wpx / 48).max(4);
                     for (i, b) in bars.iter().enumerate() {
                         let bh = (*b * hpx as f32 * 0.18) as i32;
@@ -395,7 +395,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
             }
             if live.clock {
                 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-                let mut st: windows_sys::Win32::System::SystemInformation::SYSTEMTIME = std::mem::zeroed();
+                let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
                 GetLocalTime(&mut st);
                 let (time, date) = clock_lines(st.wHour as u32, st.wMinute as u32, st.wDay as u32, st.wMonth as u32, st.wYear as u32);
                 SetBkMode(mem, TRANSPARENT as i32);
@@ -519,7 +519,7 @@ fn audio_thread() {
                     if samples.is_empty() {
                         bars.iter_mut().for_each(|b| *b *= 0.85);
                     } else {
-                        audio_bars(&samples, &mut bars);
+                        audio_bars(&samples, &mut *bars);
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(33));

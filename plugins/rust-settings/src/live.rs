@@ -220,9 +220,13 @@ pub(super) fn remove_current() {
 /// Puts the playing wallpaper into the selected display's own rotation queue.
 pub(super) fn queue_current() {
     let mut live = Live::load();
-    if let (Some(m), Some(path)) = (screen(), current_path(&live)) {
-        if !live.queue.iter().any(|(k, p)| k.eq_ignore_ascii_case(&m) && p.eq_ignore_ascii_case(&path)) {
-            live.queue.push((m, path));
+    if let Some(path) = current_path(&live) {
+        // "All displays" selected: the queue entry goes to every display, not nowhere
+        let targets: Vec<String> = screen().map(|m| vec![m]).unwrap_or_else(|| displays().into_iter().map(|d| d.key).collect());
+        for m in targets {
+            if !live.queue.iter().any(|(k, p)| k.eq_ignore_ascii_case(&m) && p.eq_ignore_ascii_case(&path)) {
+                live.queue.push((m, path.clone()));
+            }
         }
         live.playlist = true;
         let _ = live.save();

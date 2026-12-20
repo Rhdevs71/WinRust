@@ -241,7 +241,8 @@ pub fn audio_bars(samples: &[f32], bars: &mut [f32]) {
     }
     let slice = (samples.len() / bars.len()).max(1);
     for (i, b) in bars.iter_mut().enumerate() {
-        let part = &samples[i * slice..((i + 1) * slice).min(samples.len())];
+        let start = (i * slice).min(samples.len());
+        let part = &samples[start..((i + 1) * slice).min(samples.len())];
         let rms = if part.is_empty() { 0.0 } else { (part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32).sqrt() };
         *b = (rms * 2.5).clamp(0.0, 1.0); // loopback music rarely peaks near 1.0 RMS
     }

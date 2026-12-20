@@ -7,7 +7,84 @@
 //! moment made "CPU 9%" and "CPU 100%" two different widths, so the whole bar (icons included) jumped sideways every time
 //! the value was repainted (#466).
 use super::*;
+use crate::widgetcfg::{BarWidget, Cfg};
 use std::sync::Mutex;
+
+// ---------- the widget choices file (bar order, desktop cards, weather place, photo folder) ----------
+
+static CFG: Mutex<Option<(Option<std::time::SystemTime>, std::time::Instant, Cfg)>> = Mutex::new(None);
+
+fn cfg_file() -> PathBuf {
+    appdata_file("topbar-widgets.txt")
+}
+
+/// The choices as they stand. The file is re-read only when its stamp changes (one stat a second,
+/// like the mods' file), so hand edits apply live; without a `bar=` line the older per-widget
+/// option files seed the bar order, exactly as before this file existed.
+pub(crate) fn cfg() -> Cfg {
+    let mut g = CFG.lock().unwrap();
+    // the stamp is checked at most once a second: painters and hit tests ask far more often
+    if let Some((_, checked, c)) = &*g {
+        if checked.elapsed() < std::time::Duration::from_secs(1) {
+            return c.clone();
+        }
+    }
+    let f = cfg_file();
+    let stamp = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+    if let Some((was, checked, c)) = &mut *g {
+        if *was == stamp {
+            *checked = std::time::Instant::now();
+            return c.clone();
+        }
+    }
+    let mut c = Cfg::parse(&std::fs::read_to_string(&f).unwrap_or_default());
+    if !c.bar_chosen {
+        c.bar = seeded_bar();
+    }
+    *g = Some((stamp, std::time::Instant::now(), c.clone()));
+    c
+}
+
+fn seeded_bar() -> Vec<BarWidget> {
+    let mut v = Vec::new();
+    if crate::opt(Opt::CpuWidget) != 0 {
+        v.push(BarWidget::Cpu);
+    }
+    if crate::opt(Opt::MemWidget) != 0 {
+        v.push(BarWidget::Ram);
+    }
+    if crate::opt(Opt::GpuWidget) != 0 {
+        v.push(BarWidget::Gpu);
+    }
+    if crate::opt(Opt::NetWidget) != 0 {
+        v.push(BarWidget::Net);
+    }
+    v
+}
+
+/// Saves the choices and makes the bar and the desktop cards follow at once. The older option files
+/// are kept in step for the four pills that have one, so a downgrade keeps the same bar.
+pub(crate) fn save_cfg(c: &Cfg) {
+    let mut c = c.clone();
+    c.bar_chosen = true;
+    let _ = std::fs::write(cfg_file(), c.serialize());
+    *CFG.lock().unwrap() = None; // re-read with its new stamp on the next ask
+    let on = |w: BarWidget| c.bar.contains(&w);
+    if crate::opt(Opt::CpuWidget) != 2 {
+        crate::set_opt(Opt::CpuWidget, on(BarWidget::Cpu) as u32);
+    } else if !on(BarWidget::Cpu) {
+        crate::set_opt(Opt::CpuWidget, 0);
+    }
+    crate::set_opt(Opt::MemWidget, on(BarWidget::Ram) as u32);
+    crate::set_opt(Opt::GpuWidget, on(BarWidget::Gpu) as u32);
+    crate::set_opt(Opt::NetWidget, on(BarWidget::Net) as u32);
+    poll();
+    unsafe { crate::desk::sync() };
+}
+
+pub(crate) fn bar_on(w: BarWidget) -> bool {
+    cfg().bar.contains(&w)
+}
 
 static TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STAMP: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
@@ -20,7 +97,7 @@ static OWN: Mutex<Vec<String>> = Mutex::new(Vec::new()); // the built-in ones, l
 static TIMES: Mutex<(u64, u64)> = Mutex::new((0, 0)); // (idle, total) processor time at the last look
 
 /// Percent busy between two (idle, total) readings.
-fn busy(was: (u64, u64), now: (u64, u64)) -> u64 {
+pub(crate) fn busy(was: (u64, u64), now: (u64, u64)) -> u64 {
     let (idle, total) = (now.0.saturating_sub(was.0), now.1.saturating_sub(was.1));
     if total == 0 { 0 } else { (total.saturating_sub(idle) * 100 + total / 2) / total }
 }
@@ -80,7 +157,7 @@ mod gpu_tests {
 static NET: Mutex<Option<(std::time::Instant, u64, u64)>> = Mutex::new(None); // (when, bytes in, bytes out) at the last look
 
 /// Bytes received and sent by the physical adapters that are up (virtual ones would count the same traffic twice).
-fn net_octets() -> (u64, u64) {
+pub(crate) fn net_octets() -> (u64, u64) {
     use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
     let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     let (mut rx, mut tx) = (0u64, 0u64);
@@ -99,7 +176,7 @@ fn net_octets() -> (u64, u64) {
 }
 
 /// A rate in at most 4 characters ("512B", "34K", "1.2M", "120M"), so the pill never needs more than `sample` gives it.
-fn rate(bytes: u64) -> String {
+pub(crate) fn rate(bytes: u64) -> String {
     let b = bytes as f64;
     if bytes < 1000 { format!("{bytes}B") }
     else if b < 1000.0 * 1024.0 { format!("{:.0}K", b / 1024.0) }
@@ -155,37 +232,61 @@ unsafe fn paint_meter(dc: HDC, left: i32, mid: i32, w: i32) {
     }
 }
 
-fn own() -> (Vec<String>, bool) {
-    let mut changed = false;
+/// One pill's text. Only the pills that are on are read at all: a switched-off widget polls
+/// nothing, and the bar repaints only when a text actually changed (`poll`). Battery reuses the
+/// bar's own reading and weather the half-hour cache, so neither adds a poll of its own.
+fn pill(w: BarWidget, c: &Cfg, meter_changed: &mut bool) -> Option<String> {
     use windows_sys::Win32::System::{SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}, Threading::GetSystemTimes};
-    let mut v = Vec::new();
-    if crate::opt(Opt::CpuWidget) != 0 {
-        let mut t: [FILETIME; 3] = unsafe { zeroed() };
-        let [idle, kernel, user] = &mut t;
-        unsafe { GetSystemTimes(idle, kernel, user) };
-        let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-        let now = (n(&t[0]), n(&t[1]) + n(&t[2])); // kernel time includes the idle time
-        let was = std::mem::replace(&mut *TIMES.lock().unwrap(), now);
-        let pct = busy(was, now) as u8;
-        if crate::opt(Opt::CpuWidget) == 2 {
-            changed = record(&mut LOAD.lock().unwrap(), pct);
-        } else {
-            v.push(format!("CPU {pct}%"));
+    match w {
+        BarWidget::Cpu => {
+            let mut t: [FILETIME; 3] = unsafe { zeroed() };
+            let [idle, kernel, user] = &mut t;
+            unsafe { GetSystemTimes(idle, kernel, user) };
+            let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            let now = (n(&t[0]), n(&t[1]) + n(&t[2])); // kernel time includes the idle time
+            let was = std::mem::replace(&mut *TIMES.lock().unwrap(), now);
+            let pct = busy(was, now) as u8;
+            if crate::opt(Opt::CpuWidget) == 2 {
+                *meter_changed = record(&mut LOAD.lock().unwrap(), pct);
+                None // the graph meter stands where the pill would
+            } else {
+                Some(format!("CPU {pct}%"))
+            }
+        }
+        BarWidget::Ram => {
+            let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
+            m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            unsafe { GlobalMemoryStatusEx(&mut m) };
+            Some(format!("RAM {}%", m.dwMemoryLoad))
+        }
+        BarWidget::Gpu => Some(format!("GPU {}%", gpu_load())),
+        BarWidget::Net => Some(net_text()),
+        BarWidget::Battery => {
+            let (pct, ac) = BAT.get(); // the bar's own reading, no second poll
+            (pct >= 0).then(|| format!("BAT {pct}%{}", if ac { "+" } else { "" }))
+        }
+        BarWidget::Weather => {
+            crate::weather::ensure_fresh(&c.weather_loc);
+            crate::weather::current().map(|(w, stale)| {
+                format!("{:.0}\u{b0}{}{}", w.temp, crate::widgetcfg::weather_label(w.code), if stale { " \u{b7}" } else { "" })
+            })
+        }
+        BarWidget::Date => {
+            let mut t: SYSTEMTIME = unsafe { zeroed() };
+            unsafe { GetLocalTime(&mut t) };
+            Some(format!("{:02}.{:02}", t.wDay, t.wMonth))
         }
     }
-    if crate::opt(Opt::MemWidget) != 0 {
-        let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
-        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        unsafe { GlobalMemoryStatusEx(&mut m) };
-        v.push(format!("RAM {}%", m.dwMemoryLoad));
+}
+
+fn own() -> (Vec<String>, bool) {
+    let c = cfg();
+    if c.weather_wanted() {
+        crate::weather::ensure_fresh(&c.weather_loc); // a desktop-only weather card still refreshes
     }
-    if crate::opt(Opt::GpuWidget) != 0 {
-        v.push(format!("GPU {}%", gpu_load()));
-    }
-    if crate::opt(Opt::NetWidget) != 0 {
-        v.push(net_text());
-    }
-    (v, changed)
+    let mut meter_changed = false;
+    let v = c.bar.iter().filter_map(|&w| pill(w, &c, &mut meter_changed)).collect();
+    (v, meter_changed)
 }
 
 fn texts() -> Vec<String> {
@@ -232,6 +333,10 @@ fn sample(s: &str) -> &str {
         "RAM 100%"
     } else if s.starts_with("GPU ") {
         "GPU 100%"
+    } else if s.starts_with("BAT ") {
+        "BAT 100%+"
+    } else if s.contains('\u{b0}') {
+        "-40\u{b0}Drizzle \u{b7}"
     } else if s.starts_with('↓') {
         "↓999M ↑999M"
     } else {

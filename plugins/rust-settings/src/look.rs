@@ -3,6 +3,7 @@
 //! an older bar does not, and then a change is refused with a note.
 use super::*;
 use winrust_common::style::{self as st, ALL, AUTOHIDES, ICON_SIZES, OPACITIES, PALS, SIDES};
+use winrust_common::{live_wallpaper::Slideshow, theme_file, wallpaper};
 
 /// The gallery: GALLERY_COLS cards a line, each line two rows tall.
 pub(super) const GALLERY_COLS: usize = 4;
@@ -58,10 +59,28 @@ pub(super) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
         4 => (pct(&OPACITIES), OPACITIES.iter().position(|&v| v == st::bar_opacity())),
         5 => (vec![t!("По центру", "Centered", ja: "中央", pt: "No centro", zh: "居中", es: "Al centro", de: "Zentriert", fr: "Au centre", tr: "Ortada", tw: "置中", ko: "가운데").into(), t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "左侧", es: "Izquierda", de: "Links", fr: "Gauche", tr: "Sol", tw: "左側", ko: "왼쪽").into()], Some(st::align_left() as usize)),
         7 => (vec![
-            t!("A: стекло", "A: glass", ja: "A: ガラス", pt: "A: vidro", zh: "A：玻璃", es: "A: cristal", de: "A: Glas", fr: "A : verre", tr: "A: cam", tw: "A：玻璃", ko: "A: 유리").into(),
-            t!("B: плитки", "B: tiles", ja: "B: タイル", pt: "B: blocos", zh: "B：磁贴", es: "B: mosaicos", de: "B: Kacheln", fr: "B : tuiles", tr: "B: karolar", tw: "B：磚", ko: "B: 타일").into(),
-            t!("C: грани", "C: bevel", ja: "C: 面取り", pt: "C: chanfro", zh: "C：斜角", es: "C: bisel", de: "C: Fase", fr: "C : biseau", tr: "C: pah", tw: "C：斜角", ko: "C: 베벨").into(),
+            t!("Плоские", "Flat", ja: "フラット", pt: "Planos", zh: "扁平", es: "Planos", de: "Flach", fr: "Plats", tr: "Düz", tw: "扁平", ko: "플랫").into(),
+            t!("Стекло", "Glass", ja: "ガラス", pt: "Vidro", zh: "玻璃", es: "Cristal", de: "Glas", fr: "Verre", tr: "Cam", tw: "玻璃", ko: "유리").into(),
+            t!("Грани", "Bevel", ja: "面取り", pt: "Chanfro", zh: "斜角", es: "Bisel", de: "Fase", fr: "Biseau", tr: "Pah", tw: "斜角", ko: "베벨").into(),
         ], Some(winrust_common::icons::variant() as usize)),
+        8 => theme_choices(),
+        9 => (RADII.iter().map(|v| format!("{v} px")).collect(), RADII.iter().position(|&v| v == st::corner_radius())),
+        11 => (vec![
+            t!("Заполнение", "Fill", ja: "画面に合わせる", pt: "Preencher", zh: "填充", tw: "填滿", ko: "채우기").into(),
+            t!("Целиком", "Fit", ja: "全体を表示", pt: "Ajustar", zh: "适应", tw: "符合", ko: "맞춤").into(),
+            t!("Растянуть", "Stretch", ja: "引き伸ばす", pt: "Esticar", zh: "拉伸", tw: "延展", ko: "늘이기").into(),
+            t!("Замостить", "Tile", ja: "並べて表示", pt: "Lado a lado", zh: "平铺", tw: "並排", ko: "바둑판식").into(),
+            t!("По центру", "Center", ja: "中央", pt: "No centro", zh: "居中", tw: "置中", ko: "가운데").into(),
+            t!("На все экраны", "Span", ja: "全画面に広げる", pt: "Expandir", zh: "跨屏", tw: "跨螢幕", ko: "스팬").into(),
+        ], wallpaper::FITS.iter().position(|&f| f == wallpaper::fit())),
+        12 => {
+            let n = monitor_count();
+            let mut names = vec![t!("Все экраны", "All displays", ja: "すべてのディスプレイ", pt: "Todas as telas", zh: "所有显示器", tw: "所有顯示器", ko: "모든 디스플레이").to_string()];
+            names.extend((1..=n).map(|i| i.to_string()));
+            (names, Some(WP_SCREEN.with(|c| c.get()).min(n)))
+        }
+        13 => (winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.iter().map(|s| interval_text(*s)).collect(),
+               winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.iter().position(|&s| s == slideshow_interval())),
         _ => (vec![t!("Вместе с программами", "With the apps", ja: "アプリと一緒", pt: "Com os aplicativos", zh: "与应用在一起", es: "Con las apps", de: "Bei den Apps", fr: "Avec les applications", tr: "Uygulamalarla", tw: "與應用程式一起", ko: "앱과 함께").into(), t!("В самом углу", "In the corner", ja: "隅に配置", pt: "No canto", zh: "放在角落", es: "En la esquina", de: "In der Ecke", fr: "Dans le coin", tr: "Köşede", tw: "放在角落", ko: "모서리").into()], Some(st::start_left() as usize)),
     }
 }
@@ -76,6 +95,11 @@ pub(super) fn choose(id: u8, i: usize) {
         5 => st::try_set_align_left(i == 1),
         6 => st::try_set_start_left(i == 1),
         7 => winrust_common::icons::try_set_variant(i as u8),
+        8 => choose_theme(i),
+        9 => RADII.get(i).copied().map_or(Ok(()), set_radius),
+        11 => wallpaper::FITS.get(i).copied().map_or(Ok(()), |f| if wallpaper::set_fit(f) { Ok(()) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }),
+        12 => { WP_SCREEN.with(|c| c.set(i)); Ok(()) }
+        13 => winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.get(i).copied().map_or(Ok(()), set_slideshow_interval),
         _ => return,
     };
     if res.is_err() {
@@ -190,6 +214,251 @@ pub(super) unsafe fn swatches(dc: HDC, r: RECT, font: isize, t: &Theme, dpi: i32
         }
     }
 }
+
+pub(super) const RADII: [u8; 7] = [0, 4, 8, 12, 16, 20, 24];
+
+thread_local! { static WP_SCREEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) } } // 0 = every display
+
+// Row values are read on every paint; the theme list, the display count and the slideshow file are not:
+// they are cached for a second and dropped at once when this window changes them.
+thread_local! {
+    static THEME_CACHE: std::cell::RefCell<Option<(u64, Vec<String>, usize)>> = const { std::cell::RefCell::new(None) };
+    static MONITOR_CACHE: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static SLIDESHOW_CACHE: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn theme_choices() -> (Vec<String>, Option<usize>) {
+    THEME_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.as_ref().is_none_or(|(at, _, _)| now_ms().saturating_sub(*at) > 1000) {
+            let mut names = vec![t!("Без темы (только стиль)", "No theme (style only)", ja: "テーマなし（スタイルのみ）", pt: "Sem tema (só o estilo)", zh: "无主题（仅样式）", tw: "無佈景主題（僅樣式）", ko: "테마 없음(스타일만)").to_string()];
+            let themes = theme_file::all_themes();
+            names.extend(themes.iter().map(|(_, t)| if t.author.is_empty() { t.name.clone() } else { format!("{} · {}", t.name, t.author) }));
+            let cur = theme_file::active_id().and_then(|id| themes.iter().position(|(i, _)| *i == id)).map_or(0, |i| i + 1);
+            *c = Some((now_ms(), names, cur));
+        }
+        let (_, names, cur) = c.as_ref().unwrap();
+        (names.clone(), Some(*cur))
+    })
+}
+
+fn forget_theme_cache() {
+    THEME_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
+fn monitor_count() -> usize {
+    let (at, n) = MONITOR_CACHE.with(|c| c.get());
+    if at == 0 || now_ms().saturating_sub(at) > 5000 {
+        let n = wallpaper::monitor_ids().len();
+        MONITOR_CACHE.with(|c| c.set((now_ms(), n)));
+        n
+    } else {
+        n
+    }
+}
+
+fn slideshow_interval() -> u32 {
+    let (at, v) = SLIDESHOW_CACHE.with(|c| c.get());
+    if at == 0 || now_ms().saturating_sub(at) > 1000 {
+        let v = Slideshow::load().interval_secs;
+        SLIDESHOW_CACHE.with(|c| c.set((now_ms(), v)));
+        v
+    } else {
+        v
+    }
+}
+
+/// The display the wallpaper rows act on (None = all), as an IDesktopWallpaper monitor id.
+pub(super) fn wallpaper_monitor() -> Option<String> {
+    let n = WP_SCREEN.with(|c| c.get());
+    if n == 0 { None } else { wallpaper::monitor_ids().into_iter().nth(n - 1) }
+}
+
+fn interval_text(secs: u32) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min", s / 60),
+        86400 => "1 day".into(),
+        s => format!("{} h", s / 3600),
+    }
+}
+
+/// The theme section of Personalization: pick a theme, preview it, tune it, keep it.
+pub(super) fn theme_rows() -> Vec<Row> {
+    fn cycle(label: &str, id: u8) -> Row {
+        // the value is read live through choices(), like the bar rows
+        Row::Cycle(label.into(), match id { 8 => value::<8>, 9 => value::<9>, _ => value::<4> }, Op::Look(id))
+    }
+    vec![
+        Row::Header(t!("Темы (.wrtheme)", "Themes (.wrtheme)", ja: "テーマ (.wrtheme)", pt: "Temas (.wrtheme)", zh: "主题 (.wrtheme)", tw: "佈景主題 (.wrtheme)", ko: "테마 (.wrtheme)").into()),
+        cycle(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", tw: "佈景主題", ko: "테마"), 8),
+        Row::ThemePreview(0),
+        Row::ThemePreview(1),
+        cycle(t!("Скругление углов", "Corner radius", ja: "角の丸み", pt: "Raio dos cantos", zh: "圆角半径", tw: "圓角半徑", ko: "모서리 반경"), 9),
+        cycle(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), 4),
+        Row::Item(t!("Сохранить как свою тему…", "Save as my theme…", ja: "自分のテーマとして保存…", pt: "Salvar como meu tema…", zh: "另存为我的主题…", tw: "另存為我的佈景主題…", ko: "내 테마로 저장…").into(), String::new(), Cmd::SaveTheme),
+        Row::Item(t!("Экспортировать тему…", "Export theme…", ja: "テーマをエクスポート…", pt: "Exportar tema…", zh: "导出主题…", tw: "匯出佈景主題…", ko: "테마 내보내기…").into(), String::new(), Cmd::ExportTheme),
+        Row::Item(t!("Импортировать тему…", "Import theme…", ja: "テーマをインポート…", pt: "Importar tema…", zh: "导入主题…", tw: "匯入佈景主題…", ko: "테마 가져오기…").into(), String::new(), Cmd::ImportTheme),
+        Row::Item(t!("Сбросить тему", "Reset theme", ja: "テーマをリセット", pt: "Redefinir tema", zh: "重置主题", tw: "重設佈景主題", ko: "테마 초기화").into(), String::new(), Cmd::ResetTheme),
+    ]
+}
+
+/// The wallpaper rows under the picture: mode, display, slideshow.
+pub(super) fn wallpaper_rows() -> Vec<Row> {
+    let sh = Slideshow::load();
+    vec![
+        Row::Cycle(t!("Размещение картинки", "Picture fit", ja: "画像の表示方法", pt: "Ajuste da imagem", zh: "图片契合度", tw: "圖片顯示方式", ko: "사진 맞춤").into(), value::<11>, Op::Look(11)),
+        Row::Cycle(t!("Экран картинки", "Picture display", ja: "画像のディスプレイ", pt: "Tela da imagem", zh: "图片显示器", tw: "圖片顯示器", ko: "사진 디스플레이").into(), value::<12>, Op::Look(12)),
+        Row::Item(t!("Слайд-шоу из папки…", "Slideshow from a folder…", ja: "フォルダーからスライドショー…", pt: "Apresentação de uma pasta…", zh: "从文件夹放映幻灯片…", tw: "從資料夾放映投影片…", ko: "폴더에서 슬라이드 쇼…").into(),
+                  if sh.active() { sh.folder.clone() } else { String::new() }, Cmd::SlideshowFolder),
+        Row::Cycle(t!("Интервал слайд-шоу", "Slideshow interval", ja: "スライドショーの間隔", pt: "Intervalo da apresentação", zh: "幻灯片间隔", tw: "投影片間隔", ko: "슬라이드 쇼 간격").into(), value::<13>, Op::Look(13)),
+        Row::Item(t!("Выключить слайд-шоу", "Turn slideshow off", ja: "スライドショーを停止", pt: "Desativar apresentação", zh: "关闭幻灯片", tw: "關閉投影片放映", ko: "슬라이드 쇼 끄기").into(), String::new(), Cmd::SlideshowOff),
+    ]
+}
+
+fn choose_theme(i: usize) -> std::io::Result<()> {
+    forget_theme_cache();
+    if i == 0 {
+        return theme_file::clear_active();
+    }
+    let themes = theme_file::all_themes();
+    match themes.get(i - 1) {
+        Some((id, t)) => theme_file::apply(id, t),
+        None => Ok(()),
+    }
+}
+
+/// The radius slider's step: written into the active user theme, else radius.txt.
+fn set_radius(v: u8) -> std::io::Result<()> {
+    if let (Some(id), Some(mut t)) = (theme_file::active_id(), theme_file::active()) {
+        if let Some(stem) = id.strip_prefix("user:") {
+            t.radius = v;
+            theme_file::save_user(&t, Some(stem))?;
+            return theme_file::apply(&id, &t);
+        }
+    }
+    st::try_set_corner_radius(v)
+}
+
+pub(super) fn save_current_theme(name: &str) -> bool {
+    forget_theme_cache();
+    let t = theme_file::current(name);
+    match theme_file::save_user(&t, None).and_then(|id| theme_file::apply(&id, &t)) {
+        Ok(()) => true,
+        Err(_) => { write_denied_note(); false }
+    }
+}
+
+pub(super) fn reset_theme() {
+    forget_theme_cache();
+    if theme_file::clear_active().is_err() || st::try_reset_custom().is_err() {
+        write_denied_note();
+    }
+}
+
+/// Writes the active theme (or what is on screen) to a .wrtheme file the user picks.
+pub(super) fn export_theme(hwnd: HWND) {
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    let t = theme_file::active().unwrap_or_else(|| theme_file::current("My theme"));
+    let mut file = [0u16; 1024];
+    let name: Vec<u16> = format!("{}.wrtheme", theme_file::slug(&t.name)).encode_utf16().collect();
+    file[..name.len()].copy_from_slice(&name);
+    let filter: Vec<u16> = "WinRust theme\0*.wrtheme\0\0".encode_utf16().collect();
+    let ext: Vec<u16> = "wrtheme\0".encode_utf16().collect();
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.lpstrDefExt = ext.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if unsafe { GetSaveFileNameW(&mut ofn) } != 0 {
+        let path = String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0).unwrap_or(0)]);
+        if theme_file::export_file(&t, std::path::Path::new(&path)).is_err() {
+            write_denied_note();
+        }
+    }
+}
+
+/// Imports a .wrtheme file into the user's themes and applies it. True when the page must be read again.
+pub(super) fn import_theme(hwnd: HWND) -> bool {
+    forget_theme_cache();
+    let Some(file) = sys::pick_file(hwnd, "WinRust theme\0*.wrtheme") else { return false };
+    match theme_file::import_file(std::path::Path::new(&file)).and_then(|(id, t)| theme_file::apply(&id, &t)) {
+        Ok(()) => true,
+        Err(_) => { write_denied_note(); false }
+    }
+}
+
+/// Starts (or moves) the folder slideshow and puts the picture that is due now on screen.
+pub(super) fn set_slideshow_folder(folder: &str) {
+    let mut sh = Slideshow::load();
+    sh.folder = folder.into();
+    let _ = sh.save();
+    apply_slideshow(&sh);
+    winrust_common::live_wallpaper::off(); // a still slideshow must not hide behind a video
+}
+
+pub(super) fn slideshow_off() {
+    let mut sh = Slideshow::load();
+    sh.folder.clear();
+    let _ = sh.save();
+}
+
+fn set_slideshow_interval(secs: u32) -> std::io::Result<()> {
+    let mut sh = Slideshow::load();
+    sh.interval_secs = secs;
+    sh.save()?;
+    SLIDESHOW_CACHE.with(|c| c.set((0, 0)));
+    if sh.active() {
+        apply_slideshow(&sh);
+    }
+    Ok(())
+}
+
+fn apply_slideshow(sh: &Slideshow) {
+    let images = winrust_common::live_wallpaper::slideshow_images(std::path::Path::new(&sh.folder));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Some(p) = sh.pick(&images, now) {
+        let _ = sys::set_wallpaper_file(&p.to_string_lossy(), wallpaper_monitor().as_deref());
+    }
+}
+
+/// The editor's mini preview: a little Start panel and bar in the colours on screen, with the theme's
+/// corner radius and bar opacity, so a colour/radius/opacity change is visible before it is saved.
+pub(super) unsafe fn theme_preview(dc: HDC, r: RECT, font: isize, t: &Theme, dpi: i32) {
+    let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
+    let pal = st::pal();
+    let rad = p(st::corner_radius() as i32) * 2;
+    let view = RECT { left: r.left + p(16), top: r.top + p(8), right: r.right - p(16), bottom: r.top + p(96) };
+    unsafe {
+        draw::shape(dc, view, draw::mix(pal.bg, t.card, 0.35), rad.max(p(4)));
+        // Start panel
+        let panel = RECT { left: view.left + p(14), top: view.top + p(10), right: view.left + p(190), bottom: view.bottom - p(30) };
+        draw::shape(dc, panel, pal.bg, rad);
+        draw::shape(dc, RECT { left: panel.left + p(12), top: panel.top + p(10), right: panel.left + p(90), bottom: panel.top + p(16) }, pal.text, p(3));
+        draw::shape(dc, RECT { left: panel.left + p(12), top: panel.top + p(22), right: panel.left + p(64), bottom: panel.top + p(27) }, pal.dim, p(3));
+        for k in 0..4 {
+            let x = panel.left + p(12) + p(26) * k;
+            draw::shape(dc, RECT { left: x, top: panel.bottom - p(24), right: x + p(18), bottom: panel.bottom - p(8) }, if k == 0 { pal.accent } else { pal.hover }, rad.min(p(8)));
+        }
+        // the bar, at its opacity over the backdrop
+        let bar_bg = draw::mix(t.card, pal.active, st::bar_opacity() as f32 / 100.0);
+        let bar = RECT { left: view.left + p(10), top: view.bottom - p(24), right: view.right - p(10), bottom: view.bottom - p(8) };
+        draw::shape(dc, bar, bar_bg, rad);
+        for (k, c) in [pal.accent, pal.text, pal.dim].into_iter().enumerate() {
+            let x = (bar.left + bar.right) / 2 - p(24) + p(18) * k as i32;
+            draw::shape(dc, RECT { left: x, top: bar.top + p(3), right: x + p(11), bottom: bar.bottom - p(3) }, c, rad.min(p(6)));
+        }
+        let name = theme_file::active().map_or_else(|| st::style().title().to_string(), |th| th.name);
+        draw::text(dc, font, &name, RECT { left: panel.right + p(16), top: view.top + p(12), right: view.right - p(12), bottom: view.top + p(34) }, t.fg, DT_LEFT);
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

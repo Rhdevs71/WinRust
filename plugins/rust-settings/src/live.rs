@@ -3,7 +3,7 @@
 
 use super::*;
 use std::{cell::Cell, path::Path, path::PathBuf};
-use winrust_common::live_wallpaper::{Live, displays};
+use winrust_common::live_wallpaper::{Kind, Live, displays, kind_of};
 
 /// Wallpaper Engine's Steam app id.
 const APP_ID: &str = "431960";
@@ -13,7 +13,8 @@ const VOLUMES: [u32; 5] = [0, 25, 50, 75, 100];
 const SPEEDS: [u32; 6] = [50, 75, 100, 125, 150, 200];
 /// What Media Foundation plays without extra codecs.
 const EXTS: [&str; 4] = ["mp4", "m4v", "mov", "wmv"];
-pub const FILTER: &str = "Video\0*.mp4;*.m4v;*.mov;*.wmv";
+pub const FILTER: &str = "Wallpaper\0*.mp4;*.m4v;*.mov;*.wmv;*.gif;*.jpg;*.jpeg;*.png;*.bmp;*.webp";
+const INTERVALS: [u32; 5] = [5, 15, 30, 60, 120];
 
 thread_local! { static SCREEN: Cell<usize> = const { Cell::new(0) } } // 0 = every display, n = the n-th
 
@@ -91,12 +92,17 @@ fn keep(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
 
 /// Keeps a copy of the user's video and plays it.
 pub fn add(src: &Path) -> Result<(), String> {
-    if !is_video(src) {
+    if kind_of(&src.to_string_lossy()) == Kind::Other {
         return Err(t!("Нужно видео: mp4, m4v, mov или wmv", "A video is needed: mp4, m4v, mov or wmv", ja: "動画が必要です: mp4、m4v、mov、wmv", pt: "É preciso um vídeo: mp4, m4v, mov ou wmv", zh: "需要视频文件：mp4、m4v、mov 或 wmv", es: "Se necesita un vídeo: mp4, m4v, mov o wmv", de: "Ein Video wird benötigt: mp4, m4v, mov oder wmv", fr: "Il faut une vidéo : mp4, m4v, mov ou wmv", tr: "Video gerekli: mp4, m4v, mov veya wmv", tw: "需要影片：mp4、m4v、mov 或 wmv", ko: "동영상이 필요합니다: mp4, m4v, mov, wmv").into());
     }
     let dir = own_dir().ok_or_else(|| "Videos?".to_string())?;
     let dst = keep(src, &dir).map_err(|e| e.to_string())?;
-    play(Some(&dst.to_string_lossy()))
+    let path = dst.to_string_lossy().into_owned();
+    let mut live = Live::load();
+    live.add_gallery(&path);
+    let _ = live.save();
+    // a picture joins the gallery (particles/clock go over the desktop picture); video/GIF plays at once
+    if kind_of(&path) == Kind::Image { ensure_player(&live); Ok(()) } else { play(Some(&path)) }
 }
 
 /// The frame Windows shows for a video in a folder.
@@ -156,15 +162,76 @@ pub fn play(video: Option<&str>) -> Result<(), String> {
         return Err(t!("Нет rs-wallpaper.exe: переустановите «Параметры» через WinRust", "rs-wallpaper.exe is missing: reinstall Settings with WinRust", ja: "rs-wallpaper.exe がありません。WinRust で設定を再インストールしてください", pt: "Falta rs-wallpaper.exe: reinstale as Configurações pelo WinRust", zh: "缺少 rs-wallpaper.exe：请用 WinRust 重新安装“设置”", es: "Falta rs-wallpaper.exe: reinstala Configuración con WinRust", de: "rs-wallpaper.exe fehlt: Einstellungen mit WinRust neu installieren", fr: "rs-wallpaper.exe est absent : réinstallez Paramètres avec WinRust", tr: "rs-wallpaper.exe yok: Ayarlar’ı WinRust ile yeniden kurun", tw: "缺少 rs-wallpaper.exe：請用 WinRust 重新安裝「設定」", ko: "rs-wallpaper.exe가 없습니다. WinRust로 설정을 다시 설치하세요").into());
     }
     let mut live = Live::load();
-    live.set_video(screen().as_deref(), video.unwrap_or_default());
-    live.save().map_err(|e| e.to_string())?;
-    let run = if live.active() { format!("\"{}\"", exe.display()) } else { String::new() };
-    sys::set_hkcu_string(RUN, RUN_NAME, &run);
-    if video.is_some() {
-        // a second copy exits at once: the running one follows the file
-        winrust_common::launch::executable_args(&exe, &[]);
+    if let Some(v) = video.filter(|v| kind_of(v) == Kind::Image) {
+        live.add_gallery(v); // a picture is gallery/playlist material; the desktop picture itself stays
+        live.save().map_err(|e| e.to_string())?;
+        ensure_player(&live);
+        return Ok(());
     }
+    live.set_video(screen().as_deref(), video.unwrap_or_default());
+    if let Some(v) = video {
+        live.add_gallery(v);
+    } else {
+        live.playlist = false;
+        live.particles = 0;
+        live.clock = false;
+        live.audio_react = false;
+    }
+    live.save().map_err(|e| e.to_string())?;
+    ensure_player(&live);
     Ok(())
+}
+
+/// Keeps the player starting at sign-in while anything is on, and starts it now (a second copy exits at once).
+fn ensure_player(live: &Live) {
+    if let Ok(exe) = std::env::current_exe().map(|e| e.with_file_name("rs-wallpaper.exe")) {
+        let run = if live.active() { format!("\"{}\"", exe.display()) } else { String::new() };
+        sys::set_hkcu_string(RUN, RUN_NAME, &run);
+        if live.active() && exe.is_file() {
+            winrust_common::launch::executable_args(&exe, &[]);
+        }
+    }
+}
+
+fn current_path(live: &Live) -> Option<String> {
+    match screen() {
+        Some(m) => live.video_for(&m).map(str::to_string),
+        None => Some(live.video.clone()).filter(|v| !v.is_empty()),
+    }
+}
+
+pub(super) fn fav_current() {
+    let mut live = Live::load();
+    if let Some(path) = current_path(&live) {
+        live.add_gallery(&path);
+        live.toggle_fav(&path);
+        let _ = live.save();
+    }
+}
+
+pub(super) fn remove_current() {
+    let mut live = Live::load();
+    if let Some(path) = current_path(&live) {
+        live.remove_gallery(&path);
+        let _ = live.save();
+    }
+}
+
+/// Puts the playing wallpaper into the selected display's own rotation queue.
+pub(super) fn queue_current() {
+    let mut live = Live::load();
+    if let Some(path) = current_path(&live) {
+        // "All displays" selected: the queue entry goes to every display, not nowhere
+        let targets: Vec<String> = screen().map(|m| vec![m]).unwrap_or_else(|| displays().into_iter().map(|d| d.key).collect());
+        for m in targets {
+            if !live.queue.iter().any(|(k, p)| k.eq_ignore_ascii_case(&m) && p.eq_ignore_ascii_case(&path)) {
+                live.queue.push((m, path.clone()));
+            }
+        }
+        live.playlist = true;
+        let _ = live.save();
+        ensure_player(&live);
+    }
 }
 
 fn after(steps: &[u32], now: u32) -> u32 {
@@ -182,9 +249,18 @@ pub(super) fn change(op: Op) {
         Op::LiveSpeed => live.speed = after(&SPEEDS, live.speed),
         Op::LiveFit => live.fit = !live.fit,
         Op::LivePause => live.pause = !live.pause,
+        Op::LivePlaylist => live.playlist = !live.playlist,
+        Op::LiveInterval => live.interval_min = after(&INTERVALS, live.interval_min),
+        Op::LiveShuffle => live.shuffle = !live.shuffle,
+        Op::LiveFavOnly => live.fav_only = !live.fav_only,
+        Op::LiveParticles => live.particles = (live.particles + 1) % 4,
+        Op::LiveParallax => live.parallax = !live.parallax,
+        Op::LiveClock => live.clock = !live.clock,
+        Op::LiveAudio => live.audio_react = !live.audio_react,
         _ => return,
     }
     let _ = live.save();
+    ensure_player(&live);
 }
 
 fn screen_text() -> String {
@@ -203,6 +279,21 @@ fn fit_text() -> String {
     }
 }
 fn pause_on() -> Option<bool> { Some(Live::load().pause) }
+fn playlist_on() -> Option<bool> { Some(Live::load().playlist) }
+fn shuffle_on() -> Option<bool> { Some(Live::load().shuffle) }
+fn fav_only_on() -> Option<bool> { Some(Live::load().fav_only) }
+fn parallax_on() -> Option<bool> { Some(Live::load().parallax) }
+fn clock_on() -> Option<bool> { Some(Live::load().clock) }
+fn audio_on() -> Option<bool> { Some(Live::load().audio_react) }
+fn interval_text() -> String { format!("{} min", Live::load().interval_min) }
+fn particles_text() -> String {
+    match Live::load().particles {
+        1 => t!("Снег", "Snow").into(),
+        2 => t!("Звёзды", "Stars").into(),
+        3 => t!("Листья", "Leaves").into(),
+        _ => t!("Выкл", "Off").into(),
+    }
+}
 
 /// The end of the Personalization page.
 pub(super) fn rows() -> Vec<Row> {
@@ -211,7 +302,7 @@ pub(super) fn rows() -> Vec<Row> {
         Row::Item(t!("Добавить видео…", "Add a video…", ja: "動画を追加…", pt: "Adicionar vídeo…", zh: "添加视频…", es: "Añadir un vídeo…", de: "Video hinzufügen …", fr: "Ajouter une vidéo…", tr: "Video ekle…", tw: "新增影片…", ko: "동영상 추가…").into(), String::new(), Cmd::AddVideo),
     ];
     let videos = videos();
-    if videos.is_empty() {
+    if videos.is_empty() && Live::load().gallery.is_empty() {
         rows.push(Row::Info(t!("Видео", "Videos", ja: "動画", pt: "Vídeos", zh: "视频", es: "Vídeos", de: "Videos", fr: "Vidéos", tr: "Videolar", tw: "影片", ko: "동영상").into(), t!("пока нет", "none yet", ja: "まだありません", pt: "nenhum ainda", zh: "暂无", es: "todavía ninguno", de: "noch keine", fr: "aucune pour l’instant", tr: "henüz yok", tw: "尚無", ko: "아직 없음").into()));
         return rows;
     }
@@ -223,9 +314,32 @@ pub(super) fn rows() -> Vec<Row> {
         Row::Cycle(t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度", ko: "속도").into(), speed_text, Op::LiveSpeed),
         Row::Cycle(t!("Размещение", "Placement", ja: "表示方法", pt: "Ajuste", zh: "契合度", es: "Ajuste", de: "Anpassung", fr: "Ajustement", tr: "Yerleşim", tw: "顯示方式", ko: "맞춤 방식").into(), fit_text, Op::LiveFit),
         Row::Switch(t!("Пауза в играх и на весь экран", "Pause in games and fullscreen", ja: "ゲームと全画面表示中は一時停止", pt: "Pausar em jogos e tela cheia", zh: "游戏和全屏时暂停", es: "Pausar en juegos y pantalla completa", de: "Bei Spielen und Vollbild anhalten", fr: "Pause en jeu et en plein écran", tr: "Oyunlarda ve tam ekranda duraklat", tw: "遊戲與全螢幕時暫停", ko: "게임 및 전체 화면에서 일시 중지").into(), pause_on, Op::LivePause),
+        Row::Switch(t!("Плейлист из галереи", "Gallery playlist").into(), playlist_on, Op::LivePlaylist),
+        Row::Cycle(t!("Смена каждые", "Change every").into(), interval_text, Op::LiveInterval),
+        Row::Switch(t!("В случайном порядке", "Shuffle").into(), shuffle_on, Op::LiveShuffle),
+        Row::Switch(t!("Только избранное", "Favourites only").into(), fav_only_on, Op::LiveFavOnly),
+        Row::Item(t!("Избранное: текущие обои", "Favourite the playing wallpaper").into(), String::new(), Cmd::LiveFavCurrent),
+        Row::Item(t!("Убрать текущие из галереи", "Remove the playing one from the gallery").into(), String::new(), Cmd::LiveRemoveCurrent),
+        Row::Item(t!("Текущие — в очередь этого экрана", "Add the playing one to this display's queue").into(), String::new(), Cmd::LiveQueueCurrent),
+        Row::Cycle(t!("Частицы поверх обоев", "Particles over the wallpaper").into(), particles_text, Op::LiveParticles),
+        Row::Switch(t!("Параллакс от мыши", "Mouse parallax").into(), parallax_on, Op::LiveParallax),
+        Row::Switch(t!("Часы и дата", "Clock and date").into(), clock_on, Op::LiveClock),
+        Row::Switch(t!("Реакция на звук (визуализатор)", "React to sound (visualizer)").into(), audio_on, Op::LiveAudio),
+        Row::Info(t!("Звук", "Sound").into(), t!("слушается только вывод, ничего не записывается и не отправляется", "only playback is listened to; nothing is recorded or sent").into()),
         Row::Item(t!("Выключить живые обои", "Turn live wallpaper off", ja: "ライブ壁紙をオフにする", pt: "Desativar plano de fundo animado", zh: "关闭动态壁纸", es: "Desactivar el fondo animado", de: "Live-Hintergrund ausschalten", fr: "Désactiver le fond animé", tr: "Canlı duvar kâğıdını kapat", tw: "關閉動態桌布", ko: "라이브 배경 화면 끄기").into(), String::new(), Cmd::LiveOff),
     ]);
-    rows.extend(videos.into_iter().map(|v| Row::Item(v.title.clone(), String::new(), Cmd::Video(v))));
+    let live = Live::load();
+    let known: Vec<String> = videos.iter().map(|v| v.path.to_lowercase()).collect();
+    rows.extend(videos.into_iter().map(|v| {
+        let fav = live.gallery.iter().any(|i| i.fav && i.path.eq_ignore_ascii_case(&v.path));
+        Row::Item(if fav { format!("★ {}", v.title) } else { v.title.clone() }, String::new(), Cmd::Video(v))
+    }));
+    // gallery entries the folders do not list (GIFs and pictures added by hand)
+    rows.extend(live.gallery.iter().filter(|i| !known.contains(&i.path.to_lowercase())).map(|i| {
+        let title = Path::new(&i.path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let kind = match kind_of(&i.path) { Kind::Gif => "GIF", Kind::Image => "picture", _ => "video" };
+        Row::Item(if i.fav { format!("★ {title}") } else { title }, kind.into(), Cmd::Video(Video { title: String::new(), path: i.path.clone(), preview: None }))
+    }));
     rows
 }
 

@@ -65,6 +65,9 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `touchpad.rs` | the precision touchpad's contacts through Raw Input, put together into frames for `gesture.rs`; acts on a recognized swipe. |
 | `tray.rs` | the tray host and its icons |
 | `tray_icon.rs` | The rule for a tray icon update (NIF_ICON), kept free of Windows types so it can be tested on any host. |
+| `desk.rs` | desktop widget cards (clock, calendar, weather, note, system, photos) behind the icons when locked. |
+| `weather.rs` | Open-Meteo over WinHTTP, half-hour cache, stale marking. |
+| `widgetcfg.rs` | widget choices/order/placement text file: pure, tested. |
 | `widgets.rs` | widgets: the built-in processor and memory ones (#205) and the mods'. The `widget` blocks of the mods run in r |
 | `wmi.rs` | WMI over COM: what used to be a PowerShell `Get-CimInstance` (~0.5 s and a new process per call). / Connects t |
 | `workarea.rs` | The strip the bar reserves on a monitor: pure geometry, kept apart from the Win32 code so it also compiles and |

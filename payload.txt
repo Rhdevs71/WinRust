@@ -8,6 +8,7 @@ topbar.exe = target/release/topbar.exe
 reshell.exe = target/release/reshell.exe
 oxid-settings.exe = target/release/oxid-settings.exe
 rust-explorer.exe = target/release/rust-explorer.exe
+rs-cloud.exe = target/release/rs-cloud.exe
 rs-shell.exe = target/release/rs-shell.exe
 wiztree.exe = target/release/wiztree.exe
 photoview.exe = target/release/photoview.exe

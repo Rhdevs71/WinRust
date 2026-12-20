@@ -368,12 +368,12 @@ pub(crate) fn rx_install() -> Result<(), String> {
     let setup_pending = trim_read(RX_SETUP_PENDING)? == Some(1);
     let first_setup = setup_pending || (!rx_dir().join("rust-explorer.exe").is_file() && !has_snapshot);
     let mut stopped = false;
-    let r = with_payload(&["rust-explorer.exe", "rs-shell.exe"], |d| {
+    let r = with_payload(&["rust-explorer.exe", "rs-shell.exe", "rs-cloud.exe"], |d| {
         // an antivirus may delete a freshly unpacked exe: find out before the running copies are stopped
-        for n in ["rust-explorer.exe", "rs-shell.exe"] {
+        for n in ["rust-explorer.exe", "rs-shell.exe", "rs-cloud.exe"] {
             staged(&d.join(n))?;
         }
-        for n in ["rs-shell.exe", "rust-explorer.exe"] {
+        for n in ["rs-shell.exe", "rust-explorer.exe", "rs-cloud.exe"] {
             let _ = run("taskkill", &["/f", "/im", n]); // an update: a running exe cannot be overwritten
         }
         stopped = true;
@@ -385,6 +385,9 @@ pub(crate) fn rx_install() -> Result<(), String> {
         let (fm, sh) = (rx_dir().join("rust-explorer.exe"), rx_dir().join("rs-shell.exe"));
         put(&d.join("rust-explorer.exe"), &fm)?;
         put(&d.join("rs-shell.exe"), &sh)?;
+        // The Cloud helper sits next to the explorer, which starts it only while the Cloud node
+        // is open and enabled; uninstall removes the whole folder, helper included.
+        put(&d.join("rs-cloud.exe"), &rx_dir().join("rs-cloud.exe"))?;
         // folders and drives opened by other programs, the desktop, Win+R: rust-explorer. DelegateExecute is emptied on purpose:
         // while it is set, Windows ignores the command and uses Explorer's built-in handler.
         // Another file manager's verbs (Directory Opus, Total Commander) are exported first, once, and imported back on uninstall.
@@ -480,7 +483,7 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     // Only undo the installer-owned switch. NativeDesktop is a user preference that must survive a reinstall.
     let _ = winrust_common::reg::delete_value(RX_SWITCH, "ReplaceExplorer");
     let folder_restore = restore_folder_bindings();
-    for n in ["rs-shell.exe", "rust-explorer.exe"] {
+    for n in ["rs-shell.exe", "rust-explorer.exe", "rs-cloud.exe"] {
         let _ = run("taskkill", &["/f", "/im", n]);
     }
     winrust_common::settings::ensure_explorer_shell();

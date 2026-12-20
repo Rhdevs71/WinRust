@@ -36,8 +36,11 @@ pub const SHARED_FILES: &[&str] = &[
     "style.txt", "colors.txt", "side.txt", "autohide.txt", "bar-size.txt", "icon-size.txt",
     "bar-opacity.txt", "align-left.txt", "start-left.txt", "floating.txt", "themes.txt",
     "lang.txt", "glass.txt", "dock-apps.txt", "oxid-welcome.txt", "icons.txt",
-    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt",
+    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "theme.txt", "radius.txt",
 ];
+
+/// Folders under %ProgramData%\WinRust that non-elevated settings apps may write into (themes, custom icons).
+pub const SHARED_DIRS: &[&str] = &["themes", "icons"];
 
 /// %ProgramData%\WinRust, where shared look and bar settings live.
 pub fn data_dir() -> Option<PathBuf> {
@@ -134,6 +137,9 @@ impl Style {
     }
     /// Dark text on a light background.
     pub fn light(self) -> bool {
+        if let Some(light) = crate::theme_file::active().and_then(|t| t.light()) {
+            return light;
+        }
         matches!(self, Style::Road | Style::Win98 | Style::Win11Light) || (self == Style::Mac && mac_light())
     }
 }
@@ -239,6 +245,7 @@ pub fn reload() {
         c.invalidate();
     }
     GLASS_AT.store(0, Relaxed);
+    crate::theme_file::reload_active();
     DOCK_APPS_AT.store(0, Relaxed);
     COLORS_AT.store(0, Relaxed);
     reload_manual_style();
@@ -488,7 +495,26 @@ pub const WARN: u32 = rgb(255, 214, 10);
 pub const BAD: u32 = rgb(255, 69, 58);
 
 pub fn pal() -> &'static Pal {
-    let base = if style() == Style::Mac && mac_light() { &MAC_LIGHT } else { &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)] };
+    let style_pal = if style() == Style::Mac && mac_light() { &MAC_LIGHT } else { &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)] };
+    // the active .wrtheme theme lays over the style; the user's own colours still win on top of both
+    let themed;
+    let base = match crate::theme_file::active() {
+        Some(t) => {
+            static CACHE: std::sync::Mutex<Vec<(usize, crate::theme_file::ThemeFile, &'static Pal)>> = std::sync::Mutex::new(Vec::new());
+            let key = style_pal as *const Pal as usize;
+            let mut v = CACHE.lock().unwrap();
+            themed = match v.iter().find(|e| e.0 == key && e.1 == t) {
+                Some(e) => e.2,
+                None => {
+                    let p: &'static Pal = Box::leak(Box::new(t.pal(style_pal)));
+                    v.push((key, t, p));
+                    p
+                }
+            };
+            themed
+        }
+        None => style_pal,
+    };
     let Some(o) = custom_colors() else { return base };
     // one leaked copy per (style, overrides): a handful at most, and pal() has to hand out a reference
     static CACHE: std::sync::Mutex<Vec<(usize, [u32; 7], &'static Pal)>> = std::sync::Mutex::new(Vec::new());
@@ -1074,12 +1100,47 @@ pub fn load_private_fonts() {
 
 /// The UI font of the current style.
 pub fn ui_face() -> &'static str {
+    if let Some(f) = theme_face() {
+        return f;
+    }
     match style() {
         s if s.mono() => "Consolas",
         Style::Win98 => "Tahoma",
         Style::Mac => mac_face(),
         _ => sans_face(),
     }
+}
+
+/// The active theme's font, when it names one (leaked once per distinct face, like `pal()`).
+fn theme_face() -> Option<&'static str> {
+    let font = crate::theme_file::active().map(|t| t.font).filter(|f| !f.is_empty())?;
+    static CACHE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut v = CACHE.lock().unwrap();
+    if let Some(f) = v.iter().find(|f| **f == font) {
+        return Some(f);
+    }
+    let f: &'static str = Box::leak(font.into_boxed_str());
+    v.push(f);
+    Some(f)
+}
+
+/// The corner radius the active theme asks for, else radius.txt, else 8 logical px (0 = square).
+pub fn corner_radius() -> u8 {
+    if let Some(t) = crate::theme_file::active() {
+        return t.radius;
+    }
+    read_file("radius.txt").and_then(|s| s.trim().parse::<u8>().ok()).map_or(8, |v| v.min(24))
+}
+
+pub fn try_set_corner_radius(v: u8) -> io::Result<()> {
+    write_file("radius.txt", &v.min(24).to_string())?;
+    broadcast();
+    Ok(())
+}
+
+/// The active theme's font size, else the usual 13.
+pub fn ui_font_size() -> u8 {
+    crate::theme_file::active().map_or(13, |t| t.font_size)
 }
 
 /// Puts DWM's frosted glass behind `hwnd` (`tint` a COLORREF laid over the blur with `alpha` 0..255), or takes it off
@@ -1271,7 +1332,7 @@ mod tests {
         for &name in SHARED_FILES {
             assert!(seen.insert(name), "duplicate shared file {name}");
         }
-        for required in ["icons.txt", "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "style.txt", "colors.txt"] {
+        for required in ["icons.txt", "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "theme.txt", "radius.txt", "style.txt", "colors.txt"] {
             assert!(seen.contains(required), "missing shared file {required}");
         }
         assert!(ICON_SIZES.iter().all(|&v| valid_icon_size(v) == Some(v)));

@@ -76,7 +76,7 @@ const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 enum Row {
     /// On when the DWORD equals `on_when`; a missing value counts as `default`. `on` is read when the row is built:
     /// paint never touches the registry (a hover animation repaints at the display's rate).
-    Toggle { label: String, key: String, name: &'static str, on_when: u32, default: u32, on: bool },
+    Toggle { label: String, key: String, name: &'static str, on_when: u32, on: bool },
     Info(String, String),
     /// A click does `Op`; the value shown was read when the row was built (refresh_page re-reads it).
     Cycle(String, String, Op),
@@ -559,7 +559,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // re-scan the live videos, About/Accounts/Gaming/Clipboard have nothing to re-read),
                 // not in the middle of a scroll and not while minimized.
                 let live = matches!(page, 0..=4 | WU_PAGE | MENU_PAGE | SECURITY_PAGE | SHORTCUTS_PAGE | STARTUP_PAGE | NOTIF_PAGE | TIME_PAGE);
-                if live && unsafe { IsIconic(hwnd) } == 0 && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
+                if live && IsIconic(hwnd) == 0 && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
                     refresh_page(hwnd);
                 }
                 SetTimer(hwnd, 2, 4000, None);

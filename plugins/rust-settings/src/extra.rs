@@ -129,7 +129,7 @@ fn date_format_cur() -> Option<usize> {
 
 fn time_24h() -> bool {
     // iTime is a REG_SZ "1" (24-hour) / "0" (12-hour)
-    sys::string(HKEY_CURRENT_USER, INTL, "iTime").map_or(true, |v| v.trim() != "0")
+    sys::string(HKEY_CURRENT_USER, INTL, "iTime").is_none_or(|v| v.trim() != "0")
 }
 
 fn time_fmt_text() -> String {

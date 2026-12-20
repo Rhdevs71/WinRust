@@ -92,7 +92,7 @@ pub(super) fn network_rows() -> Vec<Row> {
 
 pub(super) fn toggle_row(label: &str, key: &str, name: &'static str, on_when: u32, default: u32) -> Row {
     let on = is_on(sys::dword(HKEY_CURRENT_USER, key, name), on_when, default);
-    Row::Toggle { label: label.into(), key: key.into(), name, on_when, default, on }
+    Row::Toggle { label: label.into(), key: key.into(), name, on_when, on }
 }
 
 pub(super) fn display_rows() -> Vec<Row> {

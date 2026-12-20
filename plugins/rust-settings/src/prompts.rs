@@ -169,6 +169,16 @@ pub(super) unsafe fn submit_prompt(hwnd: HWND) {
                 APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::HotPass), Some(t!("Пароль: от 8 до 63 символов латиницей", "Password: 8 to 63 ASCII characters", ja: "パスワード: ASCII 8 ～ 63 文字", pt: "Senha: de 8 a 63 caracteres ASCII", zh: "密码：8 到 63 个 ASCII 字符", es: "Contraseña: de 8 a 63 caracteres ASCII", de: "Kennwort: 8 bis 63 ASCII-Zeichen", fr: "Mot de passe : 8 à 63 caractères ASCII", tr: "Parola: 8-63 ASCII karakter", tw: "密碼：8 至 63 個 ASCII 字元").into())));
                 SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
             }
+            Some(Prompt::ThemeName) if s.trim().is_empty() => {
+                APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::ThemeName), Some(t!("Введите название темы", "Enter a theme name", ja: "テーマ名を入力してください", pt: "Digite um nome para o tema", zh: "输入主题名称", tw: "輸入佈景主題名稱", ko: "테마 이름을 입력하세요").into())));
+            }
+            Some(Prompt::ThemeName) => {
+                close_prompt(hwnd);
+                if look::save_current_theme(s.trim()) {
+                    APP.with_borrow_mut(|a| a.pages = pages());
+                    refresh_page(hwnd);
+                }
+            }
             Some(Prompt::HotName) => {
                 close_prompt(hwnd);
                 hotspot::configure(Some(s.trim().to_string()), None, ping);

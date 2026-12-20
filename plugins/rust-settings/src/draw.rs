@@ -132,8 +132,9 @@ pub(super) unsafe fn frame(hwnd: HWND) {
 /// 0 body, 1 page title, 2 icons, 3 small text, 4 section headers, 5 small icons.
 pub(super) fn refresh_fonts() {
     let mono = winrust_common::style::style().mono();
+    let face_now = winrust_common::style::ui_face().to_string();
     APP.with_borrow_mut(|a| {
-        if a.fonts[0] != 0 && a.mono == mono {
+        if a.fonts[0] != 0 && a.mono == mono && a.face == face_now {
             return;
         }
         let font = |h: f32, w: i32, face: &str| unsafe { CreateFontW(-((h * a.dpi as f32 / 96.0).round() as i32), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize };
@@ -142,7 +143,7 @@ pub(super) fn refresh_fonts() {
         for f in a.fonts.into_iter().filter(|&f| f != 0) {
             unsafe { DeleteObject(f as _) };
         }
-        (a.fonts, a.mono) = (new, mono);
+        (a.fonts, a.mono, a.face) = (new, mono, face_now);
     });
 }
 
@@ -390,7 +391,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 if last {
                     shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
                 }
-                if !first && !matches!(row, Row::Styles(_) | Row::Swatches(_) | Row::Preview(1..)) {
+                if !first && !matches!(row, Row::Styles(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(1..)) {
                     shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
                 }
                 if hover == Some(i) {
@@ -523,13 +524,15 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         picture(mem, RECT { left: mid - w / 2, top: top + p(10), right: mid - w / 2 + w, bottom: top + p(10) + h }, rd(12), live::shown(&playing).unwrap_or_else(winrust_common::wallpaper::stamp));
                         RestoreDC(mem, sv);
                     }
-                    Row::Styles(k) | Row::Swatches(k) => {
+                    Row::Styles(k) | Row::Swatches(k) | Row::ThemePreview(k) => {
                         // drawn whole in each of its two rows, clipped to it
                         let top = r.top - p(ROW_H * (*k % 2) as i32);
                         let sv = SaveDC(mem);
                         IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
                         if matches!(row, Row::Swatches(_)) {
                             look::swatches(mem, RECT { top, ..r }, small, &t, a.dpi);
+                        } else if matches!(row, Row::ThemePreview(_)) {
+                            look::theme_preview(mem, RECT { top, ..r }, small, &t, a.dpi);
                         } else {
                             let w = (r.right - r.left) / look::GALLERY_COLS as i32;
                             for c in 0..look::GALLERY_COLS {

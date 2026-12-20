@@ -95,3 +95,188 @@ mod tests {
         let _ = std::fs::remove_file(dst);
     }
 }
+
+/// How the picture sits on the screen (Windows' own modes; the registry pair and IDesktopWallpaper agree).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fit {
+    Center,
+    Tile,
+    Stretch,
+    Fit,
+    Fill,
+    Span,
+}
+
+pub const FITS: [Fit; 6] = [Fit::Fill, Fit::Fit, Fit::Stretch, Fit::Tile, Fit::Center, Fit::Span];
+
+impl Fit {
+    pub fn name(self) -> &'static str {
+        match self {
+            Fit::Center => "center",
+            Fit::Tile => "tile",
+            Fit::Stretch => "stretch",
+            Fit::Fit => "fit",
+            Fit::Fill => "fill",
+            Fit::Span => "span",
+        }
+    }
+    pub fn parse(s: &str) -> Fit {
+        FITS.into_iter().find(|f| f.name().eq_ignore_ascii_case(s.trim())).unwrap_or(Fit::Fill)
+    }
+    /// (WallpaperStyle, TileWallpaper) under HKCU\Control Panel\Desktop.
+    pub fn registry(self) -> (&'static str, &'static str) {
+        match self {
+            Fit::Center => ("0", "0"),
+            Fit::Tile => ("0", "1"),
+            Fit::Stretch => ("2", "0"),
+            Fit::Fit => ("6", "0"),
+            Fit::Fill => ("10", "0"),
+            Fit::Span => ("22", "0"),
+        }
+    }
+    pub fn from_registry(style: &str, tile: &str) -> Fit {
+        match (style.trim(), tile.trim()) {
+            ("0", "1") => Fit::Tile,
+            ("2", _) => Fit::Stretch,
+            ("6", _) => Fit::Fit,
+            ("10", _) => Fit::Fill,
+            ("22", _) => Fit::Span,
+            _ => Fit::Center,
+        }
+    }
+    /// DESKTOP_WALLPAPER_POSITION for IDesktopWallpaper::SetPosition.
+    fn position(self) -> i32 {
+        match self {
+            Fit::Center => 0,
+            Fit::Tile => 1,
+            Fit::Stretch => 2,
+            Fit::Fit => 3,
+            Fit::Fill => 4,
+            Fit::Span => 5,
+        }
+    }
+}
+
+fn reg_text(name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = vec![0u16; 64];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(r"Control Panel\Desktop").as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+    if r != 0 { return None; }
+    buf.truncate((len as usize / 2).saturating_sub(1));
+    Some(String::from_utf16_lossy(&buf))
+}
+
+/// The current mode, as Windows has it.
+pub fn fit() -> Fit {
+    Fit::from_registry(&reg_text("WallpaperStyle").unwrap_or_default(), &reg_text("TileWallpaper").unwrap_or_default())
+}
+
+/// Sets the mode for every display (registry + IDesktopWallpaper, so both the shell-less desktop and
+/// Explorer agree); the picture itself is untouched.
+pub fn set_fit(f: Fit) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let (style, tile) = f.registry();
+    let set = |name: &str, v: &str| {
+        let w = wide(v);
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(r"Control Panel\Desktop").as_ptr(), wide(name).as_ptr(), REG_SZ, w.as_ptr() as _, (w.len() * 2) as u32) == 0 }
+    };
+    let ok = set("WallpaperStyle", style) && set("TileWallpaper", tile);
+    if let Some(dw) = DesktopWallpaper::new() {
+        unsafe { (dw.vtbl().set_position)(dw.ptr, f.position()) };
+    }
+    ok
+}
+
+// IDesktopWallpaper (Win8+), called through its vtable so no extra dependency is needed: per-monitor
+// pictures and the position. CLSID_DesktopWallpaper / IID_IDesktopWallpaper.
+#[repr(C)]
+#[allow(dead_code)] // the whole vtable, so the offsets of the used entries are right
+struct DesktopWallpaperVtbl {
+    query_interface: unsafe extern "system" fn(*mut core::ffi::c_void, *const windows_sys::core::GUID, *mut *mut core::ffi::c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    set_wallpaper: unsafe extern "system" fn(*mut core::ffi::c_void, *const u16, *const u16) -> i32,
+    get_wallpaper: unsafe extern "system" fn(*mut core::ffi::c_void, *const u16, *mut *mut u16) -> i32,
+    get_monitor_device_path_at: unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut *mut u16) -> i32,
+    get_monitor_device_path_count: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> i32,
+    get_monitor_rect: unsafe extern "system" fn(*mut core::ffi::c_void, *const u16, *mut windows_sys::Win32::Foundation::RECT) -> i32,
+    set_background_color: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> i32,
+    get_background_color: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> i32,
+    set_position: unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32,
+    get_position: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> i32,
+}
+
+struct DesktopWallpaper {
+    ptr: *mut core::ffi::c_void,
+}
+
+impl DesktopWallpaper {
+    fn new() -> Option<DesktopWallpaper> {
+        use windows_sys::{core::GUID, Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx}};
+        const CLSID: GUID = GUID { data1: 0xC2CF_3110, data2: 0x460E, data3: 0x4FC1, data4: [0xB9, 0xD0, 0x8A, 0x1C, 0x0C, 0x9C, 0xC4, 0xBD] };
+        const IID: GUID = GUID { data1: 0xB92B_56A9, data2: 0x8B55, data3: 0x4E14, data4: [0x9A, 0x89, 0x01, 0x99, 0xBB, 0xB6, 0xF9, 0x3B] };
+        unsafe {
+            CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32); // S_FALSE (already) is fine too
+            let mut ptr = ptr::null_mut();
+            (CoCreateInstance(&CLSID, ptr::null_mut(), CLSCTX_ALL, &IID, &mut ptr) >= 0 && !ptr.is_null()).then_some(DesktopWallpaper { ptr })
+        }
+    }
+    fn vtbl(&self) -> &DesktopWallpaperVtbl {
+        unsafe { &**(self.ptr as *const *const DesktopWallpaperVtbl) }
+    }
+}
+
+impl Drop for DesktopWallpaper {
+    fn drop(&mut self) {
+        unsafe { (self.vtbl().release)(self.ptr) };
+    }
+}
+
+/// The monitor ids IDesktopWallpaper knows (device paths), in its order; empty when it is unavailable.
+pub fn monitor_ids() -> Vec<String> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    let Some(dw) = DesktopWallpaper::new() else { return vec![] };
+    let mut count = 0u32;
+    if unsafe { (dw.vtbl().get_monitor_device_path_count)(dw.ptr, &mut count) } < 0 {
+        return vec![];
+    }
+    (0..count)
+        .filter_map(|i| {
+            let mut p: *mut u16 = ptr::null_mut();
+            if unsafe { (dw.vtbl().get_monitor_device_path_at)(dw.ptr, i, &mut p) } < 0 || p.is_null() {
+                return None;
+            }
+            let len = (0..).take_while(|&k| unsafe { *p.add(k) } != 0).count();
+            let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) });
+            unsafe { CoTaskMemFree(p as _) };
+            Some(s)
+        })
+        .collect()
+}
+
+/// Sets `path` on one display (`monitor` from `monitor_ids`) or on every display (None).
+/// False when IDesktopWallpaper is unavailable or refuses - the caller falls back to SPI_SETDESKWALLPAPER.
+pub fn set_for_monitor(monitor: Option<&str>, path: &Path) -> bool {
+    let Some(dw) = DesktopWallpaper::new() else { return false };
+    let id = monitor.map(wide);
+    unsafe {
+        (dw.vtbl().set_wallpaper)(dw.ptr, id.as_ref().map_or(ptr::null(), |v| v.as_ptr()), wide(&path.to_string_lossy()).as_ptr()) >= 0
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn fits_round_trip_through_names_and_registry() {
+        for f in FITS {
+            assert_eq!(Fit::parse(f.name()), f);
+            let (s, t) = f.registry();
+            assert_eq!(Fit::from_registry(s, t), f);
+        }
+        assert_eq!(Fit::parse("junk"), Fit::Fill);
+        assert_eq!(Fit::from_registry("", ""), Fit::Center);
+    }
+}

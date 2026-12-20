@@ -704,7 +704,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                         }
                         text(dc, &line2, RECT { left: sc(17), top: cy - sc(10), right, bottom: cy + sc(10) }, if date_hot { white } else { dim }, DT_LEFT);
                         if pct >= 0 {
-                            let bat_c = if ac { rgb(48, 209, 88) } else if pct <= 15 { rgb(255, 69, 58) } else { dim };
+                            let bat_c = if ac { i18n::style::GOOD } else if pct <= 15 { i18n::style::BAD } else { dim };
                             battery(dc, RECT { left: w - sc(100), top: cy - sc(10), right: w - sc(16), bottom: cy + sc(10) }, pct, ac, bat_c, dim, &fonts);
                         }
                     }

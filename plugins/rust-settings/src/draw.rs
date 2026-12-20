@@ -132,14 +132,15 @@ pub(super) unsafe fn frame(hwnd: HWND) {
 /// 0 body, 1 page title, 2 icons, 3 small text, 4 section headers, 5 small icons.
 pub(super) fn refresh_fonts() {
     let mono = winrust_common::style::style().mono();
-    let face_now = winrust_common::style::ui_face().to_string();
+    let face_now = format!("{}:{}", winrust_common::style::ui_face(), winrust_common::style::ui_font_size());
     APP.with_borrow_mut(|a| {
         if a.fonts[0] != 0 && a.mono == mono && a.face == face_now {
             return;
         }
         let font = |h: f32, w: i32, face: &str| unsafe { CreateFontW(-((h * a.dpi as f32 / 96.0).round() as i32), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize };
         let (face, icons) = (winrust_common::style::ui_face(), winrust_common::style::icon_face());
-        let new = [font(14.5, 400, face), font(28.0, 600, face), font(16.0, 400, icons), font(12.0, 400, face), font(12.5, 600, face), font(13.0, 400, icons)];
+        let k = winrust_common::style::ui_font_size() as f32 / 13.0; // the theme's font size scales the text fonts
+        let new = [font(14.5 * k, 400, face), font(28.0 * k, 600, face), font(16.0, 400, icons), font(12.0 * k, 400, face), font(12.5 * k, 600, face), font(13.0, 400, icons)];
         for f in a.fonts.into_iter().filter(|&f| f != 0) {
             unsafe { DeleteObject(f as _) };
         }
@@ -604,6 +605,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let ask = match pr {
                     Prompt::HotName => t!("Имя сети точки доступа (до 32 байт)", "Hotspot network name (up to 32 bytes)", ja: "ホットスポットのネットワーク名 (32 バイトまで)", pt: "Nome da rede do hotspot (até 32 bytes)", zh: "热点网络名称（最多 32 字节）", es: "Nombre de red del punto de acceso (hasta 32 bytes)", de: "Netzwerkname des Hotspots (bis zu 32 Byte)", fr: "Nom du réseau du point d’accès (32 octets maximum)", tr: "Erişim noktası ağ adı (en fazla 32 bayt)", tw: "熱點網路名稱（最多 32 位元組）").into(),
                     Prompt::HotPass => t!("Новый пароль точки доступа (8–63 символа, латиница)", "New hotspot password (8–63 ASCII characters)", ja: "ホットスポットの新しいパスワード (ASCII 8 ～ 63 文字)", pt: "Nova senha do hotspot (8–63 caracteres ASCII)", zh: "新的热点密码（8–63 个 ASCII 字符）", es: "Nueva contraseña del punto de acceso (8–63 caracteres ASCII)", de: "Neues Hotspot-Kennwort (8–63 ASCII-Zeichen)", fr: "Nouveau mot de passe du point d’accès (8 à 63 caractères ASCII)", tr: "Yeni erişim noktası parolası (8-63 ASCII karakter)", tw: "新熱點密碼（8–63 個 ASCII 字元）").into(),
+                    Prompt::ThemeName => t!("Название темы", "Theme name", ja: "テーマ名", pt: "Nome do tema", zh: "主题名称", tw: "佈景主題名稱", ko: "테마 이름").into(),
                     Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称", es: "Nombre de la red oculta", de: "Name des ausgeblendeten Netzwerks", fr: "Nom du réseau masqué", tr: "Gizli ağ adı", tw: "隱藏網路名稱").into(),
                     Prompt::Proxy(false) => t!("Прокси: адрес:порт (пусто: убрать)", "Proxy: host:port (empty: remove)", ja: "プロキシ: ホスト:ポート (空欄で削除)", pt: "Proxy: host:porta (vazio: remover)", zh: "代理：主机:端口（留空：移除）", es: "Proxy: host:puerto (vacío: quitar)", de: "Proxy: Host:Port (leer: entfernen)", fr: "Proxy : hôte :port (vide : supprimer)", tr: "Proxy: sunucu:port (boş bırak: kaldır)", tw: "Proxy：主機:連接埠（留空：移除）").into(),
                     Prompt::Proxy(true) => t!("Адрес скрипта PAC (пусто: убрать)", "PAC script address (empty: remove)", ja: "PAC スクリプトのアドレス (空欄で削除)", pt: "Endereço do script PAC (vazio: remover)", zh: "PAC 脚本地址（留空：移除）", es: "Dirección del script PAC (vacío: quitar)", de: "Adresse des PAC-Skripts (leer: entfernen)", fr: "Adresse du script PAC (vide : supprimer)", tr: "PAC betiği adresi (boş bırak: kaldır)", tw: "PAC 指令碼位址（留空：移除）").into(),

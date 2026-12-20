@@ -65,7 +65,7 @@ pub fn custom_key(path: &std::path::Path) -> String {
 }
 
 type Stamp = Option<std::time::SystemTime>;
-static CUSTOM: std::sync::Mutex<std::collections::HashMap<String, (u64, Stamp, Option<PathBuf>)>> = std::sync::Mutex::new(std::collections::HashMap::new());
+static CUSTOM: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u64, Stamp, Option<PathBuf>)>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -109,6 +109,9 @@ pub fn forget_custom() {
 }
 
 /// The user's PNG as an HICON (the caller destroys it), null when it cannot be read. GDI+ decodes the PNG.
+///
+/// # Safety
+/// No pointer arguments; the caller owns the returned icon and destroys it with DestroyIcon.
 pub unsafe fn custom_hicon(path: &std::path::Path) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     unsafe {

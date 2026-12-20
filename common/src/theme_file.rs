@@ -331,7 +331,7 @@ pub fn current(name: &str) -> ThemeFile {
         hover: Some(p.hover),
         active: Some(p.active),
         dim: Some(p.dim),
-        radius: a.as_ref().map_or_else(|| style::corner_radius(), |t| t.radius),
+        radius: a.as_ref().map_or_else(style::corner_radius, |t| t.radius),
         opacity: style::bar_opacity(),
         font: a.as_ref().map_or_else(String::new, |t| t.font.clone()),
         font_size: a.as_ref().map_or(13, |t| t.font_size),

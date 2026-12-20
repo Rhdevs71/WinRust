@@ -321,7 +321,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             look::reset_colors();
             InvalidateRect(hwnd, null(), 0);
         }
-                    Cmd::SaveTheme => unsafe { open_prompt(hwnd, Prompt::ThemeName) },
+                    Cmd::SaveTheme => open_prompt(hwnd, Prompt::ThemeName),
                     Cmd::ExportTheme => look::export_theme(hwnd),
                     Cmd::ImportTheme => {
                         if look::import_theme(hwnd) {

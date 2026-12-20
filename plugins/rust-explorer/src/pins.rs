@@ -170,6 +170,157 @@ fn update(folders: &[KnownFolder], change: impl FnOnce(&mut Vec<PathBuf>) -> boo
     result
 }
 
+// ---------- Frequent + Recent: the local navigation history under the pins ----------
+//
+// One text file next to folder-views.txt (`%APPDATA%\rust-explorer\quick-access-history.txt`), lines of
+// `count<TAB>last-visit-unix-seconds<TAB>path`. Local drive folders only: a dead network share must
+// never stall the pane, and the pane only shows folders that still exist. Turning the history off
+// (a marker file, like the other explorer switches) stops recording and hides both sections;
+// clearing deletes the file. Nothing leaves this machine.
+
+const HISTORY_HEADER: &str = "# WinRust Quick access history v1";
+const HISTORY_CAP: usize = 100; // entries kept in the file
+const SECTION_CAP: usize = 5; // rows shown per section
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Visit {
+    pub path: PathBuf,
+    pub count: u64,
+    pub last: u64,
+}
+
+fn history_dir() -> PathBuf {
+    env::var_os("APPDATA").map(|a| PathBuf::from(a).join("rust-explorer")).unwrap_or_default()
+}
+
+fn history_file() -> PathBuf { history_dir().join("quick-access-history.txt") }
+fn history_off_marker() -> PathBuf { history_dir().join("quick-access-history-off") }
+
+pub fn history_enabled() -> bool { !history_off_marker().exists() }
+
+pub fn set_history_enabled(on: bool) {
+    let marker = history_off_marker();
+    if on {
+        let _ = fs::remove_file(marker);
+    } else {
+        if let Some(d) = marker.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        let _ = fs::write(marker, "1");
+    }
+}
+
+pub fn clear_history() {
+    let _ = fs::remove_file(history_file());
+}
+
+pub fn history_label() -> &'static str {
+    t!("Частые и недавние папки", "Frequent and recent folders", ja: "よく使うフォルダーと最近のフォルダー", pt: "Pastas frequentes e recentes", zh: "常用和最近的文件夹", es: "Carpetas frecuentes y recientes", de: "Häufige und zuletzt verwendete Ordner", fr: "Dossiers fréquents et récents", tr: "Sık kullanılan ve son klasörler", tw: "常用與最近的資料夾")
+}
+
+pub fn clear_history_label() -> &'static str {
+    t!("Очистить историю папок", "Clear folder history", ja: "フォルダー履歴をクリア", pt: "Limpar histórico de pastas", zh: "清除文件夹历史记录", es: "Borrar el historial de carpetas", de: "Ordnerverlauf löschen", fr: "Effacer l’historique des dossiers", tr: "Klasör geçmişini temizle", tw: "清除資料夾歷程記錄")
+}
+
+fn parse_history(text: &str) -> Vec<Visit> {
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut f = line.splitn(3, '\t');
+            let count: u64 = f.next()?.parse().ok()?;
+            let last: u64 = f.next()?.parse().ok()?;
+            let path = plain(Path::new(f.next()?))?;
+            (count > 0).then_some(Visit { path, count, last })
+        })
+        .collect()
+}
+
+fn encode_history(visits: &[Visit]) -> String {
+    let mut out = String::from(HISTORY_HEADER);
+    for v in visits {
+        out.push_str(&format!("\n{}\t{}\t{}", v.count, v.last, v.path.display()));
+    }
+    out
+}
+
+/// One spelling for history paths: normalized, without the verbatim prefix `absolute` adds,
+/// so a stored entry and a fresh visit to the same folder compare equal (case aside).
+fn plain(path: &Path) -> Option<PathBuf> {
+    let path = normalize(path)?;
+    Some(match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => path,
+    })
+}
+
+/// `text` with a visit to `path` at `now` recorded (counted, moved to newest, capped).
+fn record_in(text: &str, path: &Path, now: u64) -> String {
+    let Some(path) = plain(path) else { return text.to_string() };
+    let mut visits = parse_history(text);
+    match visits.iter_mut().find(|v| same_path(&v.path, &path)) {
+        Some(v) => {
+            v.count += 1;
+            v.last = now;
+        }
+        None => visits.push(Visit { path, count: 1, last: now }),
+    }
+    visits.sort_by_key(|v| v.last);
+    if visits.len() > HISTORY_CAP {
+        visits.drain(..visits.len() - HISTORY_CAP);
+    }
+    encode_history(&visits)
+}
+
+/// The Frequent (visited at least twice, most first) and Recent (newest first) rows: never a pinned
+/// or excluded folder, never a path `exists` says is gone, and Recent does not repeat Frequent.
+fn sections(visits: &[Visit], exclude: &[PathBuf], exists: impl Fn(&Path) -> bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let usable: Vec<&Visit> = visits
+        .iter()
+        .filter(|v| !exclude.iter().any(|p| same_path(p, &v.path)) && exists(&v.path))
+        .collect();
+    let mut frequent: Vec<&Visit> = usable.iter().copied().filter(|v| v.count >= 2).collect();
+    frequent.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
+    frequent.truncate(SECTION_CAP);
+    let mut recent: Vec<&Visit> = usable.iter().copied().filter(|v| !frequent.iter().any(|f| same_path(&f.path, &v.path))).collect();
+    recent.sort_by(|a, b| b.last.cmp(&a.last));
+    recent.truncate(SECTION_CAP);
+    (
+        frequent.into_iter().map(|v| v.path.clone()).collect(),
+        recent.into_iter().map(|v| v.path.clone()).collect(),
+    )
+}
+
+/// Records a navigation to `path` when the history is on. Local drive folders only (see above).
+pub fn record_visit(path: &Path) {
+    use std::path::{Component, Prefix};
+    if cfg!(test) || !history_enabled() {
+        return;
+    }
+    let local = matches!(
+        path.components().next(),
+        Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !local || !path.is_dir() {
+        return;
+    }
+    let Some(path) = plain(path) else { return };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let file = history_file();
+    if let Some(d) = file.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let _ = fs::write(&file, record_in(&fs::read_to_string(&file).unwrap_or_default(), &path, now));
+}
+
+/// The Frequent and Recent rows for the pane, minus `exclude` (pins, Home) and folders that are gone.
+pub fn frequent_recent(exclude: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if cfg!(test) || !history_enabled() {
+        return (vec![], vec![]);
+    }
+    let visits = parse_history(&fs::read_to_string(history_file()).unwrap_or_default());
+    sections(&visits, exclude, |p| p.is_dir())
+}
+
 pub fn changed_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(crate::w("WinRustQuickAccessChanged").as_ptr()) })
@@ -196,6 +347,43 @@ mod tests {
         assert_eq!(paths, [PathBuf::from(r"\\server\share\文件夹"), r"D:\My Pictures".into()]);
         assert!(decode(&format!("{HEADER}\n"), &folders()).unwrap().is_empty());
         assert!(decode("# WinRust Quick access v2\n", &folders()).is_err());
+    }
+
+
+    #[test]
+    fn history_records_counts_and_caps() {
+        let mut text = record_in("", Path::new(r"C:\Docs"), 100);
+        text = record_in(&text, Path::new(r"C:\Pics"), 200);
+        text = record_in(&text, Path::new(r"c:\docs\"), 300); // same folder, other spelling
+        let visits = parse_history(&text);
+        assert_eq!(visits.len(), 2);
+        let docs = visits.iter().find(|v| v.path == Path::new(r"C:\Docs")).unwrap();
+        assert_eq!((docs.count, docs.last), (2, 300));
+        assert!(parse_history("junk\n0\t1\tC:\\x\n2\tbad\tC:\\y").is_empty(), "bad lines are skipped");
+        let mut many = String::new();
+        for i in 0..150u64 {
+            many = record_in(&many, &PathBuf::from(format!(r"C:\f{i}")), i);
+        }
+        let visits = parse_history(&many);
+        assert_eq!(visits.len(), HISTORY_CAP);
+        assert_eq!(visits.first().unwrap().path, PathBuf::from(r"C:\f50"), "the oldest fall off");
+    }
+
+    #[test]
+    fn frequent_and_recent_exclude_pins_gone_and_each_other() {
+        let v = |p: &str, count: u64, last: u64| Visit { path: p.into(), count, last };
+        let visits = vec![
+            v(r"C:\pinned", 9, 900),
+            v(r"C:\gone", 8, 800),
+            v(r"C:\often", 5, 100),
+            v(r"C:\often2", 5, 200),
+            v(r"C:\new", 1, 950),
+            v(r"C:\newer", 1, 960),
+            v(r"C:\twice", 2, 50),
+        ];
+        let (frequent, recent) = sections(&visits, &[PathBuf::from(r"C:\pinned")], |p| p != Path::new(r"C:\gone"));
+        assert_eq!(frequent, [PathBuf::from(r"C:\often2"), r"C:\often".into(), r"C:\twice".into()]);
+        assert_eq!(recent, [PathBuf::from(r"C:\newer"), r"C:\new".into()]);
     }
 
     #[test]

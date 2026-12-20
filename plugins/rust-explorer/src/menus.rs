@@ -319,9 +319,26 @@ fn pins_saved(h: HWND, saved: std::io::Result<()>) {
         warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", e));
         return;
     }
-    ui::nav_refresh_pins();
+    ui::nav_refresh_quick();
     let message = pins::changed_msg();
     if message != 0 { unsafe { PostMessageW(HWND_BROADCAST, message, h as usize, 0); } }
+}
+
+/// The Frequent/Recent switches, on the Quick access heading (and the pane's empty space):
+/// show or hide the history sections, and clear the recorded history.
+pub(super) fn quick_access_menu(h: HWND, at: POINT) {
+    let id = unsafe {
+        let m = CreatePopupMenu();
+        menu::item(m, 1, "\u{E81C}", pins::history_label(), pins::history_enabled());
+        menu::item(m, 2, "\u{E74D}", pins::clear_history_label(), false);
+        menu::track_at(h, m, Some(at))
+    };
+    match id {
+        1 => pins::set_history_enabled(!pins::history_enabled()),
+        2 => pins::clear_history(),
+        _ => return,
+    }
+    ui::nav_refresh_quick();
 }
 
 /// The short menu for a row of the left pane: WinRust's own, so it shows at once; the Shell's long menu is one click away.

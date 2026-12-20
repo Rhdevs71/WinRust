@@ -16,7 +16,7 @@ fn write_denied_note() {
 /// The icons' variant and the rows of the bar's settings, `Op::Look(N)`.
 pub(super) fn bar_rows() -> Vec<Row> {
     fn row(label: &str, value: fn() -> String, id: u8) -> Row {
-        Row::Cycle(label.into(), value, Op::Look(id))
+        Row::Cycle(label.into(), value(), Op::Look(id))
     }
     vec![
         row(t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标", es: "Iconos de las apps", de: "App-Symbole", fr: "Icônes des applications", tr: "Uygulama simgeleri", tw: "應用程式圖示", ko: "앱 아이콘"), value::<7>, 7),

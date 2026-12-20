@@ -36,12 +36,17 @@ pub fn set_hklm_string(key: &str, name: &str, v: &str) -> bool {
     unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, wide(key).as_ptr(), wide(name).as_ptr(), REG_SZ, w.as_ptr() as _, (w.len() * 2) as u32) == ERROR_SUCCESS }
 }
 
-/// Tells running programs the theme changed. In a thread: a hung window can hold the broadcast for seconds.
-pub fn announce_theme() {
-    std::thread::spawn(|| {
-        let what = wide("ImmersiveColorSet");
+/// Tells running programs a setting changed (`what` is the WM_SETTINGCHANGE area: "ImmersiveColorSet",
+/// "intl", "WindowMetrics"...). In a thread: a hung window can hold the broadcast for seconds.
+pub fn announce(what: &'static str) {
+    std::thread::spawn(move || {
+        let what = wide(what);
         unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, what.as_ptr() as isize, SMTO_ABORTIFHUNG, 2000, null_mut()) };
     });
+}
+
+pub fn announce_theme() {
+    announce("ImmersiveColorSet");
 }
 
 /// A REG_SZ of any length (the 256-character `string` is too short for uninstall commands).

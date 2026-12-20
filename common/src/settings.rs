@@ -357,6 +357,12 @@ fn own_page(uri: &str) -> Option<Own> {
         "ms-settings:windowsupdate" => Some(Own::Page("update")),
         "ms-settings:about" => Some(Own::Page("about")),
         "ms-settings:shortcuts" | "ms-settings:keyboardshortcuts" => Some(Own::Page("shortcuts")),
+        "ms-settings:notifications" => Some(Own::Page("notifications")),
+        "ms-settings:accounts" | "ms-settings:yourinfo" | "ms-settings:signinoptions" => Some(Own::Page("accounts")),
+        "ms-settings:dateandtime" | "ms-settings:regionlanguage" => Some(Own::Page("timelanguage")),
+        "ms-settings:easeofaccess" => Some(Own::Page("accessibility")),
+        "ms-settings:gaming-gamemode" | "ms-settings:gaming-gamebar" | "ms-settings:gaming-gamedvr" => Some(Own::Page("gaming")),
+        "ms-settings:clipboard" => Some(Own::Page("clipboard")),
         _ => None,
     }
 }
@@ -379,6 +385,12 @@ pub fn open(uri: &str) {
             return;
         }
     }
+    open_windows(uri);
+}
+
+/// Windows' own Settings at `uri`, never routed to rust-settings: the rows that honestly cannot
+/// do it themselves (Do not disturb, PIN/Hello, contrast themes, clipboard sync) open this.
+pub fn open_windows(uri: &str) {
     // run() ends the desktop, so the desktop cannot run it itself: it died half way, with a black screen left (#412)
     if has_desktop(std::process::id()) {
         if let Ok(me) = std::env::current_exe() {
@@ -386,8 +398,16 @@ pub fn open(uri: &str) {
             return;
         }
     }
+    // run() waits until Settings closes and then puts the desktop back: a short-lived host
+    // (rust-settings itself) would die first and leave Explorer as the shell, so hand it to
+    // rust-explorer's helper when that is installed
+    if let Some(rx) = std::env::var_os("ProgramFiles").map(|pf| std::path::PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file()) {
+        if Command::new(rx).args(["--settings", uri]).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok() {
+            return;
+        }
+    }
     let uri = uri.to_string();
-    std::thread::spawn(move || run(&uri)); // shortcut: dies with the host process, which is long-lived (reshell, topbar)
+    std::thread::spawn(move || run(&uri)); // dies with the host process, which is long-lived (reshell, topbar)
 }
 
 /// `rust-explorer --settings <address>`: the desktop's helper, lives until Settings is closed.
@@ -442,7 +462,12 @@ mod tests {
         assert_eq!(own_page("ms-settings:windowsupdate"), Some(Own::Page("update")));
         assert_eq!(own_page("ms-settings:startupapps"), Some(Own::Page("startupapps")));
         assert_eq!(own_page("ms-settings:shortcuts"), Some(Own::Page("shortcuts")));
-        assert_eq!(own_page("ms-settings:easeofaccess"), None);
+        assert_eq!(own_page("ms-settings:easeofaccess"), Some(Own::Page("accessibility")));
+        assert_eq!(own_page("ms-settings:notifications"), Some(Own::Page("notifications")));
+        assert_eq!(own_page("ms-settings:signinoptions"), Some(Own::Page("accounts")));
+        assert_eq!(own_page("ms-settings:dateandtime"), Some(Own::Page("timelanguage")));
+        assert_eq!(own_page("ms-settings:gaming-gamemode"), Some(Own::Page("gaming")));
+        assert_eq!(own_page("ms-settings:clipboard"), Some(Own::Page("clipboard")));
         assert_eq!(own_page("ms-settings:sound; calc"), None);
     }
 }

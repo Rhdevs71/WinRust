@@ -88,18 +88,34 @@ fn app_volumes(pid: u32) -> Vec<ISimpleAudioVolume> {
 
 // ---- volume and mute ----
 
-/// 0.0..=1.0; None when there is no such device (or app).
+/// 0.0..=1.0; None when there is no such device (or app). Paint asks for every slider on every
+/// frame (a hover animation repaints at the display's rate) and each answer activates a COM
+/// endpoint — for an app it enumerates every session — so answers are kept for 200 ms.
+thread_local! { static VOL_CACHE: std::cell::RefCell<Vec<(Src, Option<f32>, std::time::Instant)>> = const { std::cell::RefCell::new(Vec::new()) } }
+
 pub fn volume(src: Src) -> Option<f32> {
-    unsafe {
-        match src {
-            Src::Out | Src::Mic => endpoint(src == Src::Mic)?.GetMasterVolumeLevelScalar().ok(),
-            Src::App(pid) => app_volumes(pid).first()?.GetMasterVolume().ok(),
-        }
+    if let Some(v) = VOL_CACHE.with_borrow(|c| c.iter().find(|(s, _, at)| *s == src && at.elapsed() < std::time::Duration::from_millis(200)).map(|&(_, v, _)| v)) {
+        return v;
     }
+    let v = unsafe {
+        match src {
+            Src::Out | Src::Mic => endpoint(src == Src::Mic).and_then(|e| e.GetMasterVolumeLevelScalar().ok()),
+            Src::App(pid) => app_volumes(pid).first().and_then(|a| a.GetMasterVolume().ok()),
+        }
+    };
+    VOL_CACHE.with_borrow_mut(|c| {
+        c.retain(|(s, _, _)| *s != src);
+        c.push((src, v, std::time::Instant::now()));
+    });
+    v
 }
 
 pub fn set_volume(src: Src, v: f32) {
     let v = v.clamp(0.0, 1.0);
+    VOL_CACHE.with_borrow_mut(|c| {
+        c.retain(|(s, _, _)| *s != src);
+        c.push((src, Some(v), std::time::Instant::now())); // the slider follows the hand, not the cache's age
+    });
     unsafe {
         match src {
             Src::Out | Src::Mic => {

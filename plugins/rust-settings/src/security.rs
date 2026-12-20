@@ -200,7 +200,7 @@ fn encode_op(op: &SecOp) -> Vec<String> {
 }
 
 /// Quotes one argument for Windows `CommandLineToArgvW` (escapes backslashes before quotes and before the closing quote).
-fn quote_win_arg(arg: &str) -> String {
+pub(super) fn quote_win_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"' | '\n' | '\r')) {
         return arg.to_string();
     }
@@ -249,7 +249,7 @@ pub(super) fn run_cli(args: &[String]) -> i32 {
 }
 
 /// True when this process runs with an elevated administrator token.
-fn is_admin() -> bool {
+pub(super) fn is_admin() -> bool {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},

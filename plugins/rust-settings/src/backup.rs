@@ -31,7 +31,12 @@ fn entry_of(key: &str, name: &str, cur: Option<(u32, &[u8])>) -> Option<Entry> {
 /// there. Call before changing it. Best effort: a backup that cannot be written does not block
 /// the user's own change, it only means uninstall will not restore that one value.
 pub(super) fn record_old(key: &str, name: &str) {
-    let full = format!(r"HKCU\{key}");
+    record_old_full(&format!(r"HKCU\{key}"), name);
+}
+
+/// Same, for a key that already carries its hive (the StartupApproved words, HKCU or HKLM).
+pub(super) fn record_old_full(full: &str, name: &str) {
+    let full = full.to_string();
     let cur = reg::values(&full).into_iter().find(|(n, ..)| n.eq_ignore_ascii_case(name));
     let Some(entry) = entry_of(&full, name, cur.as_ref().map(|(_, ty, b)| (*ty, b.as_slice()))) else { return };
     let Some(path) = file() else { return };

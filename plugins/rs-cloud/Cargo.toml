@@ -1,0 +1,24 @@
+[package]
+name = "rs-cloud"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "WinRust Cloud: the user's own Telegram account as a drive. Pure logic plus a separate helper process; off by default."
+
+# The library is linked into rust-explorer (panel, settings, credential store) and into the helper
+# below. It has no dependencies of its own: the MTProto client, when it lands, lives only in the
+# helper process so the file manager never carries it.
+[lib]
+name = "rs_cloud"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rs-cloud"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+# DPAPI only (CryptProtectData / CryptUnprotectData) for the credential store.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[lints]
+workspace = true

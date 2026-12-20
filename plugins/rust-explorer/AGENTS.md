@@ -6,6 +6,7 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 |---|---|
 | `actions.rs` | open, new, rename, paste, properties and ZIP handling. |
 | `appchooser.rs` | the "Choose an app" window of "Open with…" (#667): search field, every app that can open the file (Windows' handlers + Start menu programs), "Browse…" last. |
+| `cloud.rs` | Fase 5 Cloud panel: own Telegram as a drive, off by default, DPAPI credentials, starts the rs-cloud helper only while open+enabled. |
 | `clipcue.rs` | the cue on files waiting on the clipboard (#681): cut = dimmed icon, copy = outline. |
 | `desk_alpha.rs` | Unified Windows 11-style desktop compositor for rust-explorer --desktop. Replaces LWA_COLORKEY with 32-bit pre |
 | `desk_icons.rs` | High-DPI desktop shell icon extraction (SHIL_LARGE / EXTRALARGE / JUMBO with GDI+ bicubic scaling) and translu |

@@ -355,10 +355,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
                 if let Some(ps2) = OVERLAY_PARTICLES.with(|p| p.borrow().iter().find(|(h, _)| *h as usize == hwnd as usize).map(|(_, v)| v.clone())) {
                     let (mut ox, mut oy) = (0.0f32, 0.0f32);
                     if live.parallax {
-                        let mut cur = POINT { x: 0, y: 0 };
+                        let (mut cur, mut wr) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
                         GetCursorPos(&mut cur);
-                        ox = ((cur.x as f32 / wpx.max(1) as f32) - 0.5) * 24.0;
-                        oy = ((cur.y as f32 / hpx.max(1) as f32) - 0.5) * 16.0;
+                        GetWindowRect(hwnd, &mut wr); // screen coords: a second display does not start at 0
+                        ox = (((cur.x - wr.left) as f32 / wpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 24.0;
+                        oy = (((cur.y - wr.top) as f32 / hpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 16.0;
                     }
                     for p in &ps2 {
                         let (x, y, s) = ((p.x + ox) as i32, (p.y + oy) as i32, p.size as i32);
@@ -382,7 +383,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
             }
             if live.audio_react {
                 if let Ok(bars) = BARS.lock() {
-                    let brush = CreateSolidBrush(0x00FFCC66);
+                    let brush = CreateSolidBrush(0x0066CCFF) // COLORREF is 0x00BBGGRR: amber;
                     let bw = (wpx / 48).max(4);
                     for (i, b) in bars.iter().enumerate() {
                         let bh = (*b * hpx as f32 * 0.18) as i32;

@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use winrust_common::{t, tf};
 
 /// Disabling one of these can leave no screen, disk or input to undo it with.
@@ -338,7 +339,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_CONTEXTMENU if wp as HWND == ctl_h(0) => {
             context_menu(h, lp);
-            0
         }
         // menu and keys only: a control with the same id (the path field, the details box) sends WM_COMMAND too
         WM_COMMAND if lp == 0 => match wp & 0xffff {

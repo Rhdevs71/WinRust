@@ -139,19 +139,23 @@ fn autostart_entries() -> Vec<(String, &'static str, String, bool)> {
     v
 }
 
-/// Everything the shell should start at logon (Run commands and Startup folder entries).
-fn autostart() -> Vec<String> {
-    let mut v: Vec<String> = autostart_entries().into_iter().filter(|(_, _, _, on)| *on).map(|(_, _, c, _)| c).collect();
+/// Everything the shell should start at logon (Run commands and Startup folder entries), with the source each
+/// came from: Explorer marks the Run pass and the Startup folder pass separately, and the takeover below
+/// launches only the entries of a pass Explorer never ran.
+fn autostart_cmds() -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = autostart_entries().into_iter().filter(|(_, _, _, on)| *on).map(|(_, src, c, _)| (src, c)).collect();
     // the same program in the 64- and 32-bit keys starts once
     let mut seen = std::collections::HashSet::new();
-    v.retain(|c| seen.insert(c.to_lowercase()));
-    v.retain(|c| !c.to_lowercase().contains("rs-shell")); // never start ourselves twice
+    v.retain(|(_, c)| seen.insert(c.to_lowercase()));
+    v.retain(|(_, c)| !c.to_lowercase().contains("rs-shell")); // never start ourselves twice
     // topbar's own helper (reshell) is started from our folder below, not from the Run entry that points into Program Files
-    v.retain(|c| !c.to_lowercase().contains(r"\topbar\"));
+    v.retain(|(_, c)| !c.to_lowercase().contains(r"\topbar\"));
     // a Run entry whose exe is gone is skipped silently by explorer; `cmd /c start` would pop an error dialog (Rave did)
-    v.retain(|c| exe_path(c).is_none_or(|p| exe_exists(&p)));
+    v.retain(|(_, c)| exe_path(c).is_none_or(|p| exe_exists(&p)));
     v
 }
+
+fn autostart() -> Vec<String> { autostart_cmds().into_iter().map(|(_, c)| c).collect() }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
@@ -381,10 +385,18 @@ const AUTOSTART_QUIET: Duration = Duration::from_secs(8);
 /// before Explorer gets to them: ending Explorer earlier would lose the user's autostart apps. Explorer writes each marker
 /// just before its pass, not after it (StartupHasBeenRun 30 ms before the first Startup folder app), so a marker alone
 /// does not mean the programs are running: `may_end_explorer` also waits until Explorer stops starting new ones.
-fn startup_run() -> bool {
+fn startup_markers() -> (bool, bool) {
     let k = format!(r"HKCU\{}", session_info());
     // read in place: this runs every 3 s during logon (it started two reg.exe processes each time)
-    ["RunStuffHasBeenRun", "StartupHasBeenRun"].iter().all(|n| winrust_common::reg::exists(&format!(r"{k}\{n}"), None))
+    let has = |n: &str| winrust_common::reg::exists(&format!(r"{k}\{n}"), None);
+    (has("RunStuffHasBeenRun"), has("StartupHasBeenRun"))
+}
+
+fn startup_run() -> bool { let (run, folder) = startup_markers(); run && folder }
+
+/// Whether Explorer already ran the pass an entry belongs to, from its two markers (Run keys, Startup folder).
+fn pass_ran(source: &str, markers: (bool, bool)) -> bool {
+    if source.contains("Startup folder") { markers.1 } else { markers.0 }
 }
 
 fn session_info() -> String {
@@ -526,9 +538,14 @@ fn missing_autostart<'a>(expected: &'a [String], seen: &std::collections::HashSe
 /// enabled apps then only came up 90 s after sign-in, started by us): past the settle time a quiet Explorer has
 /// finished its pass or is not going to run it, and the caller starts whatever is still missing itself.
 /// In every case Explorer must have started nothing new for `quiet`: ending it in the middle of a pass loses the rest (#159).
-fn may_end_explorer(markers: bool, since_start: Duration, _all_running: bool, untracked: usize, quiet: Duration) -> bool {
+fn may_end_explorer(markers: bool, since_start: Duration, _all_running: bool, untracked: usize, quiet: Duration, progress: bool) -> bool {
     let settle = Duration::from_secs(if untracked > 0 { 30 } else { 15 });
-    quiet >= AUTOSTART_QUIET && (markers || since_start >= AUTOSTART_GRACE || since_start >= settle)
+    // No progress at all (no expected program seen, Explorer started no child) past Explorer's own startup
+    // delay (~10 s): its pass is not coming, and waiting out the untracked settle only keeps the welcome
+    // screen up — the caller launches the missing entries itself, untracked ones included, so ending here
+    // loses nothing. With progress, the full settle still protects a slow pass.
+    let no_progress = !progress && since_start >= Duration::from_secs(15);
+    quiet >= AUTOSTART_QUIET && (markers || since_start >= AUTOSTART_GRACE || since_start >= settle || no_progress)
 }
 
 /// When Explorer last started a program: `kids` are its children now, `seen` the ones of the last look. Returns the
@@ -615,7 +632,7 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
     }
     // what the shell Explorer has started so far, and when it last started something (Startup folder shortcuts and Store
     // apps' startup tasks are its children too, even though we cannot name them in advance)
-    let (mut kids, mut last) = (vec![], began);
+    let (mut kids, mut last, mut primed) = (vec![], began, false);
     let mut seen_procs = std::collections::HashSet::new();
     loop {
         thread::sleep(Duration::from_secs(3));
@@ -628,18 +645,32 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
             stable = if bar_up() && up() { stable + 1 } else { 0 };
             record_running(&mut seen_procs, &winrust_common::proc::list());
             let missing = missing_autostart(&expected, &seen_procs);
-            last = last_start(&mut kids, winrust_common::proc::children(&winrust_common::proc::shell_explorers()), last, Instant::now());
-            if stable >= 3 && may_end_explorer(startup_run(), began.elapsed(), missing.is_empty(), untracked, last.elapsed()) {
-                log(&format!("autostart done (markers: {}, after {} s, last start {} s ago, not running: {:?})", startup_run(), began.elapsed().as_secs(), last.elapsed().as_secs(), missing));
+            // the first look only primes the child list: children Explorer already had are not a start we saw
+            let now_kids = winrust_common::proc::children(&winrust_common::proc::shell_explorers());
+            if primed { last = last_start(&mut kids, now_kids, last, Instant::now()); } else { kids = now_kids; primed = true; }
+            let progress = missing.len() < expected.len() || last > began;
+            if stable >= 3 && may_end_explorer(startup_run(), began.elapsed(), missing.is_empty(), untracked, last.elapsed(), progress) {
+                let markers = startup_markers();
+                log(&format!("autostart done (markers run/folder: {}/{}, after {} s, last start {} s ago, progress: {}, not running: {:?})", markers.0, markers.1, began.elapsed().as_secs(), last.elapsed().as_secs(), progress, missing));
                 let ended = kill_shell_explorer();
                 killed = true;
-                // Explorer never got to the Run keys (no marker): start what was never seen running ourselves.
-                // Only at sign-in, when there was an Explorer to end: a later start (after an update) must not reopen closed programs.
-                if ended && !startup_run() {
-                    record_running(&mut seen_procs, &winrust_common::proc::list());
-                    for c in autostart() {
-                        let (exe, _) = expected_autostart(std::slice::from_ref(&c));
-                        if !exe.is_empty() && !missing_autostart(&exe, &seen_procs).is_empty() { launch(&c); }
+                // Start ourselves every enabled entry of a pass Explorer never ran (its marker is absent) that
+                // was never seen running — untracked entries (shortcuts, scripts) included. Not gated on
+                // `ended`: when no shell Explorer is found to kill (already gone, or its command line is
+                // unreadable) the old gate launched nothing and the enabled apps simply never came up.
+                // A pass whose marker is present is left alone: Explorer ran it, and a later overlay start
+                // (after an update) must not reopen programs the user closed.
+                record_running(&mut seen_procs, &winrust_common::proc::list());
+                for (source, c) in autostart_cmds() {
+                    let (exe, _) = expected_autostart(std::slice::from_ref(&c));
+                    let seen = !exe.is_empty() && missing_autostart(&exe, &seen_procs).is_empty();
+                    if pass_ran(source, markers) {
+                        log(&format!("autostart takeover: skip [{source}] {c} (Explorer ran this pass)"));
+                    } else if seen {
+                        log(&format!("autostart takeover: skip [{source}] {c} (already seen running)"));
+                    } else {
+                        log(&format!("autostart takeover: launch [{source}] {c} (pass never ran, explorer ended: {ended})"));
+                        launch(&c);
                     }
                 }
             }
@@ -748,23 +779,35 @@ mod tests {
     #[test]
     fn ends_explorer_on_markers_or_after_grace() {
         let (s, q) = (Duration::from_secs, Duration::from_secs(8)); // q: Explorer has started nothing new for 8 s
-        assert!(may_end_explorer(true, s(9), false, 0, q));
-        assert!(may_end_explorer(false, s(90), false, 3, q)); // grace over, whatever is missing
+        assert!(may_end_explorer(true, s(9), false, 0, q, true));
+        assert!(may_end_explorer(false, s(90), false, 3, q, true)); // grace over, whatever is missing
         // after Explorer's startup delay, longer with shortcuts we cannot watch; a program Explorer never
         // started no longer holds the boot to the grace time, the caller starts it itself (#1043)
-        assert!(!may_end_explorer(false, s(9), true, 0, q));
-        assert!(may_end_explorer(false, s(15), true, 0, q));
-        assert!(may_end_explorer(false, s(15), false, 0, q)); // still missing, but Explorer is quiet: take over
-        assert!(!may_end_explorer(false, s(20), false, 1, q)); // untracked entries get their longer settle
-        assert!(may_end_explorer(false, s(30), false, 1, q));
+        assert!(!may_end_explorer(false, s(9), true, 0, q, true));
+        assert!(may_end_explorer(false, s(15), true, 0, q, true));
+        assert!(may_end_explorer(false, s(15), false, 0, q, true)); // still missing, but Explorer is quiet: take over
+        assert!(!may_end_explorer(false, s(20), false, 1, q, true)); // untracked entries get their longer settle
+        assert!(may_end_explorer(false, s(30), false, 1, q, true));
+        // nothing started at all and Explorer quiet past its startup delay: take over at 15 s instead of
+        // holding the welcome screen for the untracked settle; the caller launches the missing entries itself
+        assert!(!may_end_explorer(false, s(14), false, 5, q, false));
+        assert!(may_end_explorer(false, s(15), false, 5, q, false));
+        assert!(!may_end_explorer(false, s(15), false, 5, q, true)); // progress: a slow pass keeps its settle
+    }
+    #[test]
+    fn takeover_only_for_passes_explorer_never_ran() {
+        assert!(super::pass_ran("HKCU Run", (true, false)));
+        assert!(!super::pass_ran("HKLM Run32", (false, true)));
+        assert!(super::pass_ran("Common Startup folder", (false, true)));
+        assert!(!super::pass_ran("Startup folder", (true, false)));
     }
     #[test]
     fn waits_while_explorer_still_starts_programs() {
         // #159: the markers are written before Explorer starts the programs; ending it then lost the rest of the pass
         let recent = Duration::from_secs(2);
-        assert!(!may_end_explorer(true, Duration::from_secs(20), true, 0, recent));
-        assert!(!may_end_explorer(false, Duration::from_secs(90), false, 0, recent));
-        assert!(!may_end_explorer(false, Duration::from_secs(30), true, 1, recent));
+        assert!(!may_end_explorer(true, Duration::from_secs(20), true, 0, recent, true));
+        assert!(!may_end_explorer(false, Duration::from_secs(90), false, 0, recent, false));
+        assert!(!may_end_explorer(false, Duration::from_secs(30), true, 1, recent, true));
     }
     #[test]
     fn notices_each_program_explorer_starts() {

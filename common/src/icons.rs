@@ -83,6 +83,12 @@ fn probe(key: &str) -> (Stamp, Option<PathBuf>) {
 /// or missing one answers with what is known and refreshes in the background (the next repaint, at most a
 /// second later, sees a file that appeared, changed or went away - its mtime is part of the entry).
 pub fn custom_icon(key: &str) -> Option<PathBuf> {
+    custom_icon_stamped(key).map(|(p, _)| p)
+}
+
+/// As `custom_icon`, with the PNG's modification time: a listing cache keyed by it
+/// invalidates itself when the user replaces the file.
+pub fn custom_icon_stamped(key: &str) -> Option<(PathBuf, Option<std::time::SystemTime>)> {
     let key = custom_key(std::path::Path::new(key));
     let mut cache = CUSTOM.lock().unwrap();
     let fresh = cache.get(&key).is_some_and(|(at, _, _)| now_ms().saturating_sub(*at) <= 1000);
@@ -95,12 +101,17 @@ pub fn custom_icon(key: &str) -> Option<PathBuf> {
         // first sight of this key: one probe now would block paint, so answer "none yet" and let the thread fill it
         cache.entry(key.clone()).or_insert((now_ms(), None, None));
     }
-    cache.get(&key).and_then(|(_, _, p)| p.clone())
+    cache.get(&key).and_then(|(_, stamp, p)| p.clone().map(|p| (p, *stamp)))
 }
 
 /// As `custom_icon`, for a file or folder path (an app exe, a system folder, any folder).
 pub fn custom_icon_for(path: &std::path::Path) -> Option<PathBuf> {
     custom_icon(&custom_key(path))
+}
+
+/// As `custom_icon_stamped`, for a file or folder path.
+pub fn custom_icon_for_stamped(path: &std::path::Path) -> Option<(PathBuf, Option<std::time::SystemTime>)> {
+    custom_icon_stamped(&custom_key(path))
 }
 
 /// Drops every cached custom-icon answer (the next look probes again).

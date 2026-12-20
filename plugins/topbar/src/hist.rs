@@ -256,6 +256,9 @@ fn files_total(items: &[FileItem]) -> (u64, bool) {
 /// Re-stats every item through `stat` (path -> (size, is_dir), None = gone) and marks the missing ones.
 fn refresh_files(items: &mut [FileItem], stat: impl Fn(&str) -> Option<(Option<u64>, bool)>) {
     for item in items {
+        if !is_local_path(&item.path) {
+            continue;
+        }
         match stat(&item.path) {
             Some((size, dir)) => {
                 item.size = size;
@@ -268,6 +271,13 @@ fn refresh_files(items: &mut [FileItem], stat: impl Fn(&str) -> Option<(Option<u
             }
         }
     }
+}
+
+/// A plain drive path (`C:\...`). Network paths are never stat'ed: a dead share would stall the
+/// bar's UI thread, so their cards show no size and no missing mark (the paste target reports it).
+fn is_local_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
 fn stat_path(path: &str) -> Option<(Option<u64>, bool)> {
@@ -536,9 +546,13 @@ pub unsafe fn on_update(bar: HWND) {
                 let items = paths
                     .into_iter()
                     .map(|path| {
-                        let (size, dir, missing) = match stat_path(&path) {
-                            Some((size, dir)) => (size, dir, false),
-                            None => (None, false, true),
+                        let (size, dir, missing) = if !is_local_path(&path) {
+                            (None, false, false)
+                        } else {
+                            match stat_path(&path) {
+                                Some((size, dir)) => (size, dir, false),
+                                None => (None, false, true),
+                            }
                         };
                         FileItem { path, size, dir, missing }
                     })
@@ -557,21 +571,29 @@ pub unsafe fn on_update(bar: HWND) {
         }
     }
     if allowed && captured.is_none() && (has_dib || has_png) {
-        let mut dib = if has_dib { read_format(CF_DIB, MAX_IMAGE_BYTES).unwrap_or_default() } else { vec![] };
+        let dib = if has_dib { read_format(CF_DIB, MAX_IMAGE_BYTES).unwrap_or_default() } else { vec![] };
         let png = if has_png { read_format(png_fmt, MAX_IMAGE_BYTES) } else { None };
-        if dib.is_empty() {
-            if let Some(p) = &png {
-                dib = png_to_dib(p).unwrap_or_default();
-            }
-        }
-        let dims = dib_dims(&dib).or_else(|| png.as_deref().and_then(png_dims));
-        if let Some((w, h)) = dims {
-            if !dib.is_empty() || png.is_some() {
-                captured = Some(Content::Image { dib, png, w, h });
-            }
+        // A PNG-only copy gets its DIB decoded after the clipboard is closed (below), so the
+        // decode never holds other apps' clipboard access hostage.
+        let dims = dib_dims(&dib).or_else(|| png.as_deref().and_then(png_dims)).unwrap_or((0, 0));
+        if !dib.is_empty() || png.is_some() {
+            captured = Some(Content::Image { dib, png, w: dims.0, h: dims.1 });
         }
     }
     CloseClipboard();
+    if let Some(Content::Image { dib, png, w, h }) = &mut captured {
+        if dib.is_empty() {
+            if let Some(p) = png {
+                *dib = png_to_dib(p).unwrap_or_default();
+            }
+        }
+        if *w <= 0 || *h <= 0 {
+            if let Some((dw, dh)) = dib_dims(dib) {
+                *w = dw;
+                *h = dh;
+            }
+        }
+    }
     if let Some(c) = captured {
         HIST.with_borrow_mut(|v| push(v, c));
         if let Some(hw) = PANEL.with_borrow(|p| p.as_ref().map(|s| s.hwnd)) {
@@ -1529,6 +1551,10 @@ mod tests {
         assert_eq!(files_total(&items), (123, false)); // the folder's size is unknown: a lower bound
         refresh_files(&mut items, |p| if p.ends_with("two.bin") { None } else { Some((Some(5), false)) });
         assert!(!items[0].missing && items[2].missing && items[2].size.is_none());
+        let mut net = vec![file_item(r"\\server\share\a.txt", None)];
+        refresh_files(&mut net, |_| None);
+        assert!(!net[0].missing, "a network path is never stat'ed, so never marked missing");
+        assert!(is_local_path(r"C:\a") && !is_local_path(r"\\server\share"));
     }
 
     #[test]

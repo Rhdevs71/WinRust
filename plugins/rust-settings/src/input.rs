@@ -41,10 +41,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Styles(k) => Some(Act::Gallery(x, *k)),
             Row::Swatches(_) => Some(Act::Swatch(x)),
             Row::Preview(_) | Row::ThemePreview(_) => None,
-            Row::Toggle { key, name, on_when, default, .. } => {
-                let on = is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default);
-                Some(Act::Flip(key, name, if on { 1 - on_when } else { *on_when }))
-            }
+            Row::Toggle { key, name, on_when, on, .. } => Some(Act::Flip(key.clone(), name, if *on { 1 - on_when } else { *on_when })),
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
             Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
             Row::Startup(e) => e.writable.then(|| Act::Startup(e.clone())),
@@ -108,6 +105,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             }
         }
         Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause | Op::LivePlaylist | Op::LiveInterval | Op::LiveShuffle | Op::LiveFavOnly | Op::LiveParticles | Op::LiveParallax | Op::LiveClock | Op::LiveAudio => live::change(op),
+        Op::GameMode | Op::GameOverlay | Op::GameCapture | Op::ClipHistory | Op::AnimFx | Op::StickyKeys | Op::FilterKeys => extra::toggle(op),
         Op::FwDomain | Op::FwPrivate | Op::FwPublic | Op::SmartScreen | Op::Pua | Op::EdgeSmartScreen | Op::EdgePua | Op::Cfa | Op::MemoryIntegrity => security::toggle(op),
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
@@ -434,6 +432,16 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         ping();
                     }
                     Cmd::PickUpdate(id) => wu::pick(&id),
+                    Cmd::OpenSettings(uri) => winrust_common::settings::open_windows(uri),
+                    Cmd::ClearClip => {
+                        winrust_common::clipboard::request_clear();
+                        say(t!("Журнал буфера обмена очищен", "Clipboard history cleared", ja: "クリップボード履歴をクリアしました", pt: "Histórico da área de transferência limpo", zh: "剪贴板历史记录已清除", cs: "Historie schránky vymazána", es: "Historial del portapapeles borrado", de: "Zwischenablageverlauf gelöscht", fr: "Historique du presse-papiers effacé", tr: "Pano geçmişi temizlendi", tw: "剪貼簿歷程記錄已清除", ko: "클립보드 기록을 지웠습니다").into());
+                    }
+                    Cmd::Launch(exe) => {
+                        if std::process::Command::new(exe).spawn().is_err() {
+                            say(tf!("Не удалось запустить {}", "Could not start {}", ja: "{} を起動できませんでした", pt: "Não foi possível iniciar {}", zh: "无法启动 {}", cs: "{} se nepodařilo spustit", es: "No se pudo iniciar {}", de: "{} konnte nicht gestartet werden", fr: "Impossible de démarrer {}", tr: "{} başlatılamadı", tw: "無法啟動 {}", ko: "{}을(를) 시작할 수 없습니다", exe));
+                        }
+                    }
                     Cmd::Uninstall(..) | Cmd::BtDevice(_) | Cmd::Restore(_) | Cmd::RemoveExclusion(_) => {}
                 }
             }

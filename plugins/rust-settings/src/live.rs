@@ -307,24 +307,24 @@ pub(super) fn rows() -> Vec<Row> {
         return rows;
     }
     if displays().len() > 1 {
-        rows.push(Row::Cycle(t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이").into(), screen_text, Op::LiveScreen));
+        rows.push(Row::Cycle(t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이").into(), screen_text(), Op::LiveScreen));
     }
     rows.extend([
-        Row::Cycle(t!("Громкость", "Volume", ja: "音量", pt: "Volume", zh: "音量", es: "Volumen", de: "Lautstärke", tr: "Ses düzeyi", tw: "音量", ko: "볼륨").into(), volume_text, Op::LiveVolume),
-        Row::Cycle(t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度", ko: "속도").into(), speed_text, Op::LiveSpeed),
-        Row::Cycle(t!("Размещение", "Placement", ja: "表示方法", pt: "Ajuste", zh: "契合度", es: "Ajuste", de: "Anpassung", fr: "Ajustement", tr: "Yerleşim", tw: "顯示方式", ko: "맞춤 방식").into(), fit_text, Op::LiveFit),
-        Row::Switch(t!("Пауза в играх и на весь экран", "Pause in games and fullscreen", ja: "ゲームと全画面表示中は一時停止", pt: "Pausar em jogos e tela cheia", zh: "游戏和全屏时暂停", es: "Pausar en juegos y pantalla completa", de: "Bei Spielen und Vollbild anhalten", fr: "Pause en jeu et en plein écran", tr: "Oyunlarda ve tam ekranda duraklat", tw: "遊戲與全螢幕時暫停", ko: "게임 및 전체 화면에서 일시 중지").into(), pause_on, Op::LivePause),
-        Row::Switch(t!("Плейлист из галереи", "Gallery playlist").into(), playlist_on, Op::LivePlaylist),
-        Row::Cycle(t!("Смена каждые", "Change every").into(), interval_text, Op::LiveInterval),
-        Row::Switch(t!("В случайном порядке", "Shuffle").into(), shuffle_on, Op::LiveShuffle),
-        Row::Switch(t!("Только избранное", "Favourites only").into(), fav_only_on, Op::LiveFavOnly),
+        Row::Cycle(t!("Громкость", "Volume", ja: "音量", pt: "Volume", zh: "音量", es: "Volumen", de: "Lautstärke", tr: "Ses düzeyi", tw: "音量", ko: "볼륨").into(), volume_text(), Op::LiveVolume),
+        Row::Cycle(t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度", ko: "속도").into(), speed_text(), Op::LiveSpeed),
+        Row::Cycle(t!("Размещение", "Placement", ja: "表示方法", pt: "Ajuste", zh: "契合度", es: "Ajuste", de: "Anpassung", fr: "Ajustement", tr: "Yerleşim", tw: "顯示方式", ko: "맞춤 방식").into(), fit_text(), Op::LiveFit),
+        Row::Switch(t!("Пауза в играх и на весь экран", "Pause in games and fullscreen", ja: "ゲームと全画面表示中は一時停止", pt: "Pausar em jogos e tela cheia", zh: "游戏和全屏时暂停", es: "Pausar en juegos y pantalla completa", de: "Bei Spielen und Vollbild anhalten", fr: "Pause en jeu et en plein écran", tr: "Oyunlarda ve tam ekranda duraklat", tw: "遊戲與全螢幕時暫停", ko: "게임 및 전체 화면에서 일시 중지").into(), pause_on(), Op::LivePause),
+        Row::Switch(t!("Плейлист из галереи", "Gallery playlist").into(), playlist_on(), Op::LivePlaylist),
+        Row::Cycle(t!("Смена каждые", "Change every").into(), interval_text(), Op::LiveInterval),
+        Row::Switch(t!("В случайном порядке", "Shuffle").into(), shuffle_on(), Op::LiveShuffle),
+        Row::Switch(t!("Только избранное", "Favourites only").into(), fav_only_on(), Op::LiveFavOnly),
         Row::Item(t!("Избранное: текущие обои", "Favourite the playing wallpaper").into(), String::new(), Cmd::LiveFavCurrent),
         Row::Item(t!("Убрать текущие из галереи", "Remove the playing one from the gallery").into(), String::new(), Cmd::LiveRemoveCurrent),
         Row::Item(t!("Текущие — в очередь этого экрана", "Add the playing one to this display's queue").into(), String::new(), Cmd::LiveQueueCurrent),
-        Row::Cycle(t!("Частицы поверх обоев", "Particles over the wallpaper").into(), particles_text, Op::LiveParticles),
-        Row::Switch(t!("Параллакс от мыши", "Mouse parallax").into(), parallax_on, Op::LiveParallax),
-        Row::Switch(t!("Часы и дата", "Clock and date").into(), clock_on, Op::LiveClock),
-        Row::Switch(t!("Реакция на звук (визуализатор)", "React to sound (visualizer)").into(), audio_on, Op::LiveAudio),
+        Row::Cycle(t!("Частицы поверх обоев", "Particles over the wallpaper").into(), particles_text(), Op::LiveParticles),
+        Row::Switch(t!("Параллакс от мыши", "Mouse parallax").into(), parallax_on(), Op::LiveParallax),
+        Row::Switch(t!("Часы и дата", "Clock and date").into(), clock_on(), Op::LiveClock),
+        Row::Switch(t!("Реакция на звук (визуализатор)", "React to sound (visualizer)").into(), audio_on(), Op::LiveAudio),
         Row::Info(t!("Звук", "Sound").into(), t!("слушается только вывод, ничего не записывается и не отправляется", "only playback is listened to; nothing is recorded or sent").into()),
         Row::Item(t!("Выключить живые обои", "Turn live wallpaper off", ja: "ライブ壁紙をオフにする", pt: "Desativar plano de fundo animado", zh: "关闭动态壁纸", es: "Desactivar el fondo animado", de: "Live-Hintergrund ausschalten", fr: "Désactiver le fond animé", tr: "Canlı duvar kâğıdını kapat", tw: "關閉動態桌布", ko: "라이브 배경 화면 끄기").into(), String::new(), Cmd::LiveOff),
     ]);

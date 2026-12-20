@@ -79,6 +79,26 @@ impl Journal {
     }
 }
 
+/// The old HKCU values rust-settings recorded before changing them (%APPDATA%\WinRust\settings-backup.txt).
+/// That file is user-writable, so it is never replayed raw: only the allowlisted settings values
+/// (`i18n::journal::settings_restorable`) are put back, anything else in it is ignored. Best effort:
+/// a value that cannot be restored does not block the uninstall, and the file stays for a retry.
+pub(crate) fn restore_settings_backup() {
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let file = PathBuf::from(appdata).join(r"WinRust\settings-backup.txt");
+    let Ok(text) = fs::read_to_string(&file) else { return };
+    let Ok(entries) = i18n::journal::parse_all(&text) else { return };
+    let mut all = true;
+    for e in entries.iter().rev().filter(|e| i18n::journal::settings_restorable(e)) {
+        if restore(e).is_err() {
+            all = false;
+        }
+    }
+    if all {
+        let _ = fs::remove_file(&file);
+    }
+}
+
 fn restore(e: &Entry) -> Result<(), String> {
     match e {
         // the change itself may have failed: a value that is not there is already restored

@@ -165,12 +165,14 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_restore() {
-        assert_eq!(reg(Some(("REG_BINARY", "00ff"))).line(), None);
+        assert_eq!(reg(Some(("REG_BINARY", "00ff"))).line().as_deref(), Some(r"reg|HKLM\SOFTWARE\X|Debugger|REG_BINARY|00ff")); // hex, for UserPreferencesMask
+        assert_eq!(reg(Some(("REG_BINARY", "0f0"))).line(), None); // odd length is not bytes
+        assert_eq!(reg(Some(("REG_BINARY", "zz"))).line(), None);
         assert_eq!(reg(Some(("REG_SZ", "a\nb"))).line(), None);
         assert_eq!(Entry::Reg { key: "K".into(), name: "".into(), old: None }.line(), None);
         assert_eq!(Entry::Svc { name: "S".into(), mode: "boot".into() }.line(), None);
         assert_eq!(Entry::parse("svc|S|boot"), None);
-        assert_eq!(Entry::parse("reg|K|V|REG_BINARY|00"), None);
+        assert_eq!(Entry::parse("reg|K|V|REG_BINARY|00").and_then(|e| e.line()).as_deref(), Some("reg|K|V|REG_BINARY|00"));
     }
 
     #[test]

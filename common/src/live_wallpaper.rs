@@ -11,11 +11,30 @@ pub struct Live {
     pub video: String,
     /// (monitor key, video) of the displays with their own.
     pub per: Vec<(String, String)>,
+    /// The user's collection (video/GIF/picture), in playlist order.
+    pub gallery: Vec<Item>,
+    /// Rotate the gallery (or a display's own queue) instead of one fixed video.
+    pub playlist: bool,
+    pub interval_min: u32, // minutes between playlist steps, 1..=1440
+    pub shuffle: bool,
+    pub fav_only: bool, // the playlist plays favourites only
+    /// (monitor key, path) queue entries; a display with entries ignores the gallery.
+    pub queue: Vec<(String, String)>,
+    pub particles: u8, // 0 off, 1 snow, 2 stars, 3 leaves (overlay, capped count/fps)
+    pub parallax: bool,
+    pub clock: bool,       // time/date layer
+    pub audio_react: bool, // WASAPI loopback visualizer; off by default (privacy)
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Item {
+    pub path: String,
+    pub fav: bool,
 }
 
 impl Default for Live {
     fn default() -> Self {
-        Live { volume: 0, speed: 100, fit: false, pause: true, video: String::new(), per: vec![] }
+        Live { volume: 0, speed: 100, fit: false, pause: true, video: String::new(), per: vec![], gallery: vec![], playlist: false, interval_min: 15, shuffle: false, fav_only: false, queue: vec![], particles: 0, parallax: false, clock: false, audio_react: false }
     }
 }
 
@@ -31,6 +50,16 @@ impl Live {
                 "video" => l.video = v.into(),
                 // a device path holds no tab
                 "monitor" => l.per.extend(v.split_once('\t').map(|(m, p)| (m.into(), p.into()))),
+                "gallery" => l.gallery.extend(v.split_once('\t').filter(|(_, p)| !p.is_empty()).map(|(f, p)| Item { path: p.into(), fav: f == "1" })),
+                "queue" => l.queue.extend(v.split_once('\t').map(|(m, p)| (m.into(), p.into()))),
+                "playlist" => l.playlist = v == "1",
+                "interval" => l.interval_min = v.parse().map_or(l.interval_min, |n: u32| n.clamp(1, 1440)),
+                "shuffle" => l.shuffle = v == "1",
+                "favonly" => l.fav_only = v == "1",
+                "particles" => l.particles = v.parse().map_or(0, |n: u8| n.min(3)),
+                "parallax" => l.parallax = v == "1",
+                "clock" => l.clock = v == "1",
+                "audio" => l.audio_react = v == "1",
                 _ => {}
             }
         }
@@ -39,7 +68,11 @@ impl Live {
 
     pub fn text(&self) -> String {
         let per: String = self.per.iter().map(|(m, v)| format!("monitor={m}\t{v}\n")).collect();
-        format!("volume={}\nspeed={}\nfit={}\npause={}\nvideo={}\n{per}", self.volume, self.speed, self.fit as u8, self.pause as u8, self.video)
+        let gallery: String = self.gallery.iter().map(|i| format!("gallery={}\t{}\n", i.fav as u8, i.path)).collect();
+        let queue: String = self.queue.iter().map(|(m, v)| format!("queue={m}\t{v}\n")).collect();
+        format!("volume={}\nspeed={}\nfit={}\npause={}\nvideo={}\n{per}playlist={}\ninterval={}\nshuffle={}\nfavonly={}\nparticles={}\nparallax={}\nclock={}\naudio={}\n{gallery}{queue}",
+            self.volume, self.speed, self.fit as u8, self.pause as u8, self.video, self.playlist as u8, self.interval_min,
+            self.shuffle as u8, self.fav_only as u8, self.particles, self.parallax as u8, self.clock as u8, self.audio_react as u8)
     }
 
     /// The video for the display `monitor`, if it has one.
@@ -63,7 +96,45 @@ impl Live {
     }
 
     pub fn active(&self) -> bool {
-        !self.video.is_empty() || self.per.iter().any(|(_, v)| !v.is_empty())
+        !self.video.is_empty() || self.per.iter().any(|(_, v)| !v.is_empty()) || self.overlay_on()
+            || (self.playlist && (!self.gallery.is_empty() || !self.queue.is_empty()))
+    }
+
+    pub fn overlay_on(&self) -> bool {
+        self.particles > 0 || self.clock || self.audio_react
+    }
+
+    /// Adds to the collection once (case-insensitive path). true = it was new.
+    pub fn add_gallery(&mut self, path: &str) -> bool {
+        if path.is_empty() || self.gallery.iter().any(|i| i.path.eq_ignore_ascii_case(path)) {
+            return false;
+        }
+        self.gallery.push(Item { path: path.into(), fav: false });
+        true
+    }
+
+    pub fn remove_gallery(&mut self, path: &str) {
+        self.gallery.retain(|i| !i.path.eq_ignore_ascii_case(path));
+        self.queue.retain(|(_, p)| !p.eq_ignore_ascii_case(path));
+    }
+
+    pub fn toggle_fav(&mut self, path: &str) {
+        if let Some(i) = self.gallery.iter_mut().find(|i| i.path.eq_ignore_ascii_case(path)) {
+            i.fav = !i.fav;
+        }
+    }
+
+    /// What rotates on `monitor`: its own queue, else the gallery (favourites only when asked; none favourite = all).
+    pub fn queue_for(&self, monitor: &str) -> Vec<&str> {
+        let own: Vec<&str> = self.queue.iter().filter(|(m, _)| m.eq_ignore_ascii_case(monitor)).map(|(_, p)| p.as_str()).collect();
+        if !own.is_empty() {
+            return own;
+        }
+        let favs: Vec<&str> = self.gallery.iter().filter(|i| i.fav).map(|i| i.path.as_str()).collect();
+        if self.fav_only && !favs.is_empty() {
+            return favs;
+        }
+        self.gallery.iter().map(|i| i.path.as_str()).collect()
     }
 
     pub fn load() -> Live {
@@ -89,8 +160,96 @@ pub fn off() {
     let mut l = Live::load();
     if l.active() {
         l.set_video(None, "");
+        l.playlist = false; // a chosen picture must not be rotated away either
         let _ = l.save();
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind { Video, Gif, Image, Other }
+
+pub fn kind_of(path: &str) -> Kind {
+    let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" | "wmv" | "webm" | "mkv" => Kind::Video,
+        "gif" => Kind::Gif,
+        "jpg" | "jpeg" | "png" | "bmp" | "webp" => Kind::Image,
+        _ => Kind::Other,
+    }
+}
+
+/// The next playlist index; shuffle never repeats the current one when there is a choice.
+pub fn next_pick(len: usize, current: usize, shuffle: bool, seed: u64) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if !shuffle || len == 1 {
+        return Some((current + 1) % len);
+    }
+    let mut x = seed | 1; // xorshift64: no rand dependency for one pick
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    let mut n = (x % len as u64) as usize;
+    if n == current % len {
+        n = (n + 1) % len;
+    }
+    Some(n)
+}
+
+/// Pause decision: locked/display-off always (nothing is visible); fullscreen/game/covered only when the user asked.
+pub fn should_pause(pause_setting: bool, covered: bool, locked: bool, display_off: bool) -> bool {
+    locked || display_off || (pause_setting && covered)
+}
+
+/// One overlay particle in a `w`x`h` box; `phase` keeps stars twinkling out of sync.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Particle { pub x: f32, pub y: f32, pub speed: f32, pub size: f32, pub phase: f32 }
+
+pub const MAX_PARTICLES: usize = 90; // a layer, not a snowstorm: bounded paint cost
+
+pub fn seed_particles(w: f32, h: f32, seed: u64) -> Vec<Particle> {
+    let mut x = seed | 1;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % 10000) as f32 / 10000.0 };
+    (0..MAX_PARTICLES).map(|_| Particle { x: rnd() * w, y: rnd() * h, speed: 12.0 + rnd() * 30.0, size: 1.5 + rnd() * 3.0, phase: rnd() * 6.28 }).collect()
+}
+
+/// Advances particles `dt` seconds (snow/leaves fall and sway, stars stay and twinkle via phase).
+pub fn step_particles(ps: &mut [Particle], kind: u8, w: f32, h: f32, dt: f32, t: f32) {
+    for p in ps.iter_mut() {
+        if kind == 2 {
+            p.phase += dt * 2.0;
+            continue;
+        }
+        p.y += p.speed * dt * if kind == 3 { 0.7 } else { 1.0 };
+        p.x += (t * 0.9 + p.phase).sin() * 14.0 * dt;
+        if p.y > h + 6.0 {
+            p.y = -6.0;
+        }
+        if p.x < -6.0 {
+            p.x = w + 6.0;
+        } else if p.x > w + 6.0 {
+            p.x = -6.0;
+        }
+    }
+}
+
+/// RMS level of each of `bars.len()` equal slices of interleaved float samples, clamped 0..=1 (visualizer input).
+pub fn audio_bars(samples: &[f32], bars: &mut [f32]) {
+    if bars.is_empty() {
+        return;
+    }
+    let slice = (samples.len() / bars.len()).max(1);
+    for (i, b) in bars.iter_mut().enumerate() {
+        let part = &samples[i * slice..((i + 1) * slice).min(samples.len())];
+        let rms = if part.is_empty() { 0.0 } else { (part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32).sqrt() };
+        *b = (rms * 2.5).clamp(0.0, 1.0); // loopback music rarely peaks near 1.0 RMS
+    }
+}
+
+/// "HH:MM" plus a short date line, locale-free (the overlay has no language table of its own).
+pub fn clock_lines(hour: u32, minute: u32, day: u32, month: u32, year: u32) -> (String, String) {
+    (format!("{:02}:{:02}", hour % 24, minute % 60), format!("{:02}.{:02}.{}", day, month, year))
 }
 
 /// The part of an `iw`x`ih` picture that fills `w`x`h` without stretching: centred (x, y, width, height).
@@ -143,6 +302,53 @@ mod tests {
         l.set_video(None, "");
         assert!(!l.active() && l.video_for(r"\\?\DISPLAY#A").is_none());
         assert_eq!(Live::parse("volume=900\nspeed=x\n"), Live { volume: 100, ..Live::default() });
+    }
+
+    #[test]
+    fn gallery_playlist_and_overlay_survive_the_file() {
+        let mut l = Live { playlist: true, interval_min: 30, shuffle: true, particles: 1, clock: true, ..Live::default() };
+        assert!(l.add_gallery(r"C:\a.mp4") && !l.add_gallery(r"c:\A.MP4"));
+        l.add_gallery(r"C:\b.gif");
+        l.toggle_fav(r"C:\b.gif");
+        l.queue.push((r"\\?\DISPLAY#A".into(), r"C:\a.mp4".into()));
+        assert_eq!(Live::parse(&l.text()), l);
+        assert_eq!(l.queue_for(r"\\?\display#a"), [r"C:\a.mp4"]); // own queue wins
+        l.fav_only = true;
+        assert_eq!(l.queue_for("other"), [r"C:\b.gif"]);
+        l.remove_gallery(r"C:\b.gif");
+        assert_eq!(l.queue_for("other"), [r"C:\a.mp4"]); // no favourites left: all, never an empty rotation
+        assert!(l.active() && l.overlay_on() && !l.audio_react); // audio reaction is off unless chosen
+        assert_eq!(Live::parse("interval=99999\nparticles=9\n"), Live { interval_min: 1440, particles: 3, ..Live::default() });
+    }
+
+    #[test]
+    fn rotation_pause_and_kinds() {
+        assert_eq!(next_pick(0, 0, false, 1), None);
+        assert_eq!(next_pick(3, 2, false, 1), Some(0));
+        for seed in 0..50 {
+            assert_ne!(next_pick(4, 1, true, seed), Some(1));
+        }
+        assert!(should_pause(false, false, true, false) && should_pause(false, false, false, true));
+        assert!(should_pause(true, true, false, false) && !should_pause(false, true, false, false));
+        assert_eq!(kind_of(r"C:\x.GIF"), Kind::Gif);
+        assert_eq!(kind_of("y.png"), Kind::Image);
+        assert_eq!(kind_of("z.mp4"), Kind::Video);
+    }
+
+    #[test]
+    fn particles_stay_in_the_box_and_bars_clamp() {
+        let mut ps = seed_particles(800.0, 600.0, 42);
+        assert_eq!(ps.len(), MAX_PARTICLES);
+        for i in 0..600 {
+            step_particles(&mut ps, 1, 800.0, 600.0, 1.0 / 15.0, i as f32 / 15.0);
+        }
+        assert!(ps.iter().all(|p| p.y <= 606.0 && (-6.0..=806.0).contains(&p.x)));
+        let mut bars = [0.0f32; 4];
+        audio_bars(&[0.0; 16], &mut bars);
+        assert_eq!(bars, [0.0; 4]);
+        audio_bars(&[1.0; 16], &mut bars);
+        assert_eq!(bars, [1.0; 4]);
+        assert_eq!(clock_lines(9, 5, 3, 1, 2027), ("09:05".into(), "03.01.2027".into()));
     }
 
     #[test]

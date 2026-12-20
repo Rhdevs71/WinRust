@@ -17,6 +17,11 @@ foreach ($r in $runs) {
     $sel = $r[1]
     cargo clippy @sel --all-targets -- -D warnings; $c = $LASTEXITCODE
     if (-not $c) { cargo test @sel; $c = $LASTEXITCODE }
+    # the Cloud helper's Telegram client is behind a default-off feature; gate it explicitly
+    if (-not $c -and $r[0] -eq $root -and (-not $Package -or $Package -eq 'rs-cloud')) {
+        cargo clippy -p rs-cloud --features telegram --all-targets -- -D warnings; $c = $LASTEXITCODE
+        if (-not $c) { cargo test -p rs-cloud --features telegram; $c = $LASTEXITCODE }
+    }
     Pop-Location
     if ($c) { Write-Host "check: FAILED in $($r[0])" -ForegroundColor Red; exit 1 }
 }

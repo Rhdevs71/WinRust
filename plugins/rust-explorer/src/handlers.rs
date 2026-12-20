@@ -266,11 +266,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 });
                 if let Some((cached, fetch, i, thumb_list)) = need_icon {
                     let sys = match fetch {
-                        Some((dir, name, is_dir)) => {
-                            let idx = icon_of(&dir.join(&name), is_dir);
-                            store_row_icon(&dir, i, &name, is_dir, idx);
-                            idx
-                        }
+                        Some((dir, name, is_dir)) => paint_icon(list, &dir, i, &name, is_dir).0, // own-icons land via WM_ICON (#1005)
                         None => cached,
                     };
                     it.iImage = match thumb_list {
@@ -327,6 +323,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 let asc = if SORT_COL.load(Relaxed) == c { !SORT_ASC.load(Relaxed) } else { true };
                 SORT_COL.store(c, Relaxed);
                 SORT_ASC.store(asc, Relaxed);
+                remember_folder_view(&cur_dir());
                 let n = ST.with_borrow_mut(|st| sort_and_regroup(st, c, asc));
                 ui::measure_columns(list, true); // the sort arrow moved: keep the widths the user set, widen if the arrow needs it
                 reset_thumbs();
@@ -540,7 +537,7 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
     if let Some(act) = resolve_explorer_shortcut(&sc::snapshot(), vk, mods, desk(), this_pc(&dir)) {
         match act {
             Action::ExplorerParent => if let Some(p) = up_target(&dir) { load(h, p); }
-            Action::ExplorerQuickLook => if let Some(p) = paths.first().filter(|p| p.is_file()) { unsafe { activate(h, p.clone(), false) }; }
+            Action::ExplorerQuickLook => if let Some(p) = paths.first().filter(|p| p.is_file()) { if !unsafe { preview::quick_look(list, p) } { unsafe { activate(h, p.clone(), false) }; } }
             Action::ExplorerSearch => search_focus(),
             Action::ExplorerAddress => address_focus(),
             Action::ExplorerToggleView => toggle_view(h),

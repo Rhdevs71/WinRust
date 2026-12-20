@@ -211,7 +211,7 @@ pub const MAX_PARTICLES: usize = 90; // a layer, not a snowstorm: bounded paint 
 pub fn seed_particles(w: f32, h: f32, seed: u64) -> Vec<Particle> {
     let mut x = seed | 1;
     let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % 10000) as f32 / 10000.0 };
-    (0..MAX_PARTICLES).map(|_| Particle { x: rnd() * w, y: rnd() * h, speed: 12.0 + rnd() * 30.0, size: 1.5 + rnd() * 3.0, phase: rnd() * 6.28 }).collect()
+    (0..MAX_PARTICLES).map(|_| Particle { x: rnd() * w, y: rnd() * h, speed: 12.0 + rnd() * 30.0, size: 1.5 + rnd() * 3.0, phase: rnd() * std::f32::consts::TAU }).collect()
 }
 
 /// Advances particles `dt` seconds (snow/leaves fall and sway, stars stay and twinkle via phase).

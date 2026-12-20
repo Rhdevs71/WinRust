@@ -352,7 +352,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
             let live = cell.borrow();
             let t = OVERLAY_T.get();
             if live.particles > 0 {
-                if let Some(ps2) = OVERLAY_PARTICLES.with(|p| p.borrow().iter().find(|(h, _)| *h as usize == hwnd as usize).map(|(_, v)| v.clone())) {
+                if let Some(ps2) = OVERLAY_PARTICLES.with(|p| p.borrow().iter().find(|(h, _)| std::ptr::eq(*h, hwnd)).map(|(_, v)| v.clone())) {
                     let (mut ox, mut oy) = (0.0f32, 0.0f32);
                     if live.parallax {
                         let (mut cur, mut wr) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });

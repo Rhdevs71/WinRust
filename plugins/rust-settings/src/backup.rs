@@ -6,7 +6,7 @@
 use std::io::Write;
 use winrust_common::{journal::Entry, reg};
 
-pub(super) fn file() -> Option<std::path::PathBuf> {
+fn file() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(r"WinRust\settings-backup.txt"))
 }
 

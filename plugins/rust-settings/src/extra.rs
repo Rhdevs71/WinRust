@@ -35,7 +35,7 @@ fn open_row(label: String, uri: &'static str) -> Row {
 // ---- Notifications ----
 
 /// "Microsoft.WindowsStore_8wekyb3d8bbwe!App" -> "Microsoft WindowsStore"; a plain sender name stays as it is.
-pub(super) fn app_label(key: &str) -> String {
+fn app_label(key: &str) -> String {
     let name = key.split('!').next().unwrap_or(key);
     let name = match name.rsplit_once('_') {
         // the package family suffix: 13 lower-case letters/digits after the last underscore
@@ -141,7 +141,7 @@ fn time_fmt_text() -> String {
 }
 
 /// "UTC+7" / "UTC-5:30" from a TIME_ZONE_INFORMATION bias (minutes west of UTC).
-pub(super) fn utc_offset_text(bias: i32) -> String {
+fn utc_offset_text(bias: i32) -> String {
     let east = -bias;
     let (sign, a) = if east < 0 { ("-", -east) } else { ("+", east) };
     if a % 60 == 0 { format!("UTC{sign}{}", a / 60) } else { format!("UTC{sign}{}:{:02}", a / 60, a % 60) }
@@ -162,7 +162,7 @@ fn now_and_zone() -> (String, String) {
 }
 
 /// A keyboard layout id ("00000409") as a name; the common ones, the id itself otherwise.
-pub(super) fn klid_name(id: &str) -> String {
+fn klid_name(id: &str) -> String {
     let name = match id.to_ascii_lowercase().as_str() {
         "00000409" => "English (US)",
         "00000809" => "English (UK)",

@@ -606,6 +606,11 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     shellwin::navigated(&dir);
     if !desk() { list_view(list, this_pc(&dir)); unsafe { ui::measure_columns(main_list, same) }; ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
+    if !desk() && from != dir {
+        // a real navigation (not a reload of the same folder): feed Frequent/Recent, then show it
+        pins::record_visit(&dir);
+        ui::nav_refresh_quick();
+    }
     ui::nav_dirty(); // the pane highlights where we are
     if desk() {
         put(list, LVM_DELETEALLITEMS, 0, 0);

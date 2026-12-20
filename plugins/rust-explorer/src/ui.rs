@@ -2153,6 +2153,7 @@ thread_local! {
     static NAVSCROLL: Cell<i32> = const { Cell::new(0) }; // px the pane is scrolled down (many drives, #326)
     static KNOWN_FOLDERS: std::cell::OnceCell<Vec<pins::KnownFolder>> = const { std::cell::OnceCell::new() };
     static PIN_COUNT: Cell<usize> = const { Cell::new(0) };
+    static QUICK_COUNT: Cell<usize> = const { Cell::new(0) }; // pins + Frequent/Recent headings and rows, after FIRST_PIN
     static NAVDRAG: Cell<Option<(usize, i32, bool)>> = const { Cell::new(None) }; // a pin pressed: (its row, y at the press, being dragged)
     static NAVGAP: Cell<Option<usize>> = const { Cell::new(None) }; // the gap between pins a dragged one would land in
     static NAV_W_CUR: Cell<i32> = const { Cell::new(-1) };
@@ -2242,6 +2243,31 @@ fn pin_rows() -> Vec<NavItem> {
     })
 }
 
+/// Everything under the Quick access heading, in order: the pins, then Frequent, then Recent
+/// (headings only when a section has rows). Returns the rows and how many of them are pins.
+fn quick_rows() -> (Vec<NavItem>, usize) {
+    let mut rows = pin_rows();
+    let pin_count = rows.len();
+    let home = PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default());
+    let mut exclude: Vec<PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
+    exclude.push(home);
+    let (frequent, recent) = pins::frequent_recent(&exclude);
+    let head = |lbl: &str| NavItem { title: lbl.into(), path: PathBuf::new(), glyph: "", cap: None };
+    let row = |path: PathBuf, glyph: &'static str| {
+        let title = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        NavItem { title, path, glyph, cap: None }
+    };
+    if !frequent.is_empty() {
+        rows.push(head(t!("Частые", "Frequent", ja: "よく使う項目", pt: "Frequentes", zh: "常用", es: "Frecuentes", de: "Häufig", fr: "Fréquents", tr: "Sık kullanılanlar", tw: "常用")));
+        rows.extend(frequent.into_iter().map(|p| row(p, "\u{E735}")));
+    }
+    if !recent.is_empty() {
+        rows.push(head(t!("Недавние", "Recent", ja: "最近使った項目", pt: "Recentes", zh: "最近", es: "Recientes", de: "Zuletzt verwendet", fr: "Récents", tr: "Son kullanılanlar", tw: "最近")));
+        rows.extend(recent.into_iter().map(|p| row(p, "\u{E81C}")));
+    }
+    (rows, pin_count)
+}
+
 pub fn pin_action(path: &Path) -> Option<pins::Action> {
     KNOWN_FOLDERS.with(|cell| {
         let folders = cell.get_or_init(pins::known_folders);
@@ -2257,15 +2283,16 @@ pub fn save_pin_place(path: &Path, to: usize) -> std::io::Result<()> {
     KNOWN_FOLDERS.with(|cell| pins::move_to(path, to, cell.get_or_init(pins::known_folders)))
 }
 
-/// Update pins without rescanning the drives and portable devices.
-pub fn nav_refresh_pins() {
+/// Update the pins and Frequent/Recent sections without rescanning the drives and portable devices.
+pub fn nav_refresh_quick() {
     if NAVWND.get() == 0 { return; }
-    let rows = pin_rows();
+    let (rows, pin_count) = quick_rows();
     let changed = NAV.with_borrow_mut(|nav| {
-        let range = FIRST_PIN..FIRST_PIN + PIN_COUNT.get();
+        let range = FIRST_PIN..FIRST_PIN + QUICK_COUNT.get();
         let Some(old) = nav.get(range.clone()) else { return false; };
         if old == rows { return false; }
-        PIN_COUNT.set(rows.len());
+        PIN_COUNT.set(pin_count);
+        QUICK_COUNT.set(rows.len());
         nav.splice(range, rows);
         true
     });
@@ -2411,8 +2438,8 @@ pub fn nav_init(h: HWND) {
     let home = PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default());
     let head = |lbl: &str| NavItem { title: lbl.into(), path: PathBuf::new(), glyph: "", cap: None };
     let mut v = vec![head(t!("Быстрый доступ", "Quick access", ja: "クイック アクセス", pt: "Acesso rápido", zh: "快速访问", es: "Acceso rápido", de: "Schnellzugriff", fr: "Accès rapide", tr: "Hızlı erişim", tw: "快速存取", ko: "빠른 액세스")), NavItem { title: t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页", es: "Inicio", de: "Start", fr: "Accueil", tr: "Ana sayfa", tw: "首頁", ko: "홈").into(), path: home.clone(), glyph: "\u{E80F}", cap: None }];
-    let rows = pin_rows();
-    let pin_count = rows.len();
+    let (rows, pin_count) = quick_rows();
+    let quick_count = rows.len();
     v.extend(rows);
     if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
         v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
@@ -2433,6 +2460,7 @@ pub fn nav_init(h: HWND) {
     }
     NAV.with_borrow_mut(|n| *n = v);
     PIN_COUNT.set(pin_count);
+    QUICK_COUNT.set(quick_count);
 }
 
 
@@ -2724,10 +2752,13 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             if NAV_DRAG.get().is_none() && !nav_on_grip(h, x) {
+                let mut at = POINT { x, y };
+                ClientToScreen(h, &mut at);
                 if let Some((i, path)) = nav_at(y).filter(|(_, p)| p.as_os_str() != MAPDRIVE) {
-                    let mut at = POINT { x, y };
-                    ClientToScreen(h, &mut at);
                     crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), at);
+                } else {
+                    // a heading or empty pane: the Frequent/Recent switches live here
+                    crate::quick_access_menu(GetParent(h), at);
                 }
             }
         }

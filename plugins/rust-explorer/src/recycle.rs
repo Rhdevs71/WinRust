@@ -2,7 +2,7 @@
 //! and restores / deletes by moving or removing the $R files, so it works without Explorer. It looks like the file
 //! manager: a painted header (bin icon, title, summary, search box, pill buttons) over a list whose rows are drawn by hand.
 #![allow(unsafe_op_in_unsafe_fn)] // Win32 calls throughout, as in main.rs
-use super::{icon_of, menu, name_key, put, size_text, sort_by, ui, w, warn, SORT_ASC, SORT_COL};
+use super::{icon_of, jobs, menu, name_key, put, size_text, sort_by, ui, w, warn, SORT_ASC, SORT_COL, WM_JOB};
 use std::{cell::{Cell, RefCell}, fs, io, path::{Path, PathBuf}, ptr, sync::atomic::Ordering::Relaxed};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT}, Shell::*, WindowsAndMessaging::*}};
 use winrust_common::{style::mix, t, tf};
@@ -200,14 +200,34 @@ pub fn restore_into(data: &Path, dir: &Path) -> io::Result<()> {
 
 /// Deletes an item for good.
 pub fn purge(it: &Item) -> io::Result<()> {
-    remove_all(&it.data)?;
+    purge_with(it, &mut |_| true).map(|_| ())
+}
+
+/// Like `purge`, but `step` is asked before every file/folder: returning false stops the delete
+/// (Ok(false); what is already gone stays gone, the `$I` file stays so the rest can be retried).
+pub fn purge_with(it: &Item, step: &mut dyn FnMut(&Path) -> bool) -> io::Result<bool> {
+    if !remove_all_with(&it.data, step)? {
+        return Ok(false);
+    }
     let _ = fs::remove_file(&it.info);
-    Ok(())
+    Ok(true)
 }
 
 /// Removes a file or a folder tree, read-only files too. Links and junctions are removed, never followed.
 fn remove_all(p: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(p)?;
+    remove_all_with(p, &mut |_| true).map(|_| ())
+}
+
+/// `remove_all` with a checkpoint before each node, for the background purge job's pause/cancel.
+fn remove_all_with(p: &Path, step: &mut dyn FnMut(&Path) -> bool) -> io::Result<bool> {
+    if !step(p) {
+        return Ok(false);
+    }
+    let m = match fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true), // already gone: the goal is met
+        Err(e) => return Err(e),
+    };
     if m.permissions().readonly() {
         let mut pm = m.permissions();
         #[allow(clippy::permissions_set_readonly_false)] // Windows only: no Unix mode bits to widen
@@ -215,13 +235,18 @@ fn remove_all(p: &Path) -> io::Result<()> {
         let _ = fs::set_permissions(p, pm);
     }
     if m.is_dir() && !m.file_type().is_symlink() {
-        for e in fs::read_dir(p)? { remove_all(&e?.path())?; }
-        fs::remove_dir(p)
+        for e in fs::read_dir(p)? {
+            if !remove_all_with(&e?.path(), step)? {
+                return Ok(false);
+            }
+        }
+        fs::remove_dir(p)?;
     } else if std::os::windows::fs::FileTypeExt::is_symlink_dir(&m.file_type()) {
-        fs::remove_dir(p) // a junction or folder link: only the link goes (is_dir() is false for it)
+        fs::remove_dir(p)?; // a junction or folder link: only the link goes (is_dir() is false for it)
     } else {
-        fs::remove_file(p)
+        fs::remove_file(p)?;
     }
+    Ok(true)
 }
 
 /// Orders the items by the sorted column: 0 name, 1 original folder, 2 date deleted, 3 size.
@@ -274,6 +299,9 @@ fn glyph(id: usize) -> &'static str {
 fn count() -> usize { ITEMS.with_borrow(|v| v.len()) }
 
 fn enabled(id: usize) -> bool {
+    if jobs::busy() {
+        return false; // a purge is running: restore/delete would race it (Cancel lives in the progress dialog and on Esc)
+    }
     match id { RESTORE | DELETE => !selected().is_empty(), _ => count() > 0 }
 }
 
@@ -307,6 +335,9 @@ unsafe fn search_rect(h: HWND) -> RECT {
 
 /// "5 275 items · 12.4 GB", or that the bin is empty.
 fn summary() -> String {
+    if let Some(s) = jobs::status_text() {
+        return s; // the purge job's progress, in the status line under the title
+    }
     ALL.with_borrow(|v| {
         if v.is_empty() { return t!("Пусто", "Empty", ja: "空です", pt: "Vazia", zh: "空", es: "Vaciar", de: "Leer", fr: "Vider", tr: "Boşalt", tw: "空").to_string(); }
         let shown = ITEMS.with_borrow(|s| s.len());
@@ -578,6 +609,14 @@ unsafe fn each(h: HWND, idx: &[usize], op: impl Fn(&Item) -> io::Result<()>) {
     if !failed.is_empty() { warn(h, &failed.join("\n")); }
 }
 
+/// Starts the background purge; the header greys out and the summary line becomes the progress text
+/// until WM_JOB reloads the list.
+unsafe fn purge_in_background(h: HWND, items: Vec<Item>, emptying: bool) {
+    if jobs::purge_bin(h as isize, items, emptying) {
+        InvalidateRect(h, ptr::null(), 0);
+    }
+}
+
 unsafe fn command(h: HWND, id: usize) {
     let all: Vec<usize> = (0..count()).collect();
     match id {
@@ -590,14 +629,16 @@ unsafe fn command(h: HWND, id: usize) {
         DELETE => {
             let sel = selected();
             if !sel.is_empty() && ask(h, &tf!("Удалить навсегда ({})? Это нельзя отменить.", "Delete {} item(s) permanently? This cannot be undone.", ja: "{} 個の項目を完全に削除しますか? 元に戻せません。", pt: "Excluir {} item(ns) permanentemente? Isso não pode ser desfeito.", zh: "永久删除 {} 个项目？此操作无法撤消。", es: "¿Eliminar {} elemento(s) de forma permanente? No se puede deshacer.", de: "{} Elemente endgültig löschen? Das kann nicht rückgängig gemacht werden.", fr: "Supprimer définitivement {} élément(s) ? Cette action est irréversible.", tr: "{} öğe kalıcı olarak silinsin mi? Bu işlem geri alınamaz.", tw: "確定要永久刪除 {} 個項目嗎？此動作無法復原。", sel.len())) {
-                each(h, &sel, purge);
+                let items: Vec<Item> = ITEMS.with_borrow(|v| sel.iter().filter_map(|&i| v.get(i).cloned()).collect());
+                purge_in_background(h, items, false);
             }
         }
         EMPTY => {
-            let all: Vec<usize> = (0..ALL.with_borrow(|v| v.len())).collect(); // the whole bin, whatever the search shows
-            if !all.is_empty() && ask(h, &tf!("Очистить корзину ({})? Это нельзя отменить.", "Empty the Recycle Bin ({} item(s))? This cannot be undone.", ja: "ごみ箱を空にしますか ({} 個)? 元に戻せません。", pt: "Esvaziar a Lixeira ({} item(ns))? Isso não pode ser desfeito.", zh: "清空回收站（{} 个项目）？此操作无法撤消。", es: "¿Vaciar la Papelera de reciclaje ({} elemento(s))? No se puede deshacer.", de: "Papierkorb leeren ({} Elemente)? Das kann nicht rückgängig gemacht werden.", fr: "Vider la Corbeille ({} élément(s)) ? Cette action est irréversible.", tr: "Geri Dönüşüm Kutusu boşaltılsın mı ({} öğe)? Bu işlem geri alınamaz.", tw: "確定要清理資源回收筒（{} 個項目）嗎？此動作無法復原。", all.len())) {
-                SHEmptyRecycleBinW(h, ptr::null(), SHERB_NOCONFIRMATION);
-                reload(h);
+            // The whole bin, whatever the search shows. Purged item by item on the job thread (cancellable,
+            // with progress) instead of one blocking SHEmptyRecycleBinW call.
+            let items: Vec<Item> = ALL.with_borrow(|v| v.clone());
+            if !items.is_empty() && ask(h, &tf!("Очистить корзину ({})? Это нельзя отменить.", "Empty the Recycle Bin ({} item(s))? This cannot be undone.", ja: "ごみ箱を空にしますか ({} 個)? 元に戻せません。", pt: "Esvaziar a Lixeira ({} item(ns))? Isso não pode ser desfeito.", zh: "清空回收站（{} 个项目）？此操作无法撤消。", es: "¿Vaciar la Papelera de reciclaje ({} elemento(s))? No se puede deshacer.", de: "Papierkorb leeren ({} Elemente)? Das kann nicht rückgängig gemacht werden.", fr: "Vider la Corbeille ({} élément(s)) ? Cette action est irréversible.", tr: "Geri Dönüşüm Kutusu boşaltılsın mı ({} öğe)? Bu işlem geri alınamaz.", tw: "確定要清理資源回收筒（{} 個項目）嗎？此動作無法復原。", items.len())) {
+                purge_in_background(h, items, true);
             }
         }
         _ => {}
@@ -691,6 +732,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             match nm.code {
                 NM_CUSTOMDRAW => return draw(lp),
                 LVN_BEGINDRAG => {
+                    if jobs::busy() { return 0; } // dragging a $R file out mid-purge would race the delete
                     let sel = selected();
                     let mut paths: Vec<PathBuf> = ITEMS.with_borrow(|v| sel.iter().filter_map(|&i| v.get(i).map(|it| it.data.clone())).collect());
                     // shortcut: one drag takes one drive's bin (the shell needs one parent folder)
@@ -710,6 +752,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LVN_KEYDOWN => {
                     use winrust_common::shortcuts::{current_mods, get, Action};
                     let vk = (*(lp as *const NMLVKEYDOWN)).wVKey as u32;
+                    if vk == 0x1B && jobs::busy() {
+                        jobs::cancel();
+                        return 0;
+                    }
                     let mods = current_mods();
                     if get(Action::ExplorerRefresh).matches(mods, vk) {
                         reload(h);
@@ -738,6 +784,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 _ => {}
             }
             0
+        }
+        WM_JOB => {
+            let done = *Box::from_raw(wp as *mut jobs::JobDone);
+            reload(h); // whatever the purge removed (or a cancel left) is what the list shows now
+            if let Some(e) = done.err { warn(h, &e); }
+            0
+        }
+        WM_CLOSE => {
+            if jobs::busy() {
+                jobs::cancel(); // the window stays until the job reports back and the list is true again
+                0
+            } else {
+                DefWindowProcW(h, m, wp, lp)
+            }
         }
         WM_DESTROY => { PostQuitMessage(0); 0 }
         _ => DefWindowProcW(h, m, wp, lp),
@@ -768,6 +828,27 @@ mod tests {
         super::remove_all(&d.join("item")).unwrap();
         assert!(!d.join("item").exists());
         assert!(d.join("target/keep.txt").is_file(), "the junction's target is not the bin's to delete");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_purge_stops_and_keeps_the_rest() {
+        let d = std::env::temp_dir().join(format!("rx-bin-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("item/sub")).unwrap();
+        std::fs::write(d.join("item/a.txt"), "x").unwrap();
+        std::fs::write(d.join("item/sub/b.txt"), "x").unwrap();
+        // stop at the second node: the tree must still be there, not half-claimed as deleted
+        let mut steps = 0;
+        let done = super::remove_all_with(&d.join("item"), &mut |_| {
+            steps += 1;
+            steps < 2
+        }).unwrap();
+        assert!(!done && d.join("item").exists());
+        // an already-gone path is success, so a retry after a partial purge can finish the job
+        assert!(super::remove_all_with(&d.join("gone"), &mut |_| true).unwrap());
+        assert!(super::remove_all_with(&d.join("item"), &mut |_| true).unwrap());
+        assert!(!d.join("item").exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 

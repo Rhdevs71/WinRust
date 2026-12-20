@@ -180,7 +180,7 @@ pub fn toggle_pause() -> bool {
 
 /// What a job posts back to the window as WM_JOB: the error (if any), an undo record for a finished file
 /// operation, and whether a failed job already changed the disk (so older undo entries must be blocked).
-pub(super) struct JobDone { pub err: Option<String>, pub undo: Option<UndoAction>, pub invalidate_undo: bool }
+pub(crate) struct JobDone { pub err: Option<String>, pub undo: Option<UndoAction>, pub invalidate_undo: bool }
 
 pub(super) enum JobProduct { Undo(UndoAction), Invalidate, None }
 
@@ -652,6 +652,44 @@ pub fn delete(h: isize, from: Vec<PathBuf>) -> bool {
             return Err(JobError { message: tf!("Не удалено: {}", "Could not delete: {}", ja: "削除できませんでした: {}", pt: "Não foi possível excluir: {}", zh: "无法删除：{}", es: "No se pudo eliminar: {}", de: "Konnte nicht löschen: {}", fr: "Impossible de supprimer : {}", tr: "Silinemedi: {}", tw: "無法刪除：{}", errors[..errors.len().min(5)].join("\n")), invalidate_undo: true });
         }
         Ok(JobProduct::Invalidate)
+    })
+}
+
+/// Permanently deletes Recycle Bin items on the background thread (the bin window's Delete and
+/// Empty): progress in the status line and the progress dialog, pause/cancel between files, and
+/// WM_JOB to the bin window when done so it reloads. A cancelled item keeps its `$I` file, so what
+/// is left stays listed and can be deleted again.
+pub fn purge_bin(h: isize, items: Vec<super::recycle::Item>, emptying: bool) -> bool {
+    let what = if emptying { t!("Очистка корзины", "Emptying the Recycle Bin", ja: "ごみ箱を空にしています", pt: "Esvaziando a Lixeira", zh: "正在清空回收站", es: "Vaciando la Papelera de reciclaje", de: "Papierkorb wird geleert", fr: "Vidage de la Corbeille", tr: "Geri Dönüşüm Kutusu boşaltılıyor", tw: "正在清理資源回收筒") } else { t!("Удаление", "Deleting", ja: "削除中", pt: "Excluindo", zh: "正在删除", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除") }.to_string();
+    spawn(h, what, move |p| {
+        p.total_files.store(items.len() as u64, Relaxed);
+        p.total_bytes.store(items.iter().map(|i| i.size).sum(), Relaxed);
+        let mut errors: Vec<String> = vec![];
+        for item in &items {
+            if !p.wait() {
+                break;
+            }
+            p.set_current(&item.orig);
+            match super::recycle::purge_with(item, &mut |path| {
+                p.set_current(path);
+                p.wait()
+            }) {
+                Ok(true) => {
+                    p.files.fetch_add(1, Relaxed);
+                    p.bytes.fetch_add(item.size, Relaxed);
+                }
+                Ok(false) => break, // cancelled inside this item: the rest stays in the bin
+                Err(e) => errors.push(format!("{}: {e}", item.orig.display())),
+            }
+        }
+        if errors.is_empty() {
+            Ok(JobProduct::Invalidate)
+        } else {
+            Err(JobError {
+                message: tf!("Не удалено: {}", "Could not delete: {}", ja: "削除できませんでした: {}", pt: "Não foi possível excluir: {}", zh: "无法删除：{}", es: "No se pudo eliminar: {}", de: "Konnte nicht löschen: {}", fr: "Impossible de supprimer : {}", tr: "Silinemedi: {}", tw: "無法刪除：{}", errors[..errors.len().min(5)].join("\n")),
+                invalidate_undo: true,
+            })
+        }
     })
 }
 

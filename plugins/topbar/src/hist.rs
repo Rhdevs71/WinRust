@@ -1,7 +1,7 @@
-//! Win+V without Explorer (#171): the bar listens to the clipboard and keeps the last texts and images copied;
-//! Win+V opens a Windows 11-style clipboard panel with multi-line text cards, image previews, pin/unpin,
-//! individual remove, and clear all (preserving pinned entries). In memory only: nothing is written to disk,
-//! and copies a password manager marks as private are not kept.
+//! Win+V without Explorer (#171): the bar listens to the clipboard and keeps the last texts, images and
+//! copied/cut files; Win+V opens a Windows 11-style clipboard panel with multi-line text cards, image
+//! previews, file cards, pin/unpin, individual remove, and clear all (preserving pinned entries).
+//! In memory only: nothing is written to disk, and copies a password manager marks as private are not kept.
 use std::{
     cell::{Cell, RefCell},
     mem::{size_of, zeroed},
@@ -17,6 +17,10 @@ use windows_sys::Win32::{
 const MAX: usize = 25;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const DROPEFFECT_COPY: u32 = 1;
+const DROPEFFECT_MOVE: u32 = 2;
+const MAX_FILE_PATHS: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -31,10 +35,21 @@ const IMG_CARD_H: i32 = 108;
 const BTN_SZ: i32 = 26;
 const EMPTY_H: i32 = 168;
 
+/// One copied/cut file or folder. `size` is None for a folder (never walked just for a card) and for a
+/// path that was already gone when captured; `missing` is refreshed when the panel opens and on paste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileItem {
+    pub path: String,
+    pub size: Option<u64>,
+    pub dir: bool,
+    pub missing: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     Text(String),
-    Image { dib: Vec<u8>, w: i32, h: i32 },
+    Image { dib: Vec<u8>, png: Option<Vec<u8>>, w: i32, h: i32 },
+    Files { items: Vec<FileItem>, cut: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,15 +61,15 @@ pub struct Entry {
 impl Entry {
     fn image_bytes(&self) -> usize {
         match &self.content {
-            Content::Image { dib, .. } => dib.len(),
-            Content::Text(_) => 0,
+            Content::Image { dib, png, .. } => dib.len() + png.as_ref().map_or(0, Vec::len),
+            _ => 0,
         }
     }
 
     fn card_height(&self) -> i32 {
         match self.content {
-            Content::Text(_) => TEXT_CARD_H,
             Content::Image { .. } => IMG_CARD_H,
+            _ => TEXT_CARD_H,
         }
     }
 }
@@ -99,9 +114,9 @@ pub unsafe fn invalidate() {
 
 fn empty_hint(snip: winrust_common::shortcuts::Shortcut) -> String {
     if snip.is_none() {
-        winrust_common::t!("Скопируйте текст или сделайте скриншот, чтобы сохранить изображение", "Copy text or take a screenshot to save an image", ja: "テキストのコピーやスクリーンショットで画像を保存できます", pt: "Copie texto ou faça uma captura de tela para salvar uma imagem", zh: "复制文本或截图以保存图片", es: "Copia texto o haz una captura de pantalla para guardar una imagen", de: "Text kopieren oder einen Screenshot für ein Bild machen", fr: "Copiez du texte ou faites une capture d’écran pour une image", tr: "Metin kopyala veya görsel kaydetmek için ekran görüntüsü al", tw: "複製文字或擷取螢幕畫面以儲存圖片").into()
+        winrust_common::t!("Скопируйте текст, файлы или сделайте скриншот", "Copy text or files, or take a screenshot", ja: "テキストのコピーやスクリーンショットで画像を保存できます", pt: "Copie texto ou faça uma captura de tela para salvar uma imagem", zh: "复制文本或截图以保存图片", es: "Copia texto o haz una captura de pantalla para guardar una imagen", de: "Text kopieren oder einen Screenshot für ein Bild machen", fr: "Copiez du texte ou faites une capture d’écran pour une image", tr: "Metin kopyala veya görsel kaydetmek için ekran görüntüsü al", tw: "複製文字或擷取螢幕畫面以儲存圖片").into()
     } else {
-        winrust_common::tf!("Скопируйте текст или сделайте скриншот ({})", "Copy text or press {} to save an image", ja: "テキストのコピーや {} で画像を保存できます", pt: "Copie texto ou use {} para salvar uma imagem", zh: "复制文本或按 {} 截取图片", es: "Copia texto o pulsa {} para guardar una imagen", de: "Text kopieren oder {} für ein Bild drücken", fr: "Copiez du texte ou utilisez {} pour une image", tr: "Metin kopyala veya {} ile görsel yakala", tw: "複製文字或按 {} 擷取圖片", snip.format())
+        winrust_common::tf!("Скопируйте текст, файлы или сделайте скриншот ({})", "Copy text or files, or press {} for an image", ja: "テキストのコピーや {} で画像を保存できます", pt: "Copie texto ou use {} para salvar uma imagem", zh: "复制文本或按 {} 截取图片", es: "Copia texto o pulsa {} para guardar una imagen", de: "Text kopieren oder {} für ein Bild drücken", fr: "Copiez du texte ou utilisez {} pour une image", tr: "Metin kopyala veya {} ile görsel yakala", tw: "複製文字或按 {} 擷取圖片", snip.format())
     }
 }
 
@@ -150,6 +165,248 @@ fn allows_history(dword_bytes: Option<&[u8]>) -> bool {
     }
 }
 
+fn dword(bytes: Option<&[u8]>) -> Option<u32> {
+    match bytes {
+        Some(b) if b.len() >= 4 => Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        _ => None,
+    }
+}
+
+/// "Preferred DropEffect": a cut only when the source clearly asked for a move and not also a copy
+/// (Explorer writes exactly DROPEFFECT_MOVE for Ctrl+X, DROPEFFECT_COPY for Ctrl+C).
+fn drop_effect_is_cut(effect: Option<u32>) -> bool {
+    effect.is_some_and(|e| e & DROPEFFECT_MOVE != 0 && e & DROPEFFECT_COPY == 0)
+}
+
+/// The paths in a CF_HDROP block (DROPFILES header, then a double-nul-terminated list; wide or ANSI).
+fn parse_hdrop(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 20 {
+        return vec![];
+    }
+    let off = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let wide = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) != 0;
+    if off < 20 {
+        return vec![];
+    }
+    let Some(list) = bytes.get(off..) else { return vec![] };
+    let mut out = vec![];
+    if wide {
+        let units: Vec<u16> = list.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        for part in units.split(|&c| c == 0) {
+            if part.is_empty() {
+                break;
+            }
+            out.push(String::from_utf16_lossy(part));
+            if out.len() >= MAX_FILE_PATHS {
+                break;
+            }
+        }
+    } else {
+        for part in list.split(|&c| c == 0) {
+            if part.is_empty() {
+                break;
+            }
+            out.push(String::from_utf8_lossy(part).into_owned());
+            if out.len() >= MAX_FILE_PATHS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// A wide CF_HDROP block for `paths`, as Explorer writes one.
+fn build_hdrop(paths: &[String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + paths.iter().map(|p| (p.encode_utf16().count() + 1) * 2).sum::<usize>() + 2);
+    out.extend_from_slice(&20u32.to_le_bytes()); // pFiles: the list starts right after the header
+    out.extend_from_slice(&[0u8; 12]); // pt + fNC
+    out.extend_from_slice(&1u32.to_le_bytes()); // fWide
+    for path in paths {
+        for c in path.encode_utf16().chain([0]) {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// A path's display name: the last component, or the whole path for a drive root.
+fn file_name_of(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rfind(['\\', '/']) {
+        Some(i) if i + 1 < trimmed.len() => &trimmed[i + 1..],
+        _ => path,
+    }
+}
+
+/// Card title for a file entry: the first name, plus how many more follow.
+fn files_title(items: &[FileItem]) -> String {
+    match items.first() {
+        None => String::new(),
+        Some(first) if items.len() == 1 => file_name_of(&first.path).to_string(),
+        Some(first) => format!("{} +{}", file_name_of(&first.path), items.len() - 1),
+    }
+}
+
+/// Total known size and whether it is exact (a folder or a missing file makes it a lower bound).
+fn files_total(items: &[FileItem]) -> (u64, bool) {
+    (items.iter().filter_map(|i| i.size).sum(), items.iter().all(|i| i.size.is_some()))
+}
+
+/// Re-stats every item through `stat` (path -> (size, is_dir), None = gone) and marks the missing ones.
+fn refresh_files(items: &mut [FileItem], stat: impl Fn(&str) -> Option<(Option<u64>, bool)>) {
+    for item in items {
+        match stat(&item.path) {
+            Some((size, dir)) => {
+                item.size = size;
+                item.dir = dir;
+                item.missing = false;
+            }
+            None => {
+                item.size = None;
+                item.missing = true;
+            }
+        }
+    }
+}
+
+fn stat_path(path: &str) -> Option<(Option<u64>, bool)> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some(((!m.is_dir()).then_some(m.len()), m.is_dir()))
+}
+
+/// Dimensions from a PNG's IHDR, without decoding it.
+fn png_dims(png: &[u8]) -> Option<(i32, i32)> {
+    if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(png[16..20].try_into().ok()?) as i32;
+    let h = u32::from_be_bytes(png[20..24].try_into().ok()?) as i32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in bytes {
+        a = (a + x as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+/// A PNG of a plain 24/32-bit BI_RGB DIB, so pasting an image also offers the registered "PNG" format
+/// browsers and chat apps prefer. Stored (uncompressed) DEFLATE blocks: no codec dependency, and the
+/// clipboard copy is transient. None for DIBs this does not understand (the paste then offers CF_DIB only).
+fn encode_png_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    let w = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let h_raw = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    if header < 40 || w <= 0 || h_raw == 0 || compression != 0 || !matches!(bpp, 24 | 32) {
+        return None;
+    }
+    let h = h_raw.unsigned_abs() as usize;
+    let w = w as usize;
+    let stride = (w * bpp as usize + 31) / 32 * 4;
+    let px = dib.get(header..header.checked_add(stride.checked_mul(h)?)?)?;
+    let bytes_per_px = (bpp / 8) as usize;
+    // Screenshots carry a zero alpha channel; that means opaque, not invisible.
+    let opaque = bpp == 24 || (0..h).all(|r| px[r * stride..r * stride + w * 4].chunks_exact(4).all(|p| p[3] == 0));
+    let mut raw = Vec::with_capacity((w * 4 + 1) * h);
+    for row in 0..h {
+        let src_row = if h_raw > 0 { h - 1 - row } else { row }; // a positive height is bottom-up
+        raw.push(0); // filter: none
+        let line = &px[src_row * stride..src_row * stride + w * bytes_per_px];
+        for p in line.chunks_exact(bytes_per_px) {
+            raw.extend_from_slice(&[p[2], p[1], p[0], if opaque { 255 } else { p[3] }]);
+        }
+    }
+    let mut idat = vec![0x78, 0x01]; // zlib: no/low compression
+    let blocks = raw.len().div_ceil(65_535);
+    for (i, chunk) in raw.chunks(65_535).enumerate() {
+        idat.push(u8::from(i + 1 == blocks));
+        idat.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        idat.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        idat.extend_from_slice(chunk);
+    }
+    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = kind.to_vec();
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    };
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    Some(out)
+}
+
+/// Decodes a PNG clipboard payload to a top-down 32-bit DIB through WIC, so a PNG-only copy (some
+/// browsers) still previews and pastes as CF_DIB too.
+fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    use windows::{
+        Win32::{
+            Graphics::Imaging::{
+                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
+                WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+            },
+            System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx},
+            UI::Shell::SHCreateMemStream,
+        },
+        core::Interface,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(png))?;
+        let decoder = factory.CreateDecoderFromStream(&stream, None, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let src: IWICBitmapSource = conv.cast().ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        src.GetSize(&mut w, &mut h).ok()?;
+        let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if w == 0 || h == 0 || bytes > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let mut dib = Vec::with_capacity(40 + bytes);
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&(w as i32).to_le_bytes());
+        dib.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&[0u8; 24]); // compression..colors: BI_RGB, the rest zero
+        let start = dib.len();
+        dib.resize(start + bytes, 0);
+        src.CopyPixels(std::ptr::null(), w * 4, &mut dib[start..]).ok()?;
+        Some(dib)
+    }
+}
+
 fn trim(v: &mut Vec<Entry>) {
     // Keep pinned entries intact while enforcing MAX on unpinned history.
     while v.len() > MAX {
@@ -172,14 +429,37 @@ fn trim(v: &mut Vec<Entry>) {
     }
 }
 
+/// The same copy again: texts by value, images by their DIB (or PNG), files by paths + cut/copy —
+/// a file's size or missing flag changing does not make it a new entry.
+fn same_content(a: &Content, b: &Content) -> bool {
+    match (a, b) {
+        (Content::Image { dib: d1, png: p1, .. }, Content::Image { dib: d2, png: p2, .. }) => {
+            (!d1.is_empty() && d1 == d2) || (p1.is_some() && p1 == p2)
+        }
+        (Content::Files { items: i1, cut: c1 }, Content::Files { items: i2, cut: c2 }) => {
+            c1 == c2 && i1.len() == i2.len() && i1.iter().zip(i2).all(|(x, y)| x.path == y.path)
+        }
+        _ => a == b,
+    }
+}
+
 /// The newest copy goes on top; a repeat moves up instead of appearing twice while keeping its pin state.
 pub fn push(v: &mut Vec<Entry>, content: Content) {
     match &content {
         Content::Text(s) if s.trim().is_empty() => return,
-        Content::Image { dib, w, h } if dib.is_empty() || dib.len() > MAX_IMAGE_BYTES || *w <= 0 || *h <= 0 => return,
+        Content::Image { dib, png, w, h }
+            if (dib.is_empty() && png.as_ref().is_none_or(Vec::is_empty))
+                || dib.len() > MAX_IMAGE_BYTES
+                || png.as_ref().is_some_and(|p| p.len() > MAX_IMAGE_BYTES)
+                || *w <= 0
+                || *h <= 0 =>
+        {
+            return
+        }
+        Content::Files { items, .. } if items.is_empty() || items.len() > MAX_FILE_PATHS => return,
         _ => {}
     }
-    let was_pinned = if let Some(pos) = v.iter().position(|e| e.content == content) {
+    let was_pinned = if let Some(pos) = v.iter().position(|e| same_content(&e.content, &content)) {
         v.remove(pos).pinned
     } else {
         false
@@ -212,55 +492,82 @@ fn format(name: &str) -> u32 {
     unsafe { RegisterClipboardFormatW(w.as_ptr()) }
 }
 
-/// WM_CLIPBOARDUPDATE: keeps the new text or image, unless the copying app asked clipboard history not to keep it.
+/// One clipboard format's bytes, copied out while the clipboard is open; None when absent or over `cap`.
+unsafe fn read_format(fmt: u32, cap: usize) -> Option<Vec<u8>> {
+    if IsClipboardFormatAvailable(fmt) == 0 {
+        return None;
+    }
+    let h = GetClipboardData(fmt);
+    if h.is_null() {
+        return None;
+    }
+    let len = GlobalSize(h as _);
+    if len == 0 || len > cap {
+        return None;
+    }
+    let p = GlobalLock(h as _) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(p, len).to_vec();
+    GlobalUnlock(h as _);
+    Some(bytes)
+}
+
+/// WM_CLIPBOARDUPDATE: keeps the new files, text or image, unless the copying app asked clipboard
+/// history not to keep it (ExcludeClipboardContentFromMonitorProcessing / CanIncludeInClipboardHistory).
 pub unsafe fn on_update(bar: HWND) {
     let excluded = ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|f| IsClipboardFormatAvailable(format(f)) != 0);
+    let has_files = IsClipboardFormatAvailable(CF_HDROP) != 0;
     let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
     let has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
-    if excluded || (!has_text && !has_dib) || OpenClipboard(bar) == 0 {
+    let png_fmt = format("PNG");
+    let has_png = IsClipboardFormatAvailable(png_fmt) != 0;
+    if excluded || (!has_files && !has_text && !has_dib && !has_png) || OpenClipboard(bar) == 0 {
         return;
     }
-    let can_include_fmt = format("CanIncludeInClipboardHistory");
-    let mut allowed = true;
-    if IsClipboardFormatAvailable(can_include_fmt) != 0 {
-        let h = GetClipboardData(can_include_fmt);
-        if !h.is_null() {
-            let len = GlobalSize(h as _);
-            let p = GlobalLock(h as _) as *const u8;
-            if !p.is_null() {
-                allowed = allows_history(Some(std::slice::from_raw_parts(p, len.min(4))));
-                GlobalUnlock(h as _);
-            }
-        }
-    }
+    let allowed = allows_history(read_format(format("CanIncludeInClipboardHistory"), 4096).as_deref());
     let mut captured = None;
-    if allowed && has_text {
-        let h = GetClipboardData(CF_UNICODETEXT);
-        if !h.is_null() {
-            let p = GlobalLock(h as _) as *const u16;
-            if !p.is_null() {
-                let n = (0..GlobalSize(h as _) / 2).take_while(|&i| *p.add(i) != 0).count();
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-                GlobalUnlock(h as _);
-                if !s.trim().is_empty() {
-                    captured = Some(Content::Text(s));
-                }
+    if allowed && has_files {
+        if let Some(bytes) = read_format(CF_HDROP, 4 * 1024 * 1024) {
+            let paths = parse_hdrop(&bytes);
+            if !paths.is_empty() {
+                let cut = drop_effect_is_cut(dword(read_format(format("Preferred DropEffect"), 4096).as_deref()));
+                let items = paths
+                    .into_iter()
+                    .map(|path| {
+                        let (size, dir, missing) = match stat_path(&path) {
+                            Some((size, dir)) => (size, dir, false),
+                            None => (None, false, true),
+                        };
+                        FileItem { path, size, dir, missing }
+                    })
+                    .collect();
+                captured = Some(Content::Files { items, cut });
             }
         }
     }
-    if allowed && captured.is_none() && has_dib {
-        let h = GetClipboardData(CF_DIB);
-        if !h.is_null() {
-            let len = GlobalSize(h as _);
-            if (40..=MAX_IMAGE_BYTES).contains(&len) {
-                let p = GlobalLock(h as _) as *const u8;
-                if !p.is_null() {
-                    let bytes = std::slice::from_raw_parts(p, len).to_vec();
-                    GlobalUnlock(h as _);
-                    if let Some((w, h)) = dib_dims(&bytes) {
-                        captured = Some(Content::Image { dib: bytes, w, h });
-                    }
-                }
+    if allowed && captured.is_none() && has_text {
+        if let Some(bytes) = read_format(CF_UNICODETEXT, 64 * 1024 * 1024) {
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+            let text = String::from_utf16_lossy(&units);
+            if !text.trim().is_empty() {
+                captured = Some(Content::Text(text));
+            }
+        }
+    }
+    if allowed && captured.is_none() && (has_dib || has_png) {
+        let mut dib = if has_dib { read_format(CF_DIB, MAX_IMAGE_BYTES).unwrap_or_default() } else { vec![] };
+        let png = if has_png { read_format(png_fmt, MAX_IMAGE_BYTES) } else { None };
+        if dib.is_empty() {
+            if let Some(p) = &png {
+                dib = png_to_dib(p).unwrap_or_default();
+            }
+        }
+        let dims = dib_dims(&dib).or_else(|| png.as_deref().and_then(png_dims));
+        if let Some((w, h)) = dims {
+            if !dib.is_empty() || png.is_some() {
+                captured = Some(Content::Image { dib, png, w, h });
             }
         }
     }
@@ -273,25 +580,45 @@ pub unsafe fn on_update(bar: HWND) {
     }
 }
 
-unsafe fn set_bytes(bar: HWND, fmt: u32, bytes: &[u8]) -> bool {
-    let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-    if g.is_null() {
-        return false;
+/// Writes several formats in one clipboard session (files + drop effect, DIB + PNG).
+unsafe fn set_formats(bar: HWND, formats: &[(u32, &[u8])]) -> bool {
+    let mut blocks: Vec<(u32, HGLOBAL)> = vec![];
+    for &(fmt, bytes) in formats {
+        if bytes.is_empty() {
+            continue;
+        }
+        let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if g.is_null() {
+            for (_, b) in blocks {
+                GlobalFree(b);
+            }
+            return false;
+        }
+        let p = GlobalLock(g) as *mut u8;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        GlobalUnlock(g);
+        blocks.push((fmt, g));
     }
-    let p = GlobalLock(g) as *mut u8;
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-    GlobalUnlock(g);
-    if OpenClipboard(bar) == 0 {
-        GlobalFree(g);
+    if blocks.is_empty() || OpenClipboard(bar) == 0 {
+        for (_, b) in blocks {
+            GlobalFree(b);
+        }
         return false;
     }
     EmptyClipboard();
-    let ok = !SetClipboardData(fmt, g as _).is_null(); // the clipboard owns the memory from here on
-    CloseClipboard();
-    if !ok {
-        GlobalFree(g);
+    let mut ok = true;
+    for (fmt, g) in blocks {
+        if SetClipboardData(fmt, g as _).is_null() {
+            GlobalFree(g); // the clipboard owns the memory only on success
+            ok = false;
+        }
     }
+    CloseClipboard();
     ok
+}
+
+unsafe fn set_bytes(bar: HWND, fmt: u32, bytes: &[u8]) -> bool {
+    set_formats(bar, &[(fmt, bytes)])
 }
 
 /// Reads up to `max_chars` characters of Unicode clipboard text without allocating unbounded buffers.
@@ -324,7 +651,24 @@ pub(crate) unsafe fn set_text(bar: HWND, s: &str) -> bool {
 unsafe fn set_entry(bar: HWND, entry: &Entry) -> bool {
     match &entry.content {
         Content::Text(s) => set_text(bar, s),
-        Content::Image { dib, .. } => set_bytes(bar, CF_DIB, dib),
+        Content::Image { dib, png, .. } => {
+            // The original PNG when the source gave one, else one encoded from the DIB.
+            let encoded;
+            let png_bytes: &[u8] = match png {
+                Some(p) => p,
+                None => {
+                    encoded = encode_png_from_dib(dib).unwrap_or_default();
+                    &encoded
+                }
+            };
+            set_formats(bar, &[(CF_DIB, dib), (format("PNG"), png_bytes)])
+        }
+        Content::Files { items, cut } => {
+            let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+            let hdrop = build_hdrop(&paths);
+            let effect = if *cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }.to_le_bytes();
+            set_formats(bar, &[(CF_HDROP, &hdrop), (format("Preferred DropEffect"), &effect)])
+        }
     }
 }
 
@@ -565,10 +909,33 @@ unsafe fn ensure_visible(sel: usize) {
 }
 
 unsafe fn paste_index(idx: usize) {
-    let picked = HIST.with_borrow(|v| v.get(idx).cloned());
+    // A file entry is re-stated at paste time: pasting a path that is gone would fail silently in the target.
+    let picked = HIST.with_borrow_mut(|v| {
+        let entry = v.get_mut(idx)?;
+        if let Content::Files { items, .. } = &mut entry.content {
+            refresh_files(items, stat_path);
+        }
+        Some(entry.clone())
+    });
     let ctx = PANEL.with_borrow(|p| p.as_ref().map(|s| (s.bar, s.target)));
     close_panel();
-    if let (Some(entry), Some((bar, target))) = (picked, ctx) {
+    let Some(entry) = picked else { return };
+    if let Content::Files { items, .. } = &entry.content {
+        let missing: Vec<&str> = items.iter().filter(|i| i.missing).map(|i| i.path.as_str()).collect();
+        if !missing.is_empty() {
+            let shown = missing[..missing.len().min(5)].join("\n");
+            let more = if missing.len() > 5 {
+                winrust_common::tf!("\n…и ещё {}", "\n…and {} more", ja: "\n…ほか {} 件", pt: "\n…e mais {}", zh: "\n…还有 {} 个", es: "\n…y {} más", de: "\n…und {} weitere", fr: "\n…et {} de plus", tr: "\n…ve {} tane daha", tw: "\n…還有 {} 個", missing.len() - 5)
+            } else {
+                String::new()
+            };
+            let text = winrust_common::tf!("Не вставлено: файл уже удалён или перемещён:\n{}{}", "Not pasted: the file was already deleted or moved:\n{}{}", ja: "貼り付けできませんでした。ファイルは削除または移動されています:\n{}{}", pt: "Não colado: o arquivo já foi excluído ou movido:\n{}{}", zh: "未粘贴：文件已被删除或移动：\n{}{}", es: "No se pegó: el archivo ya se eliminó o se movió:\n{}{}", de: "Nicht eingefügt: Die Datei wurde bereits gelöscht oder verschoben:\n{}{}", fr: "Non collé : le fichier a déjà été supprimé ou déplacé :\n{}{}", tr: "Yapıştırılmadı: dosya zaten silinmiş veya taşınmış:\n{}{}", tw: "未貼上：檔案已被刪除或移動：\n{}{}", shown, more);
+            let title = winrust_common::t!("Буфер обмена", "Clipboard", ja: "クリップボード", pt: "Área de transferência", zh: "剪贴板", es: "Portapapeles", de: "Zwischenablage", fr: "Presse-papiers", tr: "Pano", tw: "剪貼簿");
+            MessageBoxW(null_mut(), crate::wide(&text).as_ptr(), crate::wide(title).as_ptr(), MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+            return;
+        }
+    }
+    if let Some((bar, target)) = ctx {
         if set_entry(bar, &entry) && !target.is_null() {
             crate::force_fg(target);
             crate::keys(&[VK_CONTROL, b'V' as u16]);
@@ -582,6 +949,13 @@ pub unsafe fn show(bar: HWND, _cx: i32) {
         close_panel();
         return;
     }
+    HIST.with_borrow_mut(|v| {
+        for entry in v.iter_mut() {
+            if let Content::Files { items, .. } = &mut entry.content {
+                refresh_files(items, stat_path);
+            }
+        }
+    });
     let target = GetForegroundWindow();
     let hi = GetModuleHandleW(null());
     let cls = crate::wide("WinRustClipboard");
@@ -783,7 +1157,38 @@ unsafe fn paint(hw: HWND) {
                     SelectObject(dc, f_body);
                     winrust_common::dwrite::draw_text(dc, &preview_text(s), content_r, p.text, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
-                Content::Image { dib, w: iw, h: ih } => {
+                Content::Files { items, cut } => {
+                    let missing = items.iter().filter(|i| i.missing).count();
+                    let all_missing = missing == items.len();
+                    SelectObject(dc, f_glyph_lg);
+                    let glyph = if *cut { "\u{E8C6}" } else if items.first().is_some_and(|i| i.dir) { "\u{E8B7}" } else { "\u{E8A5}" };
+                    crate::text(dc, glyph, RECT { right: content_r.left + crate::sc(30), ..content_r }, if all_missing { crate::BAD } else { p.accent }, DT_LEFT);
+                    let text_r = RECT { left: content_r.left + crate::sc(34), ..content_r };
+                    SelectObject(dc, f_body);
+                    let title_r = RECT { bottom: text_r.top + crate::sc(24), ..text_r };
+                    winrust_common::dwrite::draw_text(dc, &files_title(items), title_r, if all_missing { p.dim } else { p.text }, DT_LEFT | DT_TOP | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    let (total, exact) = files_total(items);
+                    let count = winrust_common::tf!("объектов: {}", "{} item(s)", ja: "{} 個の項目", pt: "{} item(ns)", zh: "{} 个项目", es: "{} elemento(s)", de: "{} Elemente", fr: "{} élément(s)", tr: "{} öğe", tw: "{} 個項目", items.len());
+                    let size = if exact || total > 0 {
+                        format!("  ·  {}{}", if exact { "" } else { "≥ " }, winrust_common::mft::human(total))
+                    } else {
+                        String::new()
+                    };
+                    let mode = if *cut {
+                        winrust_common::t!("вырезано", "cut", ja: "切り取り", pt: "recortado", zh: "剪切", es: "cortado", de: "ausgeschnitten", fr: "coupé", tr: "kesildi", tw: "已剪下")
+                    } else {
+                        winrust_common::t!("скопировано", "copied", ja: "コピー", pt: "copiado", zh: "已复制", es: "copiado", de: "kopiert", fr: "copié", tr: "kopyalandı", tw: "已複製")
+                    };
+                    let gone = if missing > 0 {
+                        format!("  ·  {}", winrust_common::tf!("нет на месте: {}", "{} missing", ja: "{} 件が見つかりません", pt: "{} ausente(s)", zh: "{} 个已不存在", es: "{} ya no existe(n)", de: "{} nicht mehr vorhanden", fr: "{} introuvable(s)", tr: "{} tanesi yok", tw: "{} 個已不存在", missing))
+                    } else {
+                        String::new()
+                    };
+                    SelectObject(dc, f_small);
+                    let sub_r = RECT { top: text_r.bottom - crate::sc(18), ..text_r };
+                    crate::text(dc, &format!("{count}{size}  ·  {mode}{gone}"), sub_r, if missing > 0 { crate::BAD } else { p.dim }, DT_LEFT);
+                }
+                Content::Image { dib, w: iw, h: ih, .. } => {
                     let img_area = RECT { bottom: content_r.bottom - crate::sc(16), ..content_r };
                     draw_dib_preview(dc, dib, *iw, *ih, img_area);
                     SelectObject(dc, f_small);
@@ -1045,11 +1450,11 @@ mod tests {
         assert_eq!(dib_pixel_offset(&d1), Some(40));
         assert_eq!(fit_image(1920, 1080, 200, 100), (178, 100));
 
-        push(&mut v, Content::Image { dib: d1.clone(), w: 1920, h: 1080 });
+        push(&mut v, Content::Image { dib: d1.clone(), png: None, w: 1920, h: 1080 });
         push(&mut v, Content::Text("hello".into()));
-        push(&mut v, Content::Image { dib: d1.clone(), w: 1920, h: 1080 });
+        push(&mut v, Content::Image { dib: d1.clone(), png: None, w: 1920, h: 1080 });
         assert_eq!(v.len(), 2);
-        assert_eq!(v[0].content, Content::Image { dib: d1, w: 1920, h: 1080 });
+        assert_eq!(v[0].content, Content::Image { dib: d1, png: None, w: 1920, h: 1080 });
     }
 
     #[test]
@@ -1081,6 +1486,111 @@ mod tests {
         clear(&mut v);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].content, Content::Text("one".into()));
+    }
+
+
+    fn file_item(path: &str, size: Option<u64>) -> FileItem {
+        FileItem { path: path.into(), size, dir: size.is_none(), missing: false }
+    }
+
+    #[test]
+    fn hdrop_round_trips_and_reads_ansi() {
+        let paths = vec![r"C:\Users\a\Отчёт.txt".to_string(), r"D:\папка".to_string()];
+        assert_eq!(parse_hdrop(&build_hdrop(&paths)), paths);
+        assert!(parse_hdrop(&[0u8; 10]).is_empty());
+        assert!(parse_hdrop(&build_hdrop(&[])).is_empty());
+        // ANSI list (fWide = 0), as old apps write it
+        let mut ansi = vec![];
+        ansi.extend_from_slice(&20u32.to_le_bytes());
+        ansi.extend_from_slice(&[0u8; 16]);
+        ansi.extend_from_slice(b"C:\\a.txt\0D:\\b\0\0");
+        assert_eq!(parse_hdrop(&ansi), [r"C:\a.txt", r"D:\b"]);
+        // a truncated header offset must not panic or invent paths
+        let mut bad = build_hdrop(&paths);
+        bad[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_hdrop(&bad).is_empty());
+    }
+
+    #[test]
+    fn only_a_clear_move_is_a_cut() {
+        assert!(drop_effect_is_cut(Some(DROPEFFECT_MOVE)));
+        assert!(!drop_effect_is_cut(Some(DROPEFFECT_COPY)));
+        assert!(!drop_effect_is_cut(Some(DROPEFFECT_COPY | DROPEFFECT_MOVE)));
+        assert!(!drop_effect_is_cut(None));
+        assert!(!drop_effect_is_cut(Some(0)));
+    }
+
+    #[test]
+    fn file_cards_title_total_and_missing() {
+        let mut items = vec![file_item(r"C:\a\one.txt", Some(100)), file_item(r"C:\a\sub", None), file_item(r"D:\two.bin", Some(23))];
+        assert_eq!(files_title(&items), "one.txt +2");
+        assert_eq!(files_title(&items[..1]), "one.txt");
+        assert_eq!(file_name_of(r"C:\"), r"C:\");
+        assert_eq!(files_total(&items), (123, false)); // the folder's size is unknown: a lower bound
+        refresh_files(&mut items, |p| if p.ends_with("two.bin") { None } else { Some((Some(5), false)) });
+        assert!(!items[0].missing && items[2].missing && items[2].size.is_none());
+    }
+
+    #[test]
+    fn file_entries_dedupe_by_paths_and_keep_their_pin() {
+        let mut v = vec![];
+        let files = |size: u64, cut: bool| Content::Files { items: vec![file_item(r"C:\a.txt", Some(size))], cut };
+        push(&mut v, files(10, false));
+        toggle_pin(&mut v, 0);
+        push(&mut v, Content::Text("x".into()));
+        push(&mut v, files(99, false)); // same paths + copy: moves up, pin kept, fresh size taken
+        assert_eq!(v.len(), 2);
+        assert!(v[0].pinned);
+        assert_eq!(files_total(match &v[0].content { Content::Files { items, .. } => items, _ => unreachable!() }), (99, true));
+        push(&mut v, files(99, true)); // a cut of the same file is a different entry
+        assert_eq!(v.len(), 3);
+        clear(&mut v);
+        assert_eq!(v.len(), 1); // only the pinned copy survives
+        assert!(matches!(v[0].content, Content::Files { cut: false, .. }));
+    }
+
+    #[test]
+    fn png_is_encoded_from_a_dib_and_dims_are_read() {
+        // 2x1 top-down 32-bit DIB: red, then half-transparent blue (BGRA)
+        let mut dib = vec![];
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&2i32.to_le_bytes());
+        dib.extend_from_slice(&(-1i32).to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&[0u8; 24]);
+        dib.extend_from_slice(&[0, 0, 255, 255, 255, 0, 0, 128]);
+        let png = encode_png_from_dib(&dib).unwrap();
+        assert_eq!(png_dims(&png), Some((2, 1)));
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        // walk the chunks: each CRC must check out, and IDAT must hold the two RGBA pixels
+        let (mut at, mut idat) = (8usize, vec![]);
+        while at + 12 <= png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let kind = &png[at + 4..at + 8];
+            let data = &png[at + 8..at + 8 + len];
+            let crc = u32::from_be_bytes(png[at + 8 + len..at + 12 + len].try_into().unwrap());
+            let mut crc_data = kind.to_vec();
+            crc_data.extend_from_slice(data);
+            assert_eq!(crc32(&crc_data), crc, "chunk {:?}", String::from_utf8_lossy(kind));
+            if kind == b"IDAT" {
+                idat = data.to_vec();
+            }
+            at += 12 + len;
+        }
+        assert_eq!(at, png.len());
+        // zlib header, one stored block, filter byte + RGBA rows, adler32
+        assert_eq!(&idat[..2], &[0x78, 0x01]);
+        assert_eq!(idat[2], 1);
+        assert_eq!(&idat[7..16], &[0, 255, 0, 0, 255, 0, 0, 255, 128]);
+        assert_eq!(u32::from_be_bytes(idat[idat.len() - 4..].try_into().unwrap()), adler32(&idat[7..idat.len() - 4]));
+        // a zero alpha channel means opaque, and an unknown DIB shape is refused
+        let mut shot = dib.clone();
+        shot[43] = 0;
+        shot[47] = 0;
+        assert!(encode_png_from_dib(&shot).is_some());
+        assert!(encode_png_from_dib(&fake_dib(4, 4, 0)).is_none()); // no pixel rows behind the header
+        assert_eq!(png_dims(b"not a png at all........"), None);
     }
 
     #[test]

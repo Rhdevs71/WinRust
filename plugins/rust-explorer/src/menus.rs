@@ -197,6 +197,10 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: 
         add(MENU_COPY, "\u{E8C8}", t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製"));
         add(MENU_COPY_PATH, "\u{E71B}", copy_path_label());
         reuse(MENU_RENAME, "\u{E8AC}");
+        reuse(MENU_BATCH_RENAME, "\u{E8AC}");
+        reuse(MENU_COPY_OTHER, "\u{E8C8}");
+        reuse(MENU_MOVE_OTHER, "\u{E8C6}");
+        reuse(MENU_OPEN_LOCATION, "\u{E838}");
         add(MENU_DELETE, "\u{E74D}", t!("Удалить", "Delete", ja: "削除", pt: "Excluir", zh: "删除", es: "Eliminar", de: "Löschen", fr: "Supprimer", tr: "Sil", tw: "刪除"));
         menu::sep(m);
         reuse(MENU_EXTRACT, "\u{E896}");
@@ -236,11 +240,17 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
     }
     // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
     if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"))); }
+    if !desk() && paths.len() >= 2 { extra.push((MENU_BATCH_RENAME, t!("Групповое переименование…", "Batch rename…", ja: "一括名前変更…", pt: "Renomear em lote…", zh: "批量重命名…", es: "Renombrar en lote…", de: "Stapel-Umbenennung…", fr: "Renommage par lot…", tr: "Toplu yeniden adlandırma…", tw: "批次重新命名…", ko: "일괄 이름 바꾸기…"))); }
+    if !desk() && split::is_on() {
+        extra.push((MENU_COPY_OTHER, t!("Копировать в другую панель", "Copy to other pane", ja: "もう一方のパネルへコピー", pt: "Copiar para o outro painel", zh: "复制到另一个窗格", es: "Copiar al otro panel", de: "In das andere Fenster kopieren", fr: "Copier vers l’autre volet", tr: "Diğer bölmeye kopyala", tw: "複製到另一個窗格", ko: "다른 창으로 복사")));
+        extra.push((MENU_MOVE_OTHER, t!("Переместить в другую панель", "Move to other pane", ja: "もう一方のパネルへ移動", pt: "Mover para o outro painel", zh: "移动到另一个窗格", es: "Mover al otro panel", de: "In das andere Fenster verschieben", fr: "Déplacer vers l’autre volet", tr: "Diğer bölmeye taşı", tw: "移動到另一個窗格", ko: "다른 창으로 이동")));
+    }
+    if !desk() && ui::searching() && paths.len() == 1 { extra.push((MENU_OPEN_LOCATION, t!("Открыть расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在的位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier", tr: "Dosya konumunu aç", tw: "開啟檔案位置", ko: "파일 위치 열기"))); }
     // the shell's "Set as desktop background" needs Explorer's own verb handler (#571)
     if let [p] = paths { if is_wallpaper_image(p) { extra.push((MENU_WALLPAPER, t!("Сделать фоновым изображением рабочего стола", "Set as desktop background", ja: "デスクトップの背景に設定", pt: "Definir como plano de fundo da área de trabalho", zh: "设置为桌面背景", es: "Establecer como fondo de escritorio", de: "Als Desktophintergrund festlegen", fr: "Choisir comme arrière-plan du Bureau", tr: "Masaüstü arka planı olarak ayarla", tw: "設定為桌面背景"))); } }
     let pin = match paths { [path] => ui::pin_action(path), _ => None };
     if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
-    let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
+    let extra = if paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] }; // jobs queue now: zip/extract need not hide while one runs
     // where the click was: the long menu opens at the same spot as the short one
     let at = at.or_else(|| unsafe {
         let mut pt: POINT = std::mem::zeroed();
@@ -293,6 +303,10 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
                 put(list, LVM_EDITLABELW, i as usize, 0);
             }
         },
+        Ok(sh::MenuChoice::Custom(MENU_BATCH_RENAME)) => unsafe { batch::open(h, dir, paths) },
+        Ok(sh::MenuChoice::Custom(MENU_COPY_OTHER)) => unsafe { split::to_other_pane(h, false) },
+        Ok(sh::MenuChoice::Custom(MENU_MOVE_OTHER)) => unsafe { split::to_other_pane(h, true) },
+        Ok(sh::MenuChoice::Custom(MENU_OPEN_LOCATION)) => show_in_folder(&paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_ZIP)) => {
             let base = if paths.len() == 1 { paths[0].file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { dir.file_name().map_or("Archive".into(), |n| n.to_string_lossy().into_owned()) };
             let dest = jobs::free_name(dir, &format!("{base}.zip"), false);

@@ -144,37 +144,61 @@ pub(super) fn ask(d: char, q: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Fills the list with search hits from every drive's service. Rows hold absolute paths, so joining them
-/// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
-/// Never call with ST borrowed.
+/// One batch of hits from the search worker (WM_SEARCH). Rows hold absolute paths, so joining
+/// them onto the current dir still yields the right file; opening and "open location" work as-is.
+pub(super) struct SearchBatch {
+    pub era: u64,
+    pub rows: Vec<Row>,
+    pub done: bool,
+    pub cut: bool,     // stopped early: the hit/scan cap, or cancelled
+    pub flipped: bool, // the hits are for the query typed in the other keyboard layout
+    pub indexed: bool, // a rust-search service answered (the whole drive, not just this folder)
+    pub more: String,  // the service's own ", and N more" tail
+    pub query: String,
+}
+
+static SEARCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEARCH_CANCEL: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>> = std::sync::Mutex::new(None);
+static SEARCH_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn search_running() -> bool {
+    SEARCH_RUNNING.load(Relaxed)
+}
+
+/// Stops the running search (a new one, a navigation, Esc): the worker notices between entries
+/// and its late batches are dropped by generation.
+pub(super) fn cancel_search() {
+    SEARCH_GEN.fetch_add(1, Relaxed);
+    if let Some(c) = SEARCH_CANCEL.lock().unwrap().take() {
+        c.store(true, Relaxed);
+    }
+    SEARCH_RUNNING.store(false, Relaxed);
+}
+
+fn post_batch(h: isize, batch: SearchBatch) {
+    let raw = Box::into_raw(Box::new(batch));
+    if unsafe { PostMessageW(h as HWND, WM_SEARCH, raw as usize, 0) } == 0 {
+        unsafe { drop(Box::from_raw(raw)) };
+    }
+}
+
+/// Starts a search without blocking the UI (Fase 6). A plain query asks every drive's
+/// rust-search service and falls back to walking this folder; `isi:`/`content:` searches file
+/// contents here, `nama:`/`name:` names here, `semua:`/`both:` both. Hits stream in as
+/// WM_SEARCH batches; Esc or navigating away cancels.
 pub(super) fn search(h: HWND, q: &str) {
-    let mut rows = vec![];
-    let mut more = String::new();
-    let mut indexed = false; // some drive had a rust-search service
-    for d in 'A'..='Z' {
-        let Some(reply) = ask(d, q) else { continue };
-        indexed = true;
-        for line in reply.lines() {
-            if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
-            let m = fs::metadata(line).ok();
-            rows.push(row(line.to_string(), m.as_ref()));
-        }
+    cancel_search();
+    let era = SEARCH_GEN.fetch_add(1, Relaxed) + 1;
+    let cancel = Arc::new(AtomicBool::new(false));
+    *SEARCH_CANCEL.lock().unwrap() = Some(cancel.clone());
+    SEARCH_RUNNING.store(true, Relaxed);
+    let (mode, query) = fase6::parse_query(q);
+    if query.is_empty() {
+        return;
     }
-    if !indexed {
-        // no rust-search installed: look through the current folder and below instead
-        let (local, cut, flipped) = local_search(&cur_dir(), q);
-        if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", flip_layout(q)); } // typed in the wrong layout: shown what was meant
-        rows = local;
-        if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt"); }
-    }
-    let n = rows.len();
-    let where_ = if indexed { "" } else { t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）", es: " en esta carpeta", de: " in diesem Ordner", fr: " dans ce dossier", tr: "  bu klasörde") };
-    let title = if n == 0 {
-        tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", es: "búsqueda: {} - nada{}{}", de: "Suche: {} - nichts gefunden{}{}", fr: "recherche : {} — aucun résultat{}{}", tr: "arama: {} - sonuç yok{}{}", q, where_, "")
-    } else {
-        tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", es: "búsqueda: {} - {} resultados{}{}", de: "Suche: {} - {} Treffer{}{}", fr: "recherche : {} — {} résultats{}{}", tr: "arama: {} - {} sonuç{}{}", q, n, where_, more)
-    };
+    let (query, dir) = (query.to_string(), cur_dir());
     ui::set_search(Some(q.to_string()));
+    let title = tf!("поиск: {}…", "searching: {}…", ja: "検索中: {}…", pt: "pesquisando: {}…", zh: "正在搜索：{}…", es: "buscando: {}…", de: "Suche: {}…", fr: "recherche : {}…", tr: "aranıyor: {}…", tw: "正在搜尋：{}…", query);
     unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
     // search hits are a flat list on the virtual list, also when the folder behind them is grouped in the icon view
     if ST.with_borrow(|st| st.grouped_icons) {
@@ -189,13 +213,145 @@ pub(super) fn search(h: HWND, q: &str) {
     reset_thumbs(); // before the rows change, as in load()
     let list = ST.with_borrow_mut(|st| {
         if st.grouped_icons { st.list = st.main_list; st.grouped_icons = false; st.hidden = std::array::from_fn(|_| Vec::new()); }
-        st.rows = rows; st.list
+        st.rows = vec![]; st.list
     });
     list_view(list, false);
     unsafe { ui::measure_columns(list, false) };
-
     put(list, LVM_DELETEALLITEMS, 0, 0);
-    put(list, LVM_SETITEMCOUNT, n, 0);
+    put(list, LVM_SETITEMCOUNT, 0, 0);
+    let hw = h as isize;
+    std::thread::spawn(move || {
+        let mut batch = SearchBatch { era, rows: vec![], done: false, cut: false, flipped: false, indexed: false, more: String::new(), query: query.clone() };
+        if mode.is_none() {
+            // the indexed drives first, as before, but on this worker instead of the UI thread
+            for d in 'A'..='Z' {
+                if cancel.load(Relaxed) { break; }
+                let Some(reply) = ask(d, &query) else { continue };
+                batch.indexed = true;
+                for line in reply.lines() {
+                    if let Some(rest) = line.strip_prefix("... ") {
+                        batch.more = format!(", {rest}");
+                        continue;
+                    }
+                    let m = fs::metadata(line).ok();
+                    batch.rows.push(row(line.to_string(), m.as_ref()));
+                    if batch.rows.len() >= 100 {
+                        post_batch(hw, SearchBatch { rows: std::mem::take(&mut batch.rows), ..SearchBatch { era, rows: vec![], done: false, cut: false, flipped: false, indexed: true, more: String::new(), query: query.clone() } });
+                    }
+                }
+            }
+        }
+        if !batch.indexed && !cancel.load(Relaxed) {
+            walk_search(hw, &dir, &query, mode.unwrap_or(fase6::SearchMode::Name), era, &cancel, &mut batch);
+        }
+        batch.done = true;
+        batch.cut = batch.cut || cancel.load(Relaxed);
+        post_batch(hw, batch);
+    });
+}
+
+/// Breadth-first walk of `dir` for the local search: name and/or content hits, streamed in
+/// batches of 50. Caps keep a search from C:\ honest instead of endless: at most MAX_HITS
+/// rows and MAX_SCANNED entries, then `cut` says it stopped early. Junctions are not followed.
+fn walk_search(hw: isize, dir: &Path, q: &str, mode: fase6::SearchMode, era: u64, cancel: &AtomicBool, batch: &mut SearchBatch) {
+    const MAX_HITS: usize = 1000;
+    const MAX_SCANNED: usize = 300_000;
+    let q_lower = q.to_lowercase();
+    let alt = flip_layout(&q_lower);
+    let mut other: Vec<Row> = vec![]; // hits for the other keyboard layout, used only when q itself finds nothing
+    let mut hits = 0usize;
+    let mut scanned = 0usize;
+    let mut queue = std::collections::VecDeque::from([dir.to_path_buf()]);
+    'walk: while let Some(d) = queue.pop_front() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            if cancel.load(Relaxed) {
+                batch.cut = true;
+                break 'walk;
+            }
+            scanned += 1;
+            if scanned > MAX_SCANNED || hits >= MAX_HITS {
+                batch.cut = true;
+                break 'walk;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            let path = e.path();
+            if ft.is_dir() && !ft.is_symlink() {
+                queue.push_back(path.clone()); // no junction loops
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let mut hit = mode != fase6::SearchMode::Content && fase6::name_matches(&name, &q_lower, "");
+            if !hit && mode != fase6::SearchMode::Name && ft.is_file() {
+                let ext = path.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                let size = e.metadata().map_or(0, |m| m.len());
+                if fase6::content_worth(&ext, size) {
+                    if let Ok(bytes) = fs::read(&path) {
+                        hit = fase6::content_matches(&bytes, q);
+                    }
+                }
+            }
+            if hit {
+                hits += 1;
+                batch.rows.push(row(path.to_string_lossy().into_owned(), e.metadata().ok().as_ref()));
+                if batch.rows.len() >= 50 {
+                    post_batch(hw, SearchBatch { era, rows: std::mem::take(&mut batch.rows), done: false, cut: false, flipped: false, indexed: false, more: String::new(), query: q.to_string() });
+                }
+            } else if mode != fase6::SearchMode::Content && alt != q_lower && other.len() < MAX_HITS && fase6::name_matches(&name, &alt, "") {
+                other.push(row(path.to_string_lossy().into_owned(), e.metadata().ok().as_ref()));
+            }
+        }
+    }
+    if hits == 0 && !other.is_empty() && !cancel.load(Relaxed) {
+        batch.flipped = true;
+        batch.rows = other;
+    }
+}
+
+/// Synchronous local name search, for tests: the same walk the worker runs.
+#[cfg(test)]
+pub(super) fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
+    let cancel = AtomicBool::new(false);
+    let mut batch = SearchBatch { era: 0, rows: vec![], done: false, cut: false, flipped: false, indexed: false, more: String::new(), query: q.to_string() };
+    walk_search(0, dir, q, fase6::SearchMode::Name, 0, &cancel, &mut batch);
+    (batch.rows, batch.cut, batch.flipped)
+}
+
+/// The window title for a search state: running with the hits so far, or the final count.
+pub(super) fn search_title(query: &str, n: usize, done: bool, indexed: bool, cut: bool, flipped: bool, more: &str) -> String {
+    if !done {
+        return tf!("поиск: {} — совпадений: {}…", "search: {} — {} hits so far…", ja: "検索: {} — 現在 {} 件…", pt: "pesquisa: {} — {} resultados até agora…", zh: "搜索：{} — 已找到 {} 个…", es: "búsqueda: {} — {} resultados…", de: "Suche: {} — bisher {} Treffer…", fr: "recherche : {} — {} résultats…", tr: "arama: {} — şimdiye kadar {} sonuç…", tw: "搜尋：{} — 已找到 {} 個…", query, n);
+    }
+    let mut tail = more.to_string();
+    if flipped {
+        tail += &tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: " “{}” için", tw: "（按「{}」）", flip_layout(query));
+    }
+    if cut {
+        tail += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: ", erken durduruldu: aramayı daralt", tw: "，已提前停止：請縮小搜尋範圍");
+    }
+    let where_ = if indexed { "" } else { t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）", es: " en esta carpeta", de: " in diesem Ordner", fr: " dans ce dossier", tr: " bu klasörde", tw: "（僅此資料夾）") };
+    if n == 0 {
+        tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", es: "búsqueda: {} - nada{}{}", de: "Suche: {} - nichts gefunden{}{}", fr: "recherche : {} — aucun résultat{}{}", tr: "arama: {} - sonuç yok{}{}", tw: "搜尋：{} - 無結果{}{}", query, where_, tail)
+    } else {
+        tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", es: "búsqueda: {} - {} resultados{}{}", de: "Suche: {} - {} Treffer{}{}", fr: "recherche : {} — {} résultats{}{}", tr: "arama: {} - {} sonuç{}{}", tw: "搜尋：{} - {} 個結果{}{}", query, n, where_, tail)
+    }
+}
+
+/// A batch landed: append its hits and retitle. Stale batches (a newer search, a navigation)
+/// are dropped by generation.
+pub(super) fn search_batch(h: HWND, batch: SearchBatch) {
+    if batch.era != SEARCH_GEN.load(Relaxed) {
+        return;
+    }
+    let (list, n) = ST.with_borrow_mut(|st| {
+        st.rows.extend(batch.rows);
+        (st.list, st.rows.len())
+    });
+    put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL: the hits grow under the reader, not over them
+    if batch.done {
+        SEARCH_RUNNING.store(false, Relaxed);
+    }
+    let title = search_title(&batch.query, n, batch.done, batch.indexed, batch.cut, batch.flipped, &batch.more);
+    unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
+    unsafe { ui::status_dirty(h) };
 }
 
 /// The same keys typed in the other layout (QWERTY <-> ЙЦУКЕН): "сфкпщ" -> "cargo", "ljrevtyns" -> "документы".
@@ -203,31 +359,6 @@ pub(super) fn flip_layout(q: &str) -> String {
     let en: Vec<char> = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~".chars().collect();
     let ru: Vec<char> = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ".chars().collect();
     q.chars().map(|c| en.iter().position(|&x| x == c).map(|i| ru[i]).or_else(|| ru.iter().position(|&x| x == c).map(|i| en[i])).unwrap_or(c)).collect()
-}
-
-/// Files and folders under `dir` whose name contains `q` (any case), as rows with absolute names. Walks breadth-first and
-/// stops after LOCAL_MAX hits or LOCAL_MS so a search from C:\ cannot hang the window. The same walk also matches `q` typed
-/// in the other keyboard layout; those hits are used only when `q` itself found nothing.
-/// Returns (rows, stopped early, rows are for the other layout).
-/// shortcut: blocks the UI while it walks (up to LOCAL_MS); move to a thread if deeper searches are wanted.
-pub(super) fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
-    const LOCAL_MAX: usize = 500;
-    const LOCAL_MS: u128 = 1500;
-    let (q, t0) = (q.to_lowercase(), std::time::Instant::now());
-    let alt = flip_layout(&q);
-    let (mut out, mut other, mut queue) = (vec![], vec![], std::collections::VecDeque::from([dir.to_path_buf()]));
-    let mut cut = false;
-    'walk: while let Some(d) = queue.pop_front() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            if out.len() >= LOCAL_MAX || t0.elapsed().as_millis() > LOCAL_MS { cut = true; break 'walk; }
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() && !ft.is_symlink() { queue.push_back(e.path()); } // no junction loops
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            let hit = |v: &mut Vec<Row>| v.push(row(e.path().to_string_lossy().into_owned(), e.metadata().ok().as_ref()));
-            if name.contains(&q) { hit(&mut out); } else if alt != q && other.len() < LOCAL_MAX && name.contains(&alt) { hit(&mut other); }
-        }
-    }
-    if out.is_empty() && !other.is_empty() { (other, cut, true) } else { (out, cut, false) }
 }
 
 /// Drops all thumbnails and invalidates in-flight ones; call whenever the rows are replaced.
@@ -239,6 +370,7 @@ pub(super) fn reset_thumbs() {
         if ghiml != 0 { ImageList_Remove(ghiml as _, -1); }
     }
     THUMB_ICONS.with_borrow_mut(|m| m.clear());
+    forget_custom_thumb_idx();
 }
 
 /// Wide `\\?\\` path for the file APIs (local drives): deep subfolders pass the MAX_PATH limit. Forward slashes

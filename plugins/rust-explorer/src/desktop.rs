@@ -215,6 +215,7 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"), SHOW_HIDDEN.load(Relaxed));
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組"), group_on(&cur_dir()));
         menu::item(m, 32, "\u{E737}", t!("Все папки в одном окне", "All folders in one window", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口", es: "Todas las carpetas en una ventana", de: "Alle Ordner in einem Fenster", fr: "Tous les dossiers dans une seule fenêtre", tr: "Tüm klasörler tek pencerede", tw: "所有資料夾使用同一視窗"), single_marker().exists());
+        menu::item(m, 45, "\u{E89A}", t!("Две панели", "Split view", ja: "2 ペイン表示", pt: "Visualização dividida", zh: "双窗格视图", es: "Vista dividida", de: "Geteilte Ansicht", fr: "Vue fractionnée", tr: "Bölünmüş görünüm", tw: "雙窗格檢視", ko: "분할 보기"), split::is_on());
         menu::item(m, 37, "\u{E81C}", pins::history_label(), pins::history_enabled());
         menu::item(m, 38, "\u{E74D}", pins::clear_history_label(), false);
         menu::sep(m);
@@ -270,6 +271,7 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         18 => open_term(h, &dir),
         19 => open_code(h, std::slice::from_ref(&dir)),
         32 => flip_marker(&single_marker()),
+        45 => { split::toggle(h); return; }
         37 => { pins::set_history_enabled(!pins::history_enabled()); ui::nav_refresh_quick(); return; }
         38 => { pins::clear_history(); ui::nav_refresh_quick(); return; }
         40..=43 => set_desktop_scale(DESKTOP_SIZES[id as usize - 40]), // keep saved icon positions, mapped to the new grid

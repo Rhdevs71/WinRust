@@ -561,7 +561,7 @@ mod folder_view_tests {
 pub(super) fn load(h: HWND, dir: PathBuf) {
     let from = cur_dir(); // going up from it selects the folder we were in (#879)
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
-    if !desk() { ui::set_search(None); } // a folder again: the pill shows its path, and rows group again
+    if !desk() { cancel_search(); ui::set_search(None); } // a folder again: the pill shows its path, and rows group again
     if !desk() && !this_pc(&dir) {
         if let Some(v) = recall_folder_view(&dir) {
             SORT_COL.store(v.col, Relaxed);
@@ -575,7 +575,7 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     let (same, thumbs, prev_collapsed, old_active) = ST.with_borrow(|st| (st.dir == dir, st.thumbs, st.collapsed, st.list));
     let collapsed = if same { prev_collapsed } else { 0 };
     let grouped = group_on(&dir);
-    let grouped_icons = thumbs && grouped;
+    let grouped_icons = thumbs && grouped && ST.with_borrow(|st| !st.glist.is_null()); // the split view's second pane has no grouped list
     let mut hidden: [Vec<Row>; 8] = std::array::from_fn(|_| Vec::new());
     if grouped && !grouped_icons { hidden = insert_headers(&mut rows, collapsed); }
     SEEN_CHANGE.set(seen);

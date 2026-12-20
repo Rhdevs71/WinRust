@@ -139,3 +139,87 @@ pub(super) fn desk_bottom() -> i32 {
     let bar_up = unsafe { !FindWindowW(w("topbar").as_ptr(), ptr::null()).is_null() };
     if bar_up && winrust_common::style::style() == winrust_common::style::Style::Dock { ui::sc(52) } else { ui::sc(8) }
 }
+
+// ---------- Fase 6: wallpaper slideshow host ----------
+// The desktop is the resident host: a light 30 s timer advances the folder slideshow
+// (common::live_wallpaper::Slideshow, written by rust-settings) when its step comes due.
+// It holds while a fullscreen app/game covers a monitor, the display is off, or a live
+// (video) wallpaper is running — no polling beyond the timer, no work when inactive.
+
+thread_local! {
+    static SLIDESHOW_STEP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static DISPLAY_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub(super) fn set_display_on(on: bool) {
+    DISPLAY_ON.set(on);
+}
+
+/// GUID_MONITOR_POWER_ON notifications to the desktop window (WM_POWERBROADCAST).
+pub(super) unsafe fn register_display_power(h: HWND) {
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    unsafe extern "system" {
+        fn RegisterPowerSettingNotification(recipient: *mut std::ffi::c_void, guid: *const Guid, flags: u32) -> *mut std::ffi::c_void;
+    }
+    let guid = Guid { data1: 0x0273_1015, data2: 0x4510, data3: 0x4526, data4: [0x99, 0xE6, 0xE5, 0xA1, 0x7E, 0xBD, 0x1A, 0xEA] };
+    unsafe { RegisterPowerSettingNotification(h as _, &guid, 0) }; // DEVICE_NOTIFY_WINDOW_HANDLE
+}
+
+/// A fullscreen foreground window (a game, a video): its rectangle covers its monitor and
+/// it is not the desktop/shell itself.
+fn fullscreen_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        let class = String::from_utf16_lossy(&cls[..n.min(cls.len())]);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "SHELLDLL_DefView") {
+            return false;
+        }
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(fg, &mut wr) == 0 {
+            return false;
+        }
+        let mon = windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(fg, windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+        let mut info: windows_sys::Win32::Graphics::Gdi::MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>() as u32;
+        if windows_sys::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut info) == 0 {
+            return false;
+        }
+        let m = info.rcMonitor;
+        fase6::covers((wr.left, wr.top, wr.right, wr.bottom), (m.left, m.top, m.right, m.bottom))
+    }
+}
+
+/// One slideshow tick (30 s): advance when due and unblocked. The wallpaper change is
+/// announced by Windows, so follow_wallpaper repaints the desktop as usual.
+pub(super) fn slideshow_tick(h: HWND) {
+    let show = winrust_common::live_wallpaper::Slideshow::load();
+    if !show.active() {
+        SLIDESHOW_STEP.set(None);
+        return;
+    }
+    let blocked = !DISPLAY_ON.get() || fullscreen_foreground() || winrust_common::live_wallpaper::Live::load().active();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let Some(step) = fase6::slideshow_due(now, show.interval_secs, SLIDESHOW_STEP.get(), blocked) else {
+        return;
+    };
+    let images = winrust_common::live_wallpaper::slideshow_images(Path::new(&show.folder));
+    let Some(pick) = show.pick(&images, now).cloned() else {
+        return; // empty folder: try again next tick, the step is not consumed
+    };
+    SLIDESHOW_STEP.set(Some(step));
+    if winrust_common::wallpaper::stamp().0.as_deref() != Some(pick.as_path()) {
+        winrust_common::wallpaper::set_for_monitor(None, &pick);
+        follow_wallpaper(h);
+    }
+}

@@ -116,7 +116,17 @@ pub fn settings_restorable(e: &Entry) -> bool {
         && key.to_ascii_lowercase().starts_with(r"hkcu\software\microsoft\windows\currentversion\notifications\settings\")
         && !key[r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\".len()..].contains('\\');
     let listed = SETTINGS_VALUES.iter().any(|(k, n)| k.eq_ignore_ascii_case(key) && n.eq_ignore_ascii_case(name));
-    if !listed && !per_app {
+    // a StartupApproved on/off word the Startup page switched (either hive): the key is one of
+    // the three fixed subkeys and the name a plain Run value / Startup-folder file name
+    let startup_word = [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"]
+        .iter().any(|k| k.eq_ignore_ascii_case(key))
+        && !name.is_empty() && name.len() <= 255 && !name.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | '|'));
+    if !listed && !per_app && !startup_word {
         return false;
     }
     // the type each value actually holds: a planted entry of another type is refused too
@@ -125,7 +135,7 @@ pub fn settings_restorable(e: &Entry) -> bool {
         None => true,
         Some((ty, d)) => match ty.as_str() {
             "REG_DWORD" => !text_value && d.parse::<u32>().is_ok(),
-            "REG_BINARY" => name.eq_ignore_ascii_case("UserPreferencesMask") && e.line().is_some(),
+            "REG_BINARY" => (name.eq_ignore_ascii_case("UserPreferencesMask") || (startup_word && d.len() == 24)) && e.line().is_some(),
             "REG_SZ" | "REG_EXPAND_SZ" => text_value && e.line().is_some(),
             _ => false,
         },
@@ -173,6 +183,17 @@ mod tests {
         assert_eq!(Entry::Svc { name: "S".into(), mode: "boot".into() }.line(), None);
         assert_eq!(Entry::parse("svc|S|boot"), None);
         assert_eq!(Entry::parse("reg|K|V|REG_BINARY|00").and_then(|e| e.line()).as_deref(), Some("reg|K|V|REG_BINARY|00"));
+    }
+
+    #[test]
+    fn startup_approved_words_are_restorable_only_in_shape() {
+        let word = |key: &str, name: &str, old: Option<(&str, &str)>| Entry::Reg { key: key.into(), name: name.into(), old: old.map(|(t, d)| (t.into(), d.into())) };
+        let hklm = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+        assert!(settings_restorable(&word(hklm, "SunJavaUpdateSched", None)));
+        assert!(settings_restorable(&word(hklm, "SunJavaUpdateSched", Some(("REG_BINARY", "030000000000000000000000")))));
+        assert!(!settings_restorable(&word(hklm, "SunJavaUpdateSched", Some(("REG_BINARY", "03"))))); // not a 12-byte word
+        assert!(!settings_restorable(&word(hklm, "..\\evil", None)));
+        assert!(!settings_restorable(&word(r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", "X", None)));
     }
 
     #[test]

@@ -428,8 +428,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     Row::Startup(e) => {
                         let right = inner.right - p(60);
                         text(mem, body, &e.name, RECT { top: r.top + p(7), right, bottom: r.top + p(29), ..inner }, if e.on { t.fg } else { t.dim }, DT_LEFT);
-                        text(mem, small, &format!("{} \u{00B7} {}{}", e.source, e.detail, if e.writable { "" } else { " \u{00B7} needs administrator" }), RECT { top: r.top + p(27), right, bottom: r.bottom - p(7), ..inner }, t.dim, DT_LEFT);
-                        switch(i, inner, r, e.writable.then_some(e.on));
+                        let admin = if e.admin { format!(" \u{00B7} {}", t!("спросит права администратора", "asks for administrator rights", ja: "管理者権限を求めます", pt: "pede direitos de administrador", zh: "会请求管理员权限", es: "pide permisos de administrador", de: "fragt nach Administratorrechten", fr: "demande les droits d’administrateur", tr: "yönetici izni ister", tw: "會要求系統管理員權限", ko: "관리자 권한을 요청합니다")) } else { String::new() };
+                        text(mem, small, &format!("{} \u{00B7} {}{}", e.source, e.detail, admin), RECT { top: r.top + p(27), right, bottom: r.bottom - p(7), ..inner }, t.dim, DT_LEFT);
+                        switch(i, inner, r, Some(e.on));
                     }
                     Row::Optional(_, title, on) => {
                         text(mem, body, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);

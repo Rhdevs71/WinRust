@@ -652,6 +652,9 @@ fn start_page(arg: Option<&str>) -> Option<usize> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--startup") {
+        std::process::exit(startup::run_cli(&args[2..])); // elevated helper for one all-users startup verdict
+    }
     if args.get(1).map(String::as_str) == Some("--sec") {
         std::process::exit(security::run_cli(&args[2..])); // elevated helper for system security writes
     }

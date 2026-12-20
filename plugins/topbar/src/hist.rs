@@ -392,7 +392,7 @@ fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = SHCreateMemStream(Some(png))?;
-        let decoder = factory.CreateDecoderFromStream(&stream, None, WICDecodeMetadataCacheOnDemand).ok()?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let conv = factory.CreateFormatConverter().ok()?;
         conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;

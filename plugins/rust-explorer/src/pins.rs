@@ -170,7 +170,6 @@ fn update(folders: &[KnownFolder], change: impl FnOnce(&mut Vec<PathBuf>) -> boo
     result
 }
 
-
 // ---------- Frequent + Recent: the local navigation history under the pins ----------
 //
 // One text file next to folder-views.txt (`%APPDATA%\rust-explorer\quick-access-history.txt`), lines of

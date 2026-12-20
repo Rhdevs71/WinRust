@@ -356,7 +356,7 @@ fn encode_png_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
     }
     idat.extend_from_slice(&adler32(&raw).to_be_bytes());
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+    let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend_from_slice(kind);
         out.extend_from_slice(data);
@@ -1192,7 +1192,7 @@ unsafe fn paint(hw: HWND) {
                     let (total, exact) = files_total(items);
                     let count = winrust_common::tf!("объектов: {}", "{} item(s)", ja: "{} 個の項目", pt: "{} item(ns)", zh: "{} 个项目", es: "{} elemento(s)", de: "{} Elemente", fr: "{} élément(s)", tr: "{} öğe", tw: "{} 個項目", items.len());
                     let size = if exact || total > 0 {
-                        format!("  ·  {}{}", if exact { "" } else { "≥ " }, winrust_common::mft::human(total))
+                        format!("  ·  {}{}", if exact { "" } else { "≥ " }, if total < 1024 { format!("{total} B") } else { winrust_common::mft::human(total) })
                     } else {
                         String::new()
                     };

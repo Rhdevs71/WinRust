@@ -108,8 +108,8 @@ fn send_preview(asked: usize, to: usize, path: PathBuf, size: i32) {
                     continue;
                 }
                 if let Some(bmp) = super::sh::image(&path, size) {
-                    if !should_decode(asked, &LATEST) || PostMessageW(to as HWND, WM_IMAGE, asked, bmp) == 0 {
-                        DeleteObject(bmp as _);
+                    if !should_decode(asked, &LATEST) || unsafe { PostMessageW(to as HWND, WM_IMAGE, asked, bmp) } == 0 {
+                        unsafe { DeleteObject(bmp as _) };
                     }
                 }
             }

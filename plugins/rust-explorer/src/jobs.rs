@@ -434,7 +434,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
     let mut state: (&Progress, u64) = (p, 0);
     let run = |state: &mut (&Progress, u64), unbuffered: bool| {
         let flags = COPY_FILE_FAIL_IF_EXISTS | if unbuffered { COPY_FILE_NO_BUFFERING } else { 0 };
-        unsafe { CopyFileExW(w(src).as_ptr(), w(dst).as_ptr(), Some(cb), state as *mut _ as _, std::ptr::null_mut(), flags) } != 0
+        (unsafe { CopyFileExW(w(src).as_ptr(), w(dst).as_ptr(), Some(cb), state as *mut _ as _, std::ptr::null_mut(), flags) }) != 0
     };
     let mut ok = run(&mut state, size >= BIG);
     if !ok && retry_buffered(size, p.cancelled()) {

@@ -40,7 +40,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Arrange(_) => Some(Act::Arr(x, y)),
             Row::Styles(k) => Some(Act::Gallery(x, *k)),
             Row::Swatches(_) => Some(Act::Swatch(x)),
-            Row::Preview(_) => None,
+            Row::Preview(_) | Row::ThemePreview(_) => None,
             Row::Toggle { key, name, on_when, on, .. } => Some(Act::Flip(key.clone(), name, if *on { 1 - on_when } else { *on_when })),
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
             Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
@@ -104,7 +104,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
                 hotspot::set(!on, ping);
             }
         }
-        Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause => live::change(op),
+        Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause | Op::LivePlaylist | Op::LiveInterval | Op::LiveShuffle | Op::LiveFavOnly | Op::LiveParticles | Op::LiveParallax | Op::LiveClock | Op::LiveAudio => live::change(op),
         Op::GameMode | Op::GameOverlay | Op::GameCapture | Op::ClipHistory | Op::AnimFx | Op::StickyKeys | Op::FilterKeys => extra::toggle(op),
         Op::FwDomain | Op::FwPrivate | Op::FwPublic | Op::SmartScreen | Op::Pua | Op::EdgeSmartScreen | Op::EdgePua | Op::Cfa | Op::MemoryIntegrity => security::toggle(op),
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
@@ -319,8 +319,32 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             look::reset_colors();
             InvalidateRect(hwnd, null(), 0);
         }
+                    Cmd::SaveTheme => open_prompt(hwnd, Prompt::ThemeName),
+                    Cmd::ExportTheme => look::export_theme(hwnd),
+                    Cmd::ImportTheme => {
+                        if look::import_theme(hwnd) {
+                            APP.with_borrow_mut(|a| a.pages = pages());
+                            refresh_page(hwnd);
+                        }
+                    }
+                    Cmd::ResetTheme => {
+                        look::reset_theme();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    Cmd::SlideshowFolder => {
+                        if let Some(folder) = sys::pick_folder(hwnd) {
+                            look::set_slideshow_folder(&folder);
+                            say(t!("Слайд-шоу включено", "Slideshow on", ja: "スライドショーを開始しました", pt: "Apresentação ativada", zh: "幻灯片已开启", tw: "投影片放映已開啟", ko: "슬라이드 쇼가 켜졌습니다").into());
+                        }
+                    }
+                    Cmd::SlideshowOff => {
+                        look::slideshow_off();
+                        say(t!("Слайд-шоу выключено", "Slideshow off", ja: "スライドショーを停止しました", pt: "Apresentação desativada", zh: "幻灯片已关闭", tw: "投影片放映已關閉", ko: "슬라이드 쇼가 꺼졌습니다").into());
+                    }
         Cmd::Wallpaper => {
-                        if sys::pick_wallpaper(hwnd).is_ok() {
+                        if sys::pick_wallpaper(hwnd, look::wallpaper_monitor().as_deref()).is_ok() {
+                            let mut sh = winrust_common::live_wallpaper::Slideshow::load();
+                            if sh.active() { sh.folder.clear(); let _ = sh.save(); }
                             winrust_common::live_wallpaper::off();
                             say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", es: "Fondo de pantalla cambiado", de: "Hintergrundbild geändert", fr: "Fond d’écran modifié", tr: "Duvar kâğıdı değiştirildi", tw: "桌布已變更").into());
                         }
@@ -341,6 +365,9 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             }
                         }
                     }
+                    Cmd::LiveFavCurrent => live::fav_current(),
+                    Cmd::LiveRemoveCurrent => { live::remove_current(); APP.with_borrow_mut(|a| a.pages = pages()); refresh_page(hwnd); }
+                    Cmd::LiveQueueCurrent => live::queue_current(),
                     Cmd::LiveOff => {
                         if let Err(e) = live::play(None) {
                             say(e);

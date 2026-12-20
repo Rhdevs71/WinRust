@@ -57,7 +57,9 @@ fn run_address_cmd(h: HWND, raw: &str, dir: &Path) -> bool {
 /// can wait), virtual/portable/archive folders load directly, bare commands like `cmd` or `code .` run in the current
 /// folder, and everything else loads right away.
 pub(super) fn open_path(h: HWND, p: PathBuf) {
-    if let Some(server) = unc_server(&p) {
+    if p.as_os_str() == ui::CLOUD {
+        unsafe { crate::cloud::open(h) }; // typed or restored as an address: the panel, never a folder listing
+    } else if let Some(server) = unc_server(&p) {
         let hw = h as usize; // HWND is not Send
         std::thread::spawn(move || {
             let ok = net_list_shares(hw as HWND, &server).is_some();

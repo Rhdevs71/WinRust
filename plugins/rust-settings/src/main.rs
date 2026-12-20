@@ -105,6 +105,8 @@ enum Row {
     Swatches(u8),
     /// One of the four slots of the wallpaper's picture, drawn like `Arrange`.
     Preview(u8),
+    /// The theme editor's mini preview (bar + Start), over two rows like `Swatches`.
+    ThemePreview(u8),
     /// A startup app: its switch writes the StartupApproved word.
     Startup(startup::Entry),
 }
@@ -146,6 +148,14 @@ enum Op {
     LiveSpeed,
     LiveFit,
     LivePause,
+    LivePlaylist,
+    LiveInterval,
+    LiveShuffle,
+    LiveFavOnly,
+    LiveParticles,
+    LiveParallax,
+    LiveClock,
+    LiveAudio,
     FwDomain,
     FwPrivate,
     FwPublic,
@@ -195,9 +205,19 @@ enum Cmd {
     /// A video from the Workshop: a click plays it.
     Video(live::Video),
     LiveOff,
+    LiveFavCurrent,
+    LiveRemoveCurrent,
+    LiveQueueCurrent,
     /// Asks for a video of the user's own and plays it.
     AddVideo,
     ResetColors,
+    /// Save what is on screen as the user's own .wrtheme (asks for its name).
+    SaveTheme,
+    ExportTheme,
+    ImportTheme,
+    ResetTheme,
+    SlideshowFolder,
+    SlideshowOff,
     DefaultApps,
     /// Defender's command line tool with these arguments.
     Defender(&'static [&'static str]),
@@ -238,6 +258,7 @@ struct App {
     dpi: i32,
     fonts: [isize; 6], // see refresh_fonts
     mono: bool,        // the fonts are the monospace ones of the terminal/tiling styles
+    face: String,      // the UI face the fonts were made with (a theme may name its own)
     pending: u32,      // seconds left to confirm a display change; 0 = nothing to confirm
     drag: Option<audio::Src>, // a volume slider is being dragged
     scroll: i32,       // how far the rows are scrolled up, logical px
@@ -289,6 +310,8 @@ enum Prompt {
     /// The mobile hotspot's network name / password.
     HotName,
     HotPass,
+    /// The name of the theme being saved.
+    ThemeName,
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 

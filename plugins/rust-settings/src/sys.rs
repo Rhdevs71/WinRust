@@ -116,9 +116,21 @@ fn native_file(owner: HWND, filter: &str) -> Option<String> {
 }
 
 /// Lets the user pick a picture and sets it as the wallpaper. Err(()) when cancelled or refused.
-pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
-    let mut file = wide(&pick_file(owner, "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp").ok_or(())?);
-    // SPI_SETDESKWALLPAPER writes the registry value and tells the desktop (rust-explorer follows it like explorer)
+pub fn pick_wallpaper(owner: HWND, monitor: Option<&str>) -> Result<(), ()> {
+    let path = pick_file(owner, "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp").ok_or(())?;
+    set_wallpaper_file(&path, monitor)
+}
+
+/// Sets a picture as the wallpaper, on one display or all of them. IDesktopWallpaper first (per-monitor);
+/// SPI_SETDESKWALLPAPER is the fallback and writes the registry value the shell-less desktop follows.
+pub fn set_wallpaper_file(path: &str, monitor: Option<&str>) -> Result<(), ()> {
+    if winrust_common::wallpaper::set_for_monitor(monitor, std::path::Path::new(path)) {
+        return Ok(());
+    }
+    if monitor.is_some() {
+        return Err(());
+    }
+    let mut file = wide(path);
     let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
     if ok != 0 { Ok(()) } else { Err(()) }
 }

@@ -332,7 +332,7 @@ fn encode_png_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
     }
     let h = h_raw.unsigned_abs() as usize;
     let w = w as usize;
-    let stride = (w * bpp as usize + 31) / 32 * 4;
+    let stride = (w * bpp as usize).div_ceil(32) * 4;
     let px = dib.get(header..header.checked_add(stride.checked_mul(h)?)?)?;
     let bytes_per_px = (bpp / 8) as usize;
     // Screenshots carry a zero alpha channel; that means opaque, not invisible.

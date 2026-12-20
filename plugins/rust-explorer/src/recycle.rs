@@ -209,6 +209,7 @@ pub fn purge_with(it: &Item, step: &mut dyn FnMut(&Path) -> bool) -> io::Result<
 }
 
 /// Removes a file or a folder tree, read-only files too. Links and junctions are removed, never followed.
+#[cfg(test)]
 fn remove_all(p: &Path) -> io::Result<()> {
     remove_all_with(p, &mut |_| true).map(|_| ())
 }

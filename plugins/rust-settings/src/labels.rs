@@ -31,7 +31,8 @@ pub(super) fn gb(bytes: u64) -> String {
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 pub(super) fn page_for(arg: &str) -> usize {
     let a = arg.to_ascii_lowercase();
-    PAGE_KEYS.iter().position(|ks| ks.iter().any(|k| a.contains(k))).unwrap_or(0)
+    // the longest matching word wins: "startupapps" contains "apps" but is its own page
+    PAGE_KEYS.iter().enumerate().filter_map(|(i, ks)| ks.iter().filter(|k| a.contains(**k)).map(|k| (k.len(), i)).max()).max().map_or(0, |(_, i)| i)
 }
 
 pub(super) fn res_text() -> String {

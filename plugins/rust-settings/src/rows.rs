@@ -316,6 +316,23 @@ pub(super) fn shortcuts_rows() -> Vec<Row> {
     rows
 }
 
+/// Startup apps: every Run/Startup-folder entry with its StartupApproved switch, then the honest
+/// note that scheduled tasks and services start programs too and no Settings page switches those.
+pub(super) fn startup_rows() -> Vec<Row> {
+    let mut rows = vec![Row::Header(t!("При входе в систему", "At sign-in").into())];
+    let list = startup::entries();
+    if list.is_empty() {
+        rows.push(Row::Info(t!("Программ автозапуска нет", "No startup programs").into(), String::new()));
+    }
+    rows.extend(list.into_iter().map(Row::Startup));
+    rows.push(Row::Header(t!("Вне этого списка", "Outside this list").into()));
+    rows.push(Row::Info(
+        t!("Задачи планировщика и службы", "Scheduled tasks and services").into(),
+        t!("запускаются сами, здесь не выключаются", "start on their own, not switched here").into(),
+    ));
+    rows
+}
+
 /// The rows of the pages that change by themselves; the others are built once.
 pub(super) fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
     match page {
@@ -332,6 +349,7 @@ pub(super) fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<V
         MENU_PAGE => Some(menu_rows()),
         SECURITY_PAGE => Some(security::rows()),
         SHORTCUTS_PAGE => Some(shortcuts_rows()),
+        STARTUP_PAGE => Some(startup_rows()),
         _ => None,
     }
 }
@@ -479,6 +497,7 @@ pub(super) fn pages() -> Vec<Page> {
                 rows
             },
         },
+        Page { title: t!("Автозагрузка", "Startup apps").into(), rows: startup_rows() },
     ]
 }
 

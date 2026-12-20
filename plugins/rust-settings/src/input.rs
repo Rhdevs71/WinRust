@@ -47,6 +47,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             }
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
             Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
+            Row::Startup(e) => e.writable.then(|| Act::Startup(e.clone())),
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),

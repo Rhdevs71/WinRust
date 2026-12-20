@@ -555,7 +555,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             ];
             let align = [(false, t!("По центру, как в Windows 11", "Centered, like Windows 11", ja: "中央 (Windows 11 風)", pt: "No centro, como no Windows 11", zh: "居中，如同 Windows 11", es: "Al centro (Windows 11)", de: "Zentriert wie in Windows 11", fr: "Centré, comme dans Windows 11", tr: "Windows 11 gibi ortada", tw: "置中，如同 Windows 11", ko: "가운데 정렬 (Windows 11 방식)").to_string()), (true, t!("Слева, как в Windows 10", "On the left, like Windows 10", ja: "左 (Windows 10 風)", pt: "À esquerda, como no Windows 10", zh: "靠左，如同 Windows 10", es: "A la izquierda (Windows 10)", de: "Links wie in Windows 10", fr: "À gauche, comme dans Windows 10", tr: "Windows 10 gibi solda", tw: "靠左，如同 Windows 10", ko: "왼쪽 정렬 (Windows 10 방식)").to_string())];
             let start = [(false, t!("Вместе с кнопками программ", "With the app buttons", ja: "アプリのボタンと一緒", pt: "Junto com os botões dos aplicativos", zh: "与应用按钮在一起", es: "Junto a los botones de las apps", de: "Zusammen mit den App-Schaltflächen", fr: "Avec les boutons des applications", tr: "Uygulama düğmeleriyle birlikte", tw: "與應用程式按鈕在一起", ko: "앱 버튼과 함께 배치").to_string()), (true, t!("Отдельно, в самом углу", "On its own, in the corner", ja: "単独で隅に配置", pt: "Sozinho, no canto", zh: "单独放在角落", es: "Aparte, en la esquina", de: "Für sich, in der Ecke", fr: "À part, dans le coin", tr: "Köşede tek başına", tw: "獨立放在角落", ko: "모서리에 따로 배치").to_string())];
-            vec![
+            let mut rows = vec![
                 head(t!("Где стоят", "Where they sit", ja: "配置", pt: "Onde ficam", zh: "位置", es: "Dónde van", de: "Wo sie stehen", fr: "Leur position", tr: "Nerede dursunlar?", tw: "位置", ko: "배치")),
                 choice(t!("Кнопки программ", "App buttons", ja: "アプリのボタン", pt: "Botões dos aplicativos", zh: "应用按钮", es: "Botones de las apps", de: "App-Schaltflächen", fr: "Boutons des applications", tr: "Uygulama düğmeleri", tw: "應用程式按鈕", ko: "앱 버튼"), &align, st::align_left(), |on| {
                     st::set_align_left(on);
@@ -612,22 +612,24 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件", tr: "Araçlar", tw: "小工具", ko: "위젯")),
                 choice(t!("Загрузка процессора", "Processor load", ja: "CPU 使用率", pt: "Uso do processador", zh: "处理器占用", es: "Carga del procesador", de: "Prozessorauslastung", fr: "Charge du processeur", tr: "İşlemci yükü", tw: "處理器使用率", ko: "CPU 사용량"), &cpu, crate::opt(Opt::CpuWidget), |v| {
                     crate::set_opt(Opt::CpuWidget, v);
-                    crate::widgets::poll();
+                    set_bar_widget(crate::widgetcfg::BarWidget::Cpu, v != 0);
                     relook(true);
                 }),
                 toggle(t!("Занятая память", "Memory in use", ja: "メモリ使用率", pt: "Memória em uso", zh: "内存占用", es: "Memoria en uso", de: "Belegter Arbeitsspeicher", fr: "Mémoire utilisée", tr: "Kullanılan bellek", tw: "記憶體使用率", ko: "메모리 사용량"), crate::opt(Opt::MemWidget) != 0, tb(|| {
                     flip(Opt::MemWidget);
-                    crate::widgets::poll();
+                    set_bar_widget(crate::widgetcfg::BarWidget::Ram, crate::opt(Opt::MemWidget) != 0);
                 })),
                 toggle(t!("Загрузка видеокарты", "Graphics card load", ja: "GPU 使用率", pt: "Uso da placa de vídeo", zh: "显卡占用", es: "Carga de la GPU", de: "GPU-Auslastung", fr: "Charge du GPU", tr: "Ekran kartı yükü", tw: "GPU 使用率", ko: "GPU 사용량"), crate::opt(Opt::GpuWidget) != 0, tb(|| {
                     flip(Opt::GpuWidget);
-                    crate::widgets::poll();
+                    set_bar_widget(crate::widgetcfg::BarWidget::Gpu, crate::opt(Opt::GpuWidget) != 0);
                 })),
                 toggle(t!("Скорость сети", "Network speed", ja: "ネットワーク速度", pt: "Velocidade da rede", zh: "网速", es: "Velocidad de red", de: "Netzwerkgeschwindigkeit", fr: "Débit réseau", tr: "Ağ hızı", tw: "網路速度", ko: "네트워크 속도"), crate::opt(Opt::NetWidget) != 0, tb(|| {
                     flip(Opt::NetWidget);
-                    crate::widgets::poll();
+                    set_bar_widget(crate::widgetcfg::BarWidget::Net, crate::opt(Opt::NetWidget) != 0);
                 })),
-            ]
+            ];
+            rows.extend(widget_rows());
+            rows
         }
         4 => {
             let group_clicks = [
@@ -717,6 +719,146 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             },
         ],
     }
+}
+
+
+/// One bar pill on/off in the choices file (the order of the rest stands).
+fn set_bar_widget(w: crate::widgetcfg::BarWidget, on: bool) {
+    let mut c = crate::widgets::cfg();
+    crate::widgetcfg::set_bar(&mut c.bar, w, on);
+    crate::widgets::save_cfg(&c);
+}
+
+/// The newer bar pills, their order, and the desktop cards. Per-card lock, click-through and
+/// opacity also live on each card's right-click menu; here they are set for all cards at once.
+unsafe fn widget_rows() -> Vec<Row> {
+    use crate::widgetcfg::{BarWidget, DESK_ALL, DeskWidget};
+    let c = crate::widgets::cfg();
+    let mut v = vec![
+        toggle(t!("Батарея на панели", "Battery on the bar"), c.bar.contains(&BarWidget::Battery), || {
+            set_bar_widget(BarWidget::Battery, !crate::widgets::bar_on(BarWidget::Battery));
+            relook(true);
+        }),
+        toggle(t!("Погода на панели", "Weather on the bar"), c.bar.contains(&BarWidget::Weather), || {
+            set_bar_widget(BarWidget::Weather, !crate::widgets::bar_on(BarWidget::Weather));
+            relook(true);
+        }),
+        toggle(t!("Дата на панели", "Date on the bar"), c.bar.contains(&BarWidget::Date), || {
+            set_bar_widget(BarWidget::Date, !crate::widgets::bar_on(BarWidget::Date));
+            relook(true);
+        }),
+    ];
+    // order: one row per pill that is on, arrows move it along the bar
+    for &w in &c.bar {
+        let label = match w {
+            BarWidget::Cpu => "CPU",
+            BarWidget::Ram => "RAM",
+            BarWidget::Gpu => "GPU",
+            BarWidget::Net => t!("Сеть", "Network"),
+            BarWidget::Battery => t!("Батарея", "Battery"),
+            BarWidget::Weather => t!("Погода", "Weather"),
+            BarWidget::Date => t!("Дата", "Date"),
+        };
+        v.push(choice(
+            &format!("{}: {label}", t!("Порядок виджетов", "Widget order")),
+            &[(0u32, "\u{2190}".to_string()), (1, "\u{2192}".to_string())],
+            2,
+            move |dir| {
+                let mut c = crate::widgets::cfg();
+                if crate::widgetcfg::move_bar(&mut c.bar, w, if dir == 0 { -1 } else { 1 }) {
+                    crate::widgets::save_cfg(&c);
+                    relook(true);
+                }
+            },
+        ));
+    }
+    v.push(head(t!("Виджеты на рабочем столе", "Desktop widgets")));
+    for kind in DESK_ALL {
+        let label = match kind {
+            DeskWidget::Clock => t!("Часы", "Clock"),
+            DeskWidget::Calendar => t!("Календарь", "Calendar"),
+            DeskWidget::Weather => t!("Погода", "Weather"),
+            DeskWidget::Note => t!("Заметка", "Sticky note"),
+            DeskWidget::System => t!("Система (CPU, память, сеть)", "System (CPU, memory, network)"),
+            DeskWidget::Photo => t!("Слайд-шоу фото", "Photo slideshow"),
+        };
+        v.push(toggle(label, c.desk(kind).on, move || {
+            let mut c = crate::widgets::cfg();
+            let st = c.desk_mut(kind);
+            st.on = !st.on;
+            crate::widgets::save_cfg(&c);
+        }));
+    }
+    let all_locked = DESK_ALL.iter().all(|k| c.desk(*k).locked);
+    v.push(toggle(t!("Закрепить все (за значками рабочего стола)", "Lock all (behind the desktop icons)"), all_locked, || {
+        let mut c = crate::widgets::cfg();
+        let to = !DESK_ALL.iter().all(|k| c.desk(*k).locked);
+        for k in DESK_ALL {
+            c.desk_mut(k).locked = to;
+        }
+        crate::widgets::save_cfg(&c);
+    }).hint(t!("разблокированный виджет перетаскивается; заметка в нём редактируется", "an unlocked card can be dragged; the note can be typed in")));
+    let all_through = DESK_ALL.iter().all(|k| c.desk(*k).click_through);
+    v.push(toggle(t!("Все пропускают клики", "All click through"), all_through, || {
+        let mut c = crate::widgets::cfg();
+        let to = !DESK_ALL.iter().all(|k| c.desk(*k).click_through);
+        for k in DESK_ALL {
+            c.desk_mut(k).click_through = to;
+        }
+        crate::widgets::save_cfg(&c);
+    }));
+    let opacity = c.desk(DeskWidget::Clock).opacity as u32;
+    v.push(choice(
+        t!("Непрозрачность карточек", "Card opacity"),
+        &[(50u32, "50 %".to_string()), (70, "70 %".to_string()), (85, "85 %".to_string()), (100, "100 %".to_string())],
+        opacity,
+        |v| {
+            let mut c = crate::widgets::cfg();
+            for k in DESK_ALL {
+                c.desk_mut(k).opacity = v as u8;
+            }
+            crate::widgets::save_cfg(&c);
+        },
+    ));
+    let place = if c.weather_loc.trim().is_empty() {
+        t!("город не задан: погода не запрашивается", "no city set: weather is never fetched").to_string()
+    } else {
+        c.weather_loc.clone()
+    };
+    v.push(Row::new(t!("Город для погоды (текстовый файл)", "Weather city (text file)"), Kind::Action, |_| edit_widgets_file()).hint(place));
+    let folder = if c.photo_dir.trim().is_empty() {
+        t!("папка не задана", "no folder set").to_string()
+    } else {
+        c.photo_dir.clone()
+    };
+    v.push(Row::new(t!("Папка фото", "Photo folder"), Kind::Action, |_| {
+        if let Some(path) = pick_folder(WIN.get()) {
+            let mut c = crate::widgets::cfg();
+            c.photo_dir = path;
+            crate::widgets::save_cfg(&c);
+        }
+    }).hint(folder));
+    v.push(Row::new(
+        t!("Правый клик по карточке: закрепить, клики, прозрачность, скрыть. Чужие виджеты и команды не выполняются.", "Right-click a card: lock, click-through, opacity, hide. Third-party and command widgets are not run."),
+        Kind::Note,
+        |_| {},
+    ));
+    v
+}
+
+/// Opens topbar-widgets.txt in Notepad (the weather city is its `weather=` line; a city name or
+/// "lat,lon"), in the user's own session like the screenshot file. Edits apply live.
+unsafe fn edit_widgets_file() {
+    let file = appdata_file("topbar-widgets.txt");
+    if !file.is_file() {
+        let mut c = crate::widgets::cfg();
+        if c.weather_loc.is_empty() {
+            c.weather_loc = "Jakarta".into();
+        }
+        crate::widgets::save_cfg(&c);
+    }
+    let notepad = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join(r"System32\notepad.exe");
+    i18n::launch::executable_args(&notepad, &[&file.to_string_lossy()]);
 }
 
 /// One colour of the look, from the Windows colour dialog.

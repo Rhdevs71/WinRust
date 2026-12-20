@@ -23,6 +23,9 @@ mod app_icon; // the app-icon size rule, pure so it can be tested on any host
 mod clip;
 mod icon_contrast;
 mod widgets; // the mods' widgets on the bar
+mod widgetcfg; // widget choices/order/placement: pure, host-tested
+mod weather; // Open-Meteo over WinHTTP, cached half-hourly
+mod desk; // desktop widget cards behind the icons
 mod emoji;
 mod hist;
 mod fly;
@@ -1034,6 +1037,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
             refresh_status();
             note_front();
+            desk::sync_if_changed(); // a hand-edited topbar-widgets.txt applies live
             if widgets::poll() {
                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
                     show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER));
@@ -1399,6 +1403,7 @@ fn main() {
         shared::let_users_write();
         hist::init(hwnd);
         island::update(); // the Dynamic Island, when it is switched on
+        desk::sync(); // desktop widget cards that are switched on
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         mac::welcome(); // a first install of Oxid: its welcome page, once
         SetTimer(hwnd, 3, 250, None); // fullscreen watch

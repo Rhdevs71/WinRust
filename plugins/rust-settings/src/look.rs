@@ -63,13 +63,7 @@ pub(super) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
             t!("Стекло", "Glass", ja: "ガラス", pt: "Vidro", zh: "玻璃", es: "Cristal", de: "Glas", fr: "Verre", tr: "Cam", tw: "玻璃", ko: "유리").into(),
             t!("Грани", "Bevel", ja: "面取り", pt: "Chanfro", zh: "斜角", es: "Bisel", de: "Fase", fr: "Biseau", tr: "Pah", tw: "斜角", ko: "베벨").into(),
         ], Some(winrust_common::icons::variant() as usize)),
-        8 => {
-            let mut names = vec![t!("Без темы (только стиль)", "No theme (style only)", ja: "テーマなし（スタイルのみ）", pt: "Sem tema (só o estilo)", zh: "无主题（仅样式）", tw: "無佈景主題（僅樣式）", ko: "테마 없음(스타일만)").to_string()];
-            let themes = theme_file::all_themes();
-            names.extend(themes.iter().map(|(_, t)| if t.author.is_empty() { t.name.clone() } else { format!("{} · {}", t.name, t.author) }));
-            let cur = theme_file::active_id().and_then(|id| themes.iter().position(|(i, _)| *i == id)).map_or(0, |i| i + 1);
-            (names, Some(cur))
-        }
+        8 => theme_choices(),
         9 => (RADII.iter().map(|v| format!("{v} px")).collect(), RADII.iter().position(|&v| v == st::corner_radius())),
         11 => (vec![
             t!("Заполнение", "Fill", ja: "画面に合わせる", pt: "Preencher", zh: "填充", tw: "填滿", ko: "채우기").into(),
@@ -80,13 +74,13 @@ pub(super) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
             t!("На все экраны", "Span", ja: "全画面に広げる", pt: "Expandir", zh: "跨屏", tw: "跨螢幕", ko: "스팬").into(),
         ], wallpaper::FITS.iter().position(|&f| f == wallpaper::fit())),
         12 => {
-            let n = wallpaper::monitor_ids().len();
+            let n = monitor_count();
             let mut names = vec![t!("Все экраны", "All displays", ja: "すべてのディスプレイ", pt: "Todas as telas", zh: "所有显示器", tw: "所有顯示器", ko: "모든 디스플레이").to_string()];
             names.extend((1..=n).map(|i| i.to_string()));
             (names, Some(WP_SCREEN.with(|c| c.get()).min(n)))
         }
         13 => (winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.iter().map(|s| interval_text(*s)).collect(),
-               winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.iter().position(|&s| s == Slideshow::load().interval_secs)),
+               winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.iter().position(|&s| s == slideshow_interval())),
         _ => (vec![t!("Вместе с программами", "With the apps", ja: "アプリと一緒", pt: "Com os aplicativos", zh: "与应用在一起", es: "Con las apps", de: "Bei den Apps", fr: "Avec les applications", tr: "Uygulamalarla", tw: "與應用程式一起", ko: "앱과 함께").into(), t!("В самом углу", "In the corner", ja: "隅に配置", pt: "No canto", zh: "放在角落", es: "En la esquina", de: "In der Ecke", fr: "Dans le coin", tr: "Köşede", tw: "放在角落", ko: "모서리").into()], Some(st::start_left() as usize)),
     }
 }
@@ -225,6 +219,59 @@ pub(super) const RADII: [u8; 7] = [0, 4, 8, 12, 16, 20, 24];
 
 thread_local! { static WP_SCREEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) } } // 0 = every display
 
+// Row values are read on every paint; the theme list, the display count and the slideshow file are not:
+// they are cached for a second and dropped at once when this window changes them.
+thread_local! {
+    static THEME_CACHE: std::cell::RefCell<Option<(u64, Vec<String>, usize)>> = const { std::cell::RefCell::new(None) };
+    static MONITOR_CACHE: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static SLIDESHOW_CACHE: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn theme_choices() -> (Vec<String>, Option<usize>) {
+    THEME_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.as_ref().is_none_or(|(at, _, _)| now_ms().saturating_sub(*at) > 1000) {
+            let mut names = vec![t!("Без темы (только стиль)", "No theme (style only)", ja: "テーマなし（スタイルのみ）", pt: "Sem tema (só o estilo)", zh: "无主题（仅样式）", tw: "無佈景主題（僅樣式）", ko: "테마 없음(스타일만)").to_string()];
+            let themes = theme_file::all_themes();
+            names.extend(themes.iter().map(|(_, t)| if t.author.is_empty() { t.name.clone() } else { format!("{} · {}", t.name, t.author) }));
+            let cur = theme_file::active_id().and_then(|id| themes.iter().position(|(i, _)| *i == id)).map_or(0, |i| i + 1);
+            *c = Some((now_ms(), names, cur));
+        }
+        let (_, names, cur) = c.as_ref().unwrap();
+        (names.clone(), Some(*cur))
+    })
+}
+
+fn forget_theme_cache() {
+    THEME_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
+fn monitor_count() -> usize {
+    let (at, n) = MONITOR_CACHE.with(|c| c.get());
+    if at == 0 || now_ms().saturating_sub(at) > 5000 {
+        let n = wallpaper::monitor_ids().len();
+        MONITOR_CACHE.with(|c| c.set((now_ms(), n)));
+        n
+    } else {
+        n
+    }
+}
+
+fn slideshow_interval() -> u32 {
+    let (at, v) = SLIDESHOW_CACHE.with(|c| c.get());
+    if at == 0 || now_ms().saturating_sub(at) > 1000 {
+        let v = Slideshow::load().interval_secs;
+        SLIDESHOW_CACHE.with(|c| c.set((now_ms(), v)));
+        v
+    } else {
+        v
+    }
+}
+
 /// The display the wallpaper rows act on (None = all), as an IDesktopWallpaper monitor id.
 pub(super) fn wallpaper_monitor() -> Option<String> {
     let n = WP_SCREEN.with(|c| c.get());
@@ -273,6 +320,7 @@ pub(super) fn wallpaper_rows() -> Vec<Row> {
 }
 
 fn choose_theme(i: usize) -> std::io::Result<()> {
+    forget_theme_cache();
     if i == 0 {
         return theme_file::clear_active();
     }
@@ -296,6 +344,7 @@ fn set_radius(v: u8) -> std::io::Result<()> {
 }
 
 pub(super) fn save_current_theme(name: &str) -> bool {
+    forget_theme_cache();
     let t = theme_file::current(name);
     match theme_file::save_user(&t, None).and_then(|id| theme_file::apply(&id, &t)) {
         Ok(()) => true,
@@ -304,6 +353,7 @@ pub(super) fn save_current_theme(name: &str) -> bool {
 }
 
 pub(super) fn reset_theme() {
+    forget_theme_cache();
     if theme_file::clear_active().is_err() || st::try_reset_custom().is_err() {
         write_denied_note();
     }
@@ -336,6 +386,7 @@ pub(super) fn export_theme(hwnd: HWND) {
 
 /// Imports a .wrtheme file into the user's themes and applies it. True when the page must be read again.
 pub(super) fn import_theme(hwnd: HWND) -> bool {
+    forget_theme_cache();
     let Some(file) = sys::pick_file(hwnd, "WinRust theme\0*.wrtheme") else { return false };
     match theme_file::import_file(std::path::Path::new(&file)).and_then(|(id, t)| theme_file::apply(&id, &t)) {
         Ok(()) => true,
@@ -362,6 +413,7 @@ fn set_slideshow_interval(secs: u32) -> std::io::Result<()> {
     let mut sh = Slideshow::load();
     sh.interval_secs = secs;
     sh.save()?;
+    SLIDESHOW_CACHE.with(|c| c.set((0, 0)));
     if sh.active() {
         apply_slideshow(&sh);
     }

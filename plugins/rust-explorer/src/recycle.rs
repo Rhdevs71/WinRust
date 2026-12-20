@@ -198,12 +198,7 @@ pub fn restore_into(data: &Path, dir: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free restore name"))
 }
 
-/// Deletes an item for good.
-pub fn purge(it: &Item) -> io::Result<()> {
-    purge_with(it, &mut |_| true).map(|_| ())
-}
-
-/// Like `purge`, but `step` is asked before every file/folder: returning false stops the delete
+/// Deletes an item for good; `step` is asked before every file/folder: returning false stops the delete
 /// (Ok(false); what is already gone stays gone, the `$I` file stays so the rest can be retried).
 pub fn purge_with(it: &Item, step: &mut dyn FnMut(&Path) -> bool) -> io::Result<bool> {
     if !remove_all_with(&it.data, step)? {

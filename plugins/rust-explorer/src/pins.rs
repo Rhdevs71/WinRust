@@ -229,7 +229,7 @@ fn parse_history(text: &str) -> Vec<Visit> {
             let mut f = line.splitn(3, '\t');
             let count: u64 = f.next()?.parse().ok()?;
             let last: u64 = f.next()?.parse().ok()?;
-            let path = normalize(Path::new(f.next()?))?;
+            let path = plain(Path::new(f.next()?))?;
             (count > 0).then_some(Visit { path, count, last })
         })
         .collect()
@@ -243,15 +243,26 @@ fn encode_history(visits: &[Visit]) -> String {
     out
 }
 
+/// One spelling for history paths: normalized, without the verbatim prefix `absolute` adds,
+/// so a stored entry and a fresh visit to the same folder compare equal (case aside).
+fn plain(path: &Path) -> Option<PathBuf> {
+    let path = normalize(path)?;
+    Some(match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => path,
+    })
+}
+
 /// `text` with a visit to `path` at `now` recorded (counted, moved to newest, capped).
 fn record_in(text: &str, path: &Path, now: u64) -> String {
+    let Some(path) = plain(path) else { return text.to_string() };
     let mut visits = parse_history(text);
-    match visits.iter_mut().find(|v| same_path(&v.path, path)) {
+    match visits.iter_mut().find(|v| same_path(&v.path, &path)) {
         Some(v) => {
             v.count += 1;
             v.last = now;
         }
-        None => visits.push(Visit { path: path.to_path_buf(), count: 1, last: now }),
+        None => visits.push(Visit { path, count: 1, last: now }),
     }
     visits.sort_by_key(|v| v.last);
     if visits.len() > HISTORY_CAP {
@@ -292,10 +303,7 @@ pub fn record_visit(path: &Path) {
     if !local || !path.is_dir() {
         return;
     }
-    let Some(mut path) = normalize(path) else { return };
-    if let Some(plain) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        path = PathBuf::from(plain); // one spelling, so pins and history compare equal
-    }
+    let Some(path) = plain(path) else { return };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let file = history_file();
     if let Some(d) = file.parent() {

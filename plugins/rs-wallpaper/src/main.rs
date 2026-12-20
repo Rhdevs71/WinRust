@@ -238,6 +238,8 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
 static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
 static BARS: Mutex<[f32; 24]> = Mutex::new([0.0; 24]);
 static AUDIO_STOP: AtomicBool = AtomicBool::new(false);
+/// Every overlay display is covered (computed on the 500 ms tick, read by the 66 ms overlay tick).
+static OVERLAY_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -549,6 +551,7 @@ fn main() -> windows_core::Result<()> {
         let mut overlays: Vec<Overlay> = vec![];
         let mut rotation: Rotation = vec![];
         let mut audio: Option<std::thread::JoinHandle<()>> = None;
+        let mut last_minute = u64::MAX;
         let (mut live, mut stamp) = (Live::load(), modified());
         SetTimer(null_mut(), 0, 500, None);
         SetTimer(null_mut(), 1, 66, None); // overlay layers only; idle when they are off
@@ -587,14 +590,19 @@ fn main() -> windows_core::Result<()> {
                     for s in &surfaces {
                         s.pause(should_pause(live.pause, game || front.iter().any(|&w| covers(w, s.display.rect)), locked, off));
                     }
+                    OVERLAY_HIDDEN.store(locked || off || (live.pause && !overlays.is_empty() && overlays.iter().all(|o| front.iter().any(|&w| covers(w, o.display.rect)))), Ordering::Relaxed);
                 }
                 WM_LOADED if m.hwnd.is_null() => apply_all(&surfaces, &effective(&live, &mut rotation)),
                 WM_TIMER if m.hwnd.is_null() && m.wParam == 1 => {
                     // overlay tick: skipped entirely while locked/off/covered, so a hidden desktop costs nothing
-                    let front = if live.pause && !overlays.is_empty() { covering() } else { vec![] };
-                    let hidden = LOCKED.load(Ordering::Relaxed) || DISPLAY_OFF.load(Ordering::Relaxed)
-                        || (live.pause && !overlays.is_empty() && overlays.iter().all(|o| front.iter().any(|&w| covers(w, o.display.rect))));
-                    if live.overlay_on() && !hidden {
+                    // clock alone needs one repaint a minute, not fifteen a second
+                    let clock_only = live.clock && live.particles == 0 && !live.audio_react;
+                    let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0);
+                    let due = !clock_only || minute != last_minute;
+                    if due {
+                        last_minute = minute;
+                    }
+                    if live.overlay_on() && due && !OVERLAY_HIDDEN.load(Ordering::Relaxed) {
                         OVERLAY_T.set(OVERLAY_T.get() + 0.066);
                         let t = OVERLAY_T.get();
                         for o in overlays.iter_mut() {

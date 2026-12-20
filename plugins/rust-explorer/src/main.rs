@@ -2279,11 +2279,11 @@ mod desk {
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if !desk() && m != WM_NULL && m == pins::changed_msg() {
-            if wp != h as usize { ui::nav_refresh_pins(); }
+            if wp != h as usize { ui::nav_refresh_quick(); }
             return 0;
         }
         if !desk() && m == WM_ACTIVATE {
-            if (wp & 0xffff) != WA_INACTIVE as usize { ui::nav_refresh_pins(); } else { ui::dismiss_tip(); }
+            if (wp & 0xffff) != WA_INACTIVE as usize { ui::nav_refresh_quick(); } else { ui::dismiss_tip(); }
         }
         let style_changed = m == winrust_common::style::msg();
         let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))

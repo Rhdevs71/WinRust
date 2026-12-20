@@ -151,3 +151,100 @@ mod tests {
         assert_eq!(fill_crop(100, 400, 100, 100), (0, 150, 100, 100)); // taller: top and bottom go
     }
 }
+
+/// A folder slideshow for still pictures (%APPDATA%\WinRust\slideshow.txt): the foundation the settings
+/// drive - which picture is due is a pure function of the clock, so any host (settings now, a timer in a
+/// resident program later) advances it the same way. Video wallpapers are untouched by it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Slideshow {
+    pub folder: String,
+    pub interval_secs: u32,
+    pub shuffle: bool,
+}
+
+impl Default for Slideshow {
+    fn default() -> Slideshow {
+        Slideshow { folder: String::new(), interval_secs: 1800, shuffle: false }
+    }
+}
+
+pub const SLIDESHOW_INTERVALS: [u32; 6] = [60, 300, 900, 1800, 3600, 86400];
+
+impl Slideshow {
+    pub fn parse(s: &str) -> Slideshow {
+        let mut sh = Slideshow::default();
+        for (k, v) in s.lines().filter_map(|l| l.split_once('=')) {
+            match k.trim() {
+                "folder" => sh.folder = v.into(),
+                "interval" => sh.interval_secs = v.trim().parse().map_or(sh.interval_secs, |n: u32| n.clamp(30, 86400)),
+                "shuffle" => sh.shuffle = v.trim() == "1",
+                _ => {}
+            }
+        }
+        sh
+    }
+    pub fn text(&self) -> String {
+        format!("folder={}\ninterval={}\nshuffle={}\n", self.folder, self.interval_secs, self.shuffle as u8)
+    }
+    pub fn active(&self) -> bool {
+        !self.folder.is_empty()
+    }
+    pub fn load() -> Slideshow {
+        slideshow_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| Slideshow::parse(&s)).unwrap_or_default()
+    }
+    pub fn save(&self) -> std::io::Result<()> {
+        let f = slideshow_file().ok_or(std::io::ErrorKind::NotFound)?;
+        std::fs::create_dir_all(f.parent().unwrap_or(&f))?;
+        std::fs::write(f, self.text())
+    }
+    /// The picture due at `unix_secs` from `images` (sorted): one step per interval, wrapping around;
+    /// shuffled order is a stable hash walk, so every host agrees without shared state.
+    pub fn pick<'a>(&self, images: &'a [PathBuf], unix_secs: u64) -> Option<&'a PathBuf> {
+        if images.is_empty() {
+            return None;
+        }
+        let step = unix_secs / self.interval_secs.max(1) as u64;
+        let idx = if self.shuffle {
+            let mut x = step.wrapping_mul(0x9E37_79B1_85EB_CA87);
+            x ^= x >> 29;
+            (x % images.len() as u64) as usize
+        } else {
+            (step % images.len() as u64) as usize
+        };
+        images.get(idx)
+    }
+}
+
+pub fn slideshow_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"WinRust\slideshow.txt"))
+}
+
+/// The pictures of a slideshow folder, sorted by name (the order `pick` walks).
+pub fn slideshow_images(folder: &std::path::Path) -> Vec<PathBuf> {
+    const EXTS: [&str; 7] = ["jpg", "jpeg", "png", "bmp", "gif", "tif", "webp"];
+    let mut v: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x))))
+        .collect();
+    v.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    v
+}
+
+#[cfg(test)]
+mod slideshow_tests {
+    use super::*;
+
+    #[test]
+    fn slideshow_round_trips_and_picks_by_the_clock() {
+        let sh = Slideshow { folder: r"C:\Pics".into(), interval_secs: 60, shuffle: true };
+        assert_eq!(Slideshow::parse(&sh.text()), sh);
+        assert_eq!(Slideshow::parse("interval=x\njunk=1").interval_secs, 1800);
+        let imgs: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.jpg"].iter().map(PathBuf::from).collect();
+        let plain = Slideshow { interval_secs: 60, ..Slideshow::default() };
+        assert_eq!(plain.pick(&imgs, 0), Some(&imgs[0]));
+        assert_eq!(plain.pick(&imgs, 61), Some(&imgs[1]));
+        assert_eq!(plain.pick(&imgs, 180), Some(&imgs[0])); // wraps
+        assert_eq!(plain.pick(&[], 0), None);
+        assert!(sh.pick(&imgs, 12345).is_some());
+        assert_eq!(sh.pick(&imgs, 12345), sh.pick(&imgs, 12345)); // same clock, same picture
+    }
+}

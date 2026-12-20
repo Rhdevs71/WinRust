@@ -42,6 +42,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod style;
 pub mod tables;
+pub mod theme_file;
 pub mod tweaks;
 pub mod usage;
 pub mod utf16;

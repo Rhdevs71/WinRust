@@ -28,13 +28,13 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-use winrust_common::style::{icon_face, on_accent, pal, rgb, ui_face};
+use winrust_common::style::{BAD, icon_face, on_accent, pal, rgb, ui_face};
 
 /// The file of the last saved region ("": clipboard only), for the bar's notice (taken by `clip_notice`).
 pub static DONE: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-const STROKE_COLOR: u32 = rgb(255, 69, 58);
+const STROKE_COLOR: u32 = BAD; // the shared status red, not a private copy of it
 const ANIM_TIMER: usize = 1;
 const ANIM_TICK_MS: u32 = 8;
 const TOP_ANIM_MS: f32 = 160.0;

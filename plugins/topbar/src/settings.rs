@@ -1242,7 +1242,7 @@ unsafe fn paint(h: HWND) {
         if !hint.is_empty() {
             SelectObject(dc, f_small);
             hint_w = text_size(dc, f_small, hint).0.min((rx - lx) / 2);
-            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
+            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { i18n::style::BAD } else if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
             hint_w += sc(12);
         }
         SelectObject(dc, f_body);

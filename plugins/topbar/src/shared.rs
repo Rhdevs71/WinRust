@@ -6,6 +6,13 @@ pub(crate) fn let_users_write() {
     let Some(dir) = winrust_common::style::data_dir() else { return };
     let icacls = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join(r"System32\icacls.exe");
     std::thread::spawn(move || {
+        for name in winrust_common::style::SHARED_DIRS {
+            let d = dir.join(name);
+            // the bar creates them elevated; users may then drop .wrtheme themes and custom icon PNGs in
+            if std::fs::create_dir_all(&d).is_ok() && std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
+                let _ = std::process::Command::new(&icacls).arg(&d).args(["/grant", "*S-1-5-32-545:(OI)(CI)(W)"]).creation_flags(0x0800_0000).output();
+            }
+        }
         for name in winrust_common::style::SHARED_FILES {
             let f = dir.join(name);
             // a plain file only, never through a link

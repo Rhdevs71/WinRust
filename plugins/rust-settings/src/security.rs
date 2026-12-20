@@ -1305,7 +1305,7 @@ unsafe fn draw_card_art(dc: HDC, r: RECT, idx: usize, badge: Badge, is_ext: bool
         match badge {
             Badge::Ok => {
                 fill_disc(g, cx, cy, ring_r, bg);
-                fill_disc(g, cx, cy, badge_r, rgb(46, 176, 67));
+                fill_disc(g, cx, cy, badge_r, winrust_common::style::GOOD);
                 let wpen = make_round_pen(rgb(255, 255, 255), 1.85 * s);
                 if !wpen.is_null() {
                     stroke_poly(g, wpen, &[
@@ -1318,7 +1318,7 @@ unsafe fn draw_card_art(dc: HDC, r: RECT, idx: usize, badge: Badge, is_ext: bool
             }
             Badge::Warn => {
                 fill_disc(g, cx, cy, ring_r, bg);
-                fill_disc(g, cx, cy, badge_r, rgb(240, 180, 16));
+                fill_disc(g, cx, cy, badge_r, winrust_common::style::WARN);
                 let dpen = make_round_pen(rgb(20, 20, 20), 1.85 * s);
                 if !dpen.is_null() {
                     stroke_poly(g, dpen, &[(cx, cy - 3.65 * s), (cx, cy + 0.05 * s)], false);

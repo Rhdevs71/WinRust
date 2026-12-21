@@ -946,6 +946,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--audio-route") {
         std::process::exit(audio::run_route_helper(&args[2..])); // the per-app routing helper, away from the window
     }
+    if args.get(1).map(String::as_str) == Some("--wallpaper") {
+        std::process::exit(look::run_wallpaper_helper(&args[2..])); // IDesktopWallpaper, away from the window
+    }
     if args.get(1).map(String::as_str) == Some("--thumb") {
         return thumbs::run_helper(); // the picture helper: shell frames and decoding, away from the window
     }

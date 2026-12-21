@@ -97,7 +97,7 @@ pub(super) fn choose(id: u8, i: usize) {
         7 => if i < 3 { winrust_common::icons::try_set_variant(i as u8) } else { Ok(()) },
         8 => choose_theme(i),
         9 => RADII.get(i).copied().map_or(Ok(()), set_radius),
-        11 => wallpaper::FITS.get(i).copied().map_or(Ok(()), |f| if wallpaper::set_fit(f) { Ok(()) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }),
+        11 => wallpaper::FITS.get(i).copied().map_or(Ok(()), |f| if set_fit_isolated(f) { Ok(()) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }),
         12 => { WP_SCREEN.with(|c| c.set(i)); Ok(()) }
         13 => winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.get(i).copied().map_or(Ok(()), set_slideshow_interval),
         _ => return,
@@ -238,7 +238,6 @@ thread_local! { static WP_SCREEN: std::cell::Cell<usize> = const { std::cell::Ce
 // they are cached for a second and dropped at once when this window changes them.
 thread_local! {
     static THEME_CACHE: std::cell::RefCell<Option<(u64, Vec<String>, usize)>> = const { std::cell::RefCell::new(None) };
-    static MONITOR_CACHE: std::cell::RefCell<Option<(u64, Vec<String>)>> = const { std::cell::RefCell::new(None) };
     static SLIDESHOW_CACHE: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -328,23 +327,126 @@ pub(super) fn set_wp_screen_index(n: usize) {
 }
 
 /// Every short-lived cache of this module, dropped: the background read starts
-/// from what is on disk now, not from a second ago on another thread.
+/// from what is on disk now, not from a second ago on another thread. The
+/// monitor ids keep their own age: they come from a helper (below), and
+/// dropping them on every read would leave the row count at zero until the
+/// next helper answer lands.
 pub(super) fn forget_caches() {
     forget_theme_cache();
-    MONITOR_CACHE.with_borrow_mut(|c| *c = None);
     SLIDESHOW_CACHE.with(|c| c.set((0, 0)));
 }
 
-/// The IDesktopWallpaper monitor ids, cached for a few seconds: asking COM
-/// for them per row build (or per click) loads the shell's wallpaper
-/// object in-process again and again.
+/// The IDesktopWallpaper monitor ids, read by a helper copy of this exe
+/// (`--wallpaper monitors`), never in this process: the shell's wallpaper
+/// object faulting here took the whole Settings window with it while the
+/// Personalization page was reading (run107, the same access violation on
+/// every open). A helper that hangs or faults costs the per-display choice
+/// until the next read, nothing else. The ids are cached; a stale cache
+/// answers at once and refreshes behind it, and a changed answer re-reads
+/// the page so the display row gains its choices.
+static MONITOR_IDS: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
+static MONITOR_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn monitor_ids() -> Vec<String> {
-    MONITOR_CACHE.with_borrow_mut(|c| {
-        if c.as_ref().is_none_or(|(at, _)| now_ms().saturating_sub(*at) > 5000) {
-            *c = Some((now_ms(), wallpaper::monitor_ids()));
+    use std::sync::atomic::Ordering::Relaxed;
+    let (ids, stale) = match MONITOR_IDS.lock() {
+        Ok(c) => match c.as_ref() {
+            Some((at, ids)) => (ids.clone(), now_ms().saturating_sub(*at) > 5000),
+            None => (Vec::new(), true),
+        },
+        Err(_) => (Vec::new(), false),
+    };
+    if stale && !MONITOR_BUSY.swap(true, Relaxed) {
+        let spawned = std::thread::Builder::new().name("wallpaper-monitors".into()).spawn(move || {
+            if let Some(text) = wallpaper_helper(&["monitors"]) {
+                let fresh: Vec<String> = text.lines().filter(|l| !l.is_empty()).take(64).map(str::to_string).collect();
+                let changed = MONITOR_IDS.lock().map(|mut c| {
+                    let changed = c.as_ref().is_none_or(|(_, old)| *old != fresh);
+                    *c = Some((now_ms(), fresh));
+                    changed
+                }).unwrap_or(false);
+                if changed {
+                    let hwnd = MAIN.load(Relaxed) as HWND;
+                    if !hwnd.is_null() {
+                        unsafe { PostMessageW(hwnd, WM_REFRESH, 0, 0) };
+                    }
+                }
+            }
+            MONITOR_BUSY.store(false, Relaxed);
+        });
+        if spawned.is_err() {
+            MONITOR_BUSY.store(false, Relaxed);
         }
-        c.as_ref().map_or_else(Vec::new, |(_, ids)| ids.clone())
-    })
+    }
+    ids
+}
+
+/// One helper run (`rust-settings.exe --wallpaper …`): its stdout, or None
+/// when it hung (killed at 3 s), faulted in the shell object, or never
+/// started. Every IDesktopWallpaper call this page needs goes through
+/// here, so none of them can take the window down.
+fn wallpaper_helper(args: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().ok()?;
+    let mut child = std::process::Command::new(exe)
+        .arg("--wallpaper")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = out.by_ref().take(64 * 1024).read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(text) => {
+            let ok = child.wait().is_ok_and(|s| s.success());
+            ok.then_some(text)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+/// The helper itself: the only place this page touches IDesktopWallpaper.
+/// `monitors` prints one monitor id a line; `fit <name>` sets the picture
+/// mode; `set <monitor|-> <path>` sets one display's picture (or every
+/// display's for `-`). Exit 0 only when the shell object agreed.
+pub(super) fn run_wallpaper_helper(args: &[String]) -> i32 {
+    match args {
+        [cmd] if cmd == "monitors" => {
+            for id in wallpaper::monitor_ids() {
+                println!("{id}");
+            }
+            0
+        }
+        [cmd, name] if cmd == "fit" => wallpaper::set_fit(wallpaper::Fit::parse(name)) as i32 ^ 1,
+        [cmd, monitor, path] if cmd == "set" => {
+            let monitor = (monitor != "-").then_some(monitor.as_str());
+            wallpaper::set_for_monitor(monitor, std::path::Path::new(path)) as i32 ^ 1
+        }
+        _ => 2,
+    }
+}
+
+/// The picture mode, set through the helper (registry + shell object there).
+pub(super) fn set_fit_isolated(f: wallpaper::Fit) -> bool {
+    wallpaper_helper(&["fit", f.name()]).is_some()
+}
+
+/// One display's picture through the helper; false when it refused or died.
+pub(super) fn set_for_monitor_isolated(monitor: Option<&str>, path: &str) -> bool {
+    wallpaper_helper(&["set", monitor.unwrap_or("-"), path]).is_some()
 }
 
 fn monitor_count() -> usize {

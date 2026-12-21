@@ -25,13 +25,16 @@ pub(super) fn note(page: &str, stage: &str) {
         return;
     }
     // off the window thread: a slow disk must not stall a page open
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(move || {
         let Some(dir) = dir() else { return };
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
-        // beside the note, then over it: a death mid-write leaves the old note whole
-        let tmp = dir.join(format!("settings-last.tmp{}", std::process::id()));
+        // beside the note, then over it: a death mid-write leaves the old note whole;
+        // a name of its own per note, so two stages racing cannot rename each other's
+        let tmp = dir.join(format!("settings-last.tmp{}-{seq}", std::process::id()));
         if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, dir.join("settings-last.txt")).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }

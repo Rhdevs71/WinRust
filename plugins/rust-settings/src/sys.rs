@@ -133,7 +133,7 @@ pub fn pick_wallpaper(owner: HWND, monitor: Option<&str>) -> Result<(), ()> {
 /// Sets a picture as the wallpaper, on one display or all of them. IDesktopWallpaper first (per-monitor);
 /// SPI_SETDESKWALLPAPER is the fallback and writes the registry value the shell-less desktop follows.
 pub fn set_wallpaper_file(path: &str, monitor: Option<&str>) -> Result<(), ()> {
-    if winrust_common::wallpaper::set_for_monitor(monitor, std::path::Path::new(path)) {
+    if crate::look::set_for_monitor_isolated(monitor, path) {
         return Ok(());
     }
     if monitor.is_some() {

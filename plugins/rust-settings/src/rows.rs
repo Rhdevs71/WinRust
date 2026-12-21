@@ -695,7 +695,10 @@ pub(super) fn personalization_stage1(generation: u32) -> PersStage {
     let mut rows = personalization_base();
     let base = rows.len();
     rows.push(loading_live_row());
-    PersStage { generation, stage: 1, base, rows, shown: personalization_shown(), chosen: None, look: Some(look::build_snapshot()) }
+    crashnote::note("personalization", "reading-snapshot");
+    let shown = personalization_shown();
+    let look = look::build_snapshot();
+    PersStage { generation, stage: 1, base, rows, shown, chosen: None, look: Some(look) }
 }
 
 /// Stage 2: the whole page, live wallpapers and all. Enumerating their
@@ -723,6 +726,8 @@ fn personalization_base() -> Vec<Row> {
     let head = |s: &str| Row::Header(s.into());
     // The mockup order: theme cards, WinRust style, accent colors, wallpaper,
     // then the live wallpapers that follow this base, appearance, bar, language.
+    // The stage note names the section being read, so a death here says where.
+    crashnote::note("personalization", "reading-themes");
     let mut rows = look::theme_rows();
     rows.push(head(t!("Стиль WinRust", "WinRust style", ja: "WinRust のスタイル", pt: "Estilo WinRust", zh: "WinRust 风格", cs: "Styl WinRust", es: "Estilo WinRust", de: "WinRust-Stil", fr: "Style WinRust", tr: "WinRust stili", tw: "WinRust 風格", ko: "WinRust 스타일")));
     rows.extend((0..look::GALLERY_SLOTS).map(Row::Styles));
@@ -732,6 +737,7 @@ fn personalization_base() -> Vec<Row> {
     rows.push(head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", cs: "Pozadí plochy", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경")));
     rows.extend((0..4).map(Row::Preview));
     rows.push(Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", cs: "Vybrat obrázek…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), String::new(), Cmd::Wallpaper));
+    crashnote::note("personalization", "reading-wallpaper");
     rows.extend(look::wallpaper_rows());
     rows.extend([
         head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观", cs: "Vzhled", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양")),
@@ -741,6 +747,7 @@ fn personalization_base() -> Vec<Row> {
         toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色", cs: "Barva zvýraznění v záhlavích oken", es: "Color de énfasis en las barras de título", de: "Akzentfarbe auf Titelleisten", fr: "Couleur d’accentuation des barres de titre", tr: "Başlık çubuklarında vurgu rengi", tw: "標題列上的輔色", ko: "제목 표시줄에 강조 색상 표시"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
     ]);
     rows.extend(look::bar_rows());
+    crashnote::note("personalization", "reading-personal");
     rows.extend(personal::rows());
     rows.extend([
         head(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", cs: "Jazyk", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어")),

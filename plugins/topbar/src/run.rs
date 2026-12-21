@@ -446,6 +446,14 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+            // the panic button (personal.txt, off by default): only while switched on, else the chord is not ours
+            if personal_ui::panic_on() && is(Action::BarPanic) {
+                if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
+                    eat_win();
+                    std::thread::spawn(winrust_common::desktop::toggle);
+                }
+                return 1;
+            }
             let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
             let bar = BAR.load(Relaxed) as HWND;
             // Alt+Tab: our own switcher. Without explorer Windows only flips to the next window blindly, and a fullscreen

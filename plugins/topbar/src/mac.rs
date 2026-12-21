@@ -924,6 +924,13 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let air = (sc(18) as f32 * l.bw as f32 / cell().max(1) as f32).round().clamp(sc(4) as f32, sc(18) as f32);
         rest.min((l.bw as f32 - air).max(sc(10) as f32))
     };
+    // opt-in dock magnification (personal.txt): the pointer's x along the bar, when it is over the bar
+    let magnify = personal_ui::magnification().and_then(|(max, radius)| {
+        let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
+        GetCursorPos(&mut pt);
+        let bar = BAR.load(Relaxed) as HWND;
+        (!bar.is_null() && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom).then(|| ((pt.x - wr.left) as f32, max, radius))
+    });
     let saved = SaveDC(dc);
     IntersectClipRect(dc, a0, 0, apps_limit, h);
     BTNS.with_borrow(|btns| {
@@ -939,7 +946,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
             wash(dc, tile(x, l.bw), if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
-            let s = (app_rest * (0.7 + 0.3 * appear(key))).round();
+            let s = (app_rest * (0.7 + 0.3 * appear(key)) * magnify.map_or(1.0, |(px, max, radius)| winrust_common::personal::dock_scale(px - cx, max, radius))).round();
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
             let ic = match b.pin {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),

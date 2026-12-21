@@ -34,6 +34,7 @@ mod alt_order; // Alt+Tab order: normal windows before always-on-top overlays
 mod slider; // the sliders' arithmetic, kept pure so it can be tested without Windows
 mod file_manager;
 mod mac; // the macOS style's dock
+mod personal_ui; // personalisation wiring (scheduled theme, mood, wallpaper accent, hot corners, panic): opt-in via personal.txt
 mod liquid; // its Liquid Glass, drawn by rust-glass
 mod fade; // the glass going over from one look to the next, pure
 mod quick;
@@ -942,6 +943,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         CLOSE_HOST => if wp == 0 { release_host(hwnd); } else { restore_host(); },
         WM_TIMER if wp == HOST_TIMER => host_back(hwnd),
         WM_TIMER if wp == RESUME_TIMER => resume_settle(hwnd),
+        WM_TIMER if wp == personal_ui::TICK_TIMER => personal_ui::tick(hwnd),
+        WM_TIMER if wp == personal_ui::CORNER_TIMER => personal_ui::corner_tick(hwnd),
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
             let (tid, before, next) = LANG_TRY.get();
@@ -1091,6 +1094,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetTimer(hwnd, 2, if mac_dock() { 380 } else { 450 }, None);
                 }
                 InvalidateRect(hwnd, null(), 0);
+            } else if mac_dock() && personal_ui::magnification().is_some() {
+                InvalidateRect(hwnd, null(), 0); // dock magnification follows the pointer, not just the hovered button
             }
         }
         WM_MOUSELEAVE => {
@@ -1413,6 +1418,7 @@ fn main() {
         i18n::shortcuts::allow_broadcast(hwnd as _); // the bar may run elevated, rust-shortcuts does not
         shared::let_users_write();
         hist::init(hwnd);
+        personal_ui::init(hwnd); // opt-in personalisation; no personal.txt = nothing written
         island::update(); // the Dynamic Island, when it is switched on
         desk::sync(); // desktop widget cards that are switched on
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)

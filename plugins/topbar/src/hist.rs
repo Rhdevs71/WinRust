@@ -27,7 +27,7 @@ const MAX_TOTAL_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 // Panel layout in logical pixels (scaled by crate::sc).
 const PANEL_W: i32 = 356;
 const PANEL_MAX_H: i32 = 474;
-const HEAD_H: i32 = 64;
+const HEAD_H: i32 = 94; // title row plus the search field under it
 const PAD_X: i32 = 14;
 const CARD_GAP: i32 = 8;
 const TEXT_CARD_H: i32 = 76;
@@ -88,7 +88,8 @@ struct PanelState {
     bar: HWND,
     target: HWND,
     scroll: i32,
-    sel: usize,
+    sel: usize, // position in the visible (filtered) list, not an index into HIST
+    query: String,
     hover: Option<Hit>,
     tracking: bool,
 }
@@ -752,18 +753,45 @@ fn clamp_to_work(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
+/// Original HIST indices matching `query`, in HIST order. The matching itself is
+/// control::ClipHistory::search over a history rebuilt from HIST (text itself, file paths,
+/// an image label); entries are pushed in HIST order, so a search hit's id - 1 is the
+/// original index, a unique hash keeps duplicate copies, and `at` counts down so the
+/// search's newest-first sort keeps the panel's order. An empty query is every entry.
+fn visible_indices(v: &[Entry], query: &str) -> Vec<usize> {
+    use winrust_common::control::{ClipHistory, ClipKind};
+    if query.trim().is_empty() {
+        return (0..v.len()).collect();
+    }
+    let mut hist = ClipHistory::new(v.len().max(1), u64::MAX);
+    for (i, e) in v.iter().enumerate() {
+        let (kind, preview, paths) = match &e.content {
+            Content::Text(t) => (ClipKind::Text, t.clone(), Vec::new()),
+            Content::Image { w, h, .. } => (ClipKind::Image, format!("Image {w}×{h}"), Vec::new()),
+            Content::Files { items, .. } => (ClipKind::File, files_title(items), items.iter().map(|f| f.path.clone()).collect()),
+        };
+        hist.push("", kind, &preview, paths, 0, (v.len() - i) as u64, Some(i as u64));
+    }
+    hist.search(None, query).into_iter().map(|e| (e.id - 1) as usize).filter(|&i| i < v.len()).collect()
+}
+
+/// The panel's current query ("" when closed).
+fn panel_query() -> String {
+    PANEL.with_borrow(|p| p.as_ref().map_or_else(String::new, |st| st.query.clone()))
+}
+
 /// Logical height of all cards stacked, and panel logical height.
-fn content_and_panel_h(v: &[Entry]) -> (i32, i32) {
-    if v.is_empty() {
+fn content_and_panel_h(v: &[Entry], vis: &[usize]) -> (i32, i32) {
+    if vis.is_empty() {
         return (0, HEAD_H + EMPTY_H);
     }
-    let cards: i32 = v.iter().map(|e| e.card_height() + CARD_GAP).sum::<i32>() + 6;
+    let cards: i32 = vis.iter().map(|&i| v[i].card_height() + CARD_GAP).sum::<i32>() + 6;
     let total = (HEAD_H + cards).clamp(HEAD_H + TEXT_CARD_H + 18, PANEL_MAX_H);
     (cards, total)
 }
 
-fn max_scroll(v: &[Entry], panel_h: i32) -> i32 {
-    let (content_h, _) = content_and_panel_h(v);
+fn max_scroll(v: &[Entry], vis: &[usize], panel_h: i32) -> i32 {
+    let (content_h, _) = content_and_panel_h(v, vis);
     let view_h = (panel_h - HEAD_H).max(0);
     (content_h - view_h).max(0)
 }
@@ -786,11 +814,11 @@ fn clear_btn_rect() -> RECT {
 }
 
 /// Logical `(top, bottom)` of each card inside the scroll container (before scroll offset).
-fn card_spans(v: &[Entry]) -> Vec<(i32, i32)> {
+fn card_spans(v: &[Entry], vis: &[usize]) -> Vec<(i32, i32)> {
     let mut y = 2;
-    v.iter()
-        .map(|e| {
-            let h = e.card_height();
+    vis.iter()
+        .map(|&i| {
+            let h = v[i].card_height();
             let span = (y, y + h);
             y += h + CARD_GAP;
             span
@@ -808,7 +836,7 @@ fn card_rects(top: i32, bottom: i32, scroll: i32) -> (RECT, RECT, RECT) {
     (card, rem, pin)
 }
 
-fn hit_test(v: &[Entry], scroll: i32, panel_h: i32, x: i32, y: i32) -> Option<Hit> {
+fn hit_test(v: &[Entry], vis: &[usize], scroll: i32, panel_h: i32, x: i32, y: i32) -> Option<Hit> {
     if pt_in(close_btn_rect(), x, y) {
         return Some(Hit::Close);
     }
@@ -820,7 +848,8 @@ fn hit_test(v: &[Entry], scroll: i32, panel_h: i32, x: i32, y: i32) -> Option<Hi
     if y < view_top || y >= view_bot {
         return None;
     }
-    for (i, (top, bottom)) in card_spans(v).into_iter().enumerate() {
+    for (pos, (top, bottom)) in card_spans(v, vis).into_iter().enumerate() {
+        let i = vis[pos]; // hits carry the original HIST index, filtered or not
         let (card, rem, pin) = card_rects(top, bottom, scroll);
         if card.bottom <= view_top || card.top >= view_bot {
             continue;
@@ -890,17 +919,15 @@ unsafe fn apply_window_style(hw: HWND, pw_px: i32, ph_px: i32) {
 
 /// Resizes the panel in place, preserving any position the user dragged it to (only clamping if growth overflows).
 unsafe fn resize_and_repaint(hw: HWND) {
+    let query = panel_query();
     let ph = HIST.with_borrow(|v| {
-        let (_, ph) = content_and_panel_h(v);
+        let vis = visible_indices(v, &query);
+        let (_, ph) = content_and_panel_h(v, &vis);
         PANEL.with_borrow_mut(|p| {
             let Some(st) = p.as_mut() else { return };
-            let ms = max_scroll(v, ph);
+            let ms = max_scroll(v, &vis, ph);
             st.scroll = st.scroll.clamp(0, ms);
-            if v.is_empty() {
-                st.sel = 0;
-            } else {
-                st.sel = st.sel.min(v.len() - 1);
-            }
+            st.sel = if vis.is_empty() { 0 } else { st.sel.min(vis.len() - 1) };
         });
         ph
     });
@@ -929,12 +956,14 @@ unsafe fn resize_and_repaint(hw: HWND) {
 }
 
 unsafe fn ensure_visible(sel: usize) {
+    let query = panel_query();
     HIST.with_borrow(|v| {
-        let spans = card_spans(v);
+        let vis = visible_indices(v, &query);
+        let spans = card_spans(v, &vis);
         let Some(&(top, bottom)) = spans.get(sel) else { return };
-        let (_, ph) = content_and_panel_h(v);
+        let (_, ph) = content_and_panel_h(v, &vis);
         let view_h = ph - HEAD_H;
-        let ms = max_scroll(v, ph);
+        let ms = max_scroll(v, &vis, ph);
         PANEL.with_borrow_mut(|p| {
             let Some(st) = p.as_mut() else { return };
             if top < st.scroll {
@@ -1008,7 +1037,7 @@ pub unsafe fn show(bar: HWND, _cx: i32) {
         };
         RegisterClassW(&wc);
     }
-    let (_, ph) = HIST.with_borrow(|v| content_and_panel_h(v));
+    let (_, ph) = HIST.with_borrow(|v| content_and_panel_h(v, &visible_indices(v, "")));
     let (pw_px, ph_px) = (crate::sc(PANEL_W), crate::sc(ph));
     let (x, y) = cursor_origin(pw_px, ph_px);
     let hw = CreateWindowExW(
@@ -1030,7 +1059,7 @@ pub unsafe fn show(bar: HWND, _cx: i32) {
     }
     apply_window_style(hw, pw_px, ph_px);
 
-    PANEL.set(Some(PanelState { hwnd: hw, bar, target, scroll: 0, sel: 0, hover: None, tracking: false }));
+    PANEL.set(Some(PanelState { hwnd: hw, bar, target, scroll: 0, sel: 0, query: String::new(), hover: None, tracking: false }));
     ShowWindow(hw, SW_SHOW);
     crate::force_fg(hw);
     InvalidateRect(hw, null(), 0);
@@ -1121,7 +1150,7 @@ unsafe fn paint(hw: HWND) {
     let f_glyph = mk_font(13, FW_NORMAL as i32, ico);
     let f_glyph_lg = mk_font(16, FW_NORMAL as i32, ico);
 
-    let (scroll, sel, hover) = PANEL.with_borrow(|st| st.as_ref().map_or((0, 0, None), |s| (s.scroll, s.sel, s.hover)));
+    let (scroll, sel, hover, query) = PANEL.with_borrow(|st| st.as_ref().map_or((0, 0, None, String::new()), |s| (s.scroll, s.sel, s.hover, s.query.clone())));
 
     // Top drag pill handle (matches Windows 11 clipboard flyout).
     crate::fill(dc, rc(PANEL_W / 2 - 18, 10, PANEL_W / 2 + 18, 13), crate::mix(bg, p.dim, 0.45), crate::sc(3));
@@ -1141,6 +1170,19 @@ unsafe fn paint(hw: HWND) {
     let title = winrust_common::t!("Буфер обмена", "Clipboard", ja: "クリップボード", pt: "Área de transferência", zh: "剪贴板", es: "Portapapeles", de: "Zwischenablage", fr: "Presse-papiers", tr: "Pano", tw: "剪貼簿");
     crate::text(dc, title, rc(PAD_X + 26, 30, PANEL_W - PAD_X - 96, 56), p.text, DT_LEFT);
 
+    // Search field: type to filter the cards (Esc clears the query first, then closes).
+    let field_rc = rc(PAD_X, 60, PANEL_W - PAD_X, 88);
+    draw_card_border(dc, field_rc, card_bg, if query.is_empty() { card_edge } else { p.accent }, 1, crate::sc(8));
+    SelectObject(dc, f_glyph);
+    crate::text(dc, "\u{E721}", rc(PAD_X + 6, 60, PAD_X + 30, 88), p.dim, DT_CENTER);
+    SelectObject(dc, f_body);
+    if query.is_empty() {
+        let hint = winrust_common::t!("Поиск по истории…", "Search history…", ja: "履歴を検索…", pt: "Pesquisar no histórico…", zh: "搜索历史记录…", es: "Buscar en el historial…", de: "Verlauf durchsuchen…", fr: "Rechercher dans l’historique…", tr: "Geçmişte ara…", tw: "搜尋歷程記錄…");
+        crate::text(dc, hint, rc(PAD_X + 32, 60, PANEL_W - PAD_X - 8, 88), p.dim, DT_LEFT);
+    } else {
+        crate::text(dc, &format!("{query}|"), rc(PAD_X + 32, 60, PANEL_W - PAD_X - 8, 88), p.text, DT_LEFT);
+    }
+
     HIST.with_borrow(|v| {
         if !v.is_empty() {
             let clr_rc = clear_btn_rect();
@@ -1153,7 +1195,8 @@ unsafe fn paint(hw: HWND) {
             crate::text(dc, clr_label, clr_rc, if has_unpinned { p.text } else { p.dim }, DT_CENTER);
         }
 
-        let (_, panel_h) = content_and_panel_h(v);
+        let vis = visible_indices(v, &query);
+        let (_, panel_h) = content_and_panel_h(v, &vis);
         if v.is_empty() {
             SelectObject(dc, f_glyph_lg);
             crate::text(dc, "\u{E77F}", rc(0, HEAD_H + 30, PANEL_W, HEAD_H + 62), p.dim, DT_CENTER);
@@ -1166,6 +1209,17 @@ unsafe fn paint(hw: HWND) {
             winrust_common::dwrite::draw_text(dc, &empty_s, sr, p.dim, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
             return;
         }
+        if vis.is_empty() {
+            SelectObject(dc, f_glyph_lg);
+            crate::text(dc, "\u{E721}", rc(0, HEAD_H + 30, PANEL_W, HEAD_H + 62), p.dim, DT_CENTER);
+            SelectObject(dc, f_title);
+            let none_t = winrust_common::t!("Ничего не нашлось", "No matches", ja: "見つかりません", pt: "Sem resultados", zh: "没有匹配项", es: "Sin resultados", de: "Keine Treffer", fr: "Aucun résultat", tr: "Sonuç yok", tw: "沒有相符項目");
+            crate::text(dc, none_t, rc(PAD_X, HEAD_H + 66, PANEL_W - PAD_X, HEAD_H + 92), p.text, DT_CENTER);
+            SelectObject(dc, f_small);
+            let none_s = winrust_common::t!("Esc очищает поиск", "Esc clears the search", ja: "Esc で検索をクリア", pt: "Esc limpa a pesquisa", zh: "按 Esc 清除搜索", es: "Esc borra la búsqueda", de: "Esc löscht die Suche", fr: "Échap efface la recherche", tr: "Esc aramayı temizler", tw: "Esc 清除搜尋");
+            crate::text(dc, none_s, rc(PAD_X, HEAD_H + 96, PANEL_W - PAD_X, HEAD_H + 122), p.dim, DT_CENTER);
+            return;
+        }
 
         // Clip card list strictly below the header so scrolling never bleeds over the title.
         let view_top = crate::sc(HEAD_H);
@@ -1173,13 +1227,14 @@ unsafe fn paint(hw: HWND) {
         let saved = SaveDC(dc);
         IntersectClipRect(dc, 0, view_top, w, view_bot);
 
-        for (i, (top, bottom)) in card_spans(v).into_iter().enumerate() {
+        for (pos, (top, bottom)) in card_spans(v, &vis).into_iter().enumerate() {
+            let i = vis[pos]; // the original HIST index; sel/pos are positions in the filtered list
             let (card, rem_rc, pin_rc) = card_rects(top, bottom, scroll);
             if card.bottom <= view_top || card.top >= view_bot {
                 continue;
             }
             let entry = &v[i];
-            let is_sel = i == sel;
+            let is_sel = pos == sel;
             let is_hot = matches!(hover, Some(Hit::Card(j) | Hit::Remove(j) | Hit::Pin(j)) if j == i);
             let bg_c = if is_hot { card_hover } else { card_bg };
             let (b_col, b_px) = if is_sel { (p.accent, crate::sc(2).max(2)) } else { (card_edge, 1) };
@@ -1256,9 +1311,9 @@ unsafe fn paint(hw: HWND) {
         }
 
         // Subtle scrollbar thumb when content exceeds viewport.
-        let ms = max_scroll(v, panel_h);
+        let ms = max_scroll(v, &vis, panel_h);
         if ms > 0 {
-            let (content_h, _) = content_and_panel_h(v);
+            let (content_h, _) = content_and_panel_h(v, &vis);
             let track_t = view_top + crate::sc(4);
             let track_h = (view_bot - track_t - crate::sc(4)).max(1);
             let thumb_h = ((track_h as f32 * (panel_h - HEAD_H) as f32 / content_h.max(1) as f32) as i32).clamp(crate::sc(24), track_h);
@@ -1281,16 +1336,31 @@ unsafe fn paint(hw: HWND) {
 }
 
 unsafe fn current_hit(x: i32, y: i32) -> Option<Hit> {
+    let query = panel_query();
     HIST.with_borrow(|v| {
-        let (_, ph) = content_and_panel_h(v);
+        let vis = visible_indices(v, &query);
+        let (_, ph) = content_and_panel_h(v, &vis);
         let scroll = PANEL.with_borrow(|p| p.as_ref().map_or(0, |s| s.scroll));
-        hit_test(v, scroll, ph, x, y)
+        hit_test(v, &vis, scroll, ph, x, y)
     })
 }
 
 unsafe fn on_key(hw: HWND, vk: u16) {
-    let len = HIST.with_borrow(Vec::len);
+    let query = panel_query();
+    let vis = HIST.with_borrow(|v| visible_indices(v, &query));
+    let len = vis.len();
     match vk {
+        // Esc clears a query first; only an empty query closes the panel
+        VK_ESCAPE if !query.is_empty() => {
+            PANEL.with_borrow_mut(|p| {
+                if let Some(st) = p.as_mut() {
+                    st.query.clear();
+                    st.sel = 0;
+                    st.scroll = 0;
+                }
+            });
+            resize_and_repaint(hw);
+        }
         VK_ESCAPE => close_panel(),
         VK_UP if len > 0 => {
             let next = PANEL.with_borrow_mut(|p| {
@@ -1316,16 +1386,49 @@ unsafe fn on_key(hw: HWND, vk: u16) {
         }
         VK_RETURN if len > 0 => {
             if let Some(s) = PANEL.with_borrow(|p| p.as_ref().map(|st| st.sel)) {
-                paste_index(s);
+                if let Some(&i) = vis.get(s) {
+                    paste_index(i); // the original HIST index, filtered or not
+                }
             }
         }
         VK_DELETE if len > 0 => {
             if let Some(s) = PANEL.with_borrow(|p| p.as_ref().map(|st| st.sel)) {
-                HIST.with_borrow_mut(|v| remove(v, s));
-                resize_and_repaint(hw);
+                if let Some(&i) = vis.get(s) {
+                    HIST.with_borrow_mut(|v| remove(v, i));
+                    resize_and_repaint(hw);
+                }
             }
         }
         _ => {}
+    }
+}
+
+/// Typing filters the cards: printable characters extend the query, Backspace shortens it.
+/// Control characters (Ctrl+letter, Enter, Tab, Esc) never reach the query.
+unsafe fn on_char(hw: HWND, ch: u32) {
+    let changed = PANEL.with_borrow_mut(|p| {
+        let Some(st) = p.as_mut() else { return false };
+        if ch == 0x08 {
+            st.query.pop().is_some()
+        } else if let Some(c) = char::from_u32(ch).filter(|c| !c.is_control()) {
+            if st.query.chars().count() < 128 {
+                st.query.push(c);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    });
+    if changed {
+        PANEL.with_borrow_mut(|p| {
+            if let Some(st) = p.as_mut() {
+                st.sel = 0;
+                st.scroll = 0;
+            }
+        });
+        resize_and_repaint(hw);
     }
 }
 
@@ -1419,9 +1522,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_MOUSEWHEEL => {
             let delta = (wp >> 16) as i16 as i32;
+            let query = panel_query();
             HIST.with_borrow(|v| {
-                let (_, ph) = content_and_panel_h(v);
-                let ms = max_scroll(v, ph);
+                let vis = visible_indices(v, &query);
+                let (_, ph) = content_and_panel_h(v, &vis);
+                let ms = max_scroll(v, &vis, ph);
                 PANEL.with_borrow_mut(|p| {
                     if let Some(st) = p.as_mut() {
                         st.scroll = (st.scroll - delta / 3).clamp(0, ms);
@@ -1433,6 +1538,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_KEYDOWN => {
             on_key(hw, wp as u16);
+            0
+        }
+        WM_CHAR => {
+            on_char(hw, wp as u32);
             0
         }
         WM_DESTROY => {
@@ -1651,6 +1760,25 @@ mod tests {
         assert_eq!(clamp_to_work(2500, 400, 356, 300, work), (2500, 400));
         assert_eq!(clamp_to_work(3700, 900, 356, 300, work), (3476, 732));
         assert_eq!(clamp_to_work(1900, -20, 356, 300, work), (1928, 8));
+    }
+
+    #[test]
+    fn search_filters_to_original_indices_in_panel_order() {
+        let v = vec![
+            Entry { content: Content::Text("Hello world".into()), pinned: false },
+            Entry { content: Content::Files { items: vec![file_item(r"C:\docs\Hello.txt", Some(3))], cut: false }, pinned: true },
+            Entry { content: Content::Image { dib: vec![], png: None, w: 800, h: 600 }, pinned: false },
+            Entry { content: Content::Text("hello world".into()), pinned: false },
+            Entry { content: Content::Text("something else".into()), pinned: false },
+        ];
+        assert_eq!(visible_indices(&v, ""), [0, 1, 2, 3, 4], "empty query: the panel as it always was");
+        assert_eq!(visible_indices(&v, "  "), [0, 1, 2, 3, 4]);
+        // text and the file path match, duplicates both stay, HIST order is kept (pinned does not jump)
+        assert_eq!(visible_indices(&v, "HELLO"), [0, 1, 3]);
+        assert_eq!(visible_indices(&v, "docs"), [1], "file paths are searched, not just the card title");
+        assert_eq!(visible_indices(&v, "image 800"), [2], "the image label is searched");
+        assert_eq!(visible_indices(&v, "nope"), Vec::<usize>::new());
+        assert!(visible_indices(&[], "x").is_empty());
     }
 
     #[test]

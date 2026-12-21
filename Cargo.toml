@@ -91,6 +91,10 @@ path = "src/install/explorer/dword_snapshot.rs"
 name = "explorer-service-state"
 path = "src/install/explorer/service_state.rs"
 
+[[test]]
+name = "explorer-shell-value"
+path = "src/install/explorer/shell_value.rs"
+
 [workspace.lints.clippy]
 # Handles are raw pointers everywhere in this WinAPI code; the rest are layout taste, not bugs.
 not_unsafe_ptr_arg_deref = "allow"

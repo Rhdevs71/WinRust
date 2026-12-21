@@ -141,8 +141,18 @@ pub(super) fn ping() {
 
 /// Shows `s` in the bottom bar and reads the page again (from any thread).
 pub(super) fn note(s: String) {
+    note_flag(s, 0);
+}
+
+/// Like `note`, and the installed programs are read again in the background:
+/// an uninstaller has finished, so the Apps list on screen is out of date.
+pub(super) fn note_reload_apps(s: String) {
+    note_flag(s, 1);
+}
+
+fn note_flag(s: String, reload_apps: usize) {
     let b = Box::into_raw(Box::new(s));
-    if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_NOTE, 0, b as isize) } == 0 {
+    if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_NOTE, reload_apps, b as isize) } == 0 {
         drop(unsafe { Box::from_raw(b) });
     }
 }
@@ -154,6 +164,9 @@ pub(super) fn note(s: String) {
 pub(super) fn load_apps_async() {
     let job = APP.with_borrow_mut(|a| {
         if a.apps_loading {
+            // a read already running may predate the change that asked for this
+            // one (an uninstall finishing): remember it and read once more after
+            a.apps_pending = true;
             return None;
         }
         a.apps_loading = true;
@@ -436,7 +449,30 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     say(tf!("Запуск удаления «{}»…", "Starting uninstall of \"{}\"…", ja: "「{}」のアンインストールを開始しています…", pt: "Iniciando a desinstalação de \"{}\"…", zh: "正在启动“{}”的卸载…", es: "Iniciando la desinstalación de «{}»…", de: "Deinstallation von „{}“ wird gestartet …", fr: "Démarrage de la désinstallation de « {} »…", tr: "\"{}\" kaldırma işlemi başlatılıyor…", tw: "正在啟動「{}」的解除安裝…", label));
                     let label = label.to_string();
                     std::thread::spawn(move || {
-                    note(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
+                        let Some(process) = ext::start_uninstall(&c) else {
+                            note(tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label));
+                            return;
+                        };
+                        note(tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label));
+                        // Wait here, not on the window thread: when the uninstaller is
+                        // done the list refreshes by itself. Some uninstallers only
+                        // start the real work, so the entry gets a grace period to
+                        // disappear before the program is called removed; a wizard
+                        // the person cancelled leaves it listed, and that is said.
+                        ext::wait_uninstall(process);
+                        let mut gone = !ext::still_listed(&label, &c);
+                        for _ in 0..30 {
+                            if gone {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            gone = !ext::still_listed(&label, &c);
+                        }
+                        note_reload_apps(if gone {
+                            tf!("Удаление «{}» завершено", "Finished uninstalling \"{}\"", ja: "「{}」のアンインストールが完了しました", pt: "Desinstalação de \"{}\" concluída", zh: "“{}”已卸载完成", es: "Desinstalación de «{}» completada", de: "Deinstallation von „{}“ abgeschlossen", fr: "Désinstallation de « {} » terminée", tr: "\"{}\" kaldırma işlemi tamamlandı", tw: "「{}」解除安裝完成", label)
+                        } else {
+                            tf!("«{}» всё ещё в списке", "\"{}\" is still in the list", ja: "「{}」はまだ一覧にあります", pt: "\"{}\" ainda está na lista", zh: "“{}”仍在列表中", es: "«{}» sigue en la lista", de: "„{}“ steht noch in der Liste", fr: "« {} » est toujours dans la liste", tr: "\"{}\" hâlâ listede", tw: "「{}」仍在清單中", label)
+                        });
                     });
                 }
             }

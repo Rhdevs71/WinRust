@@ -298,6 +298,7 @@ struct App {
     armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
     apps: Option<Vec<ext::App>>, // the installed programs, read in the background when the page opens
     apps_loading: bool,          // a background read of `apps` is running (the page shows a loading row)
+    apps_pending: bool,          // a re-read was asked for while it ran: read once more after it
     apps_gen: u32,               // generation of that read: a stale result never replaces a newer one
     pers_gen: u32,               // generation of the Personalization read in the background
     pers_stage: u8,              // the stage of it already on screen (1: above the live wallpapers, 2: whole page)
@@ -571,19 +572,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let m = *Box::from_raw(lp as *mut String);
                 APP.with_borrow_mut(|a| a.msg = Some(m));
                 SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
+                if wp == 1 {
+                    // an uninstaller finished: read the programs again in the
+                    // background; the list on screen stays until the result lands
+                    load_apps_async();
+                }
                 refresh_page(hwnd);
                 0
             }
             WM_APPS => {
                 let (generation, list) = *Box::from_raw(lp as *mut (u32, Vec<ext::App>));
-                let current = APP.with_borrow_mut(|a| {
+                let (current, again) = APP.with_borrow_mut(|a| {
                     let current = generation == a.apps_gen;
+                    let mut again = false;
                     if current {
                         a.apps = Some(list);
                         a.apps_loading = false;
+                        again = a.apps_pending;
+                        a.apps_pending = false;
                     }
-                    current
+                    (current, again)
                 });
+                if again {
+                    load_apps_async();
+                }
                 if current && APP.with_borrow(|a| a.page == APPS_PAGE) {
                     refresh_page(hwnd);
                 }

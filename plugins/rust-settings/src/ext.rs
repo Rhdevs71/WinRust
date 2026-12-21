@@ -574,8 +574,10 @@ pub fn programs() -> Vec<App> {
     out
 }
 
-/// Starts a program's own uninstaller (the command line it registered, as Windows' own list does).
-pub fn uninstall(cmd: &str) -> bool {
+/// Starts a program's own uninstaller (the command line it registered, as Windows' own list does)
+/// and returns its process handle: the caller waits on it in the background, so the Apps list
+/// can refresh by itself once the uninstaller is done instead of on the next visit to the page.
+pub fn start_uninstall(cmd: &str) -> Option<isize> {
     use windows_sys::Win32::System::Threading::*;
     unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
@@ -583,12 +585,37 @@ pub fn uninstall(cmd: &str) -> bool {
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let mut line = wide(cmd);
         if CreateProcessW(null(), line.as_mut_ptr(), null(), null(), 0, 0, null(), null(), &si, &mut pi) == 0 {
-            return false;
+            return None;
         }
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        true
+        Some(pi.hProcess as isize)
     }
+}
+
+/// Waits for an uninstaller started by `start_uninstall` to exit. Background thread only:
+/// a wizard can sit open for as long as the person takes.
+pub fn wait_uninstall(process: isize) {
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    unsafe {
+        WaitForSingleObject(process as _, INFINITE);
+        CloseHandle(process as _);
+    }
+}
+
+/// Whether this exact entry (name and uninstall command) is still in the classic list.
+/// Some uninstallers only start the real work (a child process, the Installer service),
+/// so the entry can outlive the process that was started; the caller polls this for a
+/// while after that process exits before it calls the program removed.
+pub fn still_listed(name: &str, cmd: &str) -> bool {
+    let base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    let wow = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+    [(HKEY_LOCAL_MACHINE, base), (HKEY_LOCAL_MACHINE, wow), (HKEY_CURRENT_USER, base)].into_iter().any(|(root, path)| {
+        sys::subkeys(root, path).into_iter().any(|sub| {
+            let key = format!(r"{path}\{sub}");
+            sys::string_long(root, &key, "DisplayName").as_deref() == Some(name)
+                && sys::string_long(root, &key, "UninstallString").as_deref() == Some(cmd)
+        })
+    })
 }
 
 #[cfg(test)]

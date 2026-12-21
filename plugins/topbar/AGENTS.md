@@ -66,7 +66,8 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `tray.rs` | the tray host and its icons |
 | `tray_icon.rs` | The rule for a tray icon update (NIF_ICON), kept free of Windows types so it can be tested on any host. |
 | `desk.rs` | desktop widget cards (clock, calendar, weather, note, system, photos) behind the icons when locked. |
-| `weather.rs` | Open-Meteo over WinHTTP, half-hour cache, stale marking. |
+| `weather.rs` | Open-Meteo over WinHTTP, half-hour cache, stale marking; automatic location opt-in (`weather-auto=1`, Windows Geolocator permission, typed place wins). |
+| `decl.rs` | third-party declarative widgets (`.wrwidget` text only, no command/network), master + per-widget allowance, off by default. |
 | `widgetcfg.rs` | widget choices/order/placement text file: pure, tested. |
 | `widgets.rs` | widgets: the built-in processor and memory ones (#205) and the mods'. The `widget` blocks of the mods run in r |
 | `wmi.rs` | WMI over COM: what used to be a PowerShell `Get-CimInstance` (~0.5 s and a new process per call). / Connects t |

@@ -140,6 +140,14 @@ pub(super) fn hide_widget(kind: crate::widgetcfg::DeskWidget) {
         DeskWidget::Disk => &mut cfg.widget_disk,
         DeskWidget::Music => &mut cfg.widget_music,
         DeskWidget::Countdown => &mut cfg.widget_countdown,
+        DeskWidget::SunMoon => &mut cfg.widget_sun_moon,
+        DeskWidget::Vinyl => &mut cfg.widget_vinyl,
+        DeskWidget::Orbit => &mut cfg.widget_orbit,
+        DeskWidget::Polaroid => &mut cfg.widget_polaroid,
+        DeskWidget::Plant => &mut cfg.widget_plant,
+        DeskWidget::Aquarium => &mut cfg.widget_aquarium,
+        DeskWidget::Rocket => &mut cfg.widget_rocket,
+        DeskWidget::LivingWeather => &mut cfg.widget_living_weather,
     };
     if !*slot {
         return;
@@ -273,6 +281,11 @@ pub(super) unsafe fn init(hwnd: HWND) {
 /// Every 5 s: reload the config if it changed, then put the switched-on choices on screen.
 /// Each feature writes only when its phase/profile/wallpaper actually changed.
 pub(super) unsafe fn tick(hwnd: HWND) {
+    // Settings presets write the island's option files and broadcast the style change,
+    // which lands here: the island follows at once (and this 5 s tick is the safety net)
+    if crate::reload_island_opts() {
+        crate::island::update();
+    }
     if reload() {
         // a Settings toggle lands now, not at the next repaint: the bar
         // material and the desk cards follow the file that just changed

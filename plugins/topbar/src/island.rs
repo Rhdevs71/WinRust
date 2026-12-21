@@ -6,9 +6,24 @@
 //! previous / play-pause / next, or the time and date, and four buttons (mute, next sound output, screenshot, timer).
 //! A click keeps it open (a second click lets it go), a right click closes it. It hides while a fullscreen app runs.
 //!
+//! Live activities share the pill by priority (`choose_activity`): a TeleDrive transfer or a browser download
+//! still growing in Downloads, then the timer, playing music, the last notification, and a system warning
+//! (low battery, memory nearly full). The compact pill shows the top one with its progress; the open island
+//! adds a strip of activity rows under its usual content (transfer, last notification, timer, battery + RAM),
+//! each row clickable, and the spring grows or shrinks the island as rows come and go. TeleDrive publishes
+//! its top transfer to `%APPDATA%\WinRust\island-activity.txt` (`kind|title|pct|until_unix_ms`, read at most
+//! once a second); Downloads is scanned at most every two seconds for a partial file still changing size.
+//!
 //! The window is layered with per-pixel alpha (UpdateLayeredWindow): GDI draws the content on an opaque canvas,
 //! GDI+ draws the pill's anti-aliased outline as a mask, and the mask becomes the alpha, so the corners stay smooth at
 //! any size (a window region would be jagged).
+//!
+//! Personalisation (`personal_ui::cfg()`, the `island_*` fields) is snapshotted into `Prefs` at most four times a
+//! second, never cloned per frame. Every default is the behaviour above: centred, 100 %, solid theme colours, the
+//! spring, no face, every activity shown, transfer-first priority, hidden over fullscreen, a nub over a maximized
+//! window, and a strip click that opens what the row is about. Size is real layout scaling, not a stretched bitmap:
+//! this module's own `sc()` multiplies the bar's DPI scale by `island_size_pct`, so layout, fonts, buttons and hit
+//! testing all scale together while the spring still works in unscaled logical px.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
@@ -32,12 +47,17 @@ const WM_CAPS: u32 = WM_APP + 43; // Caps Lock after that key: wp 1 = on
 const NUB: (f32, f32) = (36.0, 4.0); // at rest
 const COMPACT: (f32, f32) = (92.0, 24.0); // the clock (when asked for), a running timer
 const COMPACT_WIDE: (f32, f32) = (172.0, 24.0); // the clock pill while music plays: the equalizer and the title
+const COMPACT_ACT: (f32, f32) = (232.0, 24.0); // a live activity: its glyph, a short title, progress
 const HUD: (f32, f32) = (196.0, 28.0); // a change, shown for a moment
-const EXPANDED: (f32, f32) = (304.0, 106.0); // with a player: track, position, controls
-const EXPANDED_IDLE: (f32, f32) = (288.0, 82.0); // nothing playing: the time, the buttons, the date
+const EXPANDED: (f32, f32) = (340.0, 106.0); // with a player: track, position, controls (plus the activity strip below)
+const EXPANDED_IDLE: (f32, f32) = (340.0, 82.0); // nothing playing: the time, the buttons, the date (plus the strip)
+const STRIP_ROW: f32 = 26.0; // one activity row under the open island's usual content
+const NOTE_FRESH_MS: u64 = 45_000; // a notification holds the compact pill this long; the strip keeps it for the session
+const DL_LIVE_MS: u64 = 20_000; // a partial download counts as running while it changed size (or was written) this recently
 const TOP_GAP: f32 = 5.0; // above a floating island
 const NOTCH_EXTRA: f32 = 4.0; // a notch is a little taller: its top half sits under the screen edge
 const NUB_ALPHA: f32 = 0.5;
+const FACE_W: f32 = 20.0; // extra compact width the expression face takes at the left
 
 const G_NOTE: &str = "\u{EC4F}";
 const G_BELL: &str = "\u{EA8F}";
@@ -47,6 +67,78 @@ const G_MUTE: &str = "\u{E74F}";
 const G_OUTPUT: &str = "\u{E7F5}";
 const G_SHOT: &str = "\u{E722}";
 const G_TIMER: &str = "\u{E916}";
+const G_DOWN: &str = "\u{E896}"; // Downloads, as the explorer's own nav uses it
+const G_UP: &str = "\u{E898}";
+const G_SYS: &str = "\u{E946}";
+
+/// The `island_*` personalisation fields, clamped to their contract ranges. Defaults are the
+/// island as it always was, so an absent or untouched personal.txt changes nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Prefs {
+    pos: u8,        // 0 centre, 1 left, 2 right
+    size_pct: u8,   // 80..=130
+    material: u8,   // 0 solid, 1 glass, 2 tinted, 3 clear
+    color: u8,      // 0 theme, 1 blue, 2 pink, 3 green, 4 amber, 5 violet, 6 mono
+    anim: u8,       // 0 spring, 1 smooth, 2 instant
+    expr: bool,     // the little vector face in the compact pill and the open island
+    show_transfer: bool,
+    show_music: bool,
+    show_timer: bool,
+    show_notes: bool,
+    show_system: bool,
+    priority: u8,   // 0 transfer, 1 music, 2 timer, 3 notes first
+    fullscreen: u8, // 0 hide, 1 show over a fullscreen app
+    maximized: u8,  // 0 nub, 1 full pill, 2 hide over a maximized window
+    click: u8,      // a strip row: 0 open, 1 expand only, 2 nothing
+}
+
+impl Default for Prefs {
+    fn default() -> Prefs {
+        Prefs {
+            pos: 0, size_pct: 100, material: 0, color: 0, anim: 0, expr: false,
+            show_transfer: true, show_music: true, show_timer: true, show_notes: true, show_system: true,
+            priority: 0, fullscreen: 0, maximized: 0, click: 0,
+        }
+    }
+}
+
+impl Prefs {
+    fn from_cfg(c: &winrust_common::personal::PersonalConfig) -> Prefs {
+        Prefs {
+            pos: c.island_position.min(2),
+            size_pct: c.island_size_pct.clamp(80, 130),
+            material: c.island_material.min(3),
+            color: c.island_color.min(6),
+            anim: c.island_animation.min(2),
+            expr: c.island_expression,
+            show_transfer: c.island_show_transfer,
+            show_music: c.island_show_music,
+            show_timer: c.island_show_timer,
+            show_notes: c.island_show_notes,
+            show_system: c.island_show_system,
+            priority: c.island_priority.min(3),
+            fullscreen: c.island_fullscreen.min(1),
+            maximized: c.island_maximized.min(2),
+            click: c.island_click.min(2),
+        }
+    }
+    fn scale(self) -> f32 {
+        self.size_pct as f32 / 100.0
+    }
+}
+
+thread_local! {
+    /// `island_size_pct` as a factor, kept apart from the state so `sc()` can read it while the
+    /// state is borrowed. Written only by refresh_prefs, on the bar's thread.
+    static SIZE_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+/// The island's own scale: the bar's DPI scale times the size setting. Shadowing the glob-imported
+/// `geometry::sc` here is the whole size feature — every layout, font, button and hit rect in this
+/// file goes through it, so they scale together; the spring's logical px do not change.
+fn sc(v: i32) -> i32 {
+    crate::geometry::sc((v as f32 * SIZE_SCALE.get()).round() as i32)
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Size {
@@ -68,7 +160,93 @@ pub(crate) enum Btn {
     Output,
     Shot,
     Timer,
-    Date, // the date under the clock: opens the month
+    Date,       // the date under the clock: opens the month
+    Strip(u8),  // an activity row of the open island, by its place in the strip
+}
+
+/// What a live activity is. The first three are transfers: TeleDrive up / down (published to the
+/// activity file) and a browser download still growing in Downloads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ActKind {
+    Upload,
+    Download,
+    LocalDownload,
+    Timer,
+    Music,
+    Note,
+    System,
+}
+
+impl ActKind {
+    /// Lower wins the compact pill: transfer > timer > music > last notification > system.
+    fn rank(self) -> u8 {
+        match self {
+            ActKind::Upload | ActKind::Download | ActKind::LocalDownload => 0,
+            ActKind::Timer => 1,
+            ActKind::Music => 2,
+            ActKind::Note => 3,
+            ActKind::System => 4,
+        }
+    }
+    fn glyph(self) -> &'static str {
+        match self {
+            ActKind::Upload => G_UP,
+            ActKind::Download | ActKind::LocalDownload => G_DOWN,
+            ActKind::Timer => G_TIMER,
+            ActKind::Music => G_NOTE,
+            ActKind::Note => G_BELL,
+            ActKind::System => G_SYS,
+        }
+    }
+    /// A transfer (and the timer, which the user asked for) holds the pill even over a maximized
+    /// window; music, a notification and a system warning get out of its way like the clock does.
+    fn strong(self) -> bool {
+        self.rank() <= 1
+    }
+    /// The rank under a priority preset (`island_priority`): the chosen kind jumps the queue and
+    /// everything else keeps the default order behind it. Preset 0 (transfer) is the default order
+    /// itself, and the system warning has no preset, so it stays last under every one. Pure.
+    fn rank_preset(self, preset: u8) -> (u8, u8) {
+        let first = match preset {
+            1 => self == ActKind::Music,
+            2 => self == ActKind::Timer,
+            3 => self == ActKind::Note,
+            _ => false, // 0: transfer already leads the default order
+        };
+        (u8::from(!first), self.rank())
+    }
+    /// Whether the show switches let this kind into the pill and the strip at all. Pure.
+    fn shown(self, p: Prefs) -> bool {
+        match self {
+            ActKind::Upload | ActKind::Download | ActKind::LocalDownload => p.show_transfer,
+            ActKind::Timer => p.show_timer,
+            ActKind::Music => p.show_music,
+            ActKind::Note => p.show_notes,
+            ActKind::System => p.show_system,
+        }
+    }
+}
+
+/// One live activity as the pill and the strip show it: a short title, a detail at the right
+/// (a percent, a size, the time left) and progress where the source knows it.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Activity {
+    kind: ActKind,
+    title: String,
+    detail: String,
+    pct: Option<u32>,
+}
+
+/// The activity the compact pill shows: the highest priority, the first of equals. Pure.
+#[cfg(test)]
+pub(crate) fn choose_activity(cands: &[Activity]) -> Option<&Activity> {
+    choose_activity_preset(cands, 0)
+}
+
+/// The same choice under a priority preset (`island_priority`). Pure.
+pub(crate) fn choose_activity_preset(cands: &[Activity], preset: u8) -> Option<&Activity> {
+    // first of equals wins (min_by_key would hand back the last): TeleDrive before a local download
+    cands.iter().reduce(|best, a| if a.kind.rank_preset(preset) < best.kind.rank_preset(preset) { a } else { best })
 }
 
 /// A change the island shows for a moment: an icon with a level (0..100) or, when the level is -1, a line of text.
@@ -108,6 +286,18 @@ struct State {
     last_top: u64,
     burst: u64,     // a volume key was pressed: look often until this tick
     timer_end: u64, // the tick the timer runs out at, 0 = no timer
+    // live activities: the sources, and what the pill / strip last showed of them
+    transfer: Option<Activity>,          // TeleDrive's top transfer, from the activity file
+    download: Option<Activity>,          // a partial file still growing in Downloads
+    note: Option<(String, u64)>,         // the last notification (or reminder) and when it came
+    ram: Option<u32>,                    // memory load, percent
+    top: Option<Activity>,               // the compact pill's activity, rebuilt every step
+    strip: Vec<Activity>,                // the open island's activity rows, rebuilt every step
+    prefs: Prefs,                        // the island_* snapshot (refresh_prefs, at most 4x a second)
+    prefs_at: u64,                       // when it was last read from personal_ui::cfg()
+    last_act_file: u64,                  // the activity file (and RAM) are read at most once a second
+    last_dl_scan: u64,                   // Downloads is scanned at most every two seconds
+    dl_seen: Vec<(PathBuf, u64, u64)>, // partial downloads: (path, size, tick it last changed; 0 = never seen changing)
     // what watch() saw last, to notice a change
     vol: Option<(i32, bool)>,
     out: String,
@@ -122,7 +312,8 @@ thread_local! {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, block: false, enter: 0, left: 0, pt: (0, 0), moved: 0,
         hot: None, hud: None, track: String::new(), phase: 0.0, shown: false, through: true, dirty: false, last_frame: 0, last_draw: 0,
         last_poll: 0, last_watch: 0, last_top: 0, burst: 0, timer_end: 0, vol: None, out: String::new(), ac: None, bright: None,
-        no_lcd: false, last_bright: 0,
+        no_lcd: false, last_bright: 0, transfer: None, download: None, note: None, ram: None, top: None, strip: Vec::new(),
+        last_act_file: 0, last_dl_scan: 0, dl_seen: Vec::new(), prefs: Prefs { pos: 0, size_pct: 100, material: 0, color: 0, anim: 0, expr: false, show_transfer: true, show_music: true, show_timer: true, show_notes: true, show_system: true, priority: 0, fullscreen: 0, maximized: 0, click: 0 }, prefs_at: 0,
     }) };
 }
 thread_local! {
@@ -140,6 +331,41 @@ impl State {
 
 fn on() -> bool {
     crate::opt(Opt::Island) != 0
+}
+fn prefs() -> Prefs {
+    ST.with_borrow(|s| s.prefs)
+}
+/// Re-reads the island_* fields at most four times a second (cfg() clones the whole config, so
+/// never per frame): a Settings toggle lands within a quarter second, and a change redraws at once.
+fn refresh_prefs(t: u64) {
+    let due = ST.with_borrow(|s| s.prefs_at == 0 || t.saturating_sub(s.prefs_at) >= 250);
+    if !due {
+        return;
+    }
+    let p = Prefs::from_cfg(&crate::personal_ui::cfg());
+    ST.with_borrow_mut(|s| {
+        s.prefs_at = t;
+        if s.prefs != p {
+            s.prefs = p;
+            s.dirty = true;
+        }
+    });
+    SIZE_SCALE.set(p.scale());
+}
+/// The window's left edge for its position: centred, or inset from the left / right screen edge
+/// by `margin` px (the render and the pointer zone share this, so they cannot disagree). Pure.
+fn island_x(screen_w: i32, w: i32, pos: u8, margin: i32) -> i32 {
+    match pos {
+        1 => margin,
+        2 => screen_w - w - margin,
+        _ => (screen_w - w) / 2,
+    }
+    .clamp(0, (screen_w - w).max(0))
+}
+/// The centre x of the resting island, for the pointer zone and the maximized check.
+unsafe fn zone_cx() -> i32 {
+    let w = sc(NUB.0.round() as i32);
+    island_x(GetSystemMetrics(SM_CXSCREEN), w, prefs().pos, sc(12)) + w / 2
 }
 fn notch() -> bool {
     crate::opt(Opt::IslandNotch) != 0
@@ -186,48 +412,64 @@ pub(crate) fn stays_open(over: bool, quiet: u64, pinned: bool) -> bool {
 
 /// Which size the island wants now. Pure, so the rules have tests. `open`: the pointer opened it or a click keeps it
 /// open; `hud`: it has a change to show; `rest`: the setting (rest_mode); `covered`: a maximized window is under it.
-pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: bool) -> Size {
+/// `strong` / `weak`: the top live activity holds the pill over a maximized window, or gets out of its way.
+/// `maximized`: 0 the nub rule above, 1 the full pill stays over a maximized window, 2 nothing rests there at all
+/// (a deliberate hover still opens it and a change still flashes: those are the user's own doing, not resting).
+pub(crate) fn target(open: bool, hud: bool, rest: u32, strong: bool, weak: bool, covered: bool, maximized: u8) -> Size {
     if open {
         Size::Expanded
     } else if hud {
         Size::Hud
-    } else if timer {
-        Size::Compact // its countdown: the user asked for it
+    } else if covered && maximized == 2 {
+        Size::Hidden
+    } else if strong || (weak && (!covered || maximized == 1)) {
+        Size::Compact // a live activity: a transfer or the timer the user asked for, music, a fresh notification
     } else {
         match rest {
             1 => Size::Hidden,
-            2 if !covered => Size::Compact,
+            2 if !covered || maximized == 1 => Size::Compact,
             _ => Size::Nub, // also the clock pill over a maximized window: it would sit on the title bar or the tabs
         }
     }
 }
 
-fn dims(s: Size, wide: bool, has_media: bool) -> (f32, f32) {
+fn dims(s: Size, compact_w: f32, has_media: bool, strip_rows: usize) -> (f32, f32) {
     let (w, h) = match s {
         Size::Hidden => (NUB.0, 2.0),
         Size::Nub => NUB,
-        Size::Compact if wide => COMPACT_WIDE,
-        Size::Compact => COMPACT,
+        Size::Compact => (compact_w, COMPACT.1),
         Size::Hud => HUD,
-        Size::Expanded if has_media => EXPANDED,
-        Size::Expanded => EXPANDED_IDLE,
+        Size::Expanded if has_media => (EXPANDED.0, EXPANDED.1 + strip_rows as f32 * STRIP_ROW),
+        Size::Expanded => (EXPANDED_IDLE.0, EXPANDED_IDLE.1 + strip_rows as f32 * STRIP_ROW),
     };
     // the notch's extra height is for what it shows; the line at rest stays as thin as it is
     (w, h + if notch() && !matches!(s, Size::Hidden | Size::Nub) { NOTCH_EXTRA } else { 0.0 })
 }
 
 /// One step of a critically-damped-ish spring toward `to` (Apple's island overshoots a touch: so does this).
-pub(crate) fn spring(mut x: f32, mut v: f32, to: f32, dt: f32) -> (f32, f32) {
-    const K: f32 = 700.0; // stiffness: open / close in about a quarter second
-    const D: f32 = 48.0; // damping: a hint of overshoot
+pub(crate) fn spring(x: f32, v: f32, to: f32, dt: f32) -> (f32, f32) {
+    spring_damped(x, v, to, dt, 700.0, 48.0) // stiffness: open / close in about a quarter second; damping: a hint of overshoot
+}
+
+fn spring_damped(mut x: f32, mut v: f32, to: f32, dt: f32, k: f32, d: f32) -> (f32, f32) {
     // small fixed sub-steps: a late frame (50 ms) must not make the spring blow up
     let n = (dt / 0.004).ceil().max(1.0) as u32;
     let h = dt / n as f32;
     for _ in 0..n {
-        v += (K * (to - x) - D * v) * h;
+        v += (k * (to - x) - d * v) * h;
         x += v * h;
     }
     (x, v)
+}
+
+/// One animation step under `island_animation`: 0 the spring above, 1 smooth (softer and
+/// overdamped, so it glides in without overshooting), 2 instant (there, no motion at all). Pure.
+pub(crate) fn anim_step(x: f32, v: f32, to: f32, dt: f32, anim: u8) -> (f32, f32) {
+    match anim {
+        1 => spring_damped(x, v, to, dt, 320.0, 42.0), // damping past critical (2*sqrt(320) = 35.8): no overshoot
+        2 => (to, 0.0),
+        _ => spring(x, v, to, dt),
+    }
 }
 
 /// The window's top-left y in screen px: under a bar at the top, else at the screen edge (a notch touches it).
@@ -244,16 +486,18 @@ unsafe fn edge_y() -> i32 {
 /// left of the bottom row. Always: mute, the next sound output, a screenshot and the timer (wider while it runs: it
 /// shows the time left) at the right, in the bottom row with a player and beside the clock without one. Without a player
 /// the date line under the clock (`date_w` px wide, 0 when it is not drawn) opens the month; it stops short of the battery.
-pub(crate) fn buttons(w: i32, h: i32, has_media: bool, timer: bool, date_w: i32) -> Vec<(RECT, Btn)> {
+/// `strip_h` is the activity strip's height at the very bottom: everything above it keeps its old place.
+pub(crate) fn buttons(w: i32, h: i32, has_media: bool, timer: bool, date_w: i32, strip_h: i32) -> Vec<(RECT, Btn)> {
     let mut v = Vec::with_capacity(9);
+    let base = h - strip_h; // the bottom of the usual content, above the strip
     if !has_media && date_w > 0 {
-        let cy = h - sc(19);
+        let cy = base - sc(19);
         v.push((RECT { left: sc(9), top: cy - sc(12), right: (sc(25) + date_w).min(w - sc(104)), bottom: cy + sc(12) }, Btn::Date));
     }
-    let cy = h - sc(if has_media { 22 } else { 57 });
+    let cy = base - sc(if has_media { 22 } else { 57 });
     let sq = |x: i32, d: i32| RECT { left: x, top: cy - d / 2, right: x + d, bottom: cy - d / 2 + d };
     if has_media {
-        v.push((RECT { left: sc(14), top: h - sc(53), right: w - sc(14), bottom: h - sc(39) }, Btn::Seek));
+        v.push((RECT { left: sc(14), top: base - sc(53), right: w - sc(14), bottom: base - sc(39) }, Btn::Seek));
         v.push((sq(sc(14), sc(26)), Btn::Prev));
         v.push((sq(sc(46), sc(30)), Btn::Play));
         v.push((sq(sc(82), sc(26)), Btn::Next));
@@ -266,6 +510,18 @@ pub(crate) fn buttons(w: i32, h: i32, has_media: bool, timer: bool, date_w: i32)
         v.push((sq(x, sc(26)), b));
     }
     v
+}
+
+/// The activity strip's rows at the open island's bottom, in window px: one per row, inset
+/// from the sides, the last row clear of the pill's rounded bottom.
+pub(crate) fn strip_rects(w: i32, h: i32, rows: usize) -> Vec<RECT> {
+    let rh = sc(STRIP_ROW as i32);
+    (0..rows)
+        .map(|i| {
+            let top = h - rh * (rows - i) as i32;
+            RECT { left: sc(10), top: top + sc(1), right: w - sc(10), bottom: top + rh - sc(1) }
+        })
+        .collect()
 }
 
 /// How far below the island's top the month from its date starts, logical px: clear of the clock pill at rest.
@@ -293,6 +549,226 @@ fn pos_now(m: &crate::quick::Media) -> i64 {
     (m.pos + on).clamp(0, m.len.max(0))
 }
 
+// ---------- live activities: sources, then what the pill and the strip show ----------
+
+fn downloading_text() -> &'static str {
+    t!("Загрузка", "Downloading", ja: "ダウンロード中", pt: "Baixando", zh: "正在下载", cs: "Stahování", es: "Descargando", de: "Wird heruntergeladen", fr: "Téléchargement", tr: "İndiriliyor", tw: "正在下載", ko: "다운로드 중")
+}
+fn uploading_text() -> &'static str {
+    t!("Отправка", "Uploading", ja: "アップロード中", pt: "Enviando", zh: "正在上传", cs: "Nahrávání", es: "Subiendo", de: "Wird hochgeladen", fr: "Envoi", tr: "Yükleniyor", tw: "正在上傳", ko: "업로드 중")
+}
+fn timer_text() -> &'static str {
+    t!("Таймер", "Timer", ja: "タイマー", pt: "Temporizador", zh: "计时器", cs: "Časovač", es: "Temporizador", de: "Timer", fr: "Minuteur", tr: "Zamanlayıcı", tw: "計時器", ko: "타이머")
+}
+
+/// What clicking an activity row does, shown while the pointer rests on it.
+fn strip_label(a: &Activity) -> String {
+    match a.kind {
+        ActKind::Upload | ActKind::Download => t!("Открыть TeleDrive", "Open TeleDrive", ja: "TeleDrive を開く", pt: "Abrir o TeleDrive", zh: "打开 TeleDrive", cs: "Otevřít TeleDrive", es: "Abrir TeleDrive", de: "TeleDrive öffnen", fr: "Ouvrir TeleDrive", tr: "TeleDrive'ı aç", tw: "開啟 TeleDrive", ko: "TeleDrive 열기").to_string(),
+        ActKind::LocalDownload => t!("Открыть папку загрузок", "Open Downloads", ja: "ダウンロードを開く", pt: "Abrir Downloads", zh: "打开下载文件夹", cs: "Otevřít Stažené soubory", es: "Abrir Descargas", de: "Downloads öffnen", fr: "Ouvrir Téléchargements", tr: "İndirilenler'i aç", tw: "開啟下載資料夾", ko: "다운로드 열기").to_string(),
+        ActKind::Note => t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", cs: "Oznámení", es: "Notificaciones", de: "Benachrichtigungen", fr: "Notifications", tr: "Bildirimler", tw: "通知", ko: "알림").to_string(),
+        ActKind::Timer => t!("+5 мин", "+5 min", ja: "+5 分", pt: "+5 min", zh: "+5 分钟", cs: "+5 min", es: "+5 min", de: "+5 Min.", fr: "+5 min", tr: "+5 dk", tw: "+5 分鐘", ko: "+5분").to_string(),
+        ActKind::System => t!("Быстрые настройки", "Quick settings", ja: "クイック設定", pt: "Configurações rápidas", zh: "快速设置", cs: "Rychlá nastavení", es: "Configuración rápida", de: "Schnelleinstellungen", fr: "Paramètres rapides", tr: "Hızlı ayarlar", tw: "快速設定", ko: "빠른 설정").to_string(),
+        ActKind::Music => a.title.clone(),
+    }
+}
+
+/// TeleDrive's published transfer, `kind|title|pct|until_unix_ms` (the explorer writes it while a
+/// job runs). Tolerant: a title may itself hold `|`, a missing percent is just unknown, anything
+/// malformed or past its deadline is no activity at all. Pure.
+pub(crate) fn parse_activity_file(text: &str, now_unix_ms: u64) -> Option<Activity> {
+    let line = text.lines().next()?.trim();
+    let (kind, rest) = line.split_once('|')?;
+    let (rest, until) = rest.rsplit_once('|')?;
+    if until.trim().parse::<u64>().ok()? <= now_unix_ms {
+        return None; // expired: the writer stopped saying it is alive
+    }
+    let (title, pct) = match rest.rsplit_once('|') {
+        Some((title, pct)) => (title, pct.trim().parse::<u32>().ok().map(|p| p.min(100))),
+        None => (rest, None),
+    };
+    let kind = match kind.trim() {
+        "upload" => ActKind::Upload,
+        "download" => ActKind::Download,
+        _ => return None,
+    };
+    let title = title.trim();
+    let title = if title.is_empty() { if kind == ActKind::Upload { uploading_text() } else { downloading_text() } } else { title };
+    let detail = pct.map_or_else(|| if kind == ActKind::Upload { uploading_text() } else { downloading_text() }.to_string(), |p| format!("{p}%"));
+    Some(Activity { kind, title: title.to_string(), detail, pct })
+}
+
+/// The name a partial download will have when it lands, when `name` is one: Chrome's
+/// `.crdownload`, Firefox's `.part`, Safari-style `.download`. Pure.
+pub(crate) fn partial_title(name: &str) -> Option<String> {
+    let low = name.to_lowercase();
+    for ext in [".crdownload", ".download", ".part"] {
+        if low.ends_with(ext) && name.len() > ext.len() {
+            return Some(name[..name.len() - ext.len()].to_string());
+        }
+    }
+    None
+}
+
+/// A partial download is running while it was seen changing size, or was written, recently:
+/// a stale `.part` from last week is litter, not an activity. Pure.
+pub(crate) fn download_live(changed_ago_ms: Option<u64>, written_ago_ms: Option<u64>) -> bool {
+    changed_ago_ms.is_some_and(|a| a <= DL_LIVE_MS) || written_ago_ms.is_some_and(|a| a <= DL_LIVE_MS)
+}
+
+/// A size the pill can show: `812 KB`, `3.4 MB`. Pure.
+pub(crate) fn fmt_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 || v >= 100.0 { format!("{v:.0} {}", UNITS[u]) } else { format!("{v:.1} {}", UNITS[u]) }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Memory load in percent, the same reading the bar's RAM widget shows.
+fn ram_pct() -> Option<u32> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.dwMemoryLoad)
+}
+
+/// The system row: battery and RAM as they are. It only claims the compact pill as a warning
+/// (battery low off the charger, memory nearly full); the strip always shows it.
+fn system_activity(ram: Option<u32>) -> (Activity, bool) {
+    let (pct, ac) = BAT.get();
+    let warn = ((0..=20).contains(&pct) && !ac) || ram.is_some_and(|r| r >= 85);
+    let title = match (pct >= 0, ram) {
+        (true, Some(r)) => format!("{pct}% · RAM {r}%"),
+        (true, None) => format!("{pct}%"),
+        (false, Some(r)) => format!("RAM {r}%"),
+        (false, None) => t!("Система", "System", ja: "システム", pt: "Sistema", zh: "系统", cs: "Systém", es: "Sistema", de: "System", fr: "Système", tr: "Sistem", tw: "系統", ko: "시스템").to_string(),
+    };
+    (Activity { kind: ActKind::System, title, detail: String::new(), pct: ram }, warn)
+}
+
+/// Scans Downloads for a partial file still growing (the caller keeps this to every two
+/// seconds, and only names that look partial are stat'ed). The most recently active one wins.
+fn scan_downloads(s: &mut State, t: u64) -> Option<Activity> {
+    let dir = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Downloads");
+    let mut best: Option<(u64, u64, Activity)> = None; // (last activity tick, size, activity)
+    let mut seen: Vec<(PathBuf, u64, u64)> = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.flatten().take(4096) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(title) = partial_title(&name) else { continue };
+        let Ok(md) = e.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        let (path, size) = (e.path(), md.len());
+        let changed = match s.dl_seen.iter().find(|(p, _, _)| *p == path) {
+            Some(&(_, old, at)) if old == size => at,
+            Some(_) => t, // it grew since the last scan: it is running
+            None => 0,    // first sight: only a fresh write says it is running
+        };
+        seen.push((path, size, changed));
+        let written_ago = md.modified().ok().and_then(|m| m.elapsed().ok()).map(|d| d.as_millis() as u64);
+        let changed_ago = (changed != 0).then(|| t.saturating_sub(changed));
+        if download_live(changed_ago, written_ago) {
+            let at = changed.max(t.saturating_sub(written_ago.unwrap_or(u64::MAX)));
+            let act = Activity { kind: ActKind::LocalDownload, title, detail: fmt_size(size), pct: None };
+            if best.as_ref().is_none_or(|(bat, bsize, _)| (at, size) > (*bat, *bsize)) {
+                best = Some((at, size, act));
+            }
+        }
+    }
+    s.dl_seen = seen; // landed or deleted partials are forgotten
+    best.map(|(_, _, a)| a)
+}
+
+/// Refreshes the activity sources on their own slow clocks: the TeleDrive file and RAM at most
+/// once a second, the Downloads scan at most every two. Nothing here polls hard, and with the
+/// island off its timer is dead, so none of this runs at all.
+fn refresh_activities(t: u64) {
+    ST.with_borrow_mut(|s| {
+        if s.last_act_file == 0 || t.saturating_sub(s.last_act_file) >= 1000 {
+            s.last_act_file = t;
+            let path = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\island-activity.txt");
+            // bounded: a planted giant file is not read whole once a second
+            let text = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 64 * 1024).and_then(|_| std::fs::read_to_string(&path).ok());
+            let transfer = text.as_deref().and_then(|x| parse_activity_file(x, unix_ms()));
+            if s.transfer != transfer {
+                s.transfer = transfer;
+                s.dirty = true;
+            }
+            let ram = ram_pct();
+            if s.ram != ram {
+                s.ram = ram;
+                s.dirty = true;
+            }
+        }
+        if s.last_dl_scan == 0 || t.saturating_sub(s.last_dl_scan) >= 2000 {
+            s.last_dl_scan = t;
+            let download = scan_downloads(s, t);
+            if s.download != download {
+                s.download = download;
+                s.dirty = true;
+            }
+        }
+    });
+}
+
+/// What the compact pill and the open strip show now, from the sources and the player.
+/// The strip keeps the last notification for the session and always ends with the system row;
+/// the pill's notification and system warning are the fresh / noteworthy ones only.
+fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs) -> (Option<Activity>, Vec<Activity>) {
+    let timer = (s.timer_end != 0).then(|| Activity {
+        kind: ActKind::Timer,
+        title: timer_text().to_string(),
+        detail: mmss(s.timer_end.saturating_sub(t) as i64 + 999),
+        pct: None,
+    });
+    let music = m.filter(|m| m.playing).map(|m| Activity {
+        kind: ActKind::Music,
+        title: m.title.clone(),
+        detail: m.artist.clone(),
+        pct: (m.len > 0).then(|| (pos_now(m) * 100 / m.len).clamp(0, 100) as u32),
+    });
+    let note = s.note.as_ref().map(|(text, _)| Activity { kind: ActKind::Note, title: text.clone(), detail: String::new(), pct: None });
+    let note_fresh = s.note.as_ref().is_some_and(|(_, at)| t.saturating_sub(*at) <= NOTE_FRESH_MS);
+    let (system, warn) = system_activity(s.ram);
+    // the show switches filter here, once: a hidden kind reaches neither the pill nor the strip
+    // (the timer still rings and the player still opens; only the activity rows go)
+    let mut cands: Vec<Activity> = Vec::with_capacity(6);
+    cands.extend(s.transfer.iter().cloned());
+    cands.extend(s.download.iter().cloned());
+    cands.extend(timer.iter().cloned());
+    cands.extend(music);
+    if note_fresh {
+        cands.extend(note.iter().cloned());
+    }
+    if warn {
+        cands.push(system.clone());
+    }
+    cands.retain(|a| a.kind.shown(p));
+    let top = choose_activity_preset(&cands, p.priority).cloned();
+    let mut strip: Vec<Activity> = Vec::with_capacity(5);
+    strip.extend(s.transfer.iter().cloned());
+    strip.extend(s.download.iter().cloned());
+    strip.extend(note);
+    strip.extend(timer);
+    strip.push(system);
+    strip.retain(|a| a.kind.shown(p));
+    if p.priority != 0 {
+        // the strip follows the preset too (stable: equals keep their source order);
+        // preset 0 keeps the strip's long-standing order exactly
+        strip.sort_by_key(|a| a.kind.rank_preset(p.priority));
+    }
+    (top, strip)
+}
+
 /// Creates the window once (on the bar's thread) and shows or hides it for the setting. Safe to call any time.
 pub(crate) unsafe fn update() {
     if ST.with_borrow(|s| s.hwnd.is_null()) {
@@ -314,6 +790,7 @@ pub(crate) unsafe fn update() {
             (s.w, s.h) = (NUB.0 * 0.5, 2.0); // grows in from a dot
         });
     }
+    refresh_prefs(now());
     poll_media();
     watch_media();
     let h = ST.with_borrow_mut(|s| {
@@ -405,7 +882,7 @@ unsafe fn covered() -> bool {
     }
     let mut r: RECT = zeroed();
     GetWindowRect(fg, &mut r);
-    let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+    let cx = zone_cx(); // under the island where it actually rests, not always the screen's middle
     let v = IsZoomed(fg) != 0 && r.left <= cx && r.right > cx && r.top <= top_y() && r.bottom > top_y() + sc(16);
     LAST.set(v);
     v
@@ -428,14 +905,30 @@ fn announce(glyph: &'static str, text: &str, ms: u64) {
     }
 }
 
+/// The last notification (or reminder) is kept for the strip, and holds the compact pill
+/// while it is fresh — also while the island is quiet: opening it still shows what came in.
+fn keep_note(line: &str) {
+    if on() && !line.trim().is_empty() {
+        ST.with_borrow_mut(|s| {
+            s.note = Some((line.to_string(), now()));
+            s.dirty = true;
+        });
+    }
+}
+
 /// A reminder fell due.
 pub(crate) fn remind(text: &str) {
+    keep_note(text);
     announce(G_BELL, text, 6000);
 }
 
 /// A notification came in (the bar shows them itself when Explorer is not there to).
 pub(crate) fn note(app: &str, text: &str) {
+    if !prefs().show_notes {
+        return;
+    }
     let line = if text.is_empty() { app.to_string() } else { format!("{app}: {}", text.lines().next().unwrap_or("")) };
+    keep_note(&line);
     announce(G_BELL, &line, 4000);
 }
 
@@ -471,6 +964,7 @@ unsafe fn watch(t: u64) {
     if rang {
         windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40);
     }
+    refresh_activities(t); // also while quiet: the open island's strip stays true
     if !hud_on() {
         return;
     }
@@ -529,12 +1023,14 @@ unsafe fn step(fs: bool) -> bool {
     let m = media();
     let playing = m.as_ref().is_some_and(|m| m.playing);
     let t = now();
+    refresh_prefs(t);
+    let fs = fs && prefs().fullscreen == 0; // island_fullscreen=1: it stays over the film or game
     let cov = covered();
     let show = hud_on();
     let (hwnd, moving, draw) = ST.with_borrow_mut(|s| {
         // a new track is named for a moment
         let title = m.as_ref().map(|m| m.title.clone()).unwrap_or_default();
-        if !title.is_empty() && title != s.track && !s.track.is_empty() && show && !(s.hover || s.pinned) {
+        if !title.is_empty() && title != s.track && !s.track.is_empty() && show && s.prefs.show_music && !(s.hover || s.pinned) {
             s.flash(G_NOTE, title.clone(), -1, 2600);
         }
         s.track = title;
@@ -542,22 +1038,46 @@ unsafe fn step(fs: bool) -> bool {
             s.hud = None;
             s.dirty = true;
         }
-        let timer = s.timer_end != 0;
-        let size = target(s.hover || s.pinned, s.hud.is_some(), rest_mode(), timer, cov);
-        let wide = playing && !timer;
-        let (tw, th) = dims(size, wide, m.is_some());
+        // the live activities: the pill's top one and the open island's strip. Quiet keeps the
+        // pill from popping up by itself (the timer the user set still shows, as before), but
+        // an island already showing the clock pill names the top activity instead of the time.
+        let (top, strip) = build_activities(s, m.as_ref(), t, s.prefs);
+        let act_changed = s.top != top || s.strip != strip;
+        let (strong, weak) = match top.as_ref().filter(|_| show) {
+            Some(a) if a.kind.strong() => (true, false),
+            Some(_) => (false, true),
+            None => (s.timer_end != 0 && s.prefs.show_timer, false), // a hidden timer does not hold the pill either
+        };
+        s.top = top;
+        s.strip = strip;
+        let size = target(s.hover || s.pinned, s.hud.is_some(), rest_mode(), strong, weak, cov, s.prefs.maximized);
+        let compact_w = match s.top.as_ref().map(|a| a.kind) {
+            Some(ActKind::Music) => COMPACT_WIDE.0,
+            Some(ActKind::Timer) | None => COMPACT.0,
+            Some(_) => COMPACT_ACT.0,
+        } + if s.prefs.expr { FACE_W } else { 0.0 }; // room for the face at the pill's left
+        let wide = s.top.as_ref().is_some_and(|a| a.kind == ActKind::Music);
+        if act_changed && !matches!(size, Size::Nub | Size::Hidden) {
+            s.dirty = true; // a percent ticking under the line at rest redraws nothing
+        }
+        let (tw, th) = dims(size, compact_w, m.is_some(), s.strip.len());
         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
         s.last_frame = t;
-        (s.w, s.vw) = spring(s.w, s.vw, tw, dt);
-        (s.h, s.vh) = spring(s.h, s.vh, th, dt);
+        (s.w, s.vw) = anim_step(s.w, s.vw, tw, dt, s.prefs.anim);
+        (s.h, s.vh) = anim_step(s.h, s.vh, th, dt, s.prefs.anim);
         let ta = match size {
             _ if !on() || fs => 0.0,
             Size::Hidden => 0.0,
             Size::Nub => NUB_ALPHA,
             _ => 1.0,
         };
-        s.alpha += (ta - s.alpha) * 0.3;
+        // the fade follows the animation choice too: instant means instant, smooth glides
+        s.alpha = match s.prefs.anim {
+            2 => ta,
+            1 => s.alpha + (ta - s.alpha) * 0.18,
+            _ => s.alpha + (ta - s.alpha) * 0.3,
+        };
         if (s.alpha - ta).abs() < 0.01 {
             s.alpha = ta;
         }
@@ -600,12 +1120,169 @@ fn next_reminder() -> Option<String> {
     crate::rem::on_day((n.0, n.1, n.2)).into_iter().filter(|r| r.at > n).min_by_key(|r| r.at).map(|r| format!("{:02}:{:02} {}", r.at.3, r.at.4, r.text))
 }
 
+/// The accent a colour choice names, None for the theme's own. Mono is a neutral light grey:
+/// the island goes black-and-white, text and all. Pure.
+fn color_accent(color: u8, white: u32, dim: u32) -> Option<u32> {
+    Some(match color {
+        1 => rgb(59, 130, 246),  // blue
+        2 => rgb(236, 72, 153),  // pink
+        3 => rgb(34, 197, 94),   // green
+        4 => rgb(245, 158, 11),  // amber
+        5 => rgb(139, 92, 246),  // violet
+        6 => mix(white, dim, 0.35),
+        _ => return None, // 0: the theme
+    })
+}
+
+/// Ink that stays readable on a chosen accent (the play button's glyph): dark on a light accent,
+/// white on a dark one. The theme accent keeps its own on_accent(). Pure.
+fn ink_on(accent: u32) -> u32 {
+    let (r, g, b) = (accent & 255, accent >> 8 & 255, accent >> 16 & 255); // COLORREF is 0x00BBGGRR
+    if (r * 299 + g * 587 + b * 114) / 1000 > 150 { rgb(20, 20, 24) } else { rgb(255, 255, 255) }
+}
+
+/// Material + colour over the theme's (bg, line, accent): the colours to draw with and the
+/// background's own alpha factor (0..=255; text and controls stay opaque, only the pill's
+/// background goes see-through). Solid + theme is the identity. Pure.
+fn look(p: Prefs, bg: u32, line: u32, accent: u32, white: u32, dim: u32) -> (u32, u32, u32, u8) {
+    let accent = color_accent(p.color, white, dim).unwrap_or(accent);
+    // how far the background is pulled toward the accent: a chosen colour tints even the solid
+    // pill a little (else it would only show in tiny accents), tinted is the strong version
+    let tint = match p.material {
+        1 => 0.10, // glass
+        2 => 0.38, // tinted
+        3 => 0.06, // clear
+        _ => if p.color == 0 { 0.0 } else { 0.16 },
+    };
+    let mut bg = mix(bg, accent, tint);
+    if p.color == 6 {
+        bg = mix(bg, rgb(24, 24, 28), 0.45); // mono: a neutral dark pill whatever the theme
+    }
+    let line = match p.material {
+        1 => mix(line, white, 0.35),  // glass catches the light on its edge
+        2 => mix(line, accent, 0.45),
+        3 => mix(line, white, 0.55),  // clear needs its outline to read as a shape at all
+        _ => if p.color == 0 { line } else { mix(line, accent, 0.30) },
+    };
+    let bg_alpha = match p.material {
+        1 => 184, // glass, ~72 %
+        2 => 224, // tinted, ~88 %
+        3 => 115, // clear, ~45 %
+        _ => 255, // solid
+    };
+    (bg, line, accent, bg_alpha)
+}
+
+/// What the little face is doing, from the activity it sits beside. Pure.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Face {
+    Calm,  // nothing in particular: the clock, idle
+    Happy, // music playing
+    Focus, // a transfer or the timer: brows down, mouth flat
+    Alert, // a notification or a system warning: wide eyes, small o mouth
+}
+
+fn face_for(kind: Option<ActKind>, playing: bool) -> Face {
+    match kind {
+        Some(ActKind::Music) => Face::Happy,
+        Some(ActKind::Upload | ActKind::Download | ActKind::LocalDownload | ActKind::Timer) => Face::Focus,
+        Some(ActKind::Note | ActKind::System) => Face::Alert,
+        None if playing => Face::Happy,
+        None => Face::Calm,
+    }
+}
+
+/// The expression: two eyes and a mouth as plain vector shapes (GDI+ ellipses and arcs, no emoji,
+/// no font glyph), centred on (cx, cy) with radius r, in window px. It blinks now and then while
+/// calm or focused; the redraws the island already does are enough to catch it.
+unsafe fn draw_face(dc: HDC, cx: i32, cy: i32, r: i32, face: Face, ink: u32, accent: u32) {
+    let (cx, cy, r) = (cx as f32, cy as f32, r as f32);
+    let argb = |c: u32| 0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        // no GDI+: two dot eyes and a mouth of three dots, still a face
+        let d = (r * 0.34).max(2.0) as i32;
+        for s in [-1, 1] {
+            let ex = cx as i32 + s * (r * 0.4) as i32;
+            round_fill(dc, RECT { left: ex - d / 2, top: cy as i32 - d, right: ex - d / 2 + d, bottom: cy as i32 }, ink, d as f32);
+        }
+        let my = cy as i32 + (r * 0.42) as i32;
+        round_fill(dc, RECT { left: cx as i32 - d / 2, top: my - d / 2, right: cx as i32 - d / 2 + d, bottom: my - d / 2 + d }, ink, d as f32);
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let mut br: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(argb(ink), &mut br);
+    let mut pen: *mut GpPen = null_mut();
+    GdipCreatePen1(argb(ink), (r * 0.17).max(1.4), UnitPixel, &mut pen);
+    if !pen.is_null() {
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+    }
+    let blink = matches!(face, Face::Calm | Face::Focus) && now() % 3400 < 130;
+    let (ex, ey) = (r * 0.4, cy - r * 0.18);
+    for s in [-1.0f32, 1.0] {
+        let x = cx + s * ex;
+        match face {
+            Face::Happy => {
+                // ^ ^ eyes: the top half of a small circle
+                if !pen.is_null() {
+                    GdipDrawArc(g, pen, x - r * 0.24, ey - r * 0.24, r * 0.48, r * 0.48, 180.0, 180.0);
+                }
+            }
+            _ if blink => {
+                if !pen.is_null() {
+                    GdipDrawLine(g, pen, x - r * 0.2, ey, x + r * 0.2, ey);
+                }
+            }
+            _ => {
+                let (ew, eh) = if face == Face::Alert { (r * 0.34, r * 0.42) } else { (r * 0.26, r * 0.38) };
+                if !br.is_null() {
+                    GdipFillEllipse(g, br as *mut GpBrush, x - ew / 2.0, ey - eh / 2.0, ew, eh);
+                }
+            }
+        }
+        if face == Face::Focus && !pen.is_null() {
+            // brows angled down toward the middle
+            GdipDrawLine(g, pen, x - s * r * 0.26, ey - r * 0.42, x + s * r * 0.26, ey - r * 0.58);
+        }
+    }
+    if !pen.is_null() {
+        match face {
+            Face::Happy => {
+                GdipDrawArc(g, pen, cx - r * 0.5, cy - r * 0.08, r, r * 0.85, 15.0, 150.0); // a wide smile
+                let mut cheek: *mut GpSolidFill = null_mut();
+                GdipCreateSolidFill(argb(accent), &mut cheek);
+                if !cheek.is_null() {
+                    for s in [-1.0f32, 1.0] {
+                        GdipFillEllipse(g, cheek as *mut GpBrush, cx + s * r * 0.78 - r * 0.14, cy + r * 0.12, r * 0.28, r * 0.2);
+                    }
+                    GdipDeleteBrush(cheek as *mut GpBrush);
+                }
+            }
+            Face::Calm => { GdipDrawArc(g, pen, cx - r * 0.36, cy, r * 0.72, r * 0.6, 30.0, 120.0); }
+            Face::Focus => { GdipDrawLine(g, pen, cx - r * 0.3, cy + r * 0.45, cx + r * 0.3, cy + r * 0.45); }
+            Face::Alert => { GdipDrawArc(g, pen, cx - r * 0.2, cy + r * 0.22, r * 0.4, r * 0.46, 0.0, 360.0); }
+        };
+    }
+    if !pen.is_null() {
+        GdipDeletePen(pen);
+    }
+    if !br.is_null() {
+        GdipDeleteBrush(br as *mut GpBrush);
+    }
+    GdipDeleteGraphics(g);
+}
+
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
 unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let (lw, lh, alpha, phase, hot, timer_end) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end));
     let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.glyph, h.text.clone(), h.level)));
+    let (top_act, strip) = ST.with_borrow(|s| (s.top.clone(), s.strip.clone()));
+    let pr = prefs();
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
-    let sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    let sx = island_x(GetSystemMetrics(SM_CXSCREEN), w, pr.pos, sc(12));
     let sy = top_y();
 
     let screen = GetDC(null_mut());
@@ -631,6 +1308,9 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     // 2. the content: black in the macOS style (the island is, whatever the dock's glass), else the bar's colours
     let p = pal();
     let (bg, line, white, dim, accent) = if crate::mac() { (rgb(6, 6, 8), rgb(46, 46, 50), rgb(255, 255, 255), rgb(152, 152, 160), p.accent) } else { (p.bg, p.line, p.text, p.dim, p.accent) };
+    let (white, dim) = if pr.color == 6 { (rgb(245, 245, 248), rgb(172, 172, 180)) } else { (white, dim) }; // mono's pill is dark on any theme
+    // the chosen material and colour over that (solid + theme leaves it exactly as it was)
+    let (bg, line, accent, bg_alpha) = look(pr, bg, line, accent, white, dim);
     // the line at rest is a neutral grey, seen on a light and on a dark screen alike; it turns into the pill as it grows
     let grown = ((lh - NUB.1) / (COMPACT.1 - NUB.1)).clamp(0.0, 1.0);
     let (bg, line) = (mix(mix(bg, white, 0.5), bg, grown), mix(mix(bg, white, 0.5), line, grown));
@@ -640,6 +1320,14 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let inset = sc(1).max(1) as f32;
     let (iy, ih) = if notch() { (0.0, h as f32 - inset) } else { (inset, h as f32 - 2.0 * inset) };
     gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(bg));
+    // which pixels are still plain background: only those take the material's alpha, so glass and
+    // clear fade the pill, not its text (anti-aliased text edges blend over the bg and stay opaque)
+    let bg_factor: Vec<u8> = if bg_alpha == 255 {
+        Vec::new() // solid: no map needed, the final pass skips it
+    } else {
+        let (bg_px, line_px) = (dib(bg), dib(line));
+        px.iter().map(|&q| if q == bg_px || q == line_px { bg_alpha } else { 255 }).collect()
+    };
     SetBkMode(dc, TRANSPARENT as i32);
     let fonts = island_fonts();
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
@@ -647,10 +1335,15 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let (time, _) = clock_texts();
     let timer = timer_end != 0;
     let left_ms = timer_end.saturating_sub(now()) as i64 + 999;
+    // the compact pill's face sits at its left and the content shifts right by FACE_W (the pill
+    // grew by that much in step()); a HUD flash keeps its old layout, face or not
+    let fx = if pr.expr && hud.is_none() { sc(FACE_W as i32) } else { 0 };
     if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 {
         // open
         let y = |v: i32| top_pad + sc(v);
-        let btns = buttons(w, h, m.is_some(), timer, DATE_W.get());
+        let strip_h = strip.len() as i32 * sc(STRIP_ROW as i32);
+        let base = h - strip_h; // the usual content sits above the activity strip
+        let btns = buttons(w, h, m.is_some(), timer, DATE_W.get(), strip_h);
         let muted = VOL.get().1;
         // what the button under the pointer does, in the place of the second line
         let label: Option<String> = match hot {
@@ -660,8 +1353,15 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             Some(Btn::Shot) => Some(t!("Снимок экрана", "Screenshot").to_string()),
             Some(Btn::Timer) if timer => Some(t!("+5 мин, правый клик — стоп", "+5 min, right click stops").to_string()),
             Some(Btn::Timer) => Some(t!("Таймер: 5 мин", "Timer: 5 min").to_string()),
+            // the label says what a click does under island_click, not what it used to do
+            Some(Btn::Strip(i)) => match pr.click {
+                1 => Some(t!("Останется открытым", "Stays open").to_string()),
+                2 => None,
+                _ => strip.get(i as usize).map(strip_label),
+            },
             _ => None,
         };
+        let face = face_for(top_act.as_ref().map(|a| a.kind), m.is_some_and(|m| m.playing));
         match m {
             Some(m) => {
                 // top row: a tile in the accent's tint, title over artist, the equalizer while it plays
@@ -669,23 +1369,29 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 round_fill(dc, art, mix(bg, accent, 0.28), sc(18) as f32);
                 SelectObject(dc, fonts.art);
                 text(dc, G_NOTE, art, accent, DT_CENTER);
-                let right = w - sc(if m.playing { 44 } else { 16 });
+                let right = w - sc(if m.playing { 44 } else { 16 }) - if pr.expr { sc(26) } else { 0 };
                 SelectObject(dc, fonts.title);
                 let title = if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名") } else { &m.title };
                 text(dc, title, RECT { left: sc(60), top: y(12), right, bottom: y(31) }, white, DT_LEFT);
                 SelectObject(dc, fonts.small);
                 text(dc, label.as_deref().unwrap_or(&m.artist), RECT { left: sc(60), top: y(31), right, bottom: y(47) }, dim, DT_LEFT);
                 if m.playing {
-                    equalizer(dc, w - sc(36), y(30), phase, accent);
+                    equalizer(dc, w - sc(36) - if pr.expr { sc(26) } else { 0 }, y(30), phase, accent);
+                }
+                if pr.expr {
+                    draw_face(dc, w - sc(21), y(30), sc(10), face, white, accent);
                 }
             }
             None => {
                 // nothing playing: a big clock beside the buttons
                 let end = btns.iter().filter(|(_, b)| *b != Btn::Date).map(|(r, _)| r.left).min().unwrap_or(w) - sc(6);
                 SelectObject(dc, fonts.big);
-                text(dc, &time, RECT { left: sc(16), top: y(8), right: end, bottom: y(42) }, white, DT_LEFT);
+                text(dc, &time, RECT { left: sc(16), top: y(8), right: end - if pr.expr { sc(26) } else { 0 }, bottom: y(42) }, white, DT_LEFT);
+                if pr.expr {
+                    draw_face(dc, end - sc(13), y(25), sc(10), face, white, accent);
+                }
                 // under them: the date and today's next reminder, the battery at the right
-                let cy = h - sc(19);
+                let cy = base - sc(19);
                 SelectObject(dc, fonts.small);
                 match label {
                     Some(l) => text(dc, &l, RECT { left: sc(17), top: cy - sc(10), right: w - sc(16), bottom: cy + sc(10) }, dim, DT_LEFT),
@@ -728,7 +1434,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                     }
                     Btn::Play => {
                         round_fill(dc, *r, if is_hot { mix(accent, white, 0.15) } else { accent }, d);
-                        text(dc, if m.is_some_and(|m| m.playing) { "\u{E769}" } else { "\u{E768}" }, *r, on_accent(), DT_CENTER);
+                        text(dc, if m.is_some_and(|m| m.playing) { "\u{E769}" } else { "\u{E768}" }, *r, if pr.color == 0 { on_accent() } else { ink_on(accent) }, DT_CENTER);
                     }
                     Btn::Prev | Btn::Next => {
                         if is_hot {
@@ -756,6 +1462,36 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 }
             }
         }
+        // the activity strip: transfer, last notification, timer, system — each row a button.
+        // It fades in with the spring: while the island is still growing the rows are not there yet.
+        let base_h = if m.is_some() { EXPANDED.1 } else { EXPANDED_IDLE.1 } + if notch() { NOTCH_EXTRA } else { 0.0 };
+        let fade = ((lh - base_h) / (strip.len().max(1) as f32 * STRIP_ROW)).clamp(0.0, 1.0);
+        if fade > 0.0 {
+            for (i, (r, a)) in strip_rects(w, h, strip.len()).into_iter().zip(strip.iter()).enumerate() {
+                let is_hot = hot == Some(Btn::Strip(i as u8)) && pr.click != 2; // a row that does nothing does not light up
+                if is_hot {
+                    round_fill(dc, r, mix(bg, wash(0.16), fade), (r.bottom - r.top) as f32);
+                }
+                SelectObject(dc, fonts.glyph);
+                text(dc, a.kind.glyph(), RECT { left: r.left + sc(4), right: r.left + sc(30), ..r }, mix(bg, accent, fade), DT_CENTER);
+                let detail_w = if a.detail.is_empty() { 0 } else { sc(88) };
+                SelectObject(dc, fonts.semi);
+                text(dc, &a.title, RECT { left: r.left + sc(32), right: r.right - detail_w - sc(6), ..r }, mix(bg, white, fade), DT_LEFT);
+                if !a.detail.is_empty() {
+                    SelectObject(dc, fonts.small);
+                    text(dc, &a.detail, RECT { left: r.right - detail_w, right: r.right - sc(8), ..r }, mix(bg, dim, fade), DT_RIGHT);
+                }
+                if let Some(p) = a.pct {
+                    // progress along the row's bottom edge, clear of the text
+                    let (x0, x1, th) = (r.left + sc(32), r.right - sc(8), sc(3).max(2));
+                    let bar = RECT { left: x0, top: r.bottom - th, right: x1, bottom: r.bottom };
+                    round_fill(dc, bar, mix(bg, wash(0.18), fade), th as f32);
+                    if p > 0 {
+                        round_fill(dc, RECT { right: (x0 + (x1 - x0) * p.min(100) as i32 / 100).max(x0 + th), ..bar }, mix(bg, accent, fade), th as f32);
+                    }
+                }
+            }
+        }
     } else if h > sc(16) {
         if let Some((glyph, line1, level)) = hud {
             // a change: its icon, then a level or a line of text
@@ -774,28 +1510,52 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 SelectObject(dc, fonts.semi);
                 text(dc, &line1, RECT { left: sc(38), top: top_pad, right: w - sc(14), bottom: h }, white, DT_LEFT);
             }
-        } else if timer {
+        } else if top_act.as_ref().is_some_and(|a| a.kind == ActKind::Timer) {
             SelectObject(dc, fonts.glyph);
-            text(dc, G_TIMER, RECT { left: sc(8), top: top_pad, right: sc(32), bottom: h }, accent, DT_CENTER);
+            text(dc, G_TIMER, RECT { left: fx + sc(8), top: top_pad, right: fx + sc(32), bottom: h }, accent, DT_CENTER);
             SelectObject(dc, fonts.semi);
-            text(dc, &mmss(left_ms), RECT { left: sc(30), top: top_pad, right: w - sc(10), bottom: h }, white, DT_CENTER);
-        } else if let Some(m) = m.filter(|m| m.playing) {
-            // the clock pill with music: the equalizer on the left, the title on the right
-            equalizer(dc, sc(12), mid, phase, accent);
+            text(dc, &mmss(left_ms), RECT { left: fx + sc(30), top: top_pad, right: w - sc(10), bottom: h }, white, DT_CENTER);
+        } else if let Some(m) = m.filter(|m| m.playing).filter(|_| top_act.as_ref().is_some_and(|a| a.kind == ActKind::Music)) {
+            // music is the top activity: the equalizer on the left, the title on the right
+            equalizer(dc, fx + sc(12), mid, phase, accent);
             SelectObject(dc, fonts.small);
-            text(dc, &m.title, RECT { left: sc(38), top: top_pad, right: w - sc(12), bottom: h }, white, DT_LEFT);
+            text(dc, &m.title, RECT { left: fx + sc(38), top: top_pad, right: w - sc(12), bottom: h }, white, DT_LEFT);
+        } else if let Some(a) = top_act.as_ref() {
+            // the top live activity: its glyph, a short title, the detail, progress under it
+            SelectObject(dc, fonts.glyph);
+            text(dc, a.kind.glyph(), RECT { left: fx + sc(8), top: top_pad, right: fx + sc(32), bottom: h }, accent, DT_CENTER);
+            let detail_w = if a.detail.is_empty() { 0 } else { sc(76) };
+            let text_bottom = if a.pct.is_some() { h - sc(3) } else { h };
+            SelectObject(dc, fonts.semi);
+            text(dc, &a.title, RECT { left: fx + sc(34), top: top_pad, right: w - detail_w - sc(6), bottom: text_bottom }, white, DT_LEFT);
+            if !a.detail.is_empty() {
+                SelectObject(dc, fonts.small);
+                text(dc, &a.detail, RECT { left: w - detail_w, top: top_pad, right: w - sc(10), bottom: text_bottom }, dim, DT_RIGHT);
+            }
+            if let Some(p) = a.pct {
+                let (x0, x1, th) = (fx + sc(34), w - sc(12), sc(3).max(2));
+                let bar = RECT { left: x0, top: h - th - sc(2), right: x1, bottom: h - sc(2) };
+                round_fill(dc, bar, wash(0.18), th as f32);
+                if p > 0 {
+                    round_fill(dc, RECT { right: (x0 + (x1 - x0) * p.min(100) as i32 / 100).max(x0 + th), ..bar }, accent, th as f32);
+                }
+            }
         } else {
             SelectObject(dc, fonts.semi);
-            text(dc, &time, RECT { left: 0, top: top_pad, right: w, bottom: h }, white, DT_CENTER);
+            text(dc, &time, RECT { left: fx, top: top_pad, right: w, bottom: h }, white, DT_CENTER);
+        }
+        if fx > 0 {
+            draw_face(dc, sc(12), mid, sc(7), face_for(top_act.as_ref().map(|a| a.kind), m.is_some_and(|m| m.playing)), white, accent);
         }
     }
 
     // 3. coverage -> premultiplied alpha; GDI left alpha 0 everywhere, so it is set from the mask alone
     // the bar's transparency too; not in the macOS style, whose island is solid whatever the dock is made of
+    // (a chosen glass/clear material still fades the background itself, via bg_factor)
     let see = if crate::mac() { 100 } else { i18n::style::bar_opacity() };
     let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * see as f32 / 100.0) as u32;
-    for (p, &c) in px.iter_mut().zip(mask.iter()) {
-        let a = c as u32 * a_all / 255;
+    for (i, (p, &c)) in px.iter_mut().zip(mask.iter()).enumerate() {
+        let a = c as u32 * a_all / 255 * bg_factor.get(i).copied().unwrap_or(255) as u32 / 255;
         let (r, g, b) = ((*p >> 16 & 255) * a / 255, (*p >> 8 & 255) * a / 255, (*p & 255) * a / 255);
         *p = a << 24 | r << 16 | g << 8 | b;
     }
@@ -905,9 +1665,10 @@ thread_local! {
     static FONTS: RefCell<Option<(Fonts, u32)>> = const { RefCell::new(None) };
 }
 
-/// The island's fonts, made again when the scale changes.
+/// The island's fonts, made again when the scale changes (the screen's, or island_size_pct's:
+/// the font sizes go through this module's sc(), so they follow the size setting too).
 unsafe fn island_fonts() -> Fonts {
-    let key = SCALE.get().to_bits();
+    let key = SCALE.get().to_bits() ^ SIZE_SCALE.get().to_bits().rotate_left(16);
     FONTS.with_borrow_mut(|f| {
         if f.as_ref().is_none_or(|(_, k)| *k != key) {
             if let Some((old, _)) = f.take() {
@@ -942,7 +1703,7 @@ unsafe fn pointer_in(hwnd: HWND, open: bool) -> Option<(i32, i32)> {
         let m = if open { sc(8) } else { 0 };
         return (p.x >= r.left - m && p.x < r.right + m && p.y >= edge && p.y < r.bottom + m).then(|| (p.x - r.left, p.y - r.top));
     }
-    let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+    let cx = zone_cx(); // the stretch of edge over where the island rests: centre, left or right
     ((p.x - cx).abs() <= sc(28) && p.y >= edge && p.y < edge + sc(3).max(2)).then_some((-1, -1))
 }
 
@@ -965,18 +1726,78 @@ fn next_output() {
 
 /// The button of the open island at this window point.
 unsafe fn button_at(x: i32, y: i32) -> Option<(RECT, Btn)> {
-    let (w, hh, timer) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32), s.timer_end != 0));
+    let (w, hh, timer, rows, lh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32), s.timer_end != 0, s.strip.len(), s.h));
     if !has_controls(hh) {
         return None;
     }
-    buttons(w, hh, media().is_some(), timer, DATE_W.get()).into_iter().find(|(r, _)| hit(r, x, y))
+    let strip_h = rows as i32 * sc(STRIP_ROW as i32);
+    // the strip is clickable once the spring has (nearly) brought it in, not while it is still a sliver
+    if lh > EXPANDED_IDLE.1 + STRIP_ROW / 2.0 {
+        if let Some((i, r)) = strip_rects(w, hh, rows).into_iter().enumerate().find(|(_, r)| hit(r, x, y)) {
+            return Some((r, Btn::Strip(i as u8)));
+        }
+    }
+    buttons(w, hh, media().is_some(), timer, DATE_W.get(), strip_h).into_iter().find(|(r, _)| hit(r, x, y))
+}
+
+/// A click on an activity row does the thing the row is about, and the island folds away
+/// (the timer row just adds its five minutes and stays). Under island_click=1 it only keeps the
+/// island open (expand-only: no action, not even the timer's +5), and under 2 it does nothing.
+unsafe fn strip_click(i: u8) {
+    match prefs().click {
+        1 => {
+            ST.with_borrow_mut(|s| s.pinned = true);
+            return;
+        }
+        2 => return,
+        _ => {}
+    }
+    let Some(kind) = ST.with_borrow(|s| s.strip.get(i as usize).map(|a| a.kind)) else { return };
+    if kind == ActKind::Timer {
+        ST.with_borrow_mut(|s| {
+            let t = now();
+            s.timer_end = if s.timer_end == 0 { t + 300_000 } else { (s.timer_end + 300_000).min(t + 7_200_000) };
+        });
+        return;
+    }
+    ST.with_borrow_mut(|s| {
+        (s.hover, s.pinned, s.block) = (false, false, true);
+        s.hud = None;
+    });
+    match kind {
+        // the calendar flyout carries the notifications under it
+        ActKind::Note => crate::fly::toggle(crate::fly::Kind::Cal),
+        ActKind::LocalDownload => {
+            if let Some(home) = std::env::var_os("USERPROFILE") {
+                open(&wide(&PathBuf::from(home).join("Downloads").to_string_lossy()));
+            }
+        }
+        ActKind::Upload | ActKind::Download => {
+            // TeleDrive lives in the rust explorer at its ::cloud address; without it, Downloads
+            match crate::file_manager::replacement() {
+                Some(rx) => {
+                    AllowSetForegroundWindow(u32::MAX);
+                    winrust_common::launch::executable_args(&rx, &["::cloud", "--new-window"]);
+                }
+                None => {
+                    if let Some(home) = std::env::var_os("USERPROFILE") {
+                        open(&wide(&PathBuf::from(home).join("Downloads").to_string_lossy()));
+                    }
+                }
+            }
+        }
+        ActKind::System => crate::fly::toggle(crate::fly::Kind::Quick),
+        ActKind::Timer | ActKind::Music => {}
+    }
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER if wp == TIMER => {
             let t = now();
-            let fs = fullscreen_app();
+            refresh_prefs(t);
+            // island_fullscreen=1 keeps it over a fullscreen app, pointer and all; 0 is the old rule
+            let fs = fullscreen_app() && prefs().fullscreen == 0;
             // The pointer is asked for, not waited for: the window takes no mouse messages while clicks go through it.
             let was_open = ST.with_borrow(|s| s.hover || s.pinned);
             let over = if on() && !fs { pointer_in(h, was_open) } else { None };
@@ -1129,6 +1950,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     let t = now();
                     s.timer_end = if s.timer_end == 0 { t + 300_000 } else { (s.timer_end + 300_000).min(t + 7_200_000) };
                 }),
+                Some((_, Btn::Strip(i))) => strip_click(i),
                 Some((_, Btn::Date)) => {
                     // the island folds away, and the month opens under where it rests (the line or the clock pill)
                     ST.with_borrow_mut(|s| {
@@ -1186,21 +2008,23 @@ mod tests {
     #[test]
     fn opens_only_when_asked_and_shows_changes_small() {
         for rest in 0..3 {
-            assert_eq!(target(true, false, rest, false, false), Size::Expanded);
-            assert_eq!(target(true, true, rest, true, true), Size::Expanded);
-            assert_eq!(target(false, true, rest, false, true), Size::Hud);
-            assert_eq!(target(false, false, rest, true, true), Size::Compact); // a running timer shows its countdown
+            assert_eq!(target(true, false, rest, false, false, false, 0), Size::Expanded);
+            assert_eq!(target(true, true, rest, true, true, true, 0), Size::Expanded);
+            assert_eq!(target(false, true, rest, false, false, true, 0), Size::Hud);
+            assert_eq!(target(false, false, rest, true, false, true, 0), Size::Compact); // a transfer / the timer, even over a maximized window
+            assert_eq!(target(false, false, rest, false, true, false, 0), Size::Compact); // music / a fresh notification / a system warning
+            assert_eq!(target(false, false, rest, false, true, true, 0), if rest == 1 { Size::Hidden } else { Size::Nub }); // those get out of a maximized window's way
         }
     }
 
     #[test]
     fn at_rest_it_is_a_line_nothing_or_the_clock() {
-        assert_eq!(target(false, false, 0, false, false), Size::Nub);
-        assert_eq!(target(false, false, 1, false, false), Size::Hidden);
-        assert_eq!(target(false, false, 2, false, false), Size::Compact);
+        assert_eq!(target(false, false, 0, false, false, false, 0), Size::Nub);
+        assert_eq!(target(false, false, 1, false, false, false, 0), Size::Hidden);
+        assert_eq!(target(false, false, 2, false, false, false, 0), Size::Compact);
         // the clock gets out of a maximized window's way
-        assert_eq!(target(false, false, 2, false, true), Size::Nub);
-        assert_eq!(target(false, false, 1, false, true), Size::Hidden);
+        assert_eq!(target(false, false, 2, false, false, true, 0), Size::Nub);
+        assert_eq!(target(false, false, 1, false, false, true, 0), Size::Hidden);
     }
 
     #[test]
@@ -1234,19 +2058,224 @@ mod tests {
     #[test]
     fn buttons_sit_inside_the_open_island_and_apart() {
         for (size, has_media) in [(EXPANDED, true), (EXPANDED_IDLE, false)] {
-            for (timer, date_w) in [(false, 0), (true, 0), (false, sc(140)), (true, sc(400))] {
-                let (w, h) = (sc(size.0 as i32), sc(size.1 as i32));
-                let b = buttons(w, h, has_media, timer, date_w);
-                // the date is a button only without a player, and only once it has been drawn
-                assert_eq!(b.len(), if has_media { 8 } else if date_w > 0 { 5 } else { 4 });
-                assert!(b.iter().all(|(r, _)| r.left >= 0 && r.right <= w && r.top >= 0 && r.bottom <= h && r.left < r.right));
-                for (i, (a, _)) in b.iter().enumerate() {
-                    for (c, _) in &b[i + 1..] {
-                        assert!(a.right <= c.left || c.right <= a.left || a.bottom <= c.top || c.bottom <= a.top, "{timer} {has_media}");
+            for rows in [0usize, 1, 5] {
+                for (timer, date_w) in [(false, 0), (true, 0), (false, sc(140)), (true, sc(400))] {
+                    let (w, h) = (sc(size.0 as i32), sc(size.1 as i32) + rows as i32 * sc(STRIP_ROW as i32));
+                    let strip_h = rows as i32 * sc(STRIP_ROW as i32);
+                    let mut b = buttons(w, h, has_media, timer, date_w, strip_h);
+                    let n_btns = b.len();
+                    b.extend(strip_rects(w, h, rows).into_iter().enumerate().map(|(i, r)| (r, Btn::Strip(i as u8))));
+                    // the date is a button only without a player, and only once it has been drawn
+                    assert_eq!(n_btns, if has_media { 8 } else if date_w > 0 { 5 } else { 4 });
+                    assert_eq!(b.len(), n_btns + rows);
+                    assert!(b.iter().all(|(r, _)| r.left >= 0 && r.right <= w && r.top >= 0 && r.bottom <= h && r.left < r.right));
+                    for (i, (a, _)) in b.iter().enumerate() {
+                        for (c, _) in &b[i + 1..] {
+                            assert!(a.right <= c.left || c.right <= a.left || a.bottom <= c.top || c.bottom <= a.top, "{timer} {has_media}");
+                        }
                     }
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn maximized_modes_are_nub_full_or_hidden() {
+        // 1 full: weak activities and the clock pill stay whole over a maximized window
+        assert_eq!(target(false, false, 0, false, true, true, 1), Size::Compact);
+        assert_eq!(target(false, false, 2, false, false, true, 1), Size::Compact);
+        assert_eq!(target(false, false, 1, false, false, true, 1), Size::Hidden); // rest=nothing still rests as nothing
+        // 2 hide: nothing rests there, not even a strong transfer; a hover or a flash still shows
+        assert_eq!(target(false, false, 0, true, false, true, 2), Size::Hidden);
+        assert_eq!(target(false, false, 2, false, true, true, 2), Size::Hidden);
+        assert_eq!(target(true, false, 0, false, false, true, 2), Size::Expanded);
+        assert_eq!(target(false, true, 0, false, false, true, 2), Size::Hud);
+        // neither mode changes anything away from a maximized window
+        for mode in 0..3 {
+            assert_eq!(target(false, false, 2, false, false, false, mode), Size::Compact);
+            assert_eq!(target(false, false, 0, true, false, false, mode), Size::Compact);
+        }
+    }
+
+    #[test]
+    fn priority_presets_put_their_kind_first_and_keep_the_rest_in_order() {
+        let all = [
+            act(ActKind::System, "sys"),
+            act(ActKind::Note, "note"),
+            act(ActKind::Music, "song"),
+            act(ActKind::Timer, "timer"),
+            act(ActKind::Upload, "photo.jpg"),
+            act(ActKind::LocalDownload, "file.zip"),
+        ];
+        let order = |preset: u8| {
+            let mut rest: Vec<Activity> = all.to_vec();
+            let mut out = Vec::new();
+            while let Some(top) = choose_activity_preset(&rest, preset) {
+                out.push(top.title.clone());
+                let at = rest.iter().position(|a| a.title == out[out.len() - 1]).unwrap();
+                rest.remove(at);
+            }
+            out
+        };
+        assert_eq!(order(0), ["photo.jpg", "file.zip", "timer", "song", "note", "sys"]); // transfer: the default
+        assert_eq!(order(1), ["song", "photo.jpg", "file.zip", "timer", "note", "sys"]); // music first
+        assert_eq!(order(2), ["timer", "photo.jpg", "file.zip", "song", "note", "sys"]); // timer first
+        assert_eq!(order(3), ["note", "photo.jpg", "file.zip", "timer", "song", "sys"]); // notes first, system always last
+    }
+
+    #[test]
+    fn show_switches_filter_each_kind() {
+        let kinds = [ActKind::Upload, ActKind::Download, ActKind::LocalDownload, ActKind::Timer, ActKind::Music, ActKind::Note, ActKind::System];
+        assert!(kinds.iter().all(|k| k.shown(Prefs::default()))); // default shows everything, as before
+        let off = Prefs { show_transfer: false, show_music: false, show_timer: false, show_notes: false, show_system: false, ..Prefs::default() };
+        assert!(kinds.iter().all(|k| !k.shown(off)));
+        // one switch off hides only its own kind (both transfer sources share theirs)
+        let no_music = Prefs { show_music: false, ..Prefs::default() };
+        assert!(!ActKind::Music.shown(no_music) && ActKind::Timer.shown(no_music) && ActKind::Upload.shown(no_music));
+        let no_transfer = Prefs { show_transfer: false, ..Prefs::default() };
+        assert!(!ActKind::Upload.shown(no_transfer) && !ActKind::LocalDownload.shown(no_transfer) && ActKind::Note.shown(no_transfer));
+        // and a filtered-out winner hands the pill to the next in line
+        let cands: Vec<Activity> = [act(ActKind::Upload, "up"), act(ActKind::Music, "song")].into_iter().filter(|a| a.kind.shown(no_transfer)).collect();
+        assert_eq!(choose_activity(&cands).unwrap().title, "song");
+    }
+
+    #[test]
+    fn prefs_default_is_the_old_island_and_values_clamp() {
+        let d = Prefs::default();
+        assert_eq!((d.pos, d.size_pct, d.material, d.color, d.anim, d.priority, d.fullscreen, d.maximized, d.click), (0, 100, 0, 0, 0, 0, 0, 0, 0));
+        assert!(!d.expr && d.show_transfer && d.show_music && d.show_timer && d.show_notes && d.show_system);
+        assert_eq!(d.scale(), 1.0);
+        let mut c = winrust_common::personal::PersonalConfig::default();
+        c.island_position = 9;
+        c.island_size_pct = 200;
+        c.island_material = 9;
+        c.island_color = 9;
+        c.island_animation = 9;
+        c.island_priority = 9;
+        c.island_fullscreen = 9;
+        c.island_maximized = 9;
+        c.island_click = 9;
+        let p = Prefs::from_cfg(&c);
+        assert_eq!((p.pos, p.size_pct, p.material, p.color, p.anim, p.priority, p.fullscreen, p.maximized, p.click), (2, 130, 3, 6, 2, 3, 1, 2, 2));
+        c.island_size_pct = 10;
+        assert_eq!(Prefs::from_cfg(&c).size_pct, 80);
+    }
+
+    #[test]
+    fn position_is_centre_left_or_right_and_stays_on_screen() {
+        assert_eq!(island_x(1920, 340, 0, 12), 790);
+        assert_eq!(island_x(1920, 340, 1, 12), 12);
+        assert_eq!(island_x(1920, 340, 2, 12), 1568);
+        assert_eq!(island_x(300, 340, 2, 12), 0); // wider than the screen: pinned to the edge, never off it
+        assert_eq!(island_x(1920, 340, 7, 12), 790); // unknown reads as centre (Prefs clamps it anyway)
+    }
+
+    #[test]
+    fn smooth_never_overshoots_and_instant_is_there() {
+        assert_eq!(anim_step(0.0, 5.0, 100.0, 1.0 / 60.0, 2), (100.0, 0.0));
+        let (mut x, mut v) = (0.0f32, 0.0f32);
+        let mut peak = 0.0f32;
+        for _ in 0..240 {
+            (x, v) = anim_step(x, v, 100.0, 1.0 / 60.0, 1);
+            peak = peak.max(x);
+        }
+        assert!(peak <= 100.01, "smooth overshot: {peak}");
+        assert!((x - 100.0).abs() < 0.5, "x = {x}");
+    }
+
+    #[test]
+    fn material_and_colour_look() {
+        let (bg, line, accent, white, dim) = (rgb(10, 10, 12), rgb(40, 40, 44), rgb(0, 120, 215), rgb(255, 255, 255), rgb(150, 150, 160));
+        // solid + theme is the identity, fully opaque
+        assert_eq!(look(Prefs::default(), bg, line, accent, white, dim), (bg, line, accent, 255));
+        let glass = look(Prefs { material: 1, ..Prefs::default() }, bg, line, accent, white, dim);
+        assert_eq!(glass.3, 184);
+        let clear = look(Prefs { material: 3, ..Prefs::default() }, bg, line, accent, white, dim);
+        assert!(clear.3 < glass.3, "clear is more see-through than glass");
+        // a chosen colour replaces the accent and tints the pill; tinted tints harder than solid
+        let pink = look(Prefs { color: 2, ..Prefs::default() }, bg, line, accent, white, dim);
+        assert_eq!(pink.2, rgb(236, 72, 153));
+        assert_ne!(pink.0, bg);
+        let pink_tinted = look(Prefs { color: 2, material: 2, ..Prefs::default() }, bg, line, accent, white, dim);
+        assert_ne!(pink_tinted.0, pink.0);
+        assert_eq!(pink_tinted.3, 224);
+        // mono: a grey accent, and ink flips with the accent's lightness
+        assert_eq!(color_accent(0, white, dim), None);
+        assert_eq!(ink_on(rgb(245, 158, 11)), rgb(20, 20, 24)); // amber takes dark ink
+        assert_eq!(ink_on(rgb(59, 130, 246)), rgb(255, 255, 255)); // blue takes white
+    }
+
+    #[test]
+    fn the_face_follows_the_activity() {
+        assert_eq!(face_for(Some(ActKind::Music), false), Face::Happy);
+        assert_eq!(face_for(Some(ActKind::Upload), true), Face::Focus); // the top activity wins over the music behind it
+        assert_eq!(face_for(Some(ActKind::Timer), false), Face::Focus);
+        assert_eq!(face_for(Some(ActKind::Note), false), Face::Alert);
+        assert_eq!(face_for(Some(ActKind::System), false), Face::Alert);
+        assert_eq!(face_for(None, true), Face::Happy);
+        assert_eq!(face_for(None, false), Face::Calm);
+    }
+
+    fn act(kind: ActKind, title: &str) -> Activity {
+        Activity { kind, title: title.to_string(), detail: String::new(), pct: None }
+    }
+
+    #[test]
+    fn activity_priority_is_transfer_timer_music_note_system() {
+        let all = [
+            act(ActKind::System, "sys"),
+            act(ActKind::Note, "note"),
+            act(ActKind::Music, "song"),
+            act(ActKind::Timer, "timer"),
+            act(ActKind::Upload, "photo.jpg"), // build_activities puts TeleDrive before a local download
+            act(ActKind::LocalDownload, "file.zip"),
+        ];
+        // peeling the winner off walks the whole priority order; of two transfers the first stands
+        let mut rest: Vec<Activity> = all.to_vec();
+        for want in ["photo.jpg", "file.zip", "timer", "song", "note", "sys"] {
+            let top = choose_activity(&rest).unwrap();
+            assert_eq!(top.title, want);
+            let at = rest.iter().position(|a| a.title == want).unwrap();
+            rest.remove(at);
+        }
+        assert!(choose_activity(&[]).is_none());
+        // of two transfers the first candidate stands, whichever way round they arrive
+        assert_eq!(choose_activity(&[act(ActKind::Upload, "up"), act(ActKind::LocalDownload, "down")]).unwrap().title, "up");
+        assert_eq!(choose_activity(&[act(ActKind::LocalDownload, "down"), act(ActKind::Upload, "up")]).unwrap().title, "down");
+        assert!(ActKind::Upload.strong() && ActKind::Timer.strong() && !ActKind::Music.strong() && !ActKind::System.strong());
+    }
+
+    #[test]
+    fn teledrive_activity_file_is_tolerant_and_expires() {
+        let a = parse_activity_file("upload|holiday | final.mp4|42|2000\n", 1000).unwrap();
+        assert_eq!((a.kind, a.title.as_str(), a.detail.as_str(), a.pct), (ActKind::Upload, "holiday | final.mp4", "42%", Some(42)));
+        let a = parse_activity_file("download|a.zip|250|2000", 1000).unwrap();
+        assert_eq!(a.pct, Some(100)); // clamped, not trusted
+        assert!(parse_activity_file("download|a.zip|10|1000", 1000).is_none()); // deadline reached: gone
+        assert!(parse_activity_file("download|a.zip|10|999", 1000).is_none());
+        assert!(parse_activity_file("", 1000).is_none());
+        assert!(parse_activity_file("junk", 1000).is_none());
+        assert!(parse_activity_file("sideways|a.zip|10|2000", 1000).is_none());
+        assert!(parse_activity_file("download|a.zip|10|soon", 1000).is_none());
+        let a = parse_activity_file("download||x|2000", 1000).unwrap(); // no title, no percent: still an activity
+        assert_eq!((a.pct, a.title.is_empty(), a.detail.is_empty()), (None, false, false));
+    }
+
+    #[test]
+    fn partial_downloads_are_named_and_only_live_while_growing() {
+        assert_eq!(partial_title("setup.exe.crdownload").as_deref(), Some("setup.exe"));
+        assert_eq!(partial_title("movie.MKV.PART").as_deref(), Some("movie.MKV"));
+        assert_eq!(partial_title("archive.zip.download").as_deref(), Some("archive.zip"));
+        assert_eq!(partial_title("done.zip"), None);
+        assert_eq!(partial_title(".part"), None);
+        assert!(download_live(Some(0), None));
+        assert!(download_live(None, Some(DL_LIVE_MS)));
+        assert!(!download_live(Some(DL_LIVE_MS + 1), Some(DL_LIVE_MS + 1))); // stale litter
+        assert!(!download_live(None, None));
+        assert_eq!(fmt_size(812), "812 B");
+        assert_eq!(fmt_size(3_600_000), "3.4 MB");
+        assert_eq!(fmt_size(2_200_000_000), "2.0 GB");
     }
 
     #[test]

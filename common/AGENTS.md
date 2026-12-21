@@ -19,6 +19,7 @@ Use it with `#[macro_use] extern crate winrust_common;` at the crate root.
 |---|---|
 | `lib.rs` | language switch, macros, `utf8_console`, shared small helpers |
 | `style.rs`, `style/` | the UI style all programs share (`style.txt`), the "style changed" message, Windows-looks colours |
+| `personal.rs` | personalisation model (`personal.txt`): widgets, macOS surfaces, hot corners, taskbar material per shell state, one-click macOS/Windows shell presets (`macos_preset_pairs` / `windows_preset_pairs` / `classify_preset`, Mixed when half-applied); tolerant key=value, unknown keys ignored, defaults off |
 | `theme_file.rs` | one-file `.wrtheme` themes (tolerant parser, built-ins as data, user themes in `themes/`, active theme in `theme.txt`); `style::pal()` lays it over the style |
 | `icons.rs` | window icons by variant (flat/glass/bevel resources) and the user's own PNGs in `icons/` (cached, non-blocking) |
 | `shortcuts.rs` | centralized keyboard shortcut registry (`%APPDATA%\WinRust\shortcuts.txt`), `get`/`cached`/`reload`, conflict checks; doc comment lists intentionally excluded actions and tools. Guide: `docs/agents/shortcuts.md` |

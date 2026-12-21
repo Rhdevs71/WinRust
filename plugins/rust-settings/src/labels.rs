@@ -176,7 +176,7 @@ pub(super) fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
             let d = audio::devices(false);
             let cur = audio::app_output(pid);
             let at = cur.as_ref().and_then(|id| d.iter().position(|x| &x.id == id)).map(|i| i + 1).unwrap_or(0);
-            let mut names = vec![t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string()];
+            let mut names = vec![t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", cs: "Výchozí", ko: "기본값").to_string()];
             names.extend(d.iter().map(|x| x.name.clone()));
             (names, Some(at))
         }
@@ -230,7 +230,12 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
                 if l != lang!() {
                     let written = winrust_common::set_lang(l);
                     // the titles and rows of this window are read again right away; the other programs follow the broadcast
-                    APP.with_borrow_mut(|a| a.pages = pages());
+                    APP.with_borrow_mut(|a| {
+                        a.pages = pages();
+                        nav::rebuild_side(a);
+                        nav::rebuild_search(a);
+                    });
+                    unsafe { refresh_search_hint(hwnd) };
                     unsafe { refresh_page(hwnd) };
                     note(if written {
                         t!(
@@ -242,11 +247,18 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
                         )
                     } else {
                         t!(
-                            "Язык переключён только в этом окне: %ProgramData%\\WinRust\\lang.txt защищён от записи. Запустите установщик от имени администратора, чтобы он применился везде.",
-                            "Only this window switched: %ProgramData%\\WinRust\\lang.txt could not be written. Run the installer as administrator to apply the language everywhere.",
-                            ja: "このウィンドウだけが切り替わりました: %ProgramData%\\WinRust\\lang.txt に書き込めません。すべてに反映するにはインストーラーを管理者として実行してください。",
-                            pt: "Somente esta janela mudou: não foi possível gravar %ProgramData%\\WinRust\\lang.txt. Execute o instalador como administrador para aplicar o idioma em todos.",
-                            zh: "只有这个窗口切换了：无法写入 %ProgramData%\\WinRust\\lang.txt。请以管理员身份运行安装程序，才能让所有程序都生效。", es: "Solo cambió esta ventana: no se pudo escribir %ProgramData%\\WinRust\\lang.txt. Ejecuta el instalador como administrador para aplicar el idioma en todas.", de: "Nur dieses Fenster wurde umgestellt: %ProgramData%\\WinRust\\lang.txt konnte nicht geschrieben werden. Führen Sie das Setup als Administrator aus, um die Sprache überall zu übernehmen.", fr: "La langue n’a changé que dans cette fenêtre : impossible d’écrire %ProgramData%\\WinRust\\lang.txt. Relancez l’installeur en tant qu’administrateur pour appliquer la langue partout.", tr: "Yalnızca bu pencerenin dili değişti: %ProgramData%\\WinRust\\lang.txt yazılamadı. Her yerde uygulamak için kurucuyu yönetici olarak aç.", tw: "僅切換此視窗：無法寫入 %ProgramData%\\WinRust\\lang.txt。請以系統管理員身分執行安裝程式，以套用至所有程式。", ko: "이 창에만 언어가 적용되었습니다. %ProgramData%\\WinRust\\lang.txt에 쓸 수 없습니다. 모든 프로그램에 적용하려면 설치 프로그램을 관리자 권한으로 실행하세요."
+                            "Язык изменён только в этом окне. Запустите установку WinRust от имени администратора, чтобы применить его везде.",
+                            "Language changed in this window only. Run the WinRust setup as administrator to use it everywhere.",
+                            ja: "このウィンドウだけ言語が変わりました。すべてに反映するには、WinRust のセットアップを管理者として実行してください。",
+                            pt: "O idioma mudou somente nesta janela. Execute a instalação do WinRust como administrador para usá-lo em tudo.",
+                            zh: "仅此窗口切换了语言。请以管理员身份运行 WinRust 安装程序，才能在所有程序中使用。",
+                            cs: "Jazyk se změnil jen v tomto okně. Spusťte instalaci WinRust jako správce, aby platil všude.",
+                            es: "El idioma cambió solo en esta ventana. Ejecuta la instalación de WinRust como administrador para usarlo en todo.",
+                            de: "Die Sprache wurde nur in diesem Fenster geändert. Führen Sie das WinRust-Setup als Administrator aus, um sie überall zu verwenden.",
+                            fr: "La langue n’a changé que dans cette fenêtre. Lancez l’installation de WinRust en tant qu’administrateur pour l’utiliser partout.",
+                            tr: "Dil yalnızca bu pencerede değişti. Her yerde kullanmak için WinRust kurulumunu yönetici olarak çalıştırın.",
+                            tw: "僅此視窗切換了語言。請以系統管理員身分執行 WinRust 安裝程式，以在所有程式中使用。",
+                            ko: "이 창에만 언어가 적용되었습니다. 모든 프로그램에 적용하려면 WinRust 설치를 관리자 권한으로 실행하세요."
                         )
                     }.to_string());
                 }
@@ -265,7 +277,7 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         (Op::AppOut(pid), _) => {
             let id = if i == 0 { String::new() } else { audio::devices(false).get(i - 1).map(|d| d.id.clone()).unwrap_or_default() };
             if (i == 0 || !id.is_empty()) && !audio::set_app_output(pid, &id) {
-                note(t!("Windows не принял вывод для этого приложения. Оно должно сейчас воспроизводить звук.", "Windows did not accept an output for this app. It has to be playing sound right now.", ja: "Windows がこのアプリの出力を受け付けませんでした。今音を再生している必要があります。", pt: "O Windows não aceitou uma saída para este app. Ele precisa estar tocando som agora.", zh: "Windows 未接受此应用的输出。它现在必须正在播放声音。", es: "Windows no aceptó una salida para esta app. Tiene que estar reproduciendo sonido ahora.", de: "Windows hat keine Ausgabe für diese App angenommen. Sie muss gerade Ton wiedergeben.", fr: "Windows n'a pas accepté de sortie pour cette app. Elle doit jouer du son maintenant.", tr: "Windows bu uygulama için çıkışı kabul etmedi. Şu anda ses çalıyor olmalı.", tw: "Windows 未接受此應用程式的輸出。它現在必須正在播放聲音。").to_string());
+                note(t!("Не удалось изменить, где играет это приложение. Включите в нём звук и попробуйте ещё раз.", "Could not change where this app plays. Start playing sound in it, then try again.", ja: "このアプリの再生先を変更できませんでした。アプリで音を再生してから、もう一度お試しください。", pt: "Não foi possível mudar onde este app toca. Comece a tocar som nele e tente de novo.", zh: "无法更改此应用的播放位置。请先在应用中播放声音，然后重试。", cs: "Nepodařilo se změnit, kde tato aplikace hraje. Spusťte v ní zvuk a zkuste to znovu.", es: "No se pudo cambiar dónde suena esta app. Reproduce sonido en ella y vuelve a intentarlo.", de: "Der Wiedergabeort dieser App konnte nicht geändert werden. Starten Sie darin Ton und versuchen Sie es erneut.", fr: "Impossible de changer où cette app joue. Lancez du son dedans, puis réessayez.", tr: "Bu uygulamanın nerede çalacağı değiştirilemedi. Uygulamada ses başlatıp yeniden deneyin.", tw: "無法變更此應用程式的播放位置。請先在其中播放聲音，再試一次。", ko: "이 앱이 재생되는 위치를 바꾸지 못했습니다. 앱에서 소리를 재생한 뒤 다시 시도하세요.").to_string());
             }
         }
         (Op::Night, _) => ext::set_night(ext::NIGHT_STEPS.get(i).copied().unwrap_or(0)),
@@ -297,7 +309,16 @@ pub(super) fn pick_geom(a: &App, cw: i32, ch: i32) -> Option<(RECT, usize, bool)
     let row_top = p(ROWS_TOP + ROW_H * pk.row as i32 - scroll);
     let n = pk.items.len().min(PICK_MAX);
     let (w, h) = (p(280).min(cr - cl), p(12 + PICK_ROW * n as i32));
-    let left = cr - w - p(6);
+    // a mixer output list opens beside its output button; other lists keep
+    // the right edge of the content column
+    let left = match a.pages.get(a.page).and_then(|pg| pg.rows.get(pk.row)) {
+        Some(Row::Mixer { out, .. }) => {
+            let inner = RECT { left: cl + p(16), top: 0, right: cr - p(16), bottom: p(ROW_H) };
+            let btn = mixer_geom(inner, a.dpi, out.is_some()).out;
+            btn.map_or(cr - w - p(6), |b| b.left.clamp(cl + p(6), (cr - w - p(6)).max(cl + p(6))))
+        }
+        _ => cr - w - p(6),
+    };
     let down = row_top + p(ROW_H) + h + p(12) <= ch || row_top - h < p(12);
     let top = if down { row_top + p(ROW_H) - p(2) } else { row_top - h + p(2) };
     Some((RECT { left, top, right: left + w, bottom: top + h }, n, down))

@@ -8,14 +8,15 @@
 // Accounts, Time & language, Accessibility, Gaming, Clipboard. What only Windows' own Settings can do (Do not disturb, PIN/Hello,
 // contrast themes, clipboard sync) is a row that opens that page and says so; every HKCU value written here first records its old
 // value in %APPDATA%\WinRust\settings-backup.txt (backup.rs) so the uninstaller can put it back.
-// Without `page` (or with a bare ms-settings:, Win+I) it opens the home dashboard: six status cards, favorite/recent chips and the nine
-// categories of `common::settings_nav`, with a global search over every page. `page` is a name or an ms-settings: address;
-// anything unknown opens the first page. Esc goes back one level (search, page to its category, category to home) and closes from home, Up/Down change the page.
+// Every page sits at the same level in a flat sidebar (the explorer pane's language), grouped by a small label only:
+// no category tiles, no dashboard cards, no menu inside a menu. A search at the top of the sidebar finds any page.
+// `page` is a name or an ms-settings: address; without one (or a bare ms-settings:, Win+I) the first page opens.
+// Esc clears the search, then closes; Up/Down change the page, or walk the search results while searching.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
 // Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
 // written are the HKCU values in `pages()`, the StartupApproved words of the Startup page, the proxy values, the display mode and layout, the audio volume/mute/default device,
 // Wi-Fi profiles through the WLAN API (a password typed here goes only into the profile Windows stores), the night-light setting;
-// started: a program's own uninstaller after a second click, this exe again for the night-light filter, and on the Security page
+// started: a program's own uninstaller after a second click, this exe again for the night-light filter and as the picture helper (--thumb), and on the Security page
 // Defender's MpCmdRun.exe and wevtutil.exe with fixed arguments (plus the folder picked for a scan). No shell, no strings run as commands.
 // Display: resolution, refresh rate, scale (undocumented DisplayConfig type -4, the one Windows' Settings uses), orientation, HDR.
 // Several displays: pick the display the rows act on, extend/duplicate/one screen only (confirmed like a resolution), make main.
@@ -42,6 +43,7 @@ mod wifi;
 mod wu;
 mod labels;
 mod live;
+mod thumbs;
 mod look;
 mod rows;
 mod security;
@@ -82,8 +84,6 @@ enum Row {
     Info(String, String),
     /// A click does `Op`; the value shown was read when the row was built (refresh_page re-reads it).
     Cycle(String, String, Op),
-    /// The volume of the speakers, the microphone or one app.
-    Slider(String, audio::Src),
     /// A row that does `Cmd` on a click; the value is shown dim on the right.
     Item(String, String, Cmd),
     /// One of the four slots of the display-arrangement picture; every slot draws its own quarter of it.
@@ -113,6 +113,10 @@ enum Row {
     Themes(u8),
     /// A startup app: its switch writes the StartupApproved word.
     Startup(startup::Entry),
+    /// One line of the volume mixer: name and where it plays on the left, then
+    /// its output choice (when there is one), its slider with a level meter,
+    /// and a switch that is on while the sound is on.
+    Mixer { label: String, sub: String, src: audio::Src, on: Option<bool>, mute: Op, out: Option<(String, Op)> },
 }
 
 #[derive(Clone, Copy)]
@@ -273,8 +277,7 @@ struct Page {
 struct App {
     pages: Vec<Page>,
     page: usize,
-    home: bool,           // the grid of pages is on screen instead of `page`
-    focus: Option<usize>, // the tile picked with the arrow keys
+    focus: Option<usize>, // the search result picked with the arrow keys
     dpi: i32,
     fonts: [isize; 6], // see refresh_fonts
     mono: bool,        // the fonts are the monospace ones of the terminal/tiling styles
@@ -296,11 +299,18 @@ struct App {
     apps: Option<Vec<ext::App>>, // the installed programs, read in the background when the page opens
     apps_loading: bool,          // a background read of `apps` is running (the page shows a loading row)
     apps_gen: u32,               // generation of that read: a stale result never replaces a newer one
-    cat: Option<nav::Category>, // the category view on screen while `home`; None is the dashboard home
-    nav_query: String,      // the global settings search text on home / a category
-    nav_tiles: Vec<nav::NavTile>, // the tiles of that view, rebuilt when it changes (paint only draws them)
-    history: nav::PageHistory, // favorites and recents, in %APPDATA%\WinRust\settings-nav.txt
-    dash: Option<(winrust_common::settings_nav::Dashboard, winrust_common::settings_nav::DashboardInput)>, // cached dashboard readings
+    pers_gen: u32,               // generation of the Personalization read in the background
+    pers_stage: u8,              // the stage of it already on screen (1: above the live wallpapers, 2: whole page)
+    pers_base: usize,            // where the live section starts in the rows on screen; 0 = skeleton, nothing read yet
+    pers_loading: bool,          // that read is running
+    pers_pending: bool,          // a refresh was asked for while it ran: read once more after it
+    side_items: Vec<nav::SideItem>, // the sidebar lines, rebuilt when titles or favorites change
+    side_scroll: i32,               // how far the sidebar is scrolled up, logical px
+    side_hover: Option<usize>,      // the sidebar line under the pointer
+    nav_query: String,              // the global settings search text, in the sidebar
+    search_hits: Vec<nav::SearchHit>, // its results, rebuilt when it changes (paint only draws them)
+    search_hover: Option<usize>,    // the search result under the pointer
+    history: nav::PageHistory,      // favorites and recents, in %APPDATA%\WinRust\settings-nav.txt
 }
 
 /// A display being dragged in the arrangement picture (desktop pixels).
@@ -349,6 +359,7 @@ const NET_PAGE: usize = 3;
 const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
+const PERS_PAGE: usize = 7;
 const MENU_PAGE: usize = 8;
 const SECURITY_PAGE: usize = 9;
 const SHORTCUTS_PAGE: usize = 10;
@@ -382,27 +393,12 @@ struct Theme {
 
 use winrust_common::style::rgb;
 
-/// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 19] = [
-    ("\u{E7F4}", rgb(10, 132, 255)),
-    ("\u{E767}", rgb(255, 55, 95)),
-    ("\u{E7E8}", rgb(48, 209, 88)),
-    ("\u{E774}", rgb(50, 173, 230)),
-    ("\u{E702}", rgb(0, 122, 255)),
-    ("\u{E71D}", rgb(255, 159, 10)),
-    ("\u{E895}", rgb(52, 199, 89)),
-    ("\u{E771}", rgb(191, 90, 242)),
-    ("\u{E8FD}", rgb(255, 159, 10)),
-    ("\u{E83D}", rgb(48, 176, 199)),
-    ("\u{E765}", rgb(50, 173, 230)),
-    ("\u{E946}", rgb(142, 142, 147)),
-    ("\u{E768}", rgb(255, 159, 10)),
-    ("\u{E7E7}", rgb(255, 69, 58)),
-    ("\u{E77B}", rgb(100, 210, 255)),
-    ("\u{E787}", rgb(255, 214, 10)),
-    ("\u{E776}", rgb(48, 209, 88)),
-    ("\u{E7FC}", rgb(94, 92, 230)),
-    ("\u{E77F}", rgb(255, 159, 10)),
+/// The colour behind each page's vector mark, in the order of `pages()`.
+const ICONS: [u32; 19] = [
+    rgb(10, 132, 255), rgb(255, 55, 95), rgb(48, 209, 88), rgb(50, 173, 230), rgb(0, 122, 255),
+    rgb(255, 159, 10), rgb(52, 199, 89), rgb(191, 90, 242), rgb(255, 159, 10), rgb(48, 176, 199),
+    rgb(50, 173, 230), rgb(142, 142, 147), rgb(255, 159, 10), rgb(255, 69, 58), rgb(100, 210, 255),
+    rgb(255, 214, 10), rgb(48, 209, 88), rgb(94, 92, 230), rgb(255, 159, 10),
 ];
 
 const ROW_H: i32 = 52;
@@ -451,27 +447,27 @@ const MSG_MS: u32 = 2500;
 const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the bottom bar
 const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the page again
 const WM_APPS: u32 = 0x8000 + 5; // WM_APP + 5: lParam is a Box<(generation, Vec<ext::App>)> from the background read
+const WM_THUMB: u32 = 0x8000 + 6; // WM_APP + 6: lParam is a Box<thumbs::Done>, a picture made in the background
+const WM_PERS: u32 = 0x8000 + 7; // WM_APP + 7: lParam is a Box<rows::PersStage>, one stage of the Personalization page
 
 const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
-const APP_SEARCH: i32 = 101;
+const APP_SEARCH: i32 = 101; // the global search in the sidebar
+const APPS_FILTER: i32 = 102; // the Apps page's own filter, in its title area
 const EM_LIMITTEXT: u32 = 0xC5;
 const EM_SETSEL: u32 = 0xB1;
 const EM_SETMARGINS: u32 = 0xD3;
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        // A message pumped from inside paint (shell thumbnail COM on the STA
-        // thread) would borrow APP/THUMBS against paint's own borrows and
-        // abort the process. Drop nested input/paint/timers; Windows keeps
-        // the invalid region, so the frame is repainted right after.
+        // A message pumped from inside paint would borrow APP/THUMBS against
+        // paint's own borrows and abort the process. Drop nested
+        // input/paint/timers; Windows keeps the invalid region, so the frame
+        // is repainted right after.
         if draw::painting() && msg != WM_DESTROY && msg != WM_ERASEBKGND {
             return 0;
         }
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
-            if APP.with_borrow(|a| a.home) {
-                refresh_dashboard(hwnd);
-            }
             frame(hwnd);
             winrust_common::icons::apply(hwnd, 1);
             InvalidateRect(hwnd, null(), 0);
@@ -495,24 +491,37 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_SIZE | WM_SETTINGCHANGE => {
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
-                let search = GetDlgItem(hwnd, APP_SEARCH);
-                if ed != 0 || !search.is_null() {
-                    let mut rc: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    let (field, e) = if ed != 0 { (ed as HWND, bar(rc.right, rc.bottom, dpi).1) } else if APP.with_borrow(|a| a.home) { (search, nav::search_rect(rc.right, dpi).1) } else { (search, search_rect(rc.right, dpi).1) };
-                    MoveWindow(field, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                // every text field follows its painted box: the sidebar search,
+                // the Apps filter and a prompt at the bottom
+                for (field, e) in [
+                    (GetDlgItem(hwnd, APP_SEARCH), nav::search_rect(rc.right, dpi).1),
+                    (GetDlgItem(hwnd, APPS_FILTER), search_rect(rc.right, dpi).1),
+                    (ed as HWND, bar(rc.right, rc.bottom, dpi).1),
+                ] {
+                    if !field.is_null() {
+                        MoveWindow(field, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
+                    }
                 }
                 InvalidateRect(hwnd, null(), 0); // a changed theme repaints in it
                 0
             }
-            WM_COMMAND if wp & 0xffff == APP_SEARCH as usize && wp >> 16 == EN_CHANGE as usize && lp != 0 && GetDlgItem(hwnd, APP_SEARCH) == lp as HWND => {
+            WM_COMMAND if wp >> 16 == EN_CHANGE as usize && lp != 0 && (GetDlgItem(hwnd, APP_SEARCH) == lp as HWND || GetDlgItem(hwnd, APPS_FILTER) == lp as HWND) => {
                 let text = edit_text(lp);
-                if APP.with_borrow(|a| a.home) {
+                if GetDlgItem(hwnd, APP_SEARCH) == lp as HWND {
+                    // the sidebar search: results take the content area while it has text
+                    let searching = !text.trim().is_empty();
                     APP.with_borrow_mut(|a| {
                         a.nav_query = text;
-                        (a.scroll, a.hover, a.focus) = (0, None, None);
-                        nav::rebuild(a);
+                        (a.scroll, a.hover, a.focus, a.search_hover) = (0, None, None, None);
+                        nav::rebuild_search(a);
                     });
+                    let filter = GetDlgItem(hwnd, APPS_FILTER);
+                    if !filter.is_null() {
+                        ShowWindow(filter, if searching { SW_HIDE } else { SW_SHOW });
+                    }
+                    home::FX.with_borrow_mut(|f| f.enter());
                     InvalidateRect(hwnd, null(), 0);
                 } else {
                     APP.with_borrow_mut(|a| filter_apps(a, &text));
@@ -523,7 +532,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CTLCOLOREDIT => {
                 let t = theme();
                 SetTextColor(wp as HDC, t.fg);
-                let bg = if GetDlgCtrlID(lp as HWND) == APP_SEARCH { t.card } else { t.bg };
+                let bg = if matches!(GetDlgCtrlID(lp as HWND), APP_SEARCH | APPS_FILTER) { t.card } else { t.bg };
                 SetBkColor(wp as HDC, bg);
                 SetDCBrushColor(wp as HDC, bg);
                 GetStockObject(DC_BRUSH) as LRESULT
@@ -575,8 +584,62 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     current
                 });
-                if current && APP.with_borrow(|a| a.page == APPS_PAGE && !a.home) {
+                if current && APP.with_borrow(|a| a.page == APPS_PAGE) {
                     refresh_page(hwnd);
+                }
+                0
+            }
+            WM_THUMB => {
+                // a picture made in the background: keep it and show it
+                apply_thumb(*Box::from_raw(lp as *mut thumbs::Done));
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_PERS => {
+                // one stage of the Personalization page, read in the background;
+                // a stale generation or an older stage never replaces a newer one
+                let rows::PersStage { generation, stage, base, rows, shown, chosen } = *Box::from_raw(lp as *mut rows::PersStage);
+                let mut again = false;
+                let landed = APP.with_borrow_mut(|a| {
+                    if generation != a.pers_gen {
+                        return false;
+                    }
+                    if stage <= a.pers_stage {
+                        if stage == 2 {
+                            a.pers_loading = false;
+                            again = a.pers_pending;
+                            a.pers_pending = false;
+                        }
+                        return false;
+                    }
+                    a.pers_stage = stage;
+                    if let Some(p) = a.pages.get_mut(PERS_PAGE) {
+                        if stage == 1 && a.pers_base > 0 && p.rows.len() > a.pers_base {
+                            // keep the live rows already on screen under the fresh
+                            // rows above them: no jump while the folders are read
+                            let tail: Vec<Row> = p.rows.drain(a.pers_base..).collect();
+                            p.rows = rows.into_iter().take(base).collect();
+                            p.rows.extend(tail);
+                        } else {
+                            p.rows = rows;
+                        }
+                    }
+                    a.pers_base = base;
+                    a.hover = a.hover.filter(|&i| a.pages.get(a.page).is_some_and(|p| i < p.rows.len()));
+                    if stage == 2 {
+                        a.pers_loading = false;
+                        again = a.pers_pending;
+                        a.pers_pending = false;
+                    }
+                    true
+                });
+                if landed {
+                    set_personalization(shown, chosen);
+                    clamp_scroll(hwnd, 0);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                if again {
+                    load_pers_async();
                 }
                 0
             }
@@ -585,11 +648,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     APP.with_borrow_mut(|a| a.msg = Some(m));
                     SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
                 }
-                if APP.with_borrow(|a| a.home) {
-                    refresh_dashboard(hwnd);
-                } else {
-                    refresh_page(hwnd);
-                }
+                refresh_page(hwnd);
                 0
             }
             WM_TIMER if wp == MSG_TIMER => {
@@ -610,7 +669,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp == 5 => {
                 // the volume-mixer meters: repaint only while the Sound page is open, then stop (no cost when closed)
-                if APP.with_borrow(|a| a.page == 1 && !a.home) && IsIconic(hwnd) == 0 {
+                if APP.with_borrow(|a| a.page == 1 && a.nav_query.trim().is_empty()) && IsIconic(hwnd) == 0 {
                     InvalidateRect(hwnd, null(), 0);
                     SetTimer(hwnd, 5, 150, None);
                 } else {
@@ -639,8 +698,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_MOUSEWHEEL => {
                 let by = home::FX.with_borrow_mut(|f| f.wheel((wp >> 16) as i16));
-                APP.with_borrow_mut(|a| a.hover = None);
-                clamp_scroll(hwnd, by);
+                // the wheel scrolls the pane under the pointer: sidebar or content
+                let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: (lp >> 16) as i16 as i32 };
+                ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if pt.x < nav::side_width(rc.right, APP.with_borrow(|a| a.dpi)) {
+                    APP.with_borrow_mut(|a| {
+                        let max = nav::side_max_scroll(&a.side_items, rc.right, rc.bottom, a.dpi.max(1));
+                        a.side_scroll = (a.side_scroll + by).clamp(0, max);
+                        a.side_hover = None;
+                    });
+                } else {
+                    APP.with_borrow_mut(|a| (a.hover, a.search_hover) = (None, None));
+                    clamp_scroll(hwnd, by);
+                }
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
@@ -659,9 +731,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // re-scan the live videos, About/Accounts/Gaming/Clipboard have nothing to re-read),
                 // not in the middle of a scroll and not while minimized.
                 let live = matches!(page, 0..=4 | WU_PAGE | MENU_PAGE | SECURITY_PAGE | SHORTCUTS_PAGE | STARTUP_PAGE | NOTIF_PAGE | TIME_PAGE);
-                if APP.with_borrow(|a| a.home && a.cat.is_none() && a.nav_query.trim().is_empty()) && IsIconic(hwnd) == 0 && !home::FX.with_borrow(|f| f.moving()) {
-                    refresh_dashboard(hwnd);
-                } else if live && IsIconic(hwnd) == 0 && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
+                if live && IsIconic(hwnd) == 0 && APP.with_borrow(|a| a.nav_query.trim().is_empty()) && !home::FX.with_borrow(|f| f.moving()) {
                     refresh_page(hwnd);
                 }
                 SetTimer(hwnd, 2, 4000, None);
@@ -679,14 +749,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_MOUSEMOVE => on_mousemove(hwnd, lp),
             WM_MOUSELEAVE => {
                 let back = home::FX.with_borrow_mut(|f| std::mem::take(&mut f.back_hover));
-                if APP.with_borrow_mut(|a| a.hover.take().is_some()) || back {
+                if APP.with_borrow_mut(|a| a.hover.take().is_some() || a.side_hover.take().is_some() || a.search_hover.take().is_some()) || back {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
             WM_LBUTTONUP => {
                 ReleaseCapture();
-                release_tile(hwnd, lp);
                 let dropped = APP.with_borrow_mut(|a| {
                     a.drag = None;
                     a.arr.take().map(|d| (d, a.layout.clone()))
@@ -711,9 +780,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_LBUTTONDOWN => on_lbuttondown(hwnd, lp),
             WM_RBUTTONUP => {
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                if APP.with_borrow(|a| a.home) {
-                    nav_right_click(hwnd, x, y);
-                } else {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if x < nav::side_width(rc.right, APP.with_borrow(|a| a.dpi)) {
+                    nav_right_click(hwnd, x, y); // a right click in the sidebar favorites the page
+                } else if APP.with_borrow(|a| a.nav_query.trim().is_empty()) {
                     wifi_menu(hwnd, x, y);
                 }
                 0
@@ -728,7 +799,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-/// The page index a CLI argument selects, or None for the home grid (no arg, blank, or bare `ms-settings:` in any case).
+/// The page index a CLI argument selects, or None for the first page (no arg, blank, or bare `ms-settings:` in any case).
 fn start_page(arg: Option<&str>) -> Option<usize> {
     let a = arg?.trim();
     (!a.is_empty() && !a.eq_ignore_ascii_case("ms-settings:")).then(|| page_for(a))
@@ -741,6 +812,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("--sec") {
         std::process::exit(security::run_cli(&args[2..])); // elevated helper for system security writes
+    }
+    if args.get(1).map(String::as_str) == Some("--thumb") {
+        return thumbs::run_helper(); // the picture helper: shell frames and decoding, away from the window
     }
     if args.get(1).map(String::as_str) == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
@@ -763,19 +837,15 @@ fn main() {
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
-        let p = winrust_common::place::centered(940 * dpi / 96, 620 * dpi / 96);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        let p = winrust_common::place::centered(1060 * dpi / 96, 660 * dpi / 96); // the sidebar plus a working content column
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", cs: "Nastavení", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         frame(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
-        if let Some(page) = start {
-            goto(hwnd, page); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
-        } else {
-            APP.with_borrow_mut(|a| a.home = true);
-            refresh_dashboard(hwnd);
-            open_app_search(hwnd);
-        }
+        APP.with_borrow_mut(nav::rebuild_side);
+        open_search(hwnd, start.is_none()); // Win+I lands ready to type; a named page keeps the keys
+        goto(hwnd, start.unwrap_or(0)); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
         SetTimer(hwnd, 2, 4000, None);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {

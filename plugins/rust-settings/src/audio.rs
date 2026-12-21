@@ -109,7 +109,7 @@ pub fn apps() -> Vec<AppSess> {
             if out.iter().any(|o| o.pid == pid && o.dev == dev) {
                 continue;
             }
-            let name = if pid == 0 { t!("Системные звуки", "System sounds", ja: "システム サウンド", pt: "Sons do sistema", zh: "系统声音", es: "Sonidos del sistema", de: "Systemklänge", fr: "Sons système", tr: "Sistem sesleri", tw: "系統音效").to_string() } else { proc_name(pid).unwrap_or_else(|| format!("PID {pid}")) };
+            let name = if pid == 0 { t!("Системные звуки", "System sounds", ja: "システム サウンド", pt: "Sons do sistema", zh: "系统声音", es: "Sonidos del sistema", de: "Systemklänge", fr: "Sons système", tr: "Sistem sesleri", tw: "系統音效", cs: "Systémové zvuky", ko: "시스템 소리").to_string() } else { proc_name(pid).unwrap_or_else(|| t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用", cs: "Aplikace", es: "App", de: "App", fr: "App", tr: "Uygulama", tw: "應用程式", ko: "앱").to_string()) };
             let muted = s.cast::<ISimpleAudioVolume>().ok().and_then(|v| unsafe { v.GetMute() }.ok()).map(|m| m.as_bool());
             out.push(AppSess { pid, dev, name, device: device.clone(), muted });
         }
@@ -164,6 +164,35 @@ pub fn peak(pid: u32, dev: u64) -> f32 {
         c.push(((pid, dev), v, std::time::Instant::now()));
     });
     v
+}
+
+thread_local! { static ENDPOINT_PEAK_CACHE: std::cell::RefCell<Vec<(bool, f32, std::time::Instant)>> = const { std::cell::RefCell::new(Vec::new()) } }
+
+fn endpoint_peak(mic: bool) -> f32 {
+    if let Some(v) = ENDPOINT_PEAK_CACHE.with_borrow(|c| c.iter().find(|(m, _, at)| *m == mic && at.elapsed() < std::time::Duration::from_millis(120)).map(|&(_, v, _)| v)) {
+        return v;
+    }
+    let v = unsafe {
+        default_device(mic)
+            .and_then(|d| d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok())
+            .and_then(|m| m.GetPeakValue().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
+    };
+    ENDPOINT_PEAK_CACHE.with_borrow_mut(|c| {
+        c.retain(|(m, _, _)| *m != mic);
+        c.push((mic, v, std::time::Instant::now()));
+    });
+    v
+}
+
+/// The current level for any mixer row: main output, microphone, or one app.
+pub fn peak_src(src: Src) -> f32 {
+    match src {
+        Src::Out => endpoint_peak(false),
+        Src::Mic => endpoint_peak(true),
+        Src::App(pid, dev) => peak(pid, dev),
+    }
 }
 
 // ---- volume and mute ----

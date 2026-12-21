@@ -2,6 +2,7 @@
 //! (split out of main.rs; shares its items through `super::*`).
 
 use super::*;
+use crate::glyphs;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use winrust_common::style::Style;
 
@@ -87,12 +88,39 @@ pub(super) unsafe fn text_width(dc: HDC, font: isize, s: &str) -> i32 {
     }
 }
 
-/// Left and right edge of the content column (device px): at most `COL_MAX` wide, centred in the space beside the sidebar.
+/// Left and right edge of the content column (device px): at most `COL_MAX`
+/// wide, centred in the space beside the sidebar.
 pub(super) fn col(cw: i32, dpi: i32) -> (i32, i32) {
     let p = |v: i32| v * dpi / 96;
-    let w = (cw - p(64)).min(p(COL_MAX)).max(p(200));
-    let l = ((cw - w) / 2).max(p(16));
+    let side = nav::side_width(cw, dpi);
+    let avail = (cw - side).max(p(200));
+    let w = (avail - p(56)).min(p(COL_MAX)).max(p(180)).min(avail - p(24));
+    let l = side + ((avail - w) / 2).max(p(16));
     (l, l + w)
+}
+
+/// Where the controls of one volume-mixer row sit inside `inner` (device px):
+/// the name keeps the left, then the output choice, the slider and the switch.
+/// One layout for paint, clicks and the output list, so they cannot drift.
+pub(super) struct MixerGeom {
+    pub label_right: i32,
+    pub out: Option<RECT>,
+    pub slider: (i32, i32),
+    pub switch: RECT,
+}
+
+pub(super) fn mixer_geom(inner: RECT, dpi: i32, has_out: bool) -> MixerGeom {
+    let p = |v: i32| v * dpi / 96;
+    let (sw_w, sw_h) = (p(42), p(24));
+    let switch = RECT { left: inner.right - sw_w, top: inner.top + (inner.bottom - inner.top - sw_h) / 2, right: inner.right, bottom: inner.top + (inner.bottom - inner.top + sw_h) / 2 };
+    let slider_w = p(190).min((inner.right - inner.left) / 3).max(p(110));
+    let slider = (switch.left - p(18) - slider_w, switch.left - p(18));
+    let out = has_out.then(|| {
+        let w = p(150).min((slider.0 - inner.left) / 2).max(p(96));
+        RECT { left: slider.0 - p(14) - w, top: inner.top + p(8), right: slider.0 - p(14), bottom: inner.bottom - p(8) }
+    });
+    let label_right = out.map_or(slider.0, |r| r.left) - p(14);
+    MixerGeom { label_right, out, slider, switch }
 }
 
 /// Left and right end of the volume slider's bar for a client width `cw`.
@@ -164,8 +192,7 @@ pub(super) fn refresh_fonts() {
 }
 
 thread_local! {
-    /// True while paint() runs. Thumbnail extraction inside paint (shell COM,
-    /// STA) can pump messages; a nested message must not touch APP/THUMBS
+    /// True while paint() runs. A nested message must not touch APP/THUMBS
     /// while paint holds their borrows (RefCell panic = abort). proc() drops
     /// nested input/paint while this is set; the invalid region repaints after.
     static PAINTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -207,90 +234,134 @@ unsafe fn program_icon(src: &Option<(String, i32)>, px: i32) -> HICON {
     if ic == 0 { unsafe { LoadIconW(null_mut(), IDI_APPLICATION) } } else { ic as HICON }
 }
 
-type WallKey = ((Option<std::path::PathBuf>, Option<std::time::SystemTime>), i32, i32);
-
 thread_local! {
-    /// The scaled pictures (the wallpaper, the video previews): decoding them on every repaint would make hovering crawl.
-    static THUMBS: RefCell<std::collections::HashMap<WallKey, HBITMAP>> = RefCell::new(std::collections::HashMap::new());
+    /// The scaled pictures (the wallpaper, the video previews), made in the
+    /// background (thumbs.rs) and only looked up here: paint never decodes a
+    /// picture and never asks the shell for a frame. None is a file with no
+    /// picture to show; its placeholder stays until the file itself changes.
+    static THUMBS: RefCell<std::collections::HashMap<thumbs::Key, Option<HBITMAP>>> = RefCell::new(std::collections::HashMap::new());
+    /// What the Personalization preview shows and which videos are playing on
+    /// the chosen display, read with the page in the background (rows.rs):
+    /// paint used to re-read the live-wallpaper file on every frame.
+    static SHOWN: RefCell<(Option<std::path::PathBuf>, Option<std::time::SystemTime>)> = const { RefCell::new((None, None)) };
+    static CHOSEN: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
 
-/// The picture scaled to `w`x`h`; the desktop colour where there is none (or GDI+ cannot read it).
-unsafe fn scaled_wallpaper(dc: HDC, path: Option<&std::path::Path>, w: i32, h: i32) -> HBITMAP {
-    use windows_sys::Win32::Graphics::GdiPlus::*;
-    unsafe {
-        let (mem, bmp) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, w, h));
-        let old = SelectObject(mem, bmp);
-        FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, GetSysColorBrush(COLOR_DESKTOP));
-        if let Some(path) = path.filter(|p| live::is_video(p)) {
-            if let Some(frame) = live::thumbnail(path, w.max(h) * 2) {
-                let mut info: BITMAP = std::mem::zeroed();
-                GetObjectW(frame as _, size_of::<BITMAP>() as i32, &mut info as *mut _ as _);
-                let src = CreateCompatibleDC(dc);
-                let was = SelectObject(src, frame as _);
-                let (x, y, cw, ch) = winrust_common::live_wallpaper::fill_crop(info.bmWidth, info.bmHeight, w, h);
-                SetStretchBltMode(mem, HALFTONE);
-                StretchBlt(mem, 0, 0, w, h, src, x, y, cw, ch, SRCCOPY);
-                SelectObject(src, was);
-                DeleteDC(src);
-                DeleteObject(frame as _);
-            }
-        } else if let Some(path) = path {
-            let (mut img, mut g) = (null_mut(), null_mut());
-            if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) == Ok {
-                let (mut iw, mut ih) = (0, 0);
-                GdipGetImageWidth(img, &mut iw);
-                GdipGetImageHeight(img, &mut ih);
-                if GdipCreateFromHDC(mem, &mut g) == Ok {
-                    let (x, y, cw, ch) = winrust_common::live_wallpaper::fill_crop(iw as i32, ih as i32, w, h);
-                    GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-                    GdipDrawImageRectRectI(g, img, 0, 0, w, h, x, y, cw, ch, UnitPixel, null(), 0, null_mut());
-                    GdipDeleteGraphics(g);
-                }
-                GdipDisposeImage(img); // releases the file
-            }
-        }
-        SelectObject(mem, old);
-        DeleteDC(mem);
-        bmp
+/// The preview picture and the playing videos of a freshly read Personalization
+/// page. A stage that does not know the playing videos yet keeps the old marks.
+pub(super) fn set_personalization(shown: (Option<std::path::PathBuf>, Option<std::time::SystemTime>), chosen: Option<std::collections::HashSet<String>>) {
+    SHOWN.with_borrow_mut(|s| *s = shown);
+    if let Some(chosen) = chosen {
+        CHOSEN.with_borrow_mut(|c| *c = chosen);
     }
 }
 
-/// The picture `source` (path, time it was written) in `r`, corners of diameter `d`.
+fn shown_picture() -> (Option<std::path::PathBuf>, Option<std::time::SystemTime>) {
+    SHOWN.with_borrow(|s| s.clone())
+}
+
+fn is_chosen(path: &str) -> bool {
+    CHOSEN.with_borrow(|c| c.contains(&path.to_lowercase()))
+}
+
+/// A picture the background finished (WM_THUMB): kept for paint and shown at
+/// once. Copying its pixels into a bitmap is all that happens on this thread.
+pub(super) unsafe fn apply_thumb(done: thumbs::Done) {
+    let (w, h) = (done.key.1, done.key.2);
+    let bmp = done.pixels.as_deref().and_then(|pixels| unsafe {
+        let screen = GetDC(null_mut());
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        ReleaseDC(null_mut(), screen);
+        if bmp.is_null() || bits.is_null() || pixels.len() != (w * h * 4) as usize {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+        Some(bmp)
+    });
+    THUMBS.with_borrow_mut(|m| {
+        if m.len() >= 160 && !m.contains_key(&done.key) {
+            // sizes from every window resize would pile up for good; the disk
+            // cache brings the visible ones back without decoding anything here
+            for old in m.values().flatten() {
+                unsafe { DeleteObject(*old as _) };
+            }
+            m.clear();
+        }
+        if let Some(Some(old)) = m.insert(done.key, bmp) {
+            unsafe { DeleteObject(old as _) };
+        }
+    });
+}
+
+/// No picture (yet, or none to be had): the desktop colour with a plain drawn
+/// mark, a play triangle for a video and hills for a picture. No emoji, and
+/// nothing that looks like a broken image.
+unsafe fn placeholder(dc: HDC, r: RECT, video: bool) {
+    unsafe {
+        let desktop = GetSysColor(COLOR_DESKTOP);
+        FillRect(dc, &r, GetSysColorBrush(COLOR_DESKTOP));
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let s = (w.min(h) / 3).max(6);
+        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let brush = CreateSolidBrush(mix(desktop, 0x00FF_FFFF, 0.45));
+        let pen = CreatePen(PS_SOLID, 1, mix(desktop, 0x00FF_FFFF, 0.45));
+        let (was_brush, was_pen) = (SelectObject(dc, brush), SelectObject(dc, pen));
+        if video {
+            let points = [POINT { x: cx - s / 2, y: cy - s / 2 }, POINT { x: cx - s / 2, y: cy + s / 2 }, POINT { x: cx + s / 2, y: cy }];
+            Polygon(dc, points.as_ptr(), points.len() as i32);
+        } else {
+            Ellipse(dc, cx + s / 4, cy - s / 2, cx + s / 2, cy - s / 4);
+            let points = [POINT { x: cx - s, y: cy + s / 2 }, POINT { x: cx - s / 3, y: cy - s / 6 }, POINT { x: cx + s / 6, y: cy + s / 4 }, POINT { x: cx + s / 2, y: cy - s / 6 }, POINT { x: cx + s, y: cy + s / 2 }];
+            Polygon(dc, points.as_ptr(), points.len() as i32);
+        }
+        SelectObject(dc, was_brush);
+        SelectObject(dc, was_pen);
+        DeleteObject(brush as _);
+        DeleteObject(pen as _);
+    }
+}
+
+/// The picture `source` (path, time it was written) in `r`, corners of diameter
+/// `d`. A cache lookup only: a miss asks the background for it and draws the
+/// placeholder meanwhile.
 unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>, Option<std::time::SystemTime>)) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w <= 0 || h <= 0 {
         return;
     }
+    let video = source.0.as_deref().is_some_and(live::is_video);
     let key = (source, w, h);
+    let bmp = THUMBS.with_borrow(|m| m.get(&key).copied());
+    if bmp.is_none() {
+        thumbs::request(key);
+    }
     unsafe {
-        // decode outside the cache borrow: shell thumbnail COM can pump STA
-        // messages, and a nested picture() must not hit a held borrow_mut
-        let bmp = match THUMBS.with_borrow(|m| m.get(&key).copied()) {
-            Some(b) => b,
-            None => {
-                let b = scaled_wallpaper(dc, key.0 .0.as_deref(), w, h);
-                THUMBS.with_borrow_mut(|m| match m.get(&key) {
-                    Some(&kept) => {
-                        DeleteObject(b as _);
-                        kept
-                    }
-                    None => {
-                        m.insert(key.clone(), b);
-                        b
-                    }
-                })
-            }
-        };
-        let mem = CreateCompatibleDC(dc);
-        let old = SelectObject(mem, bmp);
         let saved = SaveDC(dc);
         let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
         ExtSelectClipRgn(dc, rgn, RGN_AND);
-        BitBlt(dc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
+        match bmp.flatten() {
+            Some(bmp) => {
+                let mem = CreateCompatibleDC(dc);
+                let old = SelectObject(mem, bmp);
+                BitBlt(dc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteDC(mem);
+            }
+            None => placeholder(dc, r, video),
+        }
         RestoreDC(dc, saved);
         DeleteObject(rgn as _);
-        SelectObject(mem, old);
-        DeleteDC(mem);
     }
 }
 
@@ -327,7 +398,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
             let rd = |v: i32| if t.square { 0 } else { p(v) };
             let inset = |r: RECT, n: i32| RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
-            let [body, title, icon, small, section, icon_s] = a.fonts;
+            let [body, title, _icon, small, section, _icon_s] = a.fonts;
             // a switch at the right end of `inner`: None is drawn disabled
             let switch = |i: usize, inner: RECT, r: RECT, on: Option<bool>| {
                 let (w, h) = (p(42), p(24));
@@ -340,76 +411,88 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 shape(mem, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
             };
             let rows_top = p(ROWS_TOP - 8);
+            let side = nav::side_width(cw, a.dpi);
+            let searching = !a.nav_query.trim().is_empty();
             // scroll position of this frame (device px), and how far it moved if nothing but the scroll is changing
-            let sec_home = !a.home && a.page == SECURITY_PAGE && security::is_home();
-            let target = if sec_home {
+            let sec_home = !searching && a.page == SECURITY_PAGE && security::is_home();
+            let target = if searching {
+                a.scroll.min(nav::search_max_scroll(a.search_hits.len(), ch, a.dpi.max(1)))
+            } else if sec_home {
                 a.scroll.min(security::home_max_scroll(cw, ch, a.dpi.max(1)))
             } else {
-                a.pages.get(a.page).map_or(0, |pg| if a.home { a.scroll } else { a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1))) })
+                a.pages.get(a.page).map_or(0, |pg| a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1))))
             };
             let scroll = home::FX.with_borrow_mut(|f| f.scroll(p(target)));
             let plain = !matches!(winrust_common::style::style(), Style::Road | Style::Ruby | Style::Win98); // no backdrop to smear
             let shift = SCROLLED.get().filter(|&(page, _)| {
-                kept && plain && !a.home && !sec_home && page == a.page && a.pick.is_none() && a.msg.is_none() && a.prompt.is_none() && a.pending == 0 && a.drag.is_none() && a.arr.is_none() && home::FX.with_borrow(|f| f.settled())
+                kept && plain && !searching && !sec_home && page == a.page && a.pick.is_none() && a.msg.is_none() && a.prompt.is_none() && a.pending == 0 && a.drag.is_none() && a.arr.is_none() && a.side_hover.is_none() && home::FX.with_borrow(|f| f.settled())
             });
             let shift = shift.map(|(_, was)| scroll - was).filter(|&d| d != 0 && d.abs() < ch - rows_top);
             // no highlight while rows move: half a highlight would travel with the blitted picture
-            let hover = a.hover.filter(|_| !a.home && scroll == p(target));
-            SCROLLED.set((!a.home && !sec_home && hover.is_none()).then_some((a.page, scroll)));
+            let hover = a.hover.filter(|_| !searching && scroll == p(target));
+            SCROLLED.set((!searching && !sec_home && hover.is_none()).then_some((a.page, scroll)));
             fast = shift.is_some();
-            // the band of the window that has to be drawn
+            // the band of the content area that has to be drawn; the sidebar
+            // beside it is painted whole every frame and never shifts
             let band = match shift {
                 Some(d) => {
-                    BitBlt(mem, 0, rows_top + (-d).max(0), cw, ch - rows_top - d.abs(), mem, 0, rows_top + d.max(0), SRCCOPY);
+                    BitBlt(mem, side, rows_top + (-d).max(0), cw - side, ch - rows_top - d.abs(), mem, side, rows_top + d.max(0), SRCCOPY);
                     if d > 0 { (ch - d, ch) } else { (rows_top, rows_top - d) }
                 }
                 None => (0, ch),
             };
-            shape(mem, RECT { top: band.0, bottom: band.1, ..rc }, t.bg, 0);
+            shape(mem, RECT { left: side, top: band.0, bottom: band.1, ..rc }, t.bg, 0);
             if shift.is_none() {
-                winrust_common::style::backdrop(mem, rc, a.dpi as f32 / 96.0);
+                winrust_common::style::backdrop(mem, RECT { left: side, ..rc }, a.dpi as f32 / 96.0);
             }
-            if a.home {
-                paint_home(mem, a, &t, cw, ch);
+            paint_sidebar(mem, a, &t, cw, ch);
+            if searching {
+                paint_search(mem, a, &t, cw, ch, scroll);
             } else if sec_home {
                 security::paint_home(mem, a, &t, cw, ch);
             } else if let Some(pg) = a.pages.get(a.page) {
             let (cl, cr) = col(cw, a.dpi);
             if shift.is_none() {
             let mut title_right = cr;
-            if a.page == APPS_PAGE && !GetDlgItem(hwnd, APP_SEARCH).is_null() {
+            if a.page == APPS_PAGE && !GetDlgItem(hwnd, APPS_FILTER).is_null() {
                 let (box_r, ed) = search_rect(cw, a.dpi);
                 title_right = box_r.left - p(12);
                 shape(mem, box_r, t.card, rd(12));
-                text(mem, icon, "\u{E721}", RECT { right: box_r.left + p(36), ..box_r }, t.dim, DT_CENTER);
+                home::mark(mem, glyphs::SEARCH, false, (box_r.left + p(18)) as f32, ((box_r.top + box_r.bottom) / 2) as f32, p(17) as f32, t.dim);
                 if ed.left - box_r.left > p(40) {
-                    let label = t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색");
+                    let label = t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索", cs: "Hledat", es: "Buscar", de: "Suche", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색");
                     text(mem, small, label, RECT { left: box_r.left + p(34), right: ed.left - p(3), ..box_r }, t.dim, DT_LEFT);
                 }
                 shape(mem, RECT { left: box_r.left + p(6), top: box_r.bottom - p(2), right: box_r.right - p(6), ..box_r }, t.accent, 0);
             }
-            // back to the grid, then the page's own icon and title
-            let lit = home::FX.with_borrow_mut(|f| f.back());
-            let b = home::back_rect(cw, a.dpi);
-            shape(mem, b, mix(t.card, t.fg, 0.12 * lit), rd(40));
-            let nudge = (p(3) as f32 * lit) as i32;
-            text(mem, icon_s, "\u{E72B}", RECT { left: b.left - nudge, right: b.right - nudge, ..b }, t.fg, DT_CENTER);
-            let (ix, iy, is) = title_icon(cw, a.dpi);
-            // while its cube is breaking the small one beside the title is not there yet
-            let whole = home::FX.with_borrow_mut(|f| f.morph()).map_or(1.0, |(_, k, _, _)| ((k - 0.6) / 0.4).max(0.0));
-            home::icon(mem, a.page, ix, iy, is, whole, 0.0, t.square.then_some(t.accent));
-            text(mem, title, &pg.title, RECT { left: cl + p(100), top: p(18), right: title_right, bottom: p(70) }, t.fg, DT_LEFT);
+            // a Security sub-page keeps a way back to its cards; every other
+            // page is reached from the sidebar, so it needs no back button
+            let sec_sub = a.page == SECURITY_PAGE && !security::is_home();
+            let mut head_left = cl;
+            if sec_sub {
+                let lit = home::FX.with_borrow_mut(|f| f.back());
+                let b = home::back_rect(cw, a.dpi);
+                shape(mem, b, mix(t.card, t.fg, 0.12 * lit), rd(40));
+                let nudge = (p(3) as f32 * lit) as i32;
+                home::mark(mem, glyphs::BACK, false, ((b.left + b.right) / 2 - nudge) as f32, ((b.top + b.bottom) / 2) as f32, p(18) as f32, t.fg);
+                head_left = b.right + p(12);
+            }
+            let (ix, iy, is) = title_icon(cw, a.dpi, sec_sub);
+            home::icon(mem, a.page, ix, iy, is, 1.0, t.square.then_some(t.accent));
+            // where this page sits, then its name: the mockup's breadcrumb
+            let group = winrust_common::settings_nav::legacy_page(a.page).map(|id| id.category().label()).unwrap_or("");
+            let crumb = format!("{} \u{203A} {}", t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", cs: "Nastavení", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정"), group);
+            text(mem, small, &crumb, RECT { left: head_left + p(48), top: p(14), right: title_right, bottom: p(34) }, t.dim, DT_LEFT);
+            text(mem, title, &pg.title, RECT { left: head_left + p(48), top: p(32), right: title_right, bottom: p(76) }, t.fg, DT_LEFT);
             }
             // rows scroll under the title: nothing is drawn above their top edge
             let saved = SaveDC(mem);
-            IntersectClipRect(mem, 0, band.0.max(rows_top), cw, band.1);
+            IntersectClipRect(mem, side, band.0.max(rows_top), cw, band.1);
             let top_row = (target / ROW_H) as usize;
-            let n = pg.rows.len();
             let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
-            // the live-wallpaper file is read only on the page that shows it, not on every paint of every page
-            let live_page = pg.rows.iter().any(|r| matches!(r, Row::Preview(_) | Row::Item(_, _, Cmd::Video(_))));
-            let playing = if live_page { winrust_common::live_wallpaper::Live::load() } else { Default::default() };
-            let shown = if live_page { live::shown(&playing).unwrap_or_else(winrust_common::wallpaper::stamp) } else { (None, None) };
+            // the preview picture and the playing marks were read with the page
+            // in the background; paint reads no file for them
+            let shown = shown_picture();
             let arrange_sel = if a.page == 0 { display::selected_index() } else { 0 };
             for (i, row) in pg.rows.iter().enumerate().skip(((scroll - p(8)) / p(ROW_H).max(1)).max(0) as usize) {
                 let y = p(ROWS_TOP + ROW_H * i as i32) - scroll;
@@ -424,28 +507,19 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     continue;
                 }
                 if let Row::Header(s) = row {
-                    text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
+                    text(mem, section, s, RECT { left: cl + p(12), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
                     home::veil(mem, r, t.bg, 1.0 - ap, 0);
                     continue;
                 }
-                // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
-                let (first, last) = (i == 0 || is_head(i - 1), i + 1 == n || is_head(i + 1));
-                // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
-                let (rad, mid) = (rd(12), (r.top + r.bottom) / 2);
-                shape(mem, RECT { bottom: mid + 1, ..r }, t.card, if first { rad * 2 } else { 0 });
-                shape(mem, RECT { top: mid, ..r }, t.card, if last { rad * 2 } else { 0 });
-                if first {
-                    shape(mem, RECT { top: r.top + rad, bottom: mid + 1, ..r }, t.card, 0); // squares the bottom corners of the top half
-                }
-                if last {
-                    shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
-                }
+                // flat explorer rows: a hairline between them, a soft rounded
+                // highlight under the pointer, no card around the group
+                let first = i == 0 || is_head(i - 1);
                 if !first && !matches!(row, Row::Styles(_) | Row::Themes(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(1..)) {
-                    shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
+                    shape(mem, RECT { left: r.left + p(12), top: r.top, right: r.right - p(12), bottom: r.top + 1 }, t.sep, 0);
                 }
                 if hover == Some(i) {
                     let k = home::FX.with_borrow_mut(|f| f.row_hover(hover));
-                    shape(mem, inset(r, p(4) + ((1.0 - k) * p(6) as f32) as i32), mix(t.card, t.hover, k), rd(9) * 2);
+                    shape(mem, inset(r, p(2)), mix(t.bg, t.hover, k), rd(10) * 2);
                 }
                 let inner = RECT { left: r.left + p(16), right: r.right - p(16), ..r };
                 match row {
@@ -487,14 +561,13 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         text(mem, body, value, vr, if open { t.accent } else { t.dim }, DT_RIGHT);
                         if chev {
                             // a list opens (chevron down, up while open); other rows act on a click
-                            let g = if !listed_static(*op) { "\u{E76C}" } else if open { "\u{E70E}" } else { "\u{E70D}" };
-                            text(mem, icon_s, g, inner, if open { t.accent } else { t.dim }, DT_RIGHT);
+                            let g = if !listed_static(*op) { glyphs::CHEV_R } else if open { glyphs::CHEV_U } else { glyphs::CHEV_D };
+                            home::mark(mem, g, false, (inner.right - p(8)) as f32, ((r.top + r.bottom) / 2) as f32, p(15) as f32, if open { t.accent } else { t.dim });
                         }
                     }
                     Row::Adapter(ad, open) => {
                         let lit = ad.up && ad.internet != Some(false);
-                        let glyph = if ad.wifi { "\u{E701}" } else { "\u{E839}" };
-                        text(mem, icon, glyph, RECT { right: inner.left + p(22), ..inner }, if lit { t.accent } else { t.dim }, DT_CENTER);
+                        home::mark(mem, if ad.wifi { glyphs::WIFI } else { glyphs::ETHERNET }, false, (inner.left + p(11)) as f32, ((r.top + r.bottom) / 2) as f32, p(20) as f32, if lit { t.accent } else { t.dim });
                         let tl = inner.left + p(34);
                         let st = ad.status();
                         let sw = text_width(mem, small, &st);
@@ -512,7 +585,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                             _ => t.accent,
                         };
                         shape(mem, RECT { left: dx, top: cy - dot / 2, right: dx + dot, bottom: cy - dot / 2 + dot }, dc, rd(dot));
-                        text(mem, icon_s, if *open { "\u{E70D}" } else { "\u{E76C}" }, inner, t.dim, DT_RIGHT);
+                        home::mark(mem, if *open { glyphs::CHEV_D } else { glyphs::CHEV_R }, false, (inner.right - p(8)) as f32, ((r.top + r.bottom) / 2) as f32, p(15) as f32, t.dim);
                     }
                     Row::Wifi(nw, note) => {
                         let busy = a.connecting.as_ref().is_some_and(|c| c.0 == nw.ssid);
@@ -528,12 +601,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         }
                         let tl = inner.left + p(34);
                         text(mem, body, &nw.ssid, RECT { left: tl, top: r.top + p(7), right: inner.right - p(52), bottom: r.top + p(29) }, t.fg, DT_LEFT);
-                        let sub = if busy { t!("Подключение…", "Connecting…", ja: "接続中…", pt: "Conectando…", zh: "正在连接…", es: "Conectando…", de: "Verbindung wird hergestellt …", fr: "Connexion…", tr: "Bağlanıyor…", tw: "正在連線…").into() } else { note.clone() };
+                        let sub = if busy { t!("Подключение…", "Connecting…", ja: "接続中…", pt: "Conectando…", zh: "正在连接…", cs: "Připojování…", es: "Conectando…", de: "Verbindung wird hergestellt …", fr: "Connexion…", tr: "Bağlanıyor…", tw: "正在連線…", ko: "연결 중…").into() } else { note.clone() };
                         text(mem, small, &sub, RECT { left: tl, top: r.top + p(27), right: inner.right - p(52), bottom: r.bottom - p(7) }, if busy || nw.connected { t.accent } else { t.dim }, DT_LEFT);
                         if nw.connected {
-                            text(mem, icon_s, "\u{E73E}", inner, t.accent, DT_RIGHT);
+                            home::mark(mem, glyphs::CHECK, false, (inner.right - p(10)) as f32, ((r.top + r.bottom) / 2) as f32, p(17) as f32, t.accent);
                         } else if nw.sec.is_none_or(|s| s.needs_key()) && nw.profile.is_none() {
-                            text(mem, icon_s, "\u{E72E}", inner, t.dim, DT_RIGHT);
+                            home::mark(mem, glyphs::LOCK, false, (inner.right - p(10)) as f32, ((r.top + r.bottom) / 2) as f32, p(16) as f32, t.dim);
                         }
                     }
                     Row::Item(label, value, cmd) => {
@@ -549,19 +622,19 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                             let (w, h) = (p(64), p(36));
                             let top = (inner.top + inner.bottom - h) / 2;
                             picture(mem, RECT { left: inner.left, top, right: inner.left + w, bottom: top + h }, rd(8), (v.preview.clone(), None));
-                            let chosen = live::chosen(&playing, &v.path);
+                            let chosen = is_chosen(&v.path);
                             text(mem, body, label, RECT { left: inner.left + w + p(14), right: inner.right - p(30), ..inner }, if chosen { t.accent } else { t.fg }, DT_LEFT);
                             if chosen {
-                                text(mem, icon_s, "\u{E73E}", inner, t.accent, DT_RIGHT);
+                                home::mark(mem, glyphs::CHECK, false, (inner.right - p(10)) as f32, ((r.top + r.bottom) / 2) as f32, p(17) as f32, t.accent);
                             }
                         } else {
                         let armed = a.armed.as_deref() == Some(label.as_str());
                         let lw = text_width(mem, body, label).min((inner.right - inner.left) * 3 / 5);
                         text(mem, body, label, RECT { right: inner.left + lw, ..inner }, if armed { winrust_common::style::BAD } else { t.fg }, DT_LEFT);
-                        let value = if armed { t!("Нажмите ещё раз", "Click again", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次点击", es: "Haz clic de nuevo", de: "Erneut klicken", fr: "Cliquez à nouveau", tr: "Tekrar tıkla", tw: "再按一下").to_string() } else { value.clone() };
-                        let ink = if armed { winrust_common::style::BAD } else if matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") { t.accent } else { t.dim };
+                        let value = if armed { t!("Нажмите ещё раз", "Click again to confirm", ja: "もう一度クリックして確認", pt: "Clique de novo para confirmar", zh: "再次点击确认", cs: "Klikněte znovu pro potvrzení", es: "Haz clic de nuevo para confirmar", de: "Zum Bestätigen erneut klicken", fr: "Cliquez à nouveau pour confirmer", tr: "Onaylamak için tekrar tıkla", tw: "再按一下確認", ko: "다시 클릭하여 확인").to_string() } else { value.clone() };
+                        let ink = if armed { winrust_common::style::BAD } else if matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", cs: "Připojeno", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線", ko: "연결됨") { t.accent } else { t.dim };
                         text(mem, body, &value, RECT { left: inner.left + lw + p(16), right: inner.right - p(22), ..inner }, ink, DT_RIGHT);
-                        text(mem, icon_s, "\u{E76C}", inner, t.dim, DT_RIGHT);
+                        home::mark(mem, glyphs::CHEV_R, false, (inner.right - p(8)) as f32, ((r.top + r.bottom) / 2) as f32, p(15) as f32, t.dim);
                         }
                     }
                     Row::Preview(k) => {
@@ -624,29 +697,39 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         }
                         RestoreDC(mem, sv);
                     }
-                    Row::Slider(label, src) => {
-                        text(mem, body, label, inner, t.fg, DT_LEFT);
-                        let (l, rt) = track(cw, a.dpi);
+                    Row::Mixer { label, sub, src, on, out, .. } => {
+                        // one flat row per app, like the mockup: name and where
+                        // it plays, its output choice, slider, meter, switch
+                        let g = mixer_geom(inner, a.dpi, out.is_some());
+                        let dimmed = *on == Some(false);
+                        text(mem, body, label, RECT { left: inner.left, top: r.top + p(6), right: g.label_right, bottom: r.top + p(28) }, if dimmed { t.dim } else { t.fg }, DT_LEFT);
+                        text(mem, small, sub, RECT { left: inner.left, top: r.top + p(27), right: g.label_right, bottom: r.bottom - p(5) }, t.dim, DT_LEFT);
+                        if let (Some((name, _)), Some(btn)) = (out, g.out) {
+                            let open = a.pick.as_ref().is_some_and(|pk| pk.row == i);
+                            shape(mem, btn, if open { mix(t.card, t.accent, 0.16) } else { t.card }, rd(9) * 2);
+                            text(mem, small, name, RECT { left: btn.left + p(10), right: btn.right - p(22), ..btn }, if open { t.accent } else { t.fg }, DT_LEFT);
+                            home::mark(mem, if open { glyphs::CHEV_U } else { glyphs::CHEV_D }, false, (btn.right - p(12)) as f32, ((btn.top + btn.bottom) / 2) as f32, p(13) as f32, if open { t.accent } else { t.dim });
+                        }
+                        let (l, rt) = g.slider;
                         let v = audio::volume(*src);
-                        let (cy, h) = ((r.top + r.bottom) / 2, p(4));
+                        let (cy, h) = ((r.top + r.bottom) / 2 - p(4), p(4));
                         shape(mem, RECT { left: l, top: cy - h / 2, right: rt, bottom: cy + h / 2 }, t.off, rd(h));
                         let x = l + ((rt - l) as f32 * v.unwrap_or(0.0)) as i32;
-                        shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, t.accent, rd(h));
+                        shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, if dimmed { t.off } else { t.accent }, rd(h));
                         if v.is_some() {
-                            shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
-                            shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
+                            shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, t.sep, rd(20));
+                            shape(mem, RECT { left: x - p(9), top: cy - p(9), right: x + p(9), bottom: cy + p(9) }, rgb(255, 255, 255), rd(18));
                         }
-                        if let audio::Src::App(pid, dev) = *src {
-                            // the level meter: how loud this app is right now on its own output path
-                            let peak = audio::peak(pid, dev);
-                            let my = cy + p(13);
-                            shape(mem, RECT { left: l, top: my, right: rt, bottom: my + p(3) }, t.off, rd(p(3)));
-                            if peak > 0.01 {
-                                shape(mem, RECT { left: l, top: my, right: l + ((rt - l) as f32 * peak) as i32, bottom: my + p(3) }, t.accent, rd(p(3)));
-                            }
+                        // the level meter under the slider: how loud it is right now
+                        let peak = audio::peak_src(*src);
+                        let my = cy + p(12);
+                        shape(mem, RECT { left: l, top: my, right: rt, bottom: my + p(3) }, mix(t.bg, t.off, 0.55), rd(p(3)));
+                        if peak > 0.01 && !dimmed {
+                            shape(mem, RECT { left: l, top: my, right: l + ((rt - l) as f32 * peak) as i32, bottom: my + p(3) }, winrust_common::style::GOOD, rd(p(3)));
                         }
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
-                        text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
+                        text(mem, small, &pct, RECT { left: l, top: r.top + p(2), right: rt, bottom: r.top + p(18) }, t.dim, DT_RIGHT);
+                        switch(i, RECT { right: g.switch.right, ..inner }, r, *on);
                     }
                 }
                 home::veil(mem, r, t.bg, 1.0 - ap, 0);
@@ -666,12 +749,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 shape(mem, inset(e, -p(2)), t.accent, rd(8) * 2);
                 shape(mem, e, t.bg, rd(6) * 2);
                 let ask = match pr {
-                    Prompt::HotName => t!("Имя сети точки доступа (до 32 байт)", "Hotspot network name (up to 32 bytes)", ja: "ホットスポットのネットワーク名 (32 バイトまで)", pt: "Nome da rede do hotspot (até 32 bytes)", zh: "热点网络名称（最多 32 字节）", es: "Nombre de red del punto de acceso (hasta 32 bytes)", de: "Netzwerkname des Hotspots (bis zu 32 Byte)", fr: "Nom du réseau du point d’accès (32 octets maximum)", tr: "Erişim noktası ağ adı (en fazla 32 bayt)", tw: "熱點網路名稱（最多 32 位元組）").into(),
-                    Prompt::HotPass => t!("Новый пароль точки доступа (8–63 символа, латиница)", "New hotspot password (8–63 ASCII characters)", ja: "ホットスポットの新しいパスワード (ASCII 8 ～ 63 文字)", pt: "Nova senha do hotspot (8–63 caracteres ASCII)", zh: "新的热点密码（8–63 个 ASCII 字符）", es: "Nueva contraseña del punto de acceso (8–63 caracteres ASCII)", de: "Neues Hotspot-Kennwort (8–63 ASCII-Zeichen)", fr: "Nouveau mot de passe du point d’accès (8 à 63 caractères ASCII)", tr: "Yeni erişim noktası parolası (8-63 ASCII karakter)", tw: "新熱點密碼（8–63 個 ASCII 字元）").into(),
-                    Prompt::ThemeName => t!("Название темы", "Theme name", ja: "テーマ名", pt: "Nome do tema", zh: "主题名称", tw: "佈景主題名稱", ko: "테마 이름").into(),
-                    Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称", es: "Nombre de la red oculta", de: "Name des ausgeblendeten Netzwerks", fr: "Nom du réseau masqué", tr: "Gizli ağ adı", tw: "隱藏網路名稱").into(),
-                    Prompt::Proxy(false) => t!("Прокси: адрес:порт (пусто: убрать)", "Proxy: host:port (empty: remove)", ja: "プロキシ: ホスト:ポート (空欄で削除)", pt: "Proxy: host:porta (vazio: remover)", zh: "代理：主机:端口（留空：移除）", es: "Proxy: host:puerto (vacío: quitar)", de: "Proxy: Host:Port (leer: entfernen)", fr: "Proxy : hôte :port (vide : supprimer)", tr: "Proxy: sunucu:port (boş bırak: kaldır)", tw: "Proxy：主機:連接埠（留空：移除）").into(),
-                    Prompt::Proxy(true) => t!("Адрес скрипта PAC (пусто: убрать)", "PAC script address (empty: remove)", ja: "PAC スクリプトのアドレス (空欄で削除)", pt: "Endereço do script PAC (vazio: remover)", zh: "PAC 脚本地址（留空：移除）", es: "Dirección del script PAC (vacío: quitar)", de: "Adresse des PAC-Skripts (leer: entfernen)", fr: "Adresse du script PAC (vide : supprimer)", tr: "PAC betiği adresi (boş bırak: kaldır)", tw: "PAC 指令碼位址（留空：移除）").into(),
+                    Prompt::HotName => t!("Имя точки доступа", "Hotspot name", ja: "ホットスポット名", pt: "Nome do hotspot", zh: "热点名称", cs: "Název hotspotu", es: "Nombre del punto de acceso", de: "Name des Hotspots", fr: "Nom du point d’accès", tr: "Erişim noktası adı", tw: "熱點名稱", ko: "핫스폿 이름").into(),
+                    Prompt::HotPass => t!("Новый пароль точки доступа (от 8 до 63 символов)", "New hotspot password (8 to 63 characters)", ja: "ホットスポットの新しいパスワード（8～63文字）", pt: "Nova senha do hotspot (8 a 63 caracteres)", zh: "新的热点密码（8 到 63 个字符）", cs: "Nové heslo hotspotu (8 až 63 znaků)", es: "Nueva contraseña del punto de acceso (8 a 63 caracteres)", de: "Neues Hotspot-Kennwort (8 bis 63 Zeichen)", fr: "Nouveau mot de passe du point d’accès (8 à 63 caractères)", tr: "Yeni erişim noktası parolası (8-63 karakter)", tw: "新的熱點密碼（8 到 63 個字元）", ko: "새 핫스폿 비밀번호(8~63자)").into(),
+                    Prompt::ThemeName => t!("Название темы", "Theme name", ja: "テーマ名", pt: "Nome do tema", zh: "主题名称", cs: "Název motivu", es: "Nombre del tema", de: "Name des Designs", fr: "Nom du thème", tr: "Tema adı", tw: "佈景主題名稱", ko: "테마 이름").into(),
+                    Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称", cs: "Název skryté sítě", es: "Nombre de la red oculta", de: "Name des ausgeblendeten Netzwerks", fr: "Nom du réseau masqué", tr: "Gizli ağ adı", tw: "隱藏網路名稱", ko: "숨겨진 네트워크 이름").into(),
+                    Prompt::Proxy(false) => t!("Адрес прокси (пусто: убрать)", "Proxy address (empty: remove)", ja: "プロキシのアドレス（空欄で削除）", pt: "Endereço do proxy (vazio: remover)", zh: "代理地址（留空：移除）", cs: "Adresa proxy (prázdné: odebrat)", es: "Dirección del proxy (vacío: quitar)", de: "Proxy-Adresse (leer: entfernen)", fr: "Adresse du proxy (vide : supprimer)", tr: "Proxy adresi (boş bırak: kaldır)", tw: "Proxy 位址（留空：移除）", ko: "프록시 주소(비우면 제거)").into(),
+                    Prompt::Proxy(true) => t!("Адрес автоматической настройки прокси (пусто: убрать)", "Automatic proxy address (empty: remove)", ja: "自動プロキシのアドレス（空欄で削除）", pt: "Endereço de proxy automático (vazio: remover)", zh: "自动代理地址（留空：移除）", cs: "Adresa automatického proxy (prázdné: odebrat)", es: "Dirección de proxy automático (vacío: quitar)", de: "Adresse für automatischen Proxy (leer: entfernen)", fr: "Adresse de proxy automatique (vide : supprimer)", tr: "Otomatik proxy adresi (boş bırak: kaldır)", tw: "自動 Proxy 位址（留空：移除）", ko: "자동 프록시 주소(비우면 제거)").into(),
                     Prompt::EapUser(n) => tf!("Имя пользователя для «{}» (домен\\имя)", "User name for \"{}\" (domain\\name)", ja: "「{}」のユーザー名 (ドメイン\\名前)", pt: "Nome de usuário para \"{}\" (domínio\\nome)", zh: "“{}”的用户名（域\\用户名）", es: "Nombre de usuario para «{}» (dominio\\nombre)", de: "Benutzername für „{}“ (Domäne\\Name)", fr: "Nom d’utilisateur pour « {} » (domain\\name)", tr: "\"{}\" için kullanıcı adı (etki alanı\\ad)", tw: "「{}」的使用者名稱（網域\\名稱）", n.ssid),
                     Prompt::EapPass(n, _) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
                     Prompt::Key(n, true) => tf!("Пароль «{}» (пусто: открытая)", "Password for \"{}\" (empty: open)", ja: "「{}」のパスワード (空欄: オープン)", pt: "Senha de \"{}\" (vazio: aberta)", zh: "“{}”的密码（留空：开放网络）", es: "Contraseña para «{}» (vacía: red abierta)", de: "Kennwort für „{}“ (leer: offen)", fr: "Mot de passe pour « {} » (vide : réseau ouvert)", tr: "\"{}\" için parola (boş bırak: açık ağ)", tw: "「{}」的密碼（留空：開放式網路）", n.ssid),
@@ -711,7 +794,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     let sel = pk.cur == Some(idx);
                     text(mem, body, &pk.items[idx], RECT { left: ir.left + p(12), right: ir.right - p(36), ..ir }, ink(if sel { t.accent } else { t.fg }), DT_LEFT);
                     if sel {
-                        text(mem, icon_s, "\u{E73E}", RECT { right: ir.right - p(12), ..ir }, ink(t.accent), DT_RIGHT);
+                        home::mark(mem, glyphs::CHECK, false, (ir.right - p(18)) as f32, ((ir.top + ir.bottom) / 2) as f32, p(16) as f32, ink(t.accent));
                     }
                 }
                 // a thin scroll thumb when not everything fits
@@ -722,19 +805,6 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     shape(mem, RECT { left: r.right - p(6), top: a0, right: r.right - p(3), bottom: a1 }, mix(t.card, t.dim, 0.6 * k), rd(3) * 2);
                 }
                 RestoreDC(mem, saved);
-            }
-            // the cube of the tile breaks apart over its page, or flies back together on the grid
-            if let Some((i, k, opening, at)) = home::FX.with_borrow_mut(|f| f.morph()) {
-                // the tile that was clicked, or the old grid position as a fallback
-                let (cx, cy) = at.map_or_else(
-                    || home::tiles(a.pages.len(), cw, a.dpi).get(i).map_or((cw as f32 / 2.0, p(140) as f32), |from| ((from.left + from.right) as f32 / 2.0, (from.top + p(48)) as f32)),
-                    |(x, y)| (x as f32, y as f32),
-                );
-                let apart = home::burst(if opening { k } else { 1.0 - k });
-                if opening {
-                    home::veil(mem, rc, t.bg, 1.0 - home::ease_out((k - 0.15) / 0.6), 0);
-                }
-                home::shatter(mem, i, cx, cy, p(54) as f32 * (1.0 + 1.6 * apart), apart);
             }
         });
         BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
@@ -755,141 +825,121 @@ pub(super) unsafe fn paint(hwnd: HWND) {
 }
 
 /// Centre and size of the icon beside a page's title (device px).
-pub(super) fn title_icon(cw: i32, dpi: i32) -> (f32, f32, f32) {
+/// `back` is a Security sub-page, whose back button sits before the icon.
+pub(super) fn title_icon(cw: i32, dpi: i32, back: bool) -> (f32, f32, f32) {
     let p = |v: i32| v * dpi / 96;
-    let b = home::back_rect(cw, dpi);
-    ((b.right + p(34)) as f32, (b.top + b.bottom) as f32 / 2.0, p(38) as f32)
+    let l = col(cw, dpi).0 + if back { p(52) } else { 0 };
+    ((l + p(19)) as f32, p(44) as f32, p(38) as f32)
 }
 
-/// The home views: dashboard cards, favorite/recent chips and the nine
-/// categories; one category's page tiles; or the global search results.
-/// Tiles rise in one after another, lift under the pointer, sink when pressed.
-unsafe fn paint_home(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
+/// The flat sidebar: the search at the top, then every page at the same level
+/// under a small group label. The open page has the explorer's soft highlight
+/// and accent pill; a favorite carries a small star.
+unsafe fn paint_sidebar(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
     unsafe {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-        let [body, title, icon, small, section, icon_s] = a.fonts;
+        let [body, _title, _icon, small, _section, _icon_s] = a.fonts;
         let rd = |v: i32| if t.square { 0 } else { p(v) };
-        let scroll = home::FX.with_borrow_mut(|f| f.scroll(p(a.scroll)));
-        // the cube being glued back is drawn by the pieces, not by its tile
-        let glued = home::FX.with_borrow_mut(|f| f.morph()).filter(|m| !m.2).map(|m| m.0);
-        let (rects, labels) = nav::layout(&a.nav_tiles, cw, a.dpi);
+        let side = nav::side_width(cw, a.dpi);
+        shape(mem, RECT { left: 0, top: 0, right: side, bottom: ch }, t.side, 0);
+        shape(mem, RECT { left: side - 1, top: 0, right: side, bottom: ch }, t.sep, 0);
+        // the search box: a pill with the vector magnifier, the field inside it
+        let (box_r, _ed) = nav::search_rect(cw, a.dpi);
+        shape(mem, box_r, t.sep, rd(12) * 2);
+        shape(mem, RECT { left: box_r.left + 1, top: box_r.top + 1, right: box_r.right - 1, bottom: box_r.bottom - 1 }, t.card, rd(11) * 2);
+        home::mark(mem, glyphs::SEARCH, false, (box_r.left + p(18)) as f32, ((box_r.top + box_r.bottom) / 2) as f32, p(17) as f32, t.dim);
+        let searching = !a.nav_query.trim().is_empty();
+        let scroll = p(a.side_scroll);
         let saved = SaveDC(mem);
-        IntersectClipRect(mem, 0, p(84), cw, ch); // tiles scroll under the fixed title and search
-        for (r, label) in &labels {
-            let r = RECT { top: r.top - scroll, bottom: r.bottom - scroll, ..*r };
-            text(mem, section, label, RECT { left: r.left + p(2), ..r }, t.dim, DT_LEFT);
-        }
-        if a.nav_tiles.is_empty() && !a.nav_query.trim().is_empty() {
-            let none = t!("Ничего не найдено", "Nothing found", ja: "見つかりませんでした", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何內容", ko: "찾은 항목이 없습니다");
-            text(mem, body, none, RECT { left: 0, top: p(140), right: cw, bottom: p(180) }, t.dim, DT_CENTER);
-        }
-        for (i, (tile, r)) in a.nav_tiles.iter().zip(&rects).enumerate() {
-            let (ap, (lit, press)) = home::FX.with_borrow_mut(|f| (f.appear(i, 0.42), f.tile(i, a.hover == Some(i) || a.focus == Some(i))));
-            let e = home::ease_out(ap);
-            let dy = -scroll + ((1.0 - e) * p(40) as f32 - lit * p(6) as f32 + press * p(4) as f32) as i32;
-            let grow = (lit * p(3) as f32 - press * p(7) as f32 - (1.0 - e) * p(12) as f32) as i32;
-            let c = RECT { left: r.left - grow, top: r.top + dy - grow, right: r.right + grow, bottom: r.bottom + dy + grow };
-            if c.bottom < p(84) || c.top > ch {
+        IntersectClipRect(mem, 0, p(nav::SIDE_TOP - 8), side, ch);
+        for (i, (item, r)) in a.side_items.iter().zip(nav::side_layout(&a.side_items, cw, a.dpi)).enumerate() {
+            let r = RECT { top: r.top - scroll, bottom: r.bottom - scroll, ..r };
+            if r.bottom < p(nav::SIDE_TOP - 8) || r.top > ch {
                 continue;
             }
-            let d = rd(18) * 2;
-            if tile.kind != nav::TileKind::Chip {
-                // the shadow deepens as the tile lifts
-                for k in [3, 2, 1] {
-                    let s = p(4 * k);
-                    home::veil(mem, RECT { left: c.left - s / 3, top: c.top + s, right: c.right + s / 3, bottom: c.bottom + s }, 0, 0.09 * lit, d + s);
+            match item {
+                nav::SideItem::Group(label) => {
+                    text(mem, small, label, RECT { left: r.left + p(10), top: r.bottom - p(24), right: r.right, bottom: r.bottom - p(4) }, t.dim, DT_LEFT);
                 }
-            }
-            if a.focus == Some(i) {
-                shape(mem, RECT { left: c.left - p(2), top: c.top - p(2), right: c.right + p(2), bottom: c.bottom + p(2) }, t.accent, d + p(4));
-            }
-            shape(mem, c, mix(t.card, t.fg, 0.055 * lit), d);
-            let mx = (c.left + c.right) as f32 / 2.0;
-            let ink = mix(mix(t.dim, t.fg, 0.75), t.fg, lit);
-            match tile.kind {
-                nav::TileKind::Card => {
-                    if let Some(page) = tile.icon {
-                        home::icon(mem, page, (c.left + p(36)) as f32, ((c.top + c.bottom) / 2) as f32, p(42) as f32 * (1.0 + 0.1 * lit), 1.0, press, t.square.then_some(mix(t.dim, t.accent, lit)));
+                nav::SideItem::Page { page, title, fav } => {
+                    let active = !searching && *page == a.page;
+                    let lit = home::FX.with_borrow_mut(|f| f.line(i, a.side_hover == Some(i)));
+                    if active {
+                        shape(mem, r, mix(t.card, t.accent, 0.16), rd(8) * 2);
+                        shape(mem, RECT { left: r.left + p(2), top: r.top + p(8), right: r.left + p(5), bottom: r.bottom - p(8) }, t.accent, rd(3));
+                    } else if lit > 0.0 {
+                        shape(mem, r, mix(t.side, t.hover, lit), rd(8) * 2);
                     }
-                    let x = c.left + p(66);
-                    text(mem, small, &tile.title, RECT { left: x, top: c.top + p(10), right: c.right - p(30), bottom: c.top + p(30) }, t.dim, DT_LEFT);
-                    text(mem, body, &tile.value, RECT { left: x, top: c.top + p(29), right: c.right - p(14), bottom: c.top + p(55) }, ink, DT_LEFT);
-                    text(mem, small, &tile.sub, RECT { left: x, top: c.top + p(54), right: c.right - p(14), bottom: c.bottom - p(8) }, t.dim, DT_LEFT);
-                    let dot = p(10);
-                    let color = match tile.severity {
-                        Some(nav::Severity::Ok) => winrust_common::style::GOOD,
-                        Some(nav::Severity::Warning) => winrust_common::style::WARN,
-                        Some(nav::Severity::Critical) => winrust_common::style::BAD,
-                        Some(nav::Severity::Info) => t.accent,
-                        _ => t.off,
-                    };
-                    shape(mem, RECT { left: c.right - p(24), top: c.top + p(14), right: c.right - p(24) + dot, bottom: c.top + p(14) + dot }, color, rd(dot));
-                }
-                nav::TileKind::Chip => {
-                    if let Some(page) = tile.icon {
-                        home::icon(mem, page, (c.left + p(20)) as f32, ((c.top + c.bottom) / 2) as f32, p(24) as f32, 1.0, press, t.square.then_some(mix(t.dim, t.accent, lit)));
-                    }
-                    text(mem, body, &tile.title, RECT { left: c.left + p(38), right: c.right - p(30), ..c }, ink, DT_LEFT);
-                    let (glyph, color) = if tile.star == Some(true) { ("\u{E735}", t.accent) } else { ("\u{E81C}", t.dim) };
-                    text(mem, icon_s, glyph, RECT { left: c.right - p(30), right: c.right - p(8), ..c }, color, DT_CENTER);
-                }
-                nav::TileKind::Category => {
-                    let s = p(48);
-                    let box_r = RECT { left: (mx as i32) - s / 2, top: c.top + p(16), right: (mx as i32) + s / 2, bottom: c.top + p(16) + s };
-                    shape(mem, box_r, tile.color, rd(12) * 2);
-                    if let Some(glyph) = tile.glyph {
-                        text(mem, icon, glyph, box_r, rgb(255, 255, 255), DT_CENTER);
-                    }
-                    text(mem, body, &tile.title, RECT { left: c.left + p(8), top: c.bottom - p(50), right: c.right - p(8), bottom: c.bottom - p(26) }, ink, DT_CENTER);
-                    text(mem, small, &tile.sub, RECT { left: c.left + p(8), top: c.bottom - p(26), right: c.right - p(8), bottom: c.bottom - p(8) }, t.dim, DT_CENTER);
-                }
-                nav::TileKind::Page => {
-                    let size = p(54) as f32 * (1.0 + 0.13 * lit) * (0.6 + 0.4 * home::ease_back(ap));
-                    if glued.is_none() || tile.legacy != glued {
-                        if let Some(page) = tile.icon {
-                            home::icon(mem, page, mx, (c.top + p(48)) as f32 - lit * p(2) as f32, size, 1.0, press, t.square.then_some(mix(t.dim, t.accent, lit)));
-                        }
-                    }
-                    if tile.sub.is_empty() {
-                        text(mem, body, &tile.title, RECT { left: c.left + p(8), top: c.bottom - p(40), right: c.right - p(8), bottom: c.bottom - p(12) }, ink, DT_CENTER);
-                    } else {
-                        text(mem, body, &tile.title, RECT { left: c.left + p(8), top: c.bottom - p(48), right: c.right - p(8), bottom: c.bottom - p(24) }, ink, DT_CENTER);
-                        text(mem, small, &tile.sub, RECT { left: c.left + p(8), top: c.bottom - p(24), right: c.right - p(8), bottom: c.bottom - p(6) }, t.dim, DT_CENTER);
-                    }
-                    if let Some(fav) = tile.star {
-                        let (glyph, color) = if fav { ("\u{E735}", t.accent) } else { ("\u{E734}", t.dim) };
-                        text(mem, icon_s, glyph, RECT { left: c.right - p(38), top: c.top + p(4), right: c.right - p(6), bottom: c.top + p(36) }, color, DT_CENTER);
+                    home::icon(mem, *page, (r.left + p(22)) as f32, ((r.top + r.bottom) / 2) as f32, p(22) as f32, 1.0, t.square.then_some(if active { t.accent } else { t.dim }));
+                    let star_room = if *fav || a.side_hover == Some(i) { p(30) } else { p(8) };
+                    text(mem, body, title, RECT { left: r.left + p(40), right: r.right - star_room, ..r }, if active { t.fg } else { mix(t.dim, t.fg, 0.55 + 0.45 * lit) }, DT_LEFT);
+                    if *fav || a.side_hover == Some(i) {
+                        home::mark(mem, glyphs::STAR, *fav, (r.right - p(16)) as f32, ((r.top + r.bottom) / 2) as f32, p(15) as f32, if *fav { t.accent } else { t.dim });
                     }
                 }
             }
-            home::veil(mem, c, t.bg, 1.0 - e, d);
         }
         RestoreDC(mem, saved);
-        // the fixed header: back (in a category), the title, the global search
-        let head = home::FX.with_borrow_mut(|f| f.appear(0, 0.4));
-        let (gl, _) = nav::grid(cw, a.dpi);
-        let (box_r, ed) = nav::search_rect(cw, a.dpi);
-        shape(mem, box_r, t.card, rd(12) * 2);
-        text(mem, icon, "\u{E721}", RECT { right: box_r.left + p(36), ..box_r }, t.dim, DT_CENTER);
-        if ed.left - box_r.left > p(40) {
-            let label = t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색");
-            text(mem, small, label, RECT { left: box_r.left + p(34), right: ed.left - p(3), ..box_r }, t.dim, DT_LEFT);
+        // a thin scroll thumb while the pane can scroll
+        let max = nav::side_max_scroll(&a.side_items, cw, ch, a.dpi.max(1));
+        if max > 0 {
+            let (top, h) = (p(nav::SIDE_TOP), ch - p(nav::SIDE_TOP + 12));
+            let total = max + (ch * 96 / a.dpi.max(1));
+            let (y0, y1) = (top + h * a.side_scroll / total.max(1), top + h * (a.side_scroll + ch * 96 / a.dpi.max(1)) / total.max(1));
+            shape(mem, RECT { left: side - p(6), top: y0, right: side - p(3), bottom: y1.max(y0 + p(24)) }, mix(t.side, t.dim, 0.55), rd(3));
         }
-        shape(mem, RECT { left: box_r.left + p(6), top: box_r.bottom - p(2), right: box_r.right - p(6), ..box_r }, t.accent, 0);
-        let mut title_left = gl;
-        if a.cat.is_some() {
-            let lit = home::FX.with_borrow_mut(|f| f.back());
-            let b = nav::back_rect(cw, a.dpi);
-            shape(mem, b, mix(t.card, t.fg, 0.12 * lit), rd(40));
-            let nudge = (p(3) as f32 * lit) as i32;
-            text(mem, icon_s, "\u{E72B}", RECT { left: b.left - nudge, right: b.right - nudge, ..b }, t.fg, DT_CENTER);
-            title_left = b.right + p(14);
+    }
+}
+
+/// The search results in the content area: flat rows, one per page, with where
+/// the page sits under its name. Enter opens the picked row.
+unsafe fn paint_search(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, scroll: i32) {
+    unsafe {
+        let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
+        let [body, title, _icon, small, _section, _icon_s] = a.fonts;
+        let rd = |v: i32| if t.square { 0 } else { p(v) };
+        let (cl, cr) = col(cw, a.dpi);
+        let crumb = format!("{} \u{203A} {}", t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", cs: "Nastavení", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정"), t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索", cs: "Hledat", es: "Buscar", de: "Suche", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색"));
+        text(mem, small, &crumb, RECT { left: cl + p(12), top: p(14), right: cr, bottom: p(34) }, t.dim, DT_LEFT);
+        text(mem, title, &a.nav_query, RECT { left: cl + p(12), top: p(32), right: cr, bottom: p(76) }, t.fg, DT_LEFT);
+        if a.search_hits.is_empty() {
+            let none = t!("Ничего не нашлось. Попробуйте другое слово.", "Nothing found. Try another word.", ja: "見つかりませんでした。別の言葉でお試しください。", pt: "Nada encontrado. Tente outra palavra.", zh: "未找到任何内容。请换一个词试试。", cs: "Nic se nenašlo. Zkuste jiné slovo.", es: "No se encontró nada. Prueba con otra palabra.", de: "Nichts gefunden. Versuchen Sie ein anderes Wort.", fr: "Aucun résultat. Essayez un autre mot.", tr: "Bir şey bulunamadı. Başka bir kelime dene.", tw: "找不到任何內容。請換一個詞試試。", ko: "찾은 항목이 없습니다. 다른 단어를 입력해 보세요.");
+            text(mem, body, none, RECT { left: cl + p(12), top: p(110), right: cr, bottom: p(150) }, t.dim, DT_LEFT);
+            return;
         }
-        let name = match a.cat {
-            Some(cat) => cat.label(),
-            None => t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정"),
-        };
-        text(mem, title, name, RECT { left: title_left, top: p(18), right: box_r.left - p(12), bottom: p(70) }, mix(t.bg, t.fg, head), DT_LEFT);
+        let saved = SaveDC(mem);
+        IntersectClipRect(mem, nav::side_width(cw, a.dpi), p(ROWS_TOP - 8), cw, ch);
+        for (i, hit) in a.search_hits.iter().enumerate() {
+            let y = p(ROWS_TOP + ROW_H * i as i32) - scroll;
+            if y > ch {
+                break;
+            }
+            let ap = home::FX.with_borrow_mut(|f| f.appear(i, 0.3));
+            let y = y + ((1.0 - home::ease_out(ap)) * p(18) as f32) as i32;
+            let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
+            if r.bottom < p(ROWS_TOP - 8) {
+                continue;
+            }
+            if i > 0 {
+                shape(mem, RECT { left: r.left + p(12), top: r.top, right: r.right - p(12), bottom: r.top + 1 }, t.sep, 0);
+            }
+            let picked = a.focus == Some(i);
+            let lit = home::FX.with_borrow_mut(|f| f.line(1000 + i, a.search_hover == Some(i) || picked));
+            if picked {
+                shape(mem, RECT { left: r.left + p(2), top: r.top + p(2), right: r.right - p(2), bottom: r.bottom - p(2) }, mix(t.card, t.accent, 0.16), rd(10) * 2);
+                shape(mem, RECT { left: r.left + p(4), top: r.top + p(10), right: r.left + p(7), bottom: r.bottom - p(10) }, t.accent, rd(3));
+            } else if lit > 0.0 {
+                shape(mem, RECT { left: r.left + p(2), top: r.top + p(2), right: r.right - p(2), bottom: r.bottom - p(2) }, mix(t.bg, t.hover, lit), rd(10) * 2);
+            }
+            home::icon(mem, hit.page, (r.left + p(28)) as f32, ((r.top + r.bottom) / 2) as f32, p(28) as f32, 1.0, t.square.then_some(t.accent));
+            text(mem, body, &hit.title, RECT { left: r.left + p(52), top: r.top + p(6), right: r.right - p(40), bottom: r.top + p(28) }, t.fg, DT_LEFT);
+            text(mem, small, &hit.sub, RECT { left: r.left + p(52), top: r.top + p(27), right: r.right - p(40), bottom: r.bottom - p(5) }, t.dim, DT_LEFT);
+            if hit.fav || a.search_hover == Some(i) {
+                home::mark(mem, glyphs::STAR, hit.fav, (r.right - p(20)) as f32, ((r.top + r.bottom) / 2) as f32, p(16) as f32, if hit.fav { t.accent } else { t.dim });
+            }
+            home::veil(mem, r, t.bg, 1.0 - ap, 0);
+        }
+        RestoreDC(mem, saved);
     }
 }
 

@@ -626,22 +626,6 @@ fn def_snapshot() -> Option<DefState> {
     DEF.lock().unwrap().clone()
 }
 
-/// Defender as the home dashboard reads it, from the same cache the Security
-/// page uses. None while unread (the read is started in the background, the
-/// way the page itself starts it) or when Defender did not answer: the card
-/// shows Unknown rather than a guess. Threat count and definition age are
-/// not part of this cache, so they stay at their unread defaults.
-pub(super) fn defender_status() -> Option<winrust_common::settings_nav::DefenderStatus> {
-    let Some(def) = def_snapshot() else {
-        read_defender();
-        return None;
-    };
-    if !def.available {
-        return None;
-    }
-    def.realtime.map(|realtime_on| winrust_common::settings_nav::DefenderStatus { enabled: true, realtime_on, threats_found: 0, definitions_age_days: None })
-}
-
 /// The newest detections out of `wevtutil ... /f:xml` (newest event first; one detection logs several events).
 fn parse(xml: &str) -> Vec<Threat> {
     let (mut seen, mut out) = (vec![], vec![]);
@@ -991,16 +975,15 @@ const CARD_TOP: i32 = 128;
 const CARD_H: i32 = 176;
 const CARD_GAP: i32 = 14;
 
-fn grid_cols(cw_logical: i32) -> usize {
-    if cw_logical >= 760 { 4 } else { 2 }
+fn grid_cols(content_logical: i32) -> usize {
+    if content_logical >= 760 { 4 } else { 2 }
 }
 
 fn card_rect(idx: usize, cw: i32, dpi: i32, scroll: i32) -> RECT {
     let p = |v: i32| v * dpi / 96;
-    let cw_l = cw * 96 / dpi.max(1);
-    let cols = grid_cols(cw_l);
-    let area_w = (cw - p(64)).min(p(COL_MAX)).max(p(320));
-    let start_x = (cw - area_w) / 2;
+    let (start_x, area_right) = col(cw, dpi);
+    let area_w = area_right - start_x;
+    let cols = grid_cols(area_w * 96 / dpi.max(1));
     let gap = p(CARD_GAP);
     let card_w = (area_w - gap * (cols as i32 - 1)) / cols as i32;
     let card_h = p(CARD_H);
@@ -1012,9 +995,9 @@ fn card_rect(idx: usize, cw: i32, dpi: i32, scroll: i32) -> RECT {
 }
 
 pub(super) fn home_max_scroll(cw: i32, ch: i32, dpi: i32) -> i32 {
-    let cw_l = cw * 96 / dpi.max(1);
+    let (cl, cr) = col(cw, dpi);
     let ch_l = ch * 96 / dpi.max(1);
-    let cols = grid_cols(cw_l);
+    let cols = grid_cols((cr - cl) * 96 / dpi.max(1));
     let rows_n = 8usize.div_ceil(cols) as i32;
     let content_h = CARD_TOP + rows_n * CARD_H + (rows_n - 1) * CARD_GAP + 28;
     (content_h - ch_l).max(0)
@@ -1381,24 +1364,21 @@ unsafe fn draw_card_art(dc: HDC, r: RECT, idx: usize, badge: Badge, is_ext: bool
 pub(super) unsafe fn paint_home(dc: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
     let p = |v: i32| v * a.dpi / 96;
     let rd = |v: i32| if t.square { 0 } else { p(v) };
-    let [_body, title, _icon, small, _section, icon_s] = a.fonts;
+    let [_body, title, _icon, small, _section, _icon_s] = a.fonts;
     let card_title = card_title_font(a.dpi, a.mono);
     let (cl, cr) = col(cw, a.dpi);
-    let lit = home::FX.with_borrow_mut(|f| f.back());
-    let b = home::back_rect(cw, a.dpi);
     unsafe {
-        shape(dc, b, mix(t.card, t.fg, 0.12 * lit), rd(40));
-        let nudge = (p(3) as f32 * lit) as i32;
-        text(dc, icon_s, "\u{E72B}", RECT { left: b.left - nudge, right: b.right - nudge, ..b }, t.fg, DT_CENTER);
-        let (ix, iy, is) = title_icon(cw, a.dpi);
-        let whole = home::FX.with_borrow_mut(|f| f.morph()).map_or(1.0, |(_, k, _, _)| ((k - 0.6) / 0.4).max(0.0));
-        home::icon(dc, SECURITY_PAGE, ix, iy, is, whole, 0.0, t.square.then_some(t.accent));
-        text(dc, title, &page_title(), RECT { left: cl + p(100), top: p(18), right: cr, bottom: p(66) }, t.fg, DT_LEFT);
-        let sub = t!("Состояние безопасности и работоспособности устройства.", "See what's happening with the security and health of your device.", ja: "デバイスのセキュリティと正常性の状態を確認できます。", pt: "Veja a segurança e integridade do seu dispositivo.", zh: "查看设备的安全性和运行状况。", es: "Consulta la seguridad y el estado de tu dispositivo.", de: "Sicherheits- und Integritätsstatus Ihres Geräts.", fr: "Consultez la sécurité et l’état de votre appareil.", tr: "Cihazınızın güvenlik ve sağlık durumunu görün.", tw: "查看裝置的安全性與健康情況。", ko: "장치의 보안 및 상태를 확인하세요.");
-        text(dc, small, sub, RECT { left: cl, top: p(78), right: cr, bottom: p(106) }, t.dim, DT_LEFT);
+        let (ix, iy, is) = title_icon(cw, a.dpi, false);
+        home::icon(dc, SECURITY_PAGE, ix, iy, is, 1.0, t.square.then_some(t.accent));
+        let group = winrust_common::settings_nav::legacy_page(SECURITY_PAGE).map(|id| id.category().label()).unwrap_or("");
+        let crumb = format!("{} \u{203A} {}", t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", cs: "Nastavení", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정"), group);
+        text(dc, small, &crumb, RECT { left: cl + p(48), top: p(14), right: cr, bottom: p(34) }, t.dim, DT_LEFT);
+        text(dc, title, &page_title(), RECT { left: cl + p(48), top: p(32), right: cr, bottom: p(76) }, t.fg, DT_LEFT);
+        let sub = t!("Состояние безопасности и работоспособности устройства.", "See what's happening with the security and health of your device.", ja: "デバイスのセキュリティと正常性の状態を確認できます。", pt: "Veja a segurança e integridade do seu dispositivo.", zh: "查看设备的安全性和运行状况。", cs: "Podívejte se, jak je na tom zabezpečení a stav zařízení.", es: "Consulta la seguridad y el estado de tu dispositivo.", de: "Sicherheits- und Integritätsstatus Ihres Geräts.", fr: "Consultez la sécurité et l’état de votre appareil.", tr: "Cihazınızın güvenlik ve sağlık durumunu görün.", tw: "查看裝置的安全性與健康情況。", ko: "장치의 보안 및 상태를 확인하세요.");
+        text(dc, small, sub, RECT { left: cl + p(12), top: p(78), right: cr, bottom: p(106) }, t.dim, DT_LEFT);
 
         let saved = SaveDC(dc);
-        IntersectClipRect(dc, 0, p(114), cw, ch);
+        IntersectClipRect(dc, nav::side_width(cw, a.dpi), p(114), cw, ch);
         let glyph_blue = if winrust_common::style::style().light() { rgb(0, 120, 212) } else { rgb(76, 194, 255) };
         let card_idle = mix(t.card, t.fg, 0.018);
         let card_hot = mix(t.card, t.fg, 0.065);
@@ -1736,10 +1716,10 @@ mod tests {
 
     #[test]
     fn card_grid_lays_out_4x2_and_2x4_without_overlap() {
-        for cw in [940, 620] {
+        for cw in [1172, 852] {
             let rects: Vec<RECT> = (0..8).map(|i| card_rect(i, cw, 96, 0)).collect();
             for (i, a) in rects.iter().enumerate() {
-                assert!(a.left >= 0 && a.right <= cw && a.top >= 110 && a.bottom > a.top);
+                assert!(a.left >= nav::side_width(cw, 96) && a.right <= cw && a.top >= 110 && a.bottom > a.top);
                 for b in &rects[i + 1..] {
                     let disjoint = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
                     assert!(disjoint, "cards overlapped at cw={cw}");
@@ -1749,6 +1729,6 @@ mod tests {
             assert_eq!(card_at(cw, 96, 0, r0.left + 10, r0.top + 10), Some(0));
             assert_eq!(card_at(cw, 96, 0, r0.left + 10, 40), None);
         }
-        assert_eq!(home_max_scroll(940, 620, 96), 0);
+        assert_eq!(home_max_scroll(1172, 620, 96), 0);
     }
 }

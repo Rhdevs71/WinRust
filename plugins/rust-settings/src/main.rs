@@ -291,7 +291,9 @@ struct App {
     arr: Option<ArrDrag>,   // a display of the arrangement picture is being dragged
     layout: Vec<display::Mon>, // the displays as the picture shows them
     armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
-    apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
+    apps: Option<Vec<ext::App>>, // the installed programs, read in the background when the page opens
+    apps_loading: bool,          // a background read of `apps` is running (the page shows a loading row)
+    apps_gen: u32,               // generation of that read: a stale result never replaces a newer one
     cat: Option<nav::Category>, // the category view on screen while `home`; None is the dashboard home
     nav_query: String,      // the global settings search text on home / a category
     nav_tiles: Vec<nav::NavTile>, // the tiles of that view, rebuilt when it changes (paint only draws them)
@@ -446,6 +448,7 @@ const MSG_MS: u32 = 2500;
 
 const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the bottom bar
 const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the page again
+const WM_APPS: u32 = 0x8000 + 5; // WM_APP + 5: lParam is a Box<(generation, Vec<ext::App>)> from the background read
 
 const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
 const APP_SEARCH: i32 = 101;
@@ -455,6 +458,13 @@ const EM_SETMARGINS: u32 = 0xD3;
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        // A message pumped from inside paint (shell thumbnail COM on the STA
+        // thread) would borrow APP/THUMBS against paint's own borrows and
+        // abort the process. Drop nested input/paint/timers; Windows keeps
+        // the invalid region, so the frame is repainted right after.
+        if draw::painting() && msg != WM_DESTROY && msg != WM_ERASEBKGND {
+            return 0;
+        }
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
             if APP.with_borrow(|a| a.home) {
@@ -551,6 +561,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 APP.with_borrow_mut(|a| a.msg = Some(m));
                 SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
                 refresh_page(hwnd);
+                0
+            }
+            WM_APPS => {
+                let (generation, list) = *Box::from_raw(lp as *mut (u32, Vec<ext::App>));
+                let current = APP.with_borrow_mut(|a| {
+                    let current = generation == a.apps_gen;
+                    if current {
+                        a.apps = Some(list);
+                        a.apps_loading = false;
+                    }
+                    current
+                });
+                if current && APP.with_borrow(|a| a.page == APPS_PAGE && !a.home) {
+                    refresh_page(hwnd);
+                }
                 0
             }
             WM_REFRESH => {

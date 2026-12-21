@@ -192,11 +192,45 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
             }
             Some(Act::Menu(clsid, on)) => {
                 menu::set(&clsid, on);
-                refresh_page(hwnd);
+                // update the row in place: refresh_page re-enumerates every handler in the
+                // registry for one switch, which was the visible lag after the click
+                APP.with_borrow_mut(|a| {
+                    let page = a.page;
+                    if let Some(p) = a.pages.get_mut(page) {
+                        for row in &mut p.rows {
+                            if let Row::Menu(e) = row {
+                                if e.clsid == clsid {
+                                    e.on = on;
+                                }
+                            }
+                        }
+                    }
+                });
+                InvalidateRect(hwnd, null(), 0);
             }
             Some(Act::Startup(entry)) => {
-                startup::set(&entry, !entry.on);
-                refresh_page(hwnd);
+                let on = !entry.on;
+                let done = startup::set(&entry, on);
+                if done && !entry.admin {
+                    // written synchronously: flip the row in place instead of re-enumerating
+                    // every Run key and Startup folder. An all-users entry goes through UAC
+                    // in the background and its ping/note re-reads the real state.
+                    APP.with_borrow_mut(|a| {
+                        let page = a.page;
+                        if let Some(p) = a.pages.get_mut(page) {
+                            for row in &mut p.rows {
+                                if let Row::Startup(e) = row {
+                                    if e.name == entry.name && e.source == entry.source && e.detail == entry.detail {
+                                        e.on = on;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                } else {
+                    refresh_page(hwnd);
+                }
             }
             Some(Act::Wifi(n)) => wifi_click(hwnd, n),
             Some(Act::Adapter(name)) => {

@@ -164,33 +164,47 @@ pub(super) fn refresh_fonts() {
 }
 
 thread_local! {
+    /// True while paint() runs. Thumbnail extraction inside paint (shell COM,
+    /// STA) can pump messages; a nested message must not touch APP/THUMBS
+    /// while paint holds their borrows (RefCell panic = abort). proc() drops
+    /// nested input/paint while this is set; the invalid region repaints after.
+    static PAINTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The window's picture, kept between paints: (bitmap, width, height).
     static SURFACE: std::cell::Cell<Option<(HBITMAP, i32, i32)>> = const { std::cell::Cell::new(None) };
     /// (page, scroll in device px) of the rows in that picture.
     static SCROLLED: std::cell::Cell<Option<(usize, i32)>> = const { std::cell::Cell::new(None) };
 }
 
-thread_local! {
-    /// Program icons of the Apps page by (file, index, size): loaded when a row is first drawn, then kept for the
-    /// process (null: the file has no such icon).
-    static PROGRAM_ICONS: RefCell<std::collections::HashMap<(String, i32, i32), HICON>> = RefCell::new(std::collections::HashMap::new());
+/// Program icons of the Apps page by (file, index, size), as HICON values (0: the file has
+/// no such icon). Filled by the background read (preload_program_icons); paint only looks
+/// up, because SHDefExtractIconW in paint blocked on disk/antivirus for every new row.
+static PROGRAM_ICONS: std::sync::Mutex<Option<std::collections::HashMap<(String, i32, i32), isize>>> = std::sync::Mutex::new(None);
+
+/// Extracts every program's icon at `px` pixels into the cache. Background thread only.
+pub(super) fn preload_program_icons(apps: &[ext::App], px: i32) {
+    for app in apps {
+        let Some((file, index)) = &app.icon else { continue };
+        let key = (file.clone(), *index, px);
+        if PROGRAM_ICONS.lock().is_ok_and(|c| c.as_ref().is_some_and(|m| m.contains_key(&key))) {
+            continue;
+        }
+        let mut ic: HICON = null_mut();
+        let w = wide(file);
+        let ok = unsafe { windows_sys::Win32::UI::Shell::SHDefExtractIconW(w.as_ptr(), *index, 0, &mut ic, null_mut(), px as u32 & 0xFFFF) } == 0;
+        if let Ok(mut cache) = PROGRAM_ICONS.lock() {
+            cache.get_or_insert_with(std::collections::HashMap::new).entry(key).or_insert(if ok { ic as isize } else { 0 });
+        }
+    }
 }
 
 /// The icon of an installed program at `px` pixels, or the generic program icon.
+/// Never extracts: a size that was not preloaded (DPI changed) draws generic until the
+/// next Apps visit preloads it.
 unsafe fn program_icon(src: &Option<(String, i32)>, px: i32) -> HICON {
-    unsafe {
-        let ic = src.as_ref().map_or(null_mut(), |(file, index)| {
-            PROGRAM_ICONS.with_borrow_mut(|m| {
-                *m.entry((file.clone(), *index, px)).or_insert_with(|| {
-                    let mut ic: HICON = null_mut();
-                    let w = wide(file);
-                    let ok = windows_sys::Win32::UI::Shell::SHDefExtractIconW(w.as_ptr(), *index, 0, &mut ic, null_mut(), px as u32 & 0xFFFF) == 0;
-                    if ok { ic } else { null_mut() }
-                })
-            })
-        });
-        if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic }
-    }
+    let ic = src.as_ref().and_then(|(file, index)| {
+        PROGRAM_ICONS.lock().ok().and_then(|c| c.as_ref().and_then(|m| m.get(&(file.clone(), *index, px)).copied()))
+    }).unwrap_or(0);
+    if ic == 0 { unsafe { LoadIconW(null_mut(), IDI_APPLICATION) } } else { ic as HICON }
 }
 
 type WallKey = ((Option<std::path::PathBuf>, Option<std::time::SystemTime>), i32, i32);
@@ -249,14 +263,24 @@ unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>,
     }
     let key = (source, w, h);
     unsafe {
-        let bmp = THUMBS.with_borrow_mut(|m| match m.get(&key) {
-            Some(&b) => b,
+        // decode outside the cache borrow: shell thumbnail COM can pump STA
+        // messages, and a nested picture() must not hit a held borrow_mut
+        let bmp = match THUMBS.with_borrow(|m| m.get(&key).copied()) {
+            Some(b) => b,
             None => {
                 let b = scaled_wallpaper(dc, key.0 .0.as_deref(), w, h);
-                m.insert(key.clone(), b);
-                b
+                THUMBS.with_borrow_mut(|m| match m.get(&key) {
+                    Some(&kept) => {
+                        DeleteObject(b as _);
+                        kept
+                    }
+                    None => {
+                        m.insert(key.clone(), b);
+                        b
+                    }
+                })
             }
-        });
+        };
         let mem = CreateCompatibleDC(dc);
         let old = SelectObject(mem, bmp);
         let saved = SaveDC(dc);
@@ -270,8 +294,13 @@ unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>,
     }
 }
 
+pub(super) fn painting() -> bool {
+    PAINTING.with(|c| c.get())
+}
+
 pub(super) unsafe fn paint(hwnd: HWND) {
     unsafe {
+        PAINTING.with(|c| c.set(true));
         refresh_fonts();
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -712,6 +741,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             SCROLLED.set(None);
             InvalidateRect(hwnd, null(), 0);
         }
+        PAINTING.with(|c| c.set(false));
     }
 }
 

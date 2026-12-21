@@ -210,8 +210,28 @@ pub(super) fn filter_apps(a: &mut App, text: &str) {
     (a.scroll, a.hover, a.armed) = (0, None, None);
 }
 
+thread_local! {
+    /// The current defaults, read once per Apps-page visit: apps_rows runs on every search
+    /// keystroke and refresh, and six registry reads there were part of the lag.
+    static DEFAULT_APPS: std::cell::RefCell<Option<Vec<(String, String)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Drops the cached defaults; the next Apps visit reads them again.
+pub(super) fn forget_default_apps() {
+    DEFAULT_APPS.with_borrow_mut(|c| *c = None);
+}
+
 /// (label, current default) for the associations people actually change.
 fn default_apps() -> Vec<(String, String)> {
+    if let Some(cached) = DEFAULT_APPS.with_borrow(|c| c.clone()) {
+        return cached;
+    }
+    let fresh = read_default_apps();
+    DEFAULT_APPS.with_borrow_mut(|c| *c = Some(fresh.clone()));
+    fresh
+}
+
+fn read_default_apps() -> Vec<(String, String)> {
     let user_choice = |key: String| {
         sys::string(HKEY_CURRENT_USER, &key, "ProgId")
             .map(|p| p.split('.').next().unwrap_or(&p).to_string())
@@ -369,10 +389,15 @@ pub(super) fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<V
         2 => Some(power_rows()),
         NET_PAGE => Some(network_rows()),
         BT_PAGE => Some(bt_rows()),
-        APPS_PAGE => {
-            let list = apps.get_or_insert_with(ext::programs);
-            Some(APP.with_borrow(|a| apps_rows(list, &a.app_query, BY_DATE.load(std::sync::atomic::Ordering::Relaxed))))
-        }
+        APPS_PAGE => match apps {
+            // the list itself is read in the background (input::load_apps_async); until it
+            // lands the page says so instead of freezing on the registry enumeration
+            Some(list) => Some(APP.with_borrow(|a| apps_rows(list, &a.app_query, BY_DATE.load(std::sync::atomic::Ordering::Relaxed)))),
+            None => Some(vec![
+                Row::Header(t!("Установленные программы", "Installed programs", ja: "インストール済みのプログラム", pt: "Programas instalados", zh: "已安装程序", es: "Programas instalados", de: "Installierte Programme", fr: "Programmes installés", tr: "Kurulu programlar", tw: "已安裝程式").into()),
+                Row::Info(t!("Загрузка списка…", "Loading the list…", ja: "一覧を読み込んでいます…", pt: "Carregando a lista…", zh: "正在加载列表…", es: "Cargando la lista…", de: "Liste wird geladen …", fr: "Chargement de la liste…", tr: "Liste yükleniyor…", tw: "正在載入清單…").into(), String::new()),
+            ]),
+        },
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
         SECURITY_PAGE => Some(security::rows()),

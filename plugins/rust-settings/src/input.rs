@@ -134,11 +134,38 @@ pub(super) fn note(s: String) {
     }
 }
 
+/// Reads the installed programs (three registry hives, an icon file check per program) and
+/// extracts their icons on a background thread: doing either on the UI thread froze the
+/// window when the Apps page opened and again while its first rows painted. The page shows
+/// a loading row meanwhile; the result arrives as WM_APPS.
+pub(super) fn load_apps_async() {
+    let job = APP.with_borrow_mut(|a| {
+        if a.apps_loading {
+            return None;
+        }
+        a.apps_loading = true;
+        a.apps_gen += 1;
+        Some((a.apps_gen, 24 * a.dpi.max(96) / 96))
+    });
+    let Some((generation, px)) = job else { return };
+    std::thread::spawn(move || {
+        let list = ext::programs();
+        draw::preload_program_icons(&list, px);
+        let b = Box::into_raw(Box::new((generation, list)));
+        if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_APPS, 0, b as isize) } == 0 {
+            drop(unsafe { Box::from_raw(b) });
+        }
+    });
+}
+
 /// Reads the rows of the page on screen again (not while a list is open or something is being dragged). The rows are read
 /// outside the borrow of the state: the Win32/COM calls that read them can run the window procedure (STA message pumping).
 pub(super) unsafe fn refresh_page(hwnd: HWND) {
     unsafe {
         let (page, busy, mut apps) = APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take()));
+        if page == APPS_PAGE && apps.is_none() {
+            load_apps_async(); // the rows below are the loading row until WM_APPS lands
+        }
         let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
         APP.with_borrow_mut(|a| {
             a.apps = apps;
@@ -180,7 +207,8 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
                 nav::save_history(&a.history);
             }
             if i == APPS_PAGE {
-                a.apps = None; // read the programs again
+                a.apps = None; // read the programs again (in the background, see load_apps_async)
+                rows::forget_default_apps();
             }
             if i == SECURITY_PAGE {
                 security::close_view();
@@ -406,11 +434,19 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             APP.with_borrow_mut(|a| a.msg = Some(m));
             SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
         };
+        let mut refresh = true;
         match cmd {
             // destructive ones need a second click on the same row
             Cmd::Uninstall(c, _) => {
+                refresh = false; // the list is unchanged until the uninstaller runs; no full re-read for the click
                 if once_more(label) {
-                    say(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
+                    // CreateProcess on the UI thread can stall on the antivirus scan of the
+                    // uninstaller; start it in the background and report the real result.
+                    say(tf!("Запуск удаления «{}»…", "Starting uninstall of \"{}\"…", ja: "「{}」のアンインストールを開始しています…", pt: "Iniciando a desinstalação de \"{}\"…", zh: "正在启动“{}”的卸载…", es: "Iniciando la desinstalación de «{}»…", de: "Deinstallation von „{}“ wird gestartet …", fr: "Démarrage de la désinstallation de « {} »…", tr: "\"{}\" kaldırma işlemi başlatılıyor…", tw: "正在啟動「{}」的解除安裝…", label));
+                    let label = label.to_string();
+                    std::thread::spawn(move || {
+                    note(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
+                    });
                 }
             }
             Cmd::Restore(path) => {
@@ -592,7 +628,11 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                 }
             }
         }
-        refresh_page(hwnd);
+        if refresh {
+            refresh_page(hwnd);
+        } else {
+            InvalidateRect(hwnd, null(), 0);
+        }
     }
 }
 

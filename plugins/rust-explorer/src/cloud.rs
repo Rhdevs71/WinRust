@@ -173,6 +173,45 @@ impl JobRow {
     }
 }
 
+/// A job name as one field of the island activity line: no separators, no newlines, bounded.
+fn island_name(name: &str) -> String {
+    name.chars().map(|c| if matches!(c, '|' | '\r' | '\n') { ' ' } else { c }).take(160).collect::<String>().trim().to_string()
+}
+
+/// The transfer the topbar's Dynamic Island shows: the first active job, else the first running
+/// one, as `kind|title|pct|until_unix_ms`. No running job is the empty line. Pure.
+fn island_activity_line(jobs: &[JobRow], until_unix_ms: u64) -> String {
+    let Some(job) = jobs.iter().find(|j| j.state == "active").or_else(|| jobs.iter().find(|j| j.running())) else {
+        return String::new();
+    };
+    format!("{}|{}|{}|{until_unix_ms}", if job.upload { "upload" } else { "download" }, island_name(&job.name), job.pct())
+}
+
+/// Publishes the top transfer for the Dynamic Island (`%APPDATA%\WinRust\island-activity.txt`,
+/// the topbar reads it at most once a second). Jobs are polled every second while signed in, so
+/// the file is written only when the transfer itself changed (kind, name or percent) — plus a
+/// renewal shortly before its 15 s deadline, so a paused job does not expire off the island.
+fn publish_island_activity(jobs: &[JobRow]) {
+    static LAST: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None); // (signature without the deadline, deadline)
+    let now = now_millis();
+    let line = island_activity_line(jobs, now + 15_000);
+    let sig = line.rsplit_once('|').map_or_else(String::new, |(s, _)| s.to_string());
+    {
+        let mut last = LAST.lock().unwrap();
+        if let Some((old_sig, until)) = last.as_ref() {
+            if *old_sig == sig && (sig.is_empty() || now + 5_000 < *until) {
+                return; // unchanged and nowhere near expiring: no write
+            }
+        }
+        *last = Some((sig, now + 15_000));
+    }
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let dir = PathBuf::from(appdata).join("WinRust");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("island-activity.txt"), line);
+    }
+}
+
 /// One file a backup scan found changed, waiting for or in an upload.
 #[derive(Clone)]
 struct Found {
@@ -1784,6 +1823,7 @@ unsafe fn on_response(win: HWND, kind: Kind, resp: Response) {
                             }
                         });
                     }
+                    publish_island_activity(&rows); // the Dynamic Island shows the top transfer
                     backup_finish_runs();
                     backup_feed(win);
                     if newly_done && signed_in() {
@@ -3814,6 +3854,20 @@ pub(super) unsafe fn sync(main: HWND) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    fn job(upload: bool, state: &str, done: u64, total: u64, name: &str) -> JobRow {
+        JobRow { id: 1, upload, state: state.to_string(), done, total, name: name.to_string(), error: String::new() }
+    }
+
+    #[test]
+    fn island_activity_names_the_top_running_job_sanitised() {
+        assert_eq!(island_activity_line(&[], 2000), "");
+        assert_eq!(island_activity_line(&[job(true, "done", 5, 5, "a.zip"), job(false, "failed", 1, 5, "b.zip")], 2000), "");
+        // the active job wins over an earlier queued one; separators and newlines leave the name
+        let jobs = [job(true, "queued", 0, 10, "first.zip"), job(false, "active", 1, 4, "ho|liday\nfinal.mp4")];
+        assert_eq!(island_activity_line(&jobs, 2000), "download|ho liday final.mp4|25|2000");
+        assert_eq!(island_activity_line(&[job(true, "paused", 3, 4, "a.zip")], 2000), "upload|a.zip|75|2000");
+    }
 
     /// No two toolbar buttons overlap and none runs past the main area, at the plan's
     /// window widths and scales, in both places. Upload or the menu always remains.

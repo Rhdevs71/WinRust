@@ -56,6 +56,9 @@ mod startup;
 mod navigate;
 mod finding;
 mod edits;
+mod fase6; // Fase 6 pure logic: batch rename, in-folder search matching, job queue order, split layout, slideshow step, icon priority
+mod split; // Fase 6: two-pane split view (the active pane is State, the other a snapshot)
+mod batch; // Fase 6: batch rename dialog with live preview
 mod clipcue; // the cue on files waiting on the clipboard: cut = dimmed icon, copy = outline (#681)
 use places::*;
 use desktop::*;
@@ -158,6 +161,8 @@ const WM_RENAMED: u32 = WM_APP + 13; // rename finished: wp = Box<(row, name)>: 
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<jobs::JobDone> (the error and optional undo record)
 const WM_LABEL_FULL: u32 = WM_APP + 40; // rename box in the thumbnail view: lp = Box<(Vec<u16>, usize)> whole name + stem length
+const WM_SEARCH: u32 = WM_APP + 42; // search worker -> UI: wp = Box<finding::SearchBatch> (hits so far, done/cut flags)
+const WM_CUSTOM_ICON: u32 = WM_APP + 43; // custom-icon worker -> UI: wp = Box<(cache key, stamp, HBITMAP)> (Fase 6)
 const WM_NET: u32 = WM_APP + 41; // network share login worker -> UI: wp = Box<(path, reached)> (#23)
 
 fn row(name: String, m: Option<&fs::Metadata>) -> Row {
@@ -192,6 +197,10 @@ const MENU_MORE: u32 = 0x9017;
 const MENU_WALLPAPER: u32 = 0x9018;
 const MENU_LOCATION: u32 = 0x9019;
 const MENU_OPEN_TAB: u32 = 0x901A;
+const MENU_BATCH_RENAME: u32 = 0x901B;
+const MENU_COPY_OTHER: u32 = 0x901C; // copy to the other split pane
+const MENU_MOVE_OTHER: u32 = 0x901D; // move to the other split pane
+const MENU_OPEN_LOCATION: u32 = 0x901E; // open the folder a search hit lives in
 
 
 
@@ -1439,6 +1448,10 @@ mod sh {
                 return None;
             }
             self.pin.set(false);
+            // a drop on the inactive split pane goes into that pane's folder
+            if let Some(dir) = super::split::inactive_dir(self.own) {
+                return (!super::this_pc(&dir) && super::zipx::split_zip(&dir).is_none()).then_some(dir);
+            }
             let list = super::ST.with_borrow(|st| st.list);
             unsafe { ScreenToClient(list, &mut p) };
             let mut ht: super::LVHITTESTINFO = unsafe { std::mem::zeroed() };
@@ -2412,6 +2425,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // On a TeleDrive tab the file list is hidden and disabled: the focus
             // goes to the TeleDrive view, never to the list under it.
             WM_SETFOCUS => { if !cloud::focus_view() { SetFocus(ST.with_borrow(|st| st.list)); } 0 }
+            WM_SEARCH => { search_batch(h, *Box::from_raw(wp as *mut SearchBatch)); 0 }
+            WM_CUSTOM_ICON => {
+                let (key, stamp, bmp) = *Box::from_raw(wp as *mut (String, Option<std::time::SystemTime>, isize));
+                custom_icon_arrived(key, stamp, bmp);
+                let list = ST.with_borrow(|st| st.list);
+                InvalidateRect(list, ptr::null(), 0);
+                0
+            }
             WM_APP => { reload(h); 0 }
             WM_RETRY => { retry_rename(h); 0 }
             WM_RENAMED => { show_renamed(*Box::from_raw(wp as *mut (usize, String))); 0 }
@@ -2429,6 +2450,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if done.invalidate_undo { record_unsupported(); }
                 else if let Some(undo) = done.undo { record(undo); }
                 reload(h);
+                split::refresh_other();
                 ui::status_dirty(h);
                 if let Some(e) = done.err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
                 actions::drain_queued(h); // a paste that waited for this job
@@ -2573,6 +2595,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     KillTimer(h, classic::TIMER);
                 }
                 0
+            }
+            WM_TIMER if desk() && wp == 13 => { slideshow_tick(h); 0 }
+            // WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE for GUID_MONITOR_POWER_ON: 0 off, 1 on, 2 dimmed
+            0x0218 if desk() && wp == 0x8013 => {
+                let data = (lp as *const u8).wrapping_add(20) as *const u32; // POWERBROADCAST_SETTING: GUID + DataLength, then Data
+                set_display_on(*data != 0);
+                1
             }
             WM_TIMER if desk() && wp == 7 => {
                 follow_wallpaper(h);

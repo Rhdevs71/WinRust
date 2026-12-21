@@ -880,15 +880,25 @@ fn row_at(y: i32) -> Option<usize> {
     })
 }
 
+/// Appends one typed/pasted UTF-16 unit to the query, capped at 200 units. A low surrogate that
+/// completes a pair whose high half took the last slot is let through (201 units), so the cap never
+/// leaves an unpaired surrogate that renders as U+FFFD. Pure, so it is testable.
+fn push_query_unit(text: &mut Vec<u16>, c: u16) {
+    let completes_pair = text.len() == 200
+        && (0xDC00..0xE000).contains(&c)
+        && text.last().is_some_and(|&h| (0xD800..0xDC00).contains(&h));
+    if text.len() < 200 || completes_pair {
+        text.push(c);
+    }
+}
+
 unsafe fn on_char(h: HWND, c: u16) {
     if c >= 0x20 && c != 0x7f && st(|s| s.menu.is_none() && s.purge.is_none()) {
         st(|s| {
             if std::mem::take(&mut s.all) {
                 s.text.clear(); // typing replaces the selection
             }
-            if s.text.len() < 200 {
-                s.text.push(c);
-            }
+            push_query_unit(&mut s.text, c);
         });
         text_changed(h);
     }
@@ -2439,6 +2449,21 @@ mod tests {
         assert!(!doomed.exists());
         assert!(outside.join("keep.txt").exists(), "junction target must survive");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn query_cap_never_splits_a_surrogate_pair() {
+        // 199 BMP units, then U+20000 (a surrogate pair) typed or pasted unit by unit
+        let mut text = vec![0x4E2D; 199];
+        push_query_unit(&mut text, 0xD840);
+        push_query_unit(&mut text, 0xDC00);
+        assert_eq!(text.len(), 201);
+        assert_eq!(String::from_utf16_lossy(&text[199..]), "\u{20000}");
+        // at the cap, further units are dropped; a lone low surrogate is not let through either
+        push_query_unit(&mut text, 0x61);
+        let mut full = vec![0x61; 200];
+        push_query_unit(&mut full, 0xDC00);
+        assert_eq!((text.len(), full.len()), (201, 200));
     }
 
     #[test]

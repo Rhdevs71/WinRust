@@ -932,6 +932,77 @@ pub(super) fn enter_choice(pointer_inside: bool, hover: Option<EnterHover>, chos
     EnterTarget::Row(selected)
 }
 
+/// Apps for the macOS surfaces (Launchpad, Spotlight): the same catalogue and the same
+/// ranking Start search uses (match kind, then most launched, then match quality).
+/// An empty query is the whole catalogue by name, duplicates by name dropped.
+/// Returns (name, path, is_store); groups (folders) are not apps and never appear.
+pub(crate) fn ranked_apps(query: &str, limit: usize) -> Vec<(String, Vec<u16>, bool)> {
+    load_apps(); // background, once; an empty catalogue fills in and the caller repaints
+    let q = query.trim().to_lowercase();
+    let apps = lock_apps();
+    let mut seen: Vec<String> = Vec::new();
+    let mut keep = |name: &str| {
+        let key = name.to_lowercase();
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    };
+    if q.is_empty() {
+        return apps
+            .iter()
+            .filter(|a| !a.is_group && keep(&a.name))
+            .take(limit)
+            .map(|a| (a.name.clone(), a.path.clone(), a.is_store))
+            .collect();
+    }
+    let q_chars = q.chars().count();
+    let mut scored: Vec<(u8, u32, u8, usize)> = winrust_common::usage::with(|usage_map| {
+        apps.iter()
+            .enumerate()
+            .filter(|(_, a)| !a.is_group)
+            .filter_map(|(i, a)| {
+                let s = score_pre(&a.lower, &a.initials, &q, q_chars)
+                    .or_else(|| a.pinyin.iter().filter_map(|(full, ini)| score_pre(full, ini, &q, q_chars)).min().map(|s| s + 4))?;
+                let u = usage_map.get(&a.lower).copied().unwrap_or(0);
+                Some((winrust_common::apps::rank_level(s), u32::MAX - u, s, i))
+            })
+            .collect()
+    });
+    scored.sort_unstable();
+    scored
+        .into_iter()
+        .filter_map(|(_, _, _, i)| apps.get(i))
+        .filter(|a| keep(&a.name))
+        .take(limit)
+        .map(|a| (a.name.clone(), a.path.clone(), a.is_store))
+        .collect()
+}
+
+/// An app's icon from Start's cache, queued in the background when missing (null until
+/// it lands; the caller repaints on its timer and asks again). Never decodes in paint.
+pub(crate) unsafe fn app_icon(path: &[u16], px: i32) -> HICON {
+    drain_ready_icons();
+    let hit = ICONS.with_borrow(|m| m.get(path).copied());
+    match hit {
+        Some(ic) => ic,
+        None => {
+            enqueue_icon(path.to_vec(), px.max(sc(48)));
+            null_mut()
+        }
+    }
+}
+
+/// Starts an app from `ranked_apps`, counting the launch the way Start does.
+pub(crate) unsafe fn launch_ranked(name: &str, path: &[u16], is_store: bool) {
+    if is_store {
+        crate::bump_name(name); // open() counts only .lnk files
+    }
+    crate::open(path);
+}
+
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
@@ -975,3 +1046,4 @@ mod navigation_tests {
         assert_eq!(enter_choice(false, None, false, 0, None), EnterTarget::Row(0));
     }
 }
+

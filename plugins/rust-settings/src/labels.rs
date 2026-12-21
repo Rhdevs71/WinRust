@@ -48,27 +48,31 @@ pub(super) fn page_for(arg: &str) -> usize {
     PAGE_KEYS.iter().enumerate().filter_map(|(i, ks)| ks.iter().filter(|k| a.contains(**k)).map(|k| (k.len(), i)).max()).max().map_or(0, |(_, i)| i)
 }
 
+// The Display page's values come from the helper's snapshot (display.rs):
+// building rows must not run EnumDisplaySettings/QueryDisplayConfig on the
+// window thread, which is where that page used to die.
 pub(super) fn res_text() -> String {
-    display::current().map_or("?".into(), |m| format!("{} x {}", m.w, m.h))
+    display::snapshot().and_then(|s| s.current).map_or("?".into(), |m| format!("{} x {}", m.w, m.h))
 }
 
 pub(super) fn hz_text() -> String {
-    display::current().map_or("?".into(), |m| format!("{} Hz", m.hz))
+    display::snapshot().and_then(|s| s.current).map_or("?".into(), |m| format!("{} Hz", m.hz))
 }
 
 pub(super) fn monitor_text() -> String {
-    match display::monitor_info() {
-        Some((n, total, name, _)) if total > 1 => format!("{n}/{total} · {name}"),
-        Some((_, _, name, _)) => name,
-        None => "?".into(),
+    match display::snapshot() {
+        Some(s) if s.total > 1 => format!("{}/{} · {}", s.sel + 1, s.total, s.name),
+        Some(s) if !s.name.is_empty() => s.name,
+        _ => "?".into(),
     }
 }
 
 pub(super) fn topo_text() -> String {
-    if display::connected() < 2 {
+    let snap = display::snapshot();
+    if snap.as_ref().map_or(0, |s| s.connected) < 2 {
         return t!("Один экран", "Single display", ja: "単一ディスプレイ", pt: "Tela única", zh: "单显示器", es: "Una sola pantalla", de: "Einzelner Bildschirm", fr: "Écran unique", tr: "Tek ekran", tw: "單一顯示器").into();
     }
-    display::topology().map_or("?".into(), |t| topo_name(t).into())
+    snap.and_then(|s| s.topo).map_or("?".into(), |t| topo_name(t).into())
 }
 
 pub(super) fn topo_name(t: display::Topo) -> &'static str {
@@ -82,20 +86,20 @@ pub(super) fn topo_name(t: display::Topo) -> &'static str {
 }
 
 pub(super) fn primary_text() -> String {
-    match display::monitor_info() {
-        Some((_, _, _, true)) => t!("Этот дисплей основной", "This is the main display", ja: "これがメイン ディスプレイです", pt: "Esta é a tela principal", zh: "这是主显示器", es: "Esta es la pantalla principal", de: "Das ist der Hauptbildschirm", fr: "Ceci est l’écran principal", tr: "Bu ana ekran", tw: "這是主顯示器").into(),
+    match display::snapshot() {
+        Some(s) if s.primary => t!("Этот дисплей основной", "This is the main display", ja: "これがメイン ディスプレイです", pt: "Esta é a tela principal", zh: "这是主显示器", es: "Esta es la pantalla principal", de: "Das ist der Hauptbildschirm", fr: "Ceci est l’écran principal", tr: "Bu ana ekran", tw: "這是主顯示器").into(),
         Some(_) => t!("Сделать основным", "Make main", ja: "メインにする", pt: "Tornar principal", zh: "设为主显示器", es: "Convertir en principal", de: "Zum Hauptbildschirm machen", fr: "Définir comme écran principal", tr: "Ana ekran yap", tw: "設為主顯示器").into(),
         None => "?".into(),
     }
 }
 
 pub(super) fn scale_text() -> String {
-    display::scale().map_or("?".into(), |p| format!("{p}%"))
+    display::snapshot().and_then(|s| s.scale).map_or("?".into(), |p| format!("{p}%"))
 }
 
 /// The HDR switch: None (drawn disabled) when the display cannot do HDR.
 pub(super) fn hdr_on() -> Option<bool> {
-    display::hdr()
+    display::snapshot().and_then(|s| s.hdr)
 }
 
 thread_local! {
@@ -105,11 +109,11 @@ thread_local! {
 
 /// The taskbar switch of the selected display: None (drawn disabled) on the main display, which always keeps its bar.
 pub(super) fn bar_here_on() -> Option<bool> {
-    let sel = display::selected_index();
+    let sel = display::snapshot_sel();
     if let Some(c) = BAR_HERE.get().filter(|c| c.1 == sel && c.0.elapsed().as_millis() < 500) {
         return c.2;
     }
-    let on = display::selected_key().map(|k| !winrust_common::bar_displays::listed(&winrust_common::bar_displays::list(), &k));
+    let on = display::snapshot().and_then(|s| s.selected_key).map(|k| !winrust_common::bar_displays::listed(&winrust_common::bar_displays::list(), &k));
     BAR_HERE.set(Some((std::time::Instant::now(), sel, on)));
     on
 }
@@ -120,7 +124,7 @@ pub(super) fn bar_here_changed() {
 }
 
 pub(super) fn orient_text() -> String {
-    display::orientation().and_then(|o| orient_names().get(o as usize).copied()).unwrap_or("?").into()
+    display::snapshot().and_then(|s| s.orientation).and_then(|o| orient_names().get(o as usize).copied()).unwrap_or("?").into()
 }
 
 pub(super) fn orient_names() -> [&'static str; 4] {
@@ -129,13 +133,13 @@ pub(super) fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 pub(super) fn listed(op: Op) -> bool {
-    listed_static(op) && (!matches!(op, Op::Topology) || display::connected() > 1)
+    listed_static(op) && (!matches!(op, Op::Topology) || display::snapshot().is_some_and(|s| s.connected > 1))
 }
 
 /// `listed` without asking the system: paint uses this (the topology row only opens its list
 /// with a second display, but paint must not run QueryDisplayConfig to draw a chevron).
 pub(super) fn listed_static(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Topology | Op::Dns(_))
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Personal(_) | Op::Topology | Op::Dns(_))
         || extra::listed(op)
 }
 
@@ -147,24 +151,30 @@ pub(super) fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
     let list = match op {
         Op::UiLang => (LANGS.iter().map(|l| l.name().to_string()).collect(), LANGS.iter().position(|l| *l == lang!())),
         Op::Look(id) => look::choices(id),
+        Op::Personal(id) => personal::choices(id)?,
         Op::Res => {
-            let (modes, c) = (display::modes(), display::current()?);
+            let snap = display::snapshot()?;
+            let (modes, c) = (snap.modes.clone(), snap.current?);
             let r = display::resolutions(&modes);
             (r.iter().map(|(w, h)| format!("{w} x {h}")).collect(), r.iter().position(|&x| x == (c.w, c.h)))
         }
         Op::Hz => {
-            let (modes, c) = (display::modes(), display::current()?);
+            let snap = display::snapshot()?;
+            let (modes, c) = (snap.modes.clone(), snap.current?);
             let r = display::rates_at(&modes, c);
             (r.iter().map(|h| format!("{h} Hz")).collect(), r.iter().position(|&h| h == c.hz))
         }
-        Op::Orient => (orient_names().iter().map(|s| s.to_string()).collect(), display::orientation().map(|o| o as usize)),
+        Op::Orient => (orient_names().iter().map(|s| s.to_string()).collect(), display::snapshot().and_then(|s| s.orientation).map(|o| o as usize)),
         Op::Scale => {
-            let (v, i) = display::scales()?;
+            let (v, i) = display::snapshot().and_then(|s| s.scales)?;
             (v.iter().map(|p| format!("{p}%")).collect(), Some(i))
         }
-        Op::Monitor => (display::monitor_names(), Some(display::selected_index())),
-        Op::Topology if display::connected() > 1 => {
-            let cur = display::topology();
+        Op::Monitor => {
+            let snap = display::snapshot()?;
+            (snap.names.clone(), Some(snap.sel))
+        }
+        Op::Topology if display::snapshot().is_some_and(|s| s.connected > 1) => {
+            let cur = display::snapshot().and_then(|s| s.topo);
             (display::Topo::ALL.iter().map(|&t| topo_name(t).to_string()).collect(), display::Topo::ALL.iter().position(|&t| Some(t) == cur))
         }
         Op::OutDev | Op::InDev => {
@@ -214,7 +224,8 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         unsafe { refresh_page(hwnd) };
         return;
     }
-    let (modes, cur) = (display::modes(), display::current());
+    let snap = display::snapshot();
+    let (modes, cur) = snap.map_or((Vec::new(), None), |s| (s.modes.clone(), s.current));
     match (op, cur) {
         (Op::Res, Some(c)) => {
             if let Some(&(w, h)) = display::resolutions(&modes).get(i) {
@@ -231,14 +242,18 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
                 }
             }
         }
-        (Op::Orient, _) if display::orientation() != Some(i as u32) && display::set_orientation(i as u32, false) => confirm(),
+        (Op::Orient, _) if display::snapshot().and_then(|s| s.orientation) != Some(i as u32) && display::set_orientation(i as u32, false) => confirm(),
         (Op::Scale, _) => {
             if display::set_scale_index(i) {
                 confirm();
             }
         }
-        (Op::Monitor, _) => display::select_monitor(i),
+        (Op::Monitor, _) => {
+            display::select_monitor(i);
+            display::refresh_async(true); // the rows below act on the new display: read it in the helper
+        }
         (Op::Look(id), _) => look::choose(id, i),
+        (Op::Personal(id), _) => personal::choose(id, i),
         (Op::UiLang, _) => {
             if let Some(&l) = LANGS.get(i) {
                 if l != lang!() {

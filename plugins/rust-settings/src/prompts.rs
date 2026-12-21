@@ -253,6 +253,25 @@ pub(super) unsafe fn submit_prompt(hwnd: HWND) {
                     refresh_page(hwnd);
                 }
             }
+            Some(Prompt::WeatherPlace) => {
+                close_prompt(hwnd);
+                personal::set_weather_place(&s);
+                refresh_page(hwnd);
+            }
+            Some(Prompt::CountdownLabel) => {
+                close_prompt(hwnd);
+                personal::set_countdown_label(&s);
+                refresh_page(hwnd);
+            }
+            Some(Prompt::CountdownDate) => {
+                if personal::set_countdown_date(&s) {
+                    close_prompt(hwnd);
+                    refresh_page(hwnd);
+                } else {
+                    APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::CountdownDate), Some(t!("Дата: ГГГГ-ММ-ДД", "Date: YYYY-MM-DD", ja: "日付: YYYY-MM-DD", pt: "Data: AAAA-MM-DD", zh: "日期：YYYY-MM-DD", cs: "Datum: RRRR-MM-DD", es: "Fecha: AAAA-MM-DD", de: "Datum: JJJJ-MM-TT", fr: "Date : AAAA-MM-JJ", tr: "Tarih: YYYY-AA-GG", tw: "日期：YYYY-MM-DD", ko: "날짜: YYYY-MM-DD").into())));
+                    SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+                }
+            }
             Some(Prompt::Dns(guid, adapter)) => match net::parse_dns_list(&s) {
                 Some(servers) => {
                     close_prompt(hwnd);

@@ -80,6 +80,7 @@ pub(super) unsafe fn finish_confirm(hwnd: HWND, keep: bool) {
             }
             _ => display::revert(),
         }
+        display::refresh_async(true); // the kept/reverted mode, read back by the helper
         InvalidateRect(hwnd, null(), 0);
     }
 }
@@ -90,17 +91,21 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::Mute => audio::set_mute(false, !audio::muted(false).unwrap_or(false)),
         Op::MicMute => audio::set_mute(true, !audio::muted(true).unwrap_or(false)),
         Op::AppMute(pid, dev) => audio::set_app_mute(pid, dev, !audio::app_muted(pid, dev).unwrap_or(false)),
-        Op::Primary => drop(display::make_primary()),
+        Op::Primary => {
+            let _ = display::make_primary();
+            display::refresh_async(true);
+        }
         Op::BarHere => {
             // the topbar reads the list once a second
-            if let (Some(key), Some(on)) = (display::selected_key(), bar_here_on()) {
+            if let (Some(key), Some(on)) = (display::snapshot().and_then(|s| s.selected_key), bar_here_on()) {
                 let _ = winrust_common::bar_displays::set_hidden(&key, on);
             }
             bar_here_changed();
         }
         Op::Hdr => {
-            if let Some(on) = display::hdr() {
+            if let Some(on) = display::snapshot().and_then(|s| s.hdr) {
                 display::set_hdr(!on);
+                display::refresh_async(true);
             }
         }
         Op::Bt => {
@@ -126,6 +131,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             }
         }
         Op::FwDomain | Op::FwPrivate | Op::FwPublic | Op::SmartScreen | Op::Pua | Op::EdgeSmartScreen | Op::EdgePua | Op::Cfa | Op::MemoryIntegrity => security::toggle(op),
+        Op::Personal(id) => personal::toggle(id),
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
         Op::Proxy => unsafe { open_prompt(_hwnd, Prompt::Proxy(false)) },
@@ -287,7 +293,7 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
             });
             load_pers_async();
         }
-        let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
+        let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(|| display::snapshot().map(|s| s.layout)).flatten()) };
         APP.with_borrow_mut(|a| {
             a.apps = apps;
             if let Some(l) = layout {
@@ -346,6 +352,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
             }
         });
         match i {
+            0 => display::refresh_async(true), // the helper reads the displays; rows land as WM_DISPLAY
             APPS_PAGE => open_apps_filter(hwnd, false),
             NET_PAGE => {
                 wifi::scan();
@@ -573,6 +580,14 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         if let Some(folder) = sys::pick_folder(hwnd) {
                             look::set_slideshow_folder(&folder);
                             say(t!("Слайд-шоу включено", "Slideshow on", ja: "スライドショーを開始しました", pt: "Apresentação ativada", zh: "幻灯片已开启", tw: "投影片放映已開啟", ko: "슬라이드 쇼가 켜졌습니다").into());
+                        }
+                    }
+                    Cmd::WeatherPlace => open_prompt(hwnd, Prompt::WeatherPlace),
+                    Cmd::CountdownDate => open_prompt(hwnd, Prompt::CountdownDate),
+                    Cmd::CountdownLabel => open_prompt(hwnd, Prompt::CountdownLabel),
+                    Cmd::PhotoFolder => {
+                        if let Some(folder) = sys::pick_folder(hwnd) {
+                            personal::set_photo_folder(&folder);
                         }
                     }
                     Cmd::SlideshowOff => {

@@ -4,8 +4,9 @@
 //! (Discord) keep it; apps without one (a browser) are routed from here. Routing uses the same undocumented
 //! Windows.Media.Internal.AudioPolicyConfig factory Windows' own volume mixer and EarTrumpet use: there is no
 //! documented API to move another app's stream, and its interface GUID changed between Windows builds, so the
-//! factory is only called when its GUID is one of the known ones below; on an unknown build routing reports
-//! unavailable instead of calling into a vtable that may have moved. That factory is only ever called in a
+//! factory is only called when its GUID is one of the known ones below (19041's pre-21H2 GUID included,
+//! asked for directly: asking for IInspectable is refused there); on an unknown build routing reports
+//! unavailable with the reason instead of calling into a vtable that may have moved. That factory is only ever called in a
 //! helper copy of this exe (`--audio-route`, killed on a timeout), so even a fault in its vtable costs the
 //! helper, never this window. Reading (the meter poll, the session enumeration, the device lists, the
 //! routing answers) runs on one background worker with a generation; the window and paint only look up
@@ -160,6 +161,8 @@ pub struct SoundState {
     pub known: bool,
     pub apps: Vec<AppSess>,
     pub routing: bool,
+    /// Why routing is unavailable (a code rows.rs turns into words); "" when it works.
+    pub routing_reason: String,
     /// (device id, name, is default) of the active outputs and inputs.
     pub outputs: Vec<(String, String, bool)>,
     pub inputs: Vec<(String, String, bool)>,
@@ -171,7 +174,7 @@ pub struct SoundState {
     pub format: String,
 }
 
-static STATE: Mutex<SoundState> = Mutex::new(SoundState { known: false, apps: vec![], routing: false, outputs: vec![], inputs: vec![], routed: vec![], out_name: String::new(), in_name: String::new(), format: String::new() });
+static STATE: Mutex<SoundState> = Mutex::new(SoundState { known: false, apps: vec![], routing: false, routing_reason: String::new(), outputs: vec![], inputs: vec![], routed: vec![], out_name: String::new(), in_name: String::new(), format: String::new() });
 
 pub fn state() -> SoundState {
     STATE.lock().map(|s| s.clone()).unwrap_or_default()
@@ -417,7 +420,7 @@ fn read_all(force: bool) -> (Snap, SoundState) {
         state.out_name = state.outputs.iter().find(|d| d.2).map_or_else(|| "\u{2014}".into(), |d| d.1.clone());
         state.in_name = state.inputs.iter().find(|d| d.2).map_or_else(|| "\u{2014}".into(), |d| d.1.clone());
         state.format = mix_format();
-        state.routing = routing_probe();
+        (state.routing, state.routing_reason) = routing_probe();
         state.routed = if state.routing {
             let mut pids: Vec<u32> = state.apps.iter().map(|a| a.pid).filter(|&pid| pid != 0).collect();
             pids.sort_unstable();
@@ -509,11 +512,14 @@ pub fn set_mute(mic: bool, m: bool) {
 use std::ffi::c_void;
 use windows::core::{GUID, HRESULT, HSTRING};
 
-/// The AudioPolicyConfig factory interface GUIDs seen in the wild (pre-21H1, 21H1/Win11, Win10 16299).
-/// A factory whose last IInspectable IID is none of these is never called: its vtable may differ.
+/// The AudioPolicyConfig factory interface GUIDs seen in the wild:
+/// 2a59116d = Windows 10 before 21H2 (the owner's build 19041 included),
+/// ab3d4648 = 21H2 / Windows 11, 32aa8e18 = Windows 10.0.16299. The vtable
+/// layout (Set at slot 25, Get at 26) is the same for all three; only the
+/// IID changed. A factory that proves none of these is never called.
 const POLICY_GUIDS: [GUID; 3] = [
-    GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258),
     GUID::from_u128(0xab3d4648_e242_459f_b02f_541c70306324),
+    GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258),
     GUID::from_u128(0x32aa8e18_6496_4e24_9f94_b800e7eccc45),
 ];
 
@@ -526,81 +532,156 @@ unsafe fn release(this: *mut c_void) {
     unsafe { f(this) };
 }
 
-/// The factory interface this Windows build proved to have (None: none of
-/// the known ones), and when that was read. Only the `--audio-route` helper
-/// asks; the answer is kept for a minute inside that one call.
-static POLICY_GUID: Mutex<Option<(Option<GUID>, std::time::Instant)>> = Mutex::new(None);
-static POLICY_BUSY: AtomicBool = AtomicBool::new(false);
+/// Why routing cannot be called, as a short code the page turns into words.
+/// "unknown-guid": the factory answered but with an interface we do not
+/// know; "factory-missing": no activation path produced the factory at all.
+type RouteErr = &'static str;
 
-/// Which known factory interface this build has, if any. The factory is
-/// asked as IInspectable: asking through the IUnknown pointer instead
-/// reads vtable slot 3 of a vtable that may have only the three IUnknown
-/// slots, which is a call through whatever pointer follows it — the
-/// Sound page crash. Every reported IID is checked, not just the last:
-/// the order GetIids reports them in is not promised.
-fn policy_guid() -> Option<GUID> {
-    if let Ok(c) = POLICY_GUID.lock() {
-        if let Some((guid, at)) = *c {
-            if at.elapsed() < std::time::Duration::from_secs(60) {
-                return guid;
-            }
-        }
-    }
-    if POLICY_BUSY.swap(true, Relaxed) {
-        return POLICY_GUID.lock().ok().and_then(|c| *c).and_then(|(guid, _)| guid);
-    }
-    let guid = unsafe {
-        let name = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
-        windows::Win32::System::WinRT::RoGetActivationFactory::<IInspectable>(&name).ok().and_then(|factory| {
-            let this = factory.as_raw();
-            // IInspectable::GetIids is vtable slot 3 of the IInspectable vtable
-            let get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT = slot(this, 3);
-            let (mut count, mut iids) = (0u32, std::ptr::null_mut::<GUID>());
-            let ok = get_iids(this, &mut count, &mut iids).is_ok() && !iids.is_null() && count <= 64;
-            let found = ok.then(|| (0..count as usize).map(|i| *iids.add(i)).find(|g| POLICY_GUIDS.contains(g))).flatten();
-            if !iids.is_null() {
-                windows::Win32::System::Com::CoTaskMemFree(Some(iids.cast()));
-            }
-            found
-        })
-    };
-    POLICY_BUSY.store(false, Relaxed);
-    if let Ok(mut c) = POLICY_GUID.lock() {
-        *c = Some((guid, std::time::Instant::now()));
-    }
-    guid
+#[link(name = "combase")]
+unsafe extern "system" {
+    fn RoGetActivationFactory(class: *mut c_void, iid: *const GUID, factory: *mut *mut c_void) -> HRESULT;
 }
 
-/// The validated AudioPolicyConfig factory (caller releases), or None when this Windows build's
-/// factory is unknown or absent: routing is then unavailable, never guessed.
-fn policy_factory() -> Option<*mut c_void> {
-    let guid = policy_guid()?;
+/// QueryInterface on a factory pointer for one known GUID.
+unsafe fn qi_known(this: *mut c_void, guid: &GUID) -> Option<*mut c_void> {
     unsafe {
-        let name = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
-        let factory = windows::Win32::System::WinRT::RoGetActivationFactory::<IInspectable>(&name).ok()?;
-        let this = factory.as_raw();
         let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = slot(this, 0);
         let mut out = std::ptr::null_mut();
-        if qi(this, &guid, &mut out).is_err() || out.is_null() {
-            return None;
-        }
-        Some(out) // `factory` drops here, releasing the activation reference; `out` holds its own
+        (qi(this, guid, &mut out).is_ok() && !out.is_null()).then_some(out)
     }
 }
 
-/// True when per-app routing can be called safely on this Windows build.
-/// Helper process only; the window reads `state().routing`.
-fn routing_available() -> bool {
-    policy_guid().is_some()
+/// The known GUIDs an IInspectable factory reports, if it reports any.
+/// IInspectable::GetIids is vtable slot 3 of the IInspectable vtable;
+/// asking through an IUnknown pointer instead would call through whatever
+/// follows its three slots.
+unsafe fn reported_known(this: *mut c_void) -> Option<GUID> {
+    unsafe {
+        let get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT = slot(this, 3);
+        let (mut count, mut iids) = (0u32, std::ptr::null_mut::<GUID>());
+        let ok = get_iids(this, &mut count, &mut iids).is_ok() && !iids.is_null() && count <= 64;
+        let found = ok.then(|| (0..count as usize).map(|i| *iids.add(i)).find(|g| POLICY_GUIDS.contains(g))).flatten();
+        if !iids.is_null() {
+            windows::Win32::System::Com::CoTaskMemFree(Some(iids.cast()));
+        }
+        found
+    }
 }
 
-/// The output device id Windows persisted for this app, if any (None: it follows the default,
-/// or routing is unavailable on this build). Helper process only.
+/// The validated AudioPolicyConfig factory (caller releases).
+///
+/// Three activation paths, in order, all inside the helper process:
+/// 1. RoGetActivationFactory asking for each known factory IID directly.
+///    This is the path EarTrumpet/SoundSwitch use, and the one that works
+///    on build 19041: asking for IInspectable instead (the old code) is
+///    refused there, which read as "not available on this PC" even though
+///    the 19041 GUID (2a59116d, pre-21H2) was already in the known list.
+/// 2. AudioSes.dll's own DllGetActivationFactory, bypassing the WinRT
+///    activation lookup, then GetIids validation + QueryInterface.
+/// 3. RoGetActivationFactory as IInspectable, GetIids validation + QI.
+/// Only a factory that proves a known GUID is ever called through.
+fn policy_factory() -> Result<*mut c_void, RouteErr> {
+    let name = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+    let mut unknown = false;
+    unsafe {
+        // 1. each known IID directly
+        for guid in &POLICY_GUIDS {
+            let mut out = std::ptr::null_mut();
+            let hr = RoGetActivationFactory(std::mem::transmute_copy(&name), guid, &mut out);
+            if hr.is_ok() && !out.is_null() {
+                return Ok(out);
+            }
+        }
+        // 2. AudioSes.dll DllGetActivationFactory
+        if let Some(factory) = audioses_factory(&name) {
+            match reported_known(factory) {
+                Some(guid) => {
+                    let out = qi_known(factory, &guid);
+                    release(factory);
+                    if let Some(out) = out {
+                        return Ok(out);
+                    }
+                }
+                None => {
+                    unknown = true;
+                    release(factory);
+                }
+            }
+        }
+        // 3. activation as IInspectable
+        if let Ok(factory) = windows::Win32::System::WinRT::RoGetActivationFactory::<IInspectable>(&name) {
+            let this = factory.as_raw();
+            match reported_known(this) {
+                Some(guid) => {
+                    if let Some(out) = qi_known(this, &guid) {
+                        return Ok(out); // `factory` drops here; `out` holds its own reference
+                    }
+                }
+                None => unknown = true,
+            }
+        }
+    }
+    Err(if unknown { "unknown-guid" } else { "factory-missing" })
+}
+
+/// The factory from AudioSes.dll itself (System32 only), as a raw
+/// IInspectable pointer the caller releases, or None when the DLL or its
+/// export is absent.
+unsafe fn audioses_factory(name: &HSTRING) -> Option<*mut c_void> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    unsafe {
+        let dll: Vec<u16> = "AudioSes.dll\0".encode_utf16().collect();
+        let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"DllGetActivationFactory".as_ptr() as *const u8)?;
+        let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT = std::mem::transmute(proc);
+        let mut out = std::ptr::null_mut();
+        (get(std::mem::transmute_copy(name), &mut out).is_ok() && !out.is_null()).then_some(out)
+    }
+}
+
+/// The persisted form of a render endpoint id, which is what
+/// SetPersistedDefaultAudioEndpoint expects and Get returns: the raw
+/// MMDevice id ("{0.0.0.00000000}.{guid}") wrapped as a device-interface
+/// path. Handing over the raw id (the old code) is refused or ignored, so
+/// routing looked unavailable even where the factory answered.
+fn wrap_device(id: &str) -> String {
+    if id.is_empty() || id.starts_with(r"\\?\") {
+        id.to_string()
+    } else {
+        format!(r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}")
+    }
+}
+
+/// A persisted endpoint id back to the raw MMDevice id the device list uses.
+fn unwrap_device(id: &str) -> String {
+    let body = id.strip_prefix(r"\\?\SWD#MMDEVAPI#").unwrap_or(id);
+    for suffix in ["#{e6327cad-dcec-4949-ae8a-991e976a79d2}", "#{2eef81be-33fa-4800-9670-1cd474972c3f}"] {
+        if let Some(raw) = body.strip_suffix(suffix) {
+            return raw.to_string();
+        }
+    }
+    body.to_string()
+}
+
+/// Ok when per-app routing can be called safely on this Windows build.
+/// Helper process only; the window reads `state().routing`.
+fn routing_available() -> Result<(), RouteErr> {
+    let f = policy_factory()?;
+    unsafe { release(f) };
+    Ok(())
+}
+
+/// The output device id Windows persisted for this app, as a raw MMDevice
+/// id (None: it follows the default, or routing is unavailable).
+/// Helper process only.
 fn app_output(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let f = policy_factory()?;
+    let f = policy_factory().ok()?;
     let out = unsafe {
         // GetPersistedDefaultAudioEndpoint: vtable slot 26 (pid, flow eRender=0, role eConsole=0, &HSTRING)
         let get: unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut *mut c_void) -> HRESULT = slot(f, 26);
@@ -609,30 +690,31 @@ fn app_output(pid: u32) -> Option<String> {
         // taking ownership of the returned HSTRING frees it on drop, on the
         // failure path too (a failed call may still have filled it in)
         let text = (!hs.is_null()).then(|| std::mem::transmute::<*mut c_void, HSTRING>(hs).to_string());
-        ok.then_some(text).flatten().filter(|s| !s.is_empty())
+        ok.then_some(text).flatten().map(|s| unwrap_device(&s)).filter(|s| !s.is_empty())
     };
     unsafe { release(f) };
     out
 }
 
-/// Routes one app to an output device id (empty id: back to the system default). Windows persists
-/// the choice per app and rebinds its stream; some apps only move on their next playback. False when
-/// routing is unavailable or Windows refused (e.g. the app has no audio session right now).
-/// Helper process only.
+/// Routes one app to an output device id (empty id: back to the system
+/// default). Windows persists the choice per app and rebinds its stream;
+/// some apps only move on their next playback. The choice is read back
+/// before success is reported. Helper process only.
 fn set_app_output(pid: u32, device_id: &str) -> bool {
     if pid == 0 {
         return false;
     }
-    let Some(f) = policy_factory() else { return false };
+    let Ok(f) = policy_factory() else { return false };
     let ok = unsafe {
         // SetPersistedDefaultAudioEndpoint: vtable slot 25 (pid, flow, role, HSTRING device id)
         let set: unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut c_void) -> HRESULT = slot(f, 25);
-        let hs = HSTRING::from(device_id);
+        let hs = HSTRING::from(wrap_device(device_id));
         // console + multimedia roles, like Windows' own mixer; communications stays the app's business
         [0, 1].iter().all(|&role| set(f, pid, 0, role, std::mem::transmute_copy(&hs)).is_ok())
     };
     unsafe { release(f) };
-    ok
+    // read back: a call Windows accepted but did not persist is not success
+    ok && app_output(pid).as_deref().unwrap_or("") == device_id
 }
 
 // ---- the routing helper process ----
@@ -674,23 +756,29 @@ fn route_helper(args: &[&str]) -> Option<String> {
     }
 }
 
-static ROUTING_CACHE: Mutex<Option<(bool, std::time::Instant)>> = Mutex::new(None);
+static ROUTING_CACHE: Mutex<Option<((bool, String), std::time::Instant)>> = Mutex::new(None);
 
 /// Whether routing answers on this build, asked of the helper at most once
 /// a minute (the worker's full read). A dead helper is "not available".
-fn routing_probe() -> bool {
+fn routing_probe() -> (bool, String) {
     if let Ok(c) = ROUTING_CACHE.lock() {
-        if let Some((ok, at)) = *c {
+        if let Some((answer, at)) = &*c {
             if at.elapsed() < std::time::Duration::from_secs(60) {
-                return ok;
+                return answer.clone();
             }
         }
     }
-    let ok = route_helper(&["probe"]).is_some_and(|answer| answer == "ok");
+    // a helper that never answers (fault/hang in the undocumented factory)
+    // is its own honest reason, not the same as an unknown GUID
+    let answer = match route_helper(&["probe"]).as_deref() {
+        Some("ok") => (true, String::new()),
+        Some(other) => (false, other.strip_prefix("no:").unwrap_or("factory-missing").to_string()),
+        None => (false, "helper-dead".to_string()),
+    };
     if let Ok(mut c) = ROUTING_CACHE.lock() {
-        *c = Some((ok, std::time::Instant::now()));
+        *c = Some((answer.clone(), std::time::Instant::now()));
     }
-    ok
+    answer
 }
 
 /// Routes one app from the window: the helper does the undocumented call in
@@ -711,7 +799,10 @@ pub fn run_route_helper(args: &[String]) -> i32 {
     init();
     match args {
         [cmd] if cmd == "probe" => {
-            println!("{}", if routing_available() { "ok" } else { "no" });
+            match routing_available() {
+                Ok(()) => println!("ok"),
+                Err(code) => println!("no:{code}"),
+            }
             0
         }
         [cmd, pid] if cmd == "get" => match pid.parse::<u32>() {
@@ -742,6 +833,17 @@ mod tests {
         assert!(!SoundState::default().known);
         assert_eq!(volume(Src::Out), None);
         assert_eq!(peak_src(Src::App(1, 2)), 0.0);
+    }
+
+    #[test]
+    fn device_ids_wrap_and_unwrap() {
+        let raw = "{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}";
+        let wrapped = wrap_device(raw);
+        assert_eq!(wrapped, r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
+        assert_eq!(unwrap_device(&wrapped), raw);
+        assert_eq!(wrap_device(""), "");
+        assert_eq!(wrap_device(&wrapped), wrapped); // already persisted form
+        assert_eq!(unwrap_device(raw), raw);
     }
 
     #[test]

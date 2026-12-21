@@ -46,6 +46,7 @@ mod labels;
 mod live;
 mod thumbs;
 mod look;
+mod personal;
 mod rows;
 mod security;
 mod startup;
@@ -153,6 +154,7 @@ enum Op {
     HotPass, // asks for the hotspot's password
     UiLang, // the language of every WinRust program
     Look(u8), // a setting of the WinRust bar, see look.rs
+    Personal(u8), // widgets / taskbar material / macOS surfaces, see personal.rs
     WinRustAutoUpdate, // turns WinRust's scheduled auto-update on/off
     LiveScreen, // which display the video rows below act on
     LiveVolume,
@@ -250,6 +252,10 @@ enum Cmd {
     ResetTheme,
     SlideshowFolder,
     SlideshowOff,
+    WeatherPlace,
+    PhotoFolder,
+    CountdownDate,
+    CountdownLabel,
     DefaultApps,
     /// Defender's command line tool with these arguments.
     Defender(&'static [&'static str]),
@@ -366,6 +372,9 @@ enum Prompt {
     HotPass,
     /// The name of the theme being saved.
     ThemeName,
+    WeatherPlace,
+    CountdownDate,
+    CountdownLabel,
     /// Hand-typed DNS servers for one adapter (its GUID and name).
     Dns(String, String),
 }
@@ -397,6 +406,7 @@ static BY_DATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// The colours of the shared WinRust style (the topbar settings window picks it), derived once per paint: quiet surfaces a few
 /// percent lighter than the background, hairline separators, one accent.
+#[derive(Clone, Copy)]
 struct Theme {
     bg: u32,
     side: u32,
@@ -408,6 +418,8 @@ struct Theme {
     dim: u32,
     off: u32,
     square: bool,
+    light: bool, // a light style: paint asks the snapshot, not the style files
+    plain: bool, // no backdrop pattern to smear while scrolling
 }
 
 use winrust_common::style::rgb;
@@ -471,6 +483,7 @@ const WM_APPS: u32 = 0x8000 + 5; // WM_APP + 5: lParam is a Box<(generation, Vec
 const WM_THUMB: u32 = 0x8000 + 6; // WM_APP + 6: lParam is a Box<thumbs::Done>, a picture made in the background
 const WM_PERS: u32 = 0x8000 + 7; // WM_APP + 7: lParam is a Box<rows::PersStage>, one stage of the Personalization page
 const WM_SOUND: u32 = 0x8000 + 8; // WM_APP + 8: the sound worker read again; wParam 1 = the rows changed, 0 = meters only
+const WM_DISPLAY: u32 = 0x8000 + 9; // WM_APP + 9: the display helper left a fresh snapshot (display.rs)
 
 const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
 const APP_SEARCH: i32 = 101; // the global search in the sidebar
@@ -489,13 +502,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // a message that owns a Box (a finished picture, a Personalization
             // stage, a note) is re-posted, not dropped: dropping WM_PERS
             // would leave the page loading for good, and the Box would leak
-            if matches!(msg, WM_THUMB | WM_PERS | WM_NOTE | WM_APPS) || msg == wifi::WM_WIFI || msg == winrust_common::style::msg() || msg == winrust_common::shortcuts::msg() {
+            if matches!(msg, WM_THUMB | WM_PERS | WM_NOTE | WM_APPS | WM_DISPLAY) || msg == wifi::WM_WIFI || msg == winrust_common::style::msg() || msg == winrust_common::shortcuts::msg() {
                 PostMessageW(hwnd, msg, wp, lp);
             }
             return 0;
         }
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
+            draw::forget_paint_caches();
             frame(hwnd);
             winrust_common::icons::apply(hwnd, 1);
             InvalidateRect(hwnd, null(), 0);
@@ -517,6 +531,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_ERASEBKGND => 1,
             WM_SIZE | WM_SETTINGCHANGE => {
+                if msg == WM_SETTINGCHANGE {
+                    display::refresh_async(false); // a display may have come or gone; the helper re-reads it
+                }
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
                 let mut rc: RECT = std::mem::zeroed();
@@ -702,6 +719,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
+            WM_DISPLAY => {
+                // the display helper's snapshot landed: rebuild the page
+                // from it (rows and layout), never from native reads here
+                if APP.with_borrow(|a| a.page == 0 && a.nav_query.trim().is_empty()) {
+                    refresh_page(hwnd);
+                }
+                0
+            }
             WM_REFRESH => {
                 if let Some(m) = bt::take_note() {
                     APP.with_borrow_mut(|a| a.msg = Some(m));
@@ -859,6 +884,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                     } else {
                         display::select_monitor(d.idx); // a click picks the display the rows below act on
+                        display::refresh_async(true);
                     }
                     refresh_page(hwnd);
                     InvalidateRect(hwnd, null(), 0);
@@ -914,6 +940,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--power") {
         std::process::exit(power::run_cli(&args[2..])); // elevated helper for fast startup
     }
+    if args.get(1).map(String::as_str) == Some("--display-probe") {
+        std::process::exit(display::run_probe(args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0))); // the Display page's native reads, away from the window
+    }
     if args.get(1).map(String::as_str) == Some("--audio-route") {
         std::process::exit(audio::run_route_helper(&args[2..])); // the per-app routing helper, away from the window
     }
@@ -937,7 +966,7 @@ fn main() {
         SetProcessDPIAware();
         let dpi = GetDpiForSystem() as i32;
         let start = start_page(std::env::args().nth(1).as_deref());
-        let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
+        let (pg, lay) = (pages(), Vec::new()); // the displays are read by the helper (display.rs), never here
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout, a.history) = (pg, start.unwrap_or(0), dpi, lay, nav::load_history()));
         refresh_fonts();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));

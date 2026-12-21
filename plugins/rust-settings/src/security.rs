@@ -1031,17 +1031,14 @@ pub(super) fn click_card(hwnd: HWND, idx: usize) -> bool {
 
 unsafe fn stroke_round(dc: HDC, r: RECT, color: u32, width: f32, d: i32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
-    let mut g = null_mut();
     unsafe {
-        if GdipCreateFromHDC(dc, &mut g) != Ok || g.is_null() {
-            return;
-        }
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        let Some(g) = draw::gp(dc) else { return };
         let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
         let d = (d as f32).min(w).min(h).max(0.0);
         let mut path = null_mut();
-        GdipCreatePath(FillModeAlternate, &mut path);
+        if GdipCreatePath(FillModeAlternate, &mut path) != Ok || path.is_null() {
+            return;
+        }
         if d > 0.5 {
             GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
             GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
@@ -1057,8 +1054,9 @@ unsafe fn stroke_round(dc: HDC, r: RECT, color: u32, width: f32, d: i32) {
             GdipDrawPath(g, pen, path);
             GdipDeletePen(pen);
         }
-        GdipDeletePath(path);
-        GdipDeleteGraphics(g);
+        if !path.is_null() {
+            GdipDeletePath(path);
+        }
     }
 }
 
@@ -1166,14 +1164,8 @@ unsafe fn stroke_poly(g: *mut windows_sys::Win32::Graphics::GdiPlus::GpGraphics,
 /// Crisp 38x38 vector card icon on a 24x24 grid + concentric vector status badge and corner hint.
 unsafe fn draw_card_art(dc: HDC, r: RECT, idx: usize, badge: Badge, is_ext: bool, dpi: i32, bg: u32, icon_color: u32, hint_color: u32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
-    let mut g = null_mut();
     unsafe {
-        if GdipCreateFromHDC(dc, &mut g) != Ok || g.is_null() {
-            return;
-        }
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-
+        let Some(g) = draw::gp(dc) else { return };
         let s = dpi as f32 / 96.0;
         let ox = r.left as f32 + 16.0 * s;
         let oy = r.top as f32 + 16.0 * s;
@@ -1356,8 +1348,6 @@ unsafe fn draw_card_art(dc: HDC, r: RECT, idx: usize, badge: Badge, is_ext: bool
             }
             GdipDeletePen(hpen);
         }
-
-        GdipDeleteGraphics(g);
     }
 }
 

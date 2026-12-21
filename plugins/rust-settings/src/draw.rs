@@ -11,11 +11,35 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
+thread_local! {
+    /// The paint theme snapshot and when it was read. pal()/card()/style()
+    /// re-read the shared look files at most once a second, but each call
+    /// still walks mutexes and the theme cache; paint asked several times a
+    /// frame. The snapshot is rebuilt at most twice a second and dropped at
+    /// once on the style broadcast, so paint itself touches no file.
+    static THEME_SNAP: std::cell::Cell<Option<(std::time::Instant, Theme)>> = const { std::cell::Cell::new(None) };
+    static FONT_CHECK: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn theme() -> Theme {
+    if let Some((at, t)) = THEME_SNAP.get() {
+        if at.elapsed() < std::time::Duration::from_millis(500) {
+            return t;
+        }
+    }
     let p = winrust_common::style::pal();
     let up = |t: f32| mix(p.bg, p.text, t);
     let card = winrust_common::style::card();
-    Theme { bg: p.bg, side: up(0.03), card, sep: up(0.1), hover: mix(card, p.text, 0.045), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), square: winrust_common::style::style().square() }
+    let style = winrust_common::style::style();
+    let t = Theme { bg: p.bg, side: up(0.03), card, sep: up(0.1), hover: mix(card, p.text, 0.045), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), square: style.square(), light: style.light(), plain: !matches!(style, Style::Road | Style::Ruby | Style::Win98) };
+    THEME_SNAP.set(Some((std::time::Instant::now(), t)));
+    t
+}
+
+/// The look changed elsewhere (style broadcast): the next paint re-reads it.
+pub(super) fn forget_paint_caches() {
+    THEME_SNAP.set(None);
+    FONT_CHECK.set(None);
 }
 
 static GDIPLUS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -31,8 +55,58 @@ pub(super) fn gdiplus_ok() -> bool {
     GDIPLUS_OK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges;
-/// a GDI+ graphics per call keeps the order with the GDI text in between and follows the DC's clip.
+thread_local! {
+    /// One GDI+ graphics for the whole paint, keyed by the DC and its clip
+    /// box. Creating and deleting a graphics (and a path) per shape, icon
+    /// and mark was the bulk of the 101 ms average frame: dozens of shapes
+    /// a frame each paid GdipCreateFromHDC. Drawing through the shared
+    /// graphics is still immediate, so order against the GDI/DirectWrite
+    /// text between shapes is kept; a changed clip box makes a fresh one.
+    /// `end_gp` runs before the paint DC is deleted.
+    static GP: std::cell::Cell<Option<(isize, RECT, isize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The shared GDI+ graphics for `dc` at its current clip, or None when
+/// GDI+ is unavailable. Callers draw through it and never delete it.
+pub(super) unsafe fn gp(dc: HDC) -> Option<*mut windows_sys::Win32::Graphics::GdiPlus::GpGraphics> {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    unsafe {
+        if !gdiplus_ok() || dc.is_null() {
+            return None;
+        }
+        let mut clip: RECT = std::mem::zeroed();
+        GetClipBox(dc, &mut clip);
+        if let Some((was_dc, was_clip, g)) = GP.get() {
+            if was_dc == dc as isize && (was_clip.left, was_clip.top, was_clip.right, was_clip.bottom) == (clip.left, clip.top, clip.right, clip.bottom) && g != 0 {
+                return Some(g as *mut GpGraphics);
+            }
+            if g != 0 {
+                GdipDeleteGraphics(g as *mut GpGraphics);
+            }
+            GP.set(None);
+        }
+        let mut g = null_mut();
+        if GdipCreateFromHDC(dc, &mut g) != Ok || g.is_null() {
+            return None;
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        GP.set(Some((dc as isize, clip, g as isize)));
+        Some(g)
+    }
+}
+
+/// Drops the shared graphics before its DC goes away (end of paint).
+pub(super) fn end_gp() {
+    if let Some((_, _, g)) = GP.take() {
+        if g != 0 && gdiplus_ok() {
+            unsafe { windows_sys::Win32::Graphics::GdiPlus::GdipDeleteGraphics(g as *mut _) };
+        }
+    }
+}
+
+/// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges,
+/// through the paint's shared graphics (see `gp`).
 pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     unsafe {
@@ -54,17 +128,11 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
             DeleteObject(b as _);
             return;
         }
-        let mut g = null_mut();
-        if GdipCreateFromHDC(dc, &mut g) != Ok || g.is_null() {
-            return;
-        }
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        let Some(g) = gp(dc) else { return };
         let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
         let d = (d as f32).min(w).min(h);
         let mut path = null_mut();
         if GdipCreatePath(FillModeAlternate, &mut path) != Ok || path.is_null() {
-            GdipDeleteGraphics(g);
             return;
         }
         GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
@@ -96,7 +164,6 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
             GdipFillPath(g, br as *mut GpBrush, path);
         }
         GdipDeletePath(path);
-        GdipDeleteGraphics(g);
     }
 }
 
@@ -108,12 +175,25 @@ pub(super) unsafe fn text(dc: HDC, font: isize, s: &str, r: RECT, color: u32, fl
     }
 }
 
-/// Width of one line of `s` in `font` (device px).
+/// Width of one line of `s` in `font` (device px), cached by (font, text):
+/// the same labels are measured every frame, and measuring builds a
+/// DirectWrite layout each time.
 pub(super) unsafe fn text_width(dc: HDC, font: isize, s: &str) -> i32 {
-    unsafe {
+    thread_local! { static WIDTHS: RefCell<Vec<(isize, String, i32)>> = const { RefCell::new(Vec::new()) } }
+    if let Some(w) = WIDTHS.with_borrow(|c| c.iter().find(|(f, t, _)| *f == font && t == s).map(|e| e.2)) {
+        return w;
+    }
+    let w = unsafe {
         SelectObject(dc, font as _);
         winrust_common::dwrite::measure_text(dc, s, 0, DT_SINGLELINE | DT_NOPREFIX).0
-    }
+    };
+    WIDTHS.with_borrow_mut(|c| {
+        if c.len() >= 256 {
+            c.clear(); // labels changed language or page: start over
+        }
+        c.push((font, s.to_string(), w));
+    });
+    w
 }
 
 /// Left and right edge of the content column (device px): at most `COL_MAX`
@@ -209,6 +289,12 @@ pub(super) fn refresh_fonts() {
 /// body font before the old one is deleted: a field left holding a deleted
 /// HFONT can paint with whatever GDI reuses the handle for.
 pub(super) fn refresh_fonts_for(hwnd: HWND) {
+    // paint calls this every frame; the face/size behind it re-read the
+    // theme file. Twice a second is plenty (the style broadcast clears it).
+    if !hwnd.is_null() && APP.with_borrow(|a| a.fonts[0] != 0) && FONT_CHECK.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500)) {
+        return;
+    }
+    FONT_CHECK.set(Some(std::time::Instant::now()));
     let mono = winrust_common::style::style().mono();
     let face_now = format!("{}:{}", winrust_common::style::ui_face(), winrust_common::style::ui_font_size());
     APP.with_borrow_mut(|a| {
@@ -542,7 +628,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             // stepping the scroll on a sidebar-only paint would move the
             // animation without drawing the content it belongs to
             let scroll = if content_dirty { home::FX.with_borrow_mut(|f| f.scroll(p(target))) } else { p(target) };
-            let plain = !matches!(winrust_common::style::style(), Style::Road | Style::Ruby | Style::Win98); // no backdrop to smear
+            let plain = t.plain; // no backdrop to smear (from the theme snapshot)
             let shift = SCROLLED.get().filter(|&(page, _)| {
                 content_dirty && kept && plain && !searching && !sec_home && page == a.page && a.pick.is_none() && a.msg.is_none() && a.prompt.is_none() && a.pending == 0 && a.drag.is_none() && a.arr.is_none() && home::FX.with_borrow(|f| f.settled())
             });
@@ -622,7 +708,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             // the preview picture and the playing marks were read with the page
             // in the background; paint reads no file for them
             let shown = shown_picture();
-            let arrange_sel = if a.page == 0 { display::selected_index() } else { 0 };
+            let arrange_sel = if a.page == 0 { display::snapshot_sel() } else { 0 }; // paint never enumerates displays
             for (i, row) in pg.rows.iter().enumerate().skip(((scroll - p(8)) / p(ROW_H).max(1)).max(0) as usize) {
                 let y = p(ROWS_TOP + ROW_H * i as i32) - scroll;
                 if y > band.1 {
@@ -884,6 +970,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let ask = match pr {
                     Prompt::HotName => t!("Имя точки доступа", "Hotspot name", ja: "ホットスポット名", pt: "Nome do hotspot", zh: "热点名称", cs: "Název hotspotu", es: "Nombre del punto de acceso", de: "Name des Hotspots", fr: "Nom du point d’accès", tr: "Erişim noktası adı", tw: "熱點名稱", ko: "핫스폿 이름").into(),
                     Prompt::HotPass => t!("Новый пароль точки доступа (от 8 до 63 символов)", "New hotspot password (8 to 63 characters)", ja: "ホットスポットの新しいパスワード（8～63文字）", pt: "Nova senha do hotspot (8 a 63 caracteres)", zh: "新的热点密码（8 到 63 个字符）", cs: "Nové heslo hotspotu (8 až 63 znaků)", es: "Nueva contraseña del punto de acceso (8 a 63 caracteres)", de: "Neues Hotspot-Kennwort (8 bis 63 Zeichen)", fr: "Nouveau mot de passe du point d’accès (8 à 63 caractères)", tr: "Yeni erişim noktası parolası (8-63 karakter)", tw: "新的熱點密碼（8 到 63 個字元）", ko: "새 핫스폿 비밀번호(8~63자)").into(),
+                    Prompt::WeatherPlace => t!("Город для погоды", "Weather city", ja: "天気の都市", pt: "Cidade do tempo", zh: "天气城市", cs: "Město pro počasí", es: "Ciudad del tiempo", de: "Stadt für Wetter", fr: "Ville météo", tr: "Hava durumu şehri", tw: "天氣城市", ko: "날씨 도시").into(),
+                    Prompt::CountdownDate => t!("Дата события (ГГГГ-ММ-ДД)", "Event date (YYYY-MM-DD)", ja: "イベントの日付 (YYYY-MM-DD)", pt: "Data do evento (AAAA-MM-DD)", zh: "事件日期 (YYYY-MM-DD)", cs: "Datum události (RRRR-MM-DD)", es: "Fecha del evento (AAAA-MM-DD)", de: "Ereignisdatum (JJJJ-MM-TT)", fr: "Date de l'événement (AAAA-MM-JJ)", tr: "Etkinlik tarihi (YYYY-AA-GG)", tw: "事件日期 (YYYY-MM-DD)", ko: "이벤트 날짜 (YYYY-MM-DD)").into(),
+                    Prompt::CountdownLabel => t!("Название события", "Event name", ja: "イベント名", pt: "Nome do evento", zh: "事件名称", cs: "Název události", es: "Nombre del evento", de: "Ereignisname", fr: "Nom de l'événement", tr: "Etkinlik adı", tw: "事件名稱", ko: "이벤트 이름").into(),
                     Prompt::ThemeName => t!("Название темы", "Theme name", ja: "テーマ名", pt: "Nome do tema", zh: "主题名称", cs: "Název motivu", es: "Nombre del tema", de: "Name des Designs", fr: "Nom du thème", tr: "Tema adı", tw: "佈景主題名稱", ko: "테마 이름").into(),
                     Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称", cs: "Název skryté sítě", es: "Nombre de la red oculta", de: "Name des ausgeblendeten Netzwerks", fr: "Nom du réseau masqué", tr: "Gizli ağ adı", tw: "隱藏網路名稱", ko: "숨겨진 네트워크 이름").into(),
                     Prompt::Proxy(false) => t!("Адрес прокси (пусто: убрать)", "Proxy address (empty: remove)", ja: "プロキシのアドレス（空欄で削除）", pt: "Endereço do proxy (vazio: remover)", zh: "代理地址（留空：移除）", cs: "Adresa proxy (prázdné: odebrat)", es: "Dirección del proxy (vacío: quitar)", de: "Proxy-Adresse (leer: entfernen)", fr: "Adresse du proxy (vide : supprimer)", tr: "Proxy adresi (boş bırak: kaldır)", tw: "Proxy 位址（留空：移除）", ko: "프록시 주소(비우면 제거)").into(),
@@ -911,7 +1000,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
                 let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
                 let rad = rd(12) * 2;
-                let light = winrust_common::style::style().light();
+                let light = t.light;
                 shape(mem, RECT { left: r.left - p(2), top: r.top + p(4), right: r.right + p(2), bottom: r.bottom + p(10) }, mix(t.bg, 0, if light { 0.08 } else { 0.35 }), rad + p(8));
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
@@ -942,6 +1031,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             }
             }
         });
+        end_gp(); // the shared GDI+ graphics dies before its DC does
         BitBlt(dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, mem, dirty.left, dirty.top, SRCCOPY);
         SelectObject(mem, old);
         DeleteDC(mem);

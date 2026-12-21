@@ -266,16 +266,34 @@ fn history_file() -> Option<std::path::PathBuf> {
 
 pub(super) fn load_history() -> PageHistory {
     history_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| {
+            use std::io::Read;
+            if std::fs::metadata(&p).map_or(true, |m| !m.is_file() || m.len() > 256 * 1024) {
+                return None;
+            }
+            let mut text = String::new();
+            std::fs::File::open(p).ok()?.take(256 * 1024).read_to_string(&mut text).ok()?;
+            Some(text)
+        })
         .map_or_else(PageHistory::default, |text| PageHistory::parse(&text, sn::DEFAULT_RECENT_CAP))
 }
 
+/// Atomic: a crash or restart mid-write must not truncate favorites/recents
+/// (the old direct write could). %APPDATA% is the user's own, so rename works.
 pub(super) fn save_history(history: &PageHistory) {
+    use std::io::Write;
     let Some(path) = history_file() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&path, history.serialize());
+    let tmp = path.with_extension("txt.tmp");
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).and_then(|mut f| {
+        f.write_all(history.serialize().as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 #[cfg(test)]

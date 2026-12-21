@@ -1,6 +1,12 @@
 //! TeleDrive as a drive location in the explorer (mockup layar C): a tab next to the folder
-//! tabs, the address pill on top, and this view over the file list area while the tab is
-//! active. Toolbar, file table (original size, how it is stored in Telegram, status or
+//! tabs, the address pill on top, and this view in the file list area while the tab is
+//! active. It is a sibling of the file lists, never their child: a list view paints its
+//! whole client area (background erase, themed column lines) without clipping to a child
+//! window, so as its child this view was wiped to a blank box with the column lines
+//! showing through on the next click, focus change or tab switch. While TeleDrive is up
+//! the lists under it are hidden and disabled outright, and this view repaints in full,
+//! controls included, on every click, focus change and tab switch. Toolbar, file table
+//! (original size, how it is stored in Telegram, status or
 //! progress), and a side panel with auto backup folders, transfers and the account. The
 //! sign-in form only shows while not connected; once signed in it never blocks the files.
 //!
@@ -19,7 +25,7 @@ use rs_cloud::ipc::{Request, Response};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Sender};
-use windows_sys::Win32::Graphics::Gdi::{CreatePen, CreateSolidBrush, DeleteObject, Ellipse, FillRect, LineTo, MoveToEx, Polygon, PS_SOLID, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT};
+use windows_sys::Win32::Graphics::Gdi::{CreatePen, CreateSolidBrush, DeleteObject, Ellipse, FillRect, LineTo, MoveToEx, Polygon, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 
 const WM_HELPER: u32 = WM_APP + 41; // worker -> view: lp = Box<(generation, Kind, Response)>
@@ -69,6 +75,8 @@ const ID_PANEL_CLOSE: usize = 136; // closes the narrow drawer
 const ID_VIEW_BACKUP: usize = 137; // menu only: the auto backup place
 const ID_VIEW_ACCOUNT: usize = 138; // menu only: the account place
 const ID_PANEL_BG: usize = 139; // drawer background: covers the table between panel controls
+const ID_BACKUP_HINT: usize = 140; // empty-state note over the backup folder list
+const ID_BACKUP_STATUS: usize = 141; // one status line under the backup controls
 const ES_PASSWORD: u32 = 0x0020;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -213,11 +221,16 @@ struct Panel {
     /// Narrow window: it is a drawer over the table, closed until asked for.
     side_shown: bool,
     drawer_open: bool,
+    /// The explorer lists this view hid (and disabled) while it is up, so leaving the
+    /// tab gives back exactly those, never a list the folder view keeps hidden itself.
+    hid_main: bool,
+    hid_glist: bool,
 }
 
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
     static LIST_OLD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static BACKUP_LIST_OLD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 fn now_unix() -> i64 {
@@ -369,6 +382,122 @@ fn mode_text(folder: &Folder) -> String {
         ),
         Mode::Manual => t!("Только вручную", "Only when you ask", ja: "手動のみ", pt: "Só quando você pedir", zh: "仅手动", cs: "Jen ručně", es: "Solo cuando lo pidas", de: "Nur auf Wunsch", fr: "Seulement à la demande", tr: "Yalnızca siz isteyince", tw: "僅手動", ko: "직접 요청할 때만").into(),
     }
+}
+
+fn when_to_copy_text() -> &'static str {
+    t!("Когда копировать", "When to copy", ja: "コピーのタイミング", pt: "Quando copiar", zh: "何时复制", cs: "Kdy kopírovat", es: "Cuándo copiar", de: "Wann kopieren", fr: "Quand copier", tr: "Ne zaman kopyala", tw: "何時複製", ko: "복사 시점")
+}
+fn backup_hint_text() -> &'static str {
+    t!(
+        "Папок пока нет.\nДобавьте папку, чтобы хранить её копию в TeleDrive.",
+        "No folders yet.\nAdd a folder to keep a copy of it in TeleDrive.",
+        ja: "フォルダーはまだありません。\nフォルダーを追加すると TeleDrive にコピーが保存されます。",
+        pt: "Nenhuma pasta ainda.\nAdicione uma pasta para manter uma cópia dela no TeleDrive.",
+        zh: "还没有文件夹。\n添加一个文件夹，即可在 TeleDrive 中保留它的副本。",
+        cs: "Zatím žádné složky.\nPřidejte složku, aby se její kopie udržovala v TeleDrive.",
+        es: "Aún no hay carpetas.\nAñade una carpeta para guardar una copia en TeleDrive.",
+        de: "Noch keine Ordner.\nOrdner hinzufügen, um eine Kopie in TeleDrive zu behalten.",
+        fr: "Aucun dossier pour l'instant.\nAjoutez un dossier pour en garder une copie dans TeleDrive.",
+        tr: "Henüz klasör yok.\nBir kopyasını TeleDrive'da tutmak için klasör ekleyin.",
+        tw: "還沒有資料夾。\n加入資料夾，即可在 TeleDrive 中保留它的副本。",
+        ko: "아직 폴더가 없습니다.\n폴더를 추가하면 TeleDrive에 사본이 유지됩니다."
+    )
+}
+
+/// The one status line under the auto backup controls: why copies are not running,
+/// that they are, or the chosen folder's full path (the row shows only its name).
+fn backup_status_text(win: HWND) -> String {
+    if !rs_cloud::settings::load().enabled {
+        return t!(
+            "Включите TeleDrive ниже, чтобы копировать эти папки.",
+            "Turn on TeleDrive below to copy these folders.",
+            ja: "下で TeleDrive をオンにすると、これらのフォルダーをコピーできます。",
+            pt: "Ligue o TeleDrive abaixo para copiar estas pastas.",
+            zh: "在下方打开 TeleDrive 即可复制这些文件夹。",
+            cs: "Zapněte TeleDrive níže, aby se tyto složky kopírovaly.",
+            es: "Activa TeleDrive abajo para copiar estas carpetas.",
+            de: "TeleDrive unten einschalten, um diese Ordner zu kopieren.",
+            fr: "Activez TeleDrive ci-dessous pour copier ces dossiers.",
+            tr: "Bu klasörleri kopyalamak için aşağıdan TeleDrive'ı açın.",
+            tw: "在下方開啟 TeleDrive 即可複製這些資料夾。",
+            ko: "아래에서 TeleDrive를 켜면 이 폴더들을 복사할 수 있습니다."
+        )
+        .into();
+    }
+    if !signed_in() {
+        return t!(
+            "Копии начнутся после входа.",
+            "Copies start after you sign in.",
+            ja: "サインイン後にコピーが始まります。",
+            pt: "As cópias começam depois do login.",
+            zh: "登录后开始复制。",
+            cs: "Kopírování začne po přihlášení.",
+            es: "Las copias empiezan después de iniciar sesión.",
+            de: "Die Kopien starten nach der Anmeldung.",
+            fr: "Les copies commencent après la connexion.",
+            tr: "Kopyalar giriş yaptıktan sonra başlar.",
+            tw: "登入後開始複製。",
+            ko: "로그인한 뒤 복사가 시작됩니다."
+        )
+        .into();
+    }
+    let (waiting, folders) = PANEL.with_borrow(|p| {
+        p.as_ref().map_or((0, 0), |p| (p.backup_queue.len() + p.backup_sent.len() + p.backup_jobs.len(), p.folders.len()))
+    });
+    if waiting > 0 {
+        return tf!(
+            "Копирование… файлов в очереди: {}.",
+            "Copying… {} file(s) waiting.",
+            ja: "コピー中… 待機中のファイル {} 件。",
+            pt: "Copiando… {} arquivo(s) esperando.",
+            zh: "正在复制… {} 个文件等待中。",
+            cs: "Kopírování… čeká {} soubor(ů).",
+            es: "Copiando… {} archivo(s) en espera.",
+            de: "Kopieren… {} Datei(en) warten.",
+            fr: "Copie en cours… {} fichier(s) en attente.",
+            tr: "Kopyalanıyor… {} dosya bekliyor.",
+            tw: "正在複製… {} 個檔案等待中。",
+            ko: "복사 중… 파일 {}개 대기 중.",
+            waiting
+        );
+    }
+    if folders == 0 {
+        return t!(
+            "Добавьте папку и выберите, когда она копируется.",
+            "Add a folder and choose when it copies.",
+            ja: "フォルダーを追加して、コピーのタイミングを選んでください。",
+            pt: "Adicione uma pasta e escolha quando ela é copiada.",
+            zh: "添加文件夹并选择复制时机。",
+            cs: "Přidejte složku a zvolte, kdy se kopíruje.",
+            es: "Añade una carpeta y elige cuándo se copia.",
+            de: "Ordner hinzufügen und wählen, wann er kopiert wird.",
+            fr: "Ajoutez un dossier et choisissez quand il est copié.",
+            tr: "Bir klasör ekleyip ne zaman kopyalanacağını seçin.",
+            tw: "加入資料夾並選擇複製時機。",
+            ko: "폴더를 추가하고 복사 시점을 선택하세요."
+        )
+        .into();
+    }
+    if let Some(i) = unsafe { selected_folder(win) } {
+        if let Some(path) = PANEL.with_borrow(|p| p.as_ref().and_then(|p| p.folders.get(i).map(|f| f.path.to_string_lossy().into_owned()))) {
+            return path;
+        }
+    }
+    t!(
+        "Готово. Каждая папка копируется по своему расписанию.",
+        "Ready. Each folder copies on its schedule.",
+        ja: "準備完了。各フォルダーはそれぞれのスケジュールでコピーされます。",
+        pt: "Pronto. Cada pasta é copiada no seu horário.",
+        zh: "就绪。每个文件夹按自己的计划复制。",
+        cs: "Připraveno. Každá složka se kopíruje podle svého plánu.",
+        es: "Listo. Cada carpeta se copia según su horario.",
+        de: "Bereit. Jeder Ordner kopiert nach seinem Zeitplan.",
+        fr: "Prêt. Chaque dossier est copié selon son horaire.",
+        tr: "Hazır. Her klasör kendi zamanlamasına göre kopyalanır.",
+        tw: "就緒。每個資料夾按自己的排程複製。",
+        ko: "준비 완료. 각 폴더가 일정에 따라 복사됩니다."
+    )
+    .into()
 }
 
 /// The status line for a sign-in state, in plain words.
@@ -739,10 +868,179 @@ pub(super) unsafe fn status_text() -> Option<String> {
     Some(parts.join("  \u{00B7}  "))
 }
 
-/// The file list's own column header is a sibling window of this view and the list keeps
-/// bringing it to the front, so it painted over the TeleDrive table as a second header.
-/// Hide it while TeleDrive is up; give it back on folder tabs, but only in details view
-/// (in icon view the list keeps it hidden itself, and forcing it shown would strand it).
+/// Repaint the whole view now, every control included. Invalidating only this window
+/// is not enough: it clips its children out of its own paint, so a toolbar button or
+/// list row wiped by something else would stay a blank box until it happened to be
+/// invalidated itself. Owner-drawn controls only draw again when they are invalidated.
+unsafe fn repaint_all(win: HWND) {
+    if !win.is_null() && IsWindowVisible(win) != 0 {
+        RedrawWindow(win, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+}
+
+/// The view is up on a TeleDrive tab: repaint it in full (a click on a tab, a folder
+/// in the pane, or the window becoming active must never leave it half-painted).
+pub(super) unsafe fn repaint_if_active() {
+    if is_cloud(&cur_dir()) {
+        if let Some(win) = PANEL.with_borrow(|p| p.as_ref().map(|p| p.win)) {
+            repaint_all(win);
+        }
+    }
+}
+
+/// The WinRust style changed: the view's background brush takes the new colour
+/// (its controls already draw from the live palette) and it repaints in full.
+pub(super) unsafe fn restyle() {
+    let win = PANEL.with_borrow_mut(|p| {
+        let p = p.as_mut()?;
+        let old = p.brush;
+        p.brush = CreateSolidBrush(pal().bg) as isize;
+        if old != 0 {
+            DeleteObject(old as _);
+        }
+        Some(p.win)
+    });
+    if let Some(win) = win {
+        layout(win);
+        repaint_all(win);
+    }
+}
+
+/// Give the keyboard focus to the TeleDrive view and repaint it in full.
+/// `false` when no TeleDrive tab is active, so the caller focuses the file list.
+pub(super) unsafe fn focus_view() -> bool {
+    if !is_cloud(&cur_dir()) {
+        return false;
+    }
+    match PANEL.with_borrow(|p| p.as_ref().map(|p| p.win)) {
+        Some(win) if IsWindowVisible(win) != 0 => {
+            SetFocus(win);
+            repaint_all(win);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A window's rectangle in its parent's client coordinates.
+unsafe fn rect_in_parent(win: HWND) -> RECT {
+    let mut r: RECT = std::mem::zeroed();
+    if !win.is_null() && GetWindowRect(win, &mut r) != 0 {
+        let parent = GetParent(win);
+        if !parent.is_null() {
+            let mut origin = POINT { x: r.left, y: r.top };
+            ScreenToClient(parent, &mut origin);
+            r.right = origin.x + (r.right - r.left);
+            r.bottom = origin.y + (r.bottom - r.top);
+            r.left = origin.x;
+            r.top = origin.y;
+        }
+    }
+    r
+}
+
+/// Put the view exactly over the file list area it replaces (the main list's place,
+/// which follows the sidebar, the window size and a split pane) and repaint it in
+/// full. Called from the explorer layout, so the view never lags a resize or a
+/// sidebar drag, and from `sync` on every tab switch.
+pub(super) unsafe fn place_over_list() {
+    let Some(win) = PANEL.with_borrow(|p| p.as_ref().map(|p| p.win)) else { return };
+    if IsWindowVisible(win) == 0 || !is_cloud(&cur_dir()) {
+        return;
+    }
+    let main_list = ST.with_borrow(|st| st.main_list);
+    if main_list.is_null() {
+        return;
+    }
+    let want = rect_in_parent(main_list);
+    if want.right <= want.left || want.bottom <= want.top {
+        return;
+    }
+    let at = rect_in_parent(win);
+    let moved = (at.left, at.top, at.right, at.bottom) != (want.left, want.top, want.right, want.bottom);
+    if moved {
+        // Moving sends WM_SIZE, and the layout there repaints in full; an
+        // unchanged place needs no repaint (the timer checks every second).
+        MoveWindow(win, want.left, want.top, want.right - want.left, want.bottom - want.top, 1);
+        repaint_all(win);
+    }
+    BringWindowToTop(win);
+}
+
+/// Hide and disable the explorer lists under the view, so nothing of theirs can
+/// paint, take a click or take the focus while TeleDrive is up: the main list
+/// always, the grouped icon list when it shares the main list's place (in a split
+/// view the other pane is a real folder and stays). Remembered for `restore_lists`.
+unsafe fn hide_lists() {
+    let (main_list, glist, grouped) = ST.with_borrow(|st| (st.main_list, st.glist, st.grouped_icons));
+    let main_r = rect_in_parent(main_list);
+    let glist_r = rect_in_parent(glist);
+    let shares = grouped || (glist_r.left < main_r.right && main_r.left < glist_r.right && glist_r.top < main_r.bottom && main_r.top < glist_r.bottom);
+    let mut hid = (false, false);
+    if !main_list.is_null() {
+        ShowWindow(main_list, SW_HIDE);
+        EnableWindow(main_list, 0);
+        hid.0 = true;
+    }
+    if shares && !glist.is_null() {
+        ShowWindow(glist, SW_HIDE);
+        EnableWindow(glist, 0);
+        hid.1 = true;
+    }
+    PANEL.with_borrow_mut(|p| {
+        if let Some(p) = p {
+            p.hid_main = hid.0;
+            p.hid_glist = hid.1;
+        }
+    });
+}
+
+/// Back on a folder tab: the lists work again and the one the folder view uses
+/// shows, repainted in full so no TeleDrive remnant or column line stays behind.
+unsafe fn restore_lists() {
+    let (main_list, glist, grouped) = ST.with_borrow(|st| (st.main_list, st.glist, st.grouped_icons));
+    let (hid_main, hid_glist) = PANEL.with_borrow_mut(|p| match p {
+        Some(p) => {
+            let hid = (p.hid_main, p.hid_glist);
+            p.hid_main = false;
+            p.hid_glist = false;
+            hid
+        }
+        None => (false, false),
+    });
+    if !main_list.is_null() {
+        EnableWindow(main_list, 1);
+    }
+    if !glist.is_null() {
+        EnableWindow(glist, 1);
+    }
+    if grouped {
+        if hid_glist && !glist.is_null() {
+            ShowWindow(glist, SW_SHOW);
+            RedrawWindow(glist, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+    } else if hid_main && !main_list.is_null() {
+        set_list_header(main_list, true);
+        ShowWindow(main_list, SW_SHOW);
+        RedrawWindow(main_list, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+    // The focus must not stay inside the hidden TeleDrive view.
+    let win = PANEL.with_borrow(|p| p.as_ref().map(|p| p.win));
+    if let Some(win) = win {
+        let focus = GetFocus();
+        if focus == win || (!focus.is_null() && IsChild(win, focus) != 0) {
+            let list = if grouped { glist } else { main_list };
+            if !list.is_null() {
+                SetFocus(list);
+            }
+        }
+    }
+}
+
+/// The file list's own column header must not show over the TeleDrive table as a
+/// second header. The list itself is hidden while TeleDrive is up, so this only
+/// gives the header back on folder tabs, and only in details view (in icon view
+/// the list keeps it hidden itself, and forcing it shown would strand it).
 unsafe fn set_list_header(list: HWND, show: bool) {
     if list.is_null() {
         return;
@@ -829,7 +1127,8 @@ unsafe fn refresh_controls(win: HWND) {
     let trash_view = is_trash(&cur_dir());
     let entry_sel = selected_entry(win).is_some();
     let job_sel = selected(win, ID_JOBS).and_then(|i| PANEL.with_borrow(|p| p.as_ref().and_then(|p| p.jobs.get(i).cloned())));
-    let folder_sel = selected(win, ID_BACKUP_LIST).is_some();
+    let folder = selected_folder(win).and_then(|i| PANEL.with_borrow(|p| p.as_ref().and_then(|p| p.folders.get(i).cloned())));
+    let folder_sel = folder.is_some();
     let enable = |id: usize, yes: bool| {
         let item = GetDlgItem(win, id as i32);
         if !item.is_null() {
@@ -856,8 +1155,39 @@ unsafe fn refresh_controls(win: HWND) {
     enable(ID_BACKUP_REMOVE, folder_sel);
     enable(ID_BACKUP_TOGGLE, folder_sel);
     enable(ID_BACKUP_MODE, folder_sel);
-    enable(ID_BACKUP_TIME, folder_sel);
+    // The daily time only means something on the daily schedule; on the other
+    // schedules it is disabled instead of silently storing a time nothing uses.
+    enable(ID_BACKUP_TIME, folder.as_ref().is_some_and(|f| f.mode == Mode::Daily));
     enable(ID_BACKUP_NOW, folder_sel && backup_armed());
+    // The schedule button carries the chosen folder's schedule, so what is set is
+    // readable without opening anything; choosing it moves to the next schedule.
+    let mode_btn = GetDlgItem(win, ID_BACKUP_MODE as i32);
+    if !mode_btn.is_null() {
+        let text = folder.as_ref().map_or_else(|| when_to_copy_text().to_string(), mode_text);
+        SetWindowTextW(mode_btn, w(&text).as_ptr());
+    }
+    if let Some(folder) = &folder {
+        let time = GetDlgItem(win, ID_BACKUP_TIME as i32);
+        if !time.is_null() && GetFocus() != time {
+            SetWindowTextW(time, w(&format!("{:02}:{:02}", folder.hour, folder.minute)).as_ptr());
+        }
+    }
+    // Auto backup setup is visible in the panel itself: an empty-state note where
+    // the folders will be, and one status line under the controls.
+    let folders_empty = PANEL.with_borrow(|p| p.as_ref().is_none_or(|p| p.folders.is_empty()));
+    let (side_shown, drawer_open) = PANEL.with_borrow(|p| p.as_ref().map_or((true, false), |p| (p.side_shown, p.drawer_open)));
+    let side_up = panel_geo(client.right, side_shown, drawer_open, ui::scale()).show_side;
+    let hint = GetDlgItem(win, ID_BACKUP_HINT as i32);
+    if !hint.is_null() {
+        ShowWindow(hint, if side_up && folders_empty { SW_SHOW } else { SW_HIDE });
+        if side_up && folders_empty {
+            BringWindowToTop(hint);
+        }
+    }
+    let backup_status = GetDlgItem(win, ID_BACKUP_STATUS as i32);
+    if !backup_status.is_null() {
+        SetWindowTextW(backup_status, w(&backup_status_text(win)).as_ptr());
+    }
     let trash_btn = GetDlgItem(win, ID_TRASH as i32);
     if !trash_btn.is_null() {
         SetWindowTextW(trash_btn, w(if trash_view { restore_text() } else { trash_text() }).as_ptr());
@@ -2181,7 +2511,7 @@ unsafe fn layout(win: HWND) {
     place(win, ID_PASSWORD, edit_x, fy, edit_w, sc(28));
     // Side panel: auto backup, transfers, account. Beside the table when wide, a
     // drawer below the toolbar when narrow; hidden only when the user closed it.
-    let side_ids = [ID_BACKUP_LIST, ID_BACKUP_ADD, ID_BACKUP_REMOVE, ID_BACKUP_TOGGLE, ID_BACKUP_MODE, ID_BACKUP_TIME, ID_BACKUP_NOW, 206, ID_JOBS, ID_JOB_PAUSE, ID_JOB_RESUME, ID_JOB_CANCEL, ID_ACCOUNT, ID_ENABLE, ID_SIGN_OUT];
+    let side_ids = [ID_BACKUP_LIST, ID_BACKUP_ADD, ID_BACKUP_REMOVE, ID_BACKUP_TOGGLE, ID_BACKUP_MODE, ID_BACKUP_TIME, ID_BACKUP_NOW, ID_BACKUP_STATUS, 206, ID_JOBS, ID_JOB_PAUSE, ID_JOB_RESUME, ID_JOB_CANCEL, ID_ACCOUNT, ID_ENABLE, ID_SIGN_OUT];
     for id in side_ids {
         let item = GetDlgItem(win, id as i32);
         if !item.is_null() {
@@ -2213,6 +2543,16 @@ unsafe fn layout(win: HWND) {
             place(win, ID_PANEL_CLOSE, w - sc(52), top + sc(10), sc(38), sc(32));
         }
         place(win, ID_BACKUP_LIST, sx, block.backup_list, sw, block.backup_h);
+        // The empty-state note sits where the folder rows will be, only while empty.
+        let hint = GetDlgItem(win, ID_BACKUP_HINT as i32);
+        if !hint.is_null() {
+            let empty = PANEL.with_borrow(|p| p.as_ref().is_none_or(|p| p.folders.is_empty()));
+            MoveWindow(hint, sx + sc(10), block.backup_list + sc(8), (sw - sc(20)).max(0), (block.backup_h - sc(16)).max(0), 1);
+            ShowWindow(hint, if empty { SW_SHOW } else { SW_HIDE });
+            if empty {
+                BringWindowToTop(hint);
+            }
+        }
         let mut sy = block.backup_list + block.backup_h + sc(8);
         place(win, ID_BACKUP_ADD, sx, sy, (sw - sc(8)) / 2, sc(32));
         place(win, ID_BACKUP_REMOVE, sx + (sw + sc(8)) / 2, sy, (sw - sc(8)) / 2, sc(32));
@@ -2225,6 +2565,7 @@ unsafe fn layout(win: HWND) {
         place(win, 206, sx, sy + sc(4), (sw - now_w - time_w - sc(16)).max(0), sc(22));
         place(win, ID_BACKUP_TIME, sx + sw - now_w - time_w - sc(8), sy, time_w, sc(28));
         place(win, ID_BACKUP_NOW, sx + sw - now_w, sy - sc(2), now_w, sc(32));
+        place(win, ID_BACKUP_STATUS, sx, sy + sc(32), sw, sc(20));
         place(win, ID_JOBS, sx, block.jobs, sw, block.jobs_h);
         sy = block.jobs + block.jobs_h + sc(8);
         let third = (sw - sc(16)) / 3;
@@ -2245,9 +2586,21 @@ unsafe fn layout(win: HWND) {
             if !close.is_null() {
                 BringWindowToTop(close);
             }
+            // The empty-state note stays above the folder list it sits over.
+            let hint = GetDlgItem(win, ID_BACKUP_HINT as i32);
+            if !hint.is_null() && IsWindowVisible(hint) != 0 {
+                BringWindowToTop(hint);
+            }
+        }
+    } else {
+        let hint = GetDlgItem(win, ID_BACKUP_HINT as i32);
+        if !hint.is_null() {
+            ShowWindow(hint, SW_HIDE);
         }
     }
-    InvalidateRect(win, ptr::null(), 0);
+    // A layout is a tab switch, a resize or the panel opening: repaint everything,
+    // controls included, never just the background between them.
+    repaint_all(win);
 }
 
 unsafe fn paint(win: HWND) {
@@ -2789,6 +3142,14 @@ unsafe fn command(win: HWND, id: usize, code: usize) {
                 if added {
                     save_folders();
                     refresh_lists(win);
+                    // The new folder is the chosen one at once, so its schedule,
+                    // daily time and Copy now are adjustable without another click.
+                    let count = PANEL.with_borrow(|p| p.as_ref().map_or(0, |p| p.folders.len()));
+                    let list = GetDlgItem(win, ID_BACKUP_LIST as i32);
+                    if !list.is_null() && count > 0 {
+                        SendMessageW(list, LB_SETCURSEL, count - 1, 0);
+                    }
+                    refresh_controls(win);
                     if backup_armed() {
                         start_watchers(win);
                         let folders: Vec<Folder> = PANEL.with_borrow(|p| p.as_ref().map_or(Vec::new(), |p| p.folders.clone()));
@@ -2811,6 +3172,12 @@ unsafe fn command(win: HWND, id: usize, code: usize) {
                 save_folders();
                 start_watchers(win);
                 refresh_lists(win);
+                let count = PANEL.with_borrow(|p| p.as_ref().map_or(0, |p| p.folders.len()));
+                let list = GetDlgItem(win, ID_BACKUP_LIST as i32);
+                if !list.is_null() && count > 0 {
+                    SendMessageW(list, LB_SETCURSEL, i.min(count - 1), 0);
+                }
+                refresh_controls(win);
             }
         }
         (ID_BACKUP_TOGGLE, 0) | (ID_BACKUP_LIST, LBN_DBLCLK) => {
@@ -2875,8 +3242,12 @@ unsafe fn command(win: HWND, id: usize, code: usize) {
         (ID_BACKUP_NOW, 0) => {
             if let Some(i) = selected_folder(win) {
                 let folder = PANEL.with_borrow(|p| p.as_ref().and_then(|p| p.folders.get(i).cloned()));
-                if let Some(folder) = folder {
+                if let Some(mut folder) = folder {
+                    // Copy now means this once, also for a folder whose switch is
+                    // off (manual-only): the stored switch itself stays as it is.
+                    folder.enabled = true;
                     backup_run(win, vec![folder]);
+                    refresh_controls(win);
                 }
             }
         }
@@ -2901,6 +3272,9 @@ unsafe fn command(win: HWND, id: usize, code: usize) {
         }
         _ => {}
     }
+    // Every click and selection change ends with the whole view repainted, toolbar
+    // and panel included: nothing stays a blank box after being clicked.
+    repaint_all(win);
 }
 
 unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2949,6 +3323,41 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+/// The backup folder list: the switch drawn at a row's right edge is a real switch
+/// (one click on it turns that folder on or off, like the mockup), Delete removes
+/// the chosen folder and Enter toggles it. The rest is the list's own behaviour.
+unsafe extern "system" fn backup_list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let old = BACKUP_LIST_OLD.get();
+    let call_old = |h: HWND, m: u32, wp: WPARAM, lp: LPARAM| {
+        CallWindowProcW(std::mem::transmute::<isize, Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>>(old), h, m, wp, lp)
+    };
+    match m {
+        WM_LBUTTONDOWN => {
+            let (x, _y) = ((lp & 0xffff) as i32, ((lp >> 16) & 0xffff) as i32);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, lp);
+            // The switch sits in the row's right sc(50)..sc(10) band (see draw_item).
+            if hit >= 0 && (hit >> 16) == 0 && x >= cr.right - sc(54) {
+                SendMessageW(h, LB_SETCURSEL, hit as usize & 0xffff, 0);
+                SetFocus(h);
+                command(GetParent(h), ID_BACKUP_TOGGLE, 0);
+                return 0;
+            }
+            call_old(h, m, wp, lp)
+        }
+        WM_KEYDOWN if wp == 0x2E => {
+            command(GetParent(h), ID_BACKUP_REMOVE, 0);
+            0
+        }
+        WM_KEYDOWN if wp == 0x0D => {
+            command(GetParent(h), ID_BACKUP_TOGGLE, 0);
+            0
+        }
+        _ => call_old(h, m, wp, lp),
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_ERASEBKGND => 1,
@@ -2960,24 +3369,67 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             layout(h);
             0
         }
+        // Clicks and focus: the whole view repaints, controls included, so a click
+        // on the folder area, the panel or a control can never leave the toolbar
+        // a blank white box or the panel half-painted.
+        WM_MOUSEACTIVATE => {
+            repaint_all(h);
+            MA_ACTIVATE as isize
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            SetFocus(h);
+            repaint_all(h);
+            0
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            repaint_all(h);
+            0
+        }
+        WM_PARENTNOTIFY if matches!((wp & 0xffff) as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) => {
+            // A control is about to take the click: restore the full picture first,
+            // then the control draws its own pressed/selected state over it.
+            repaint_all(h);
+            0
+        }
+        WM_SHOWWINDOW => {
+            if wp != 0 {
+                repaint_all(h);
+            }
+            0
+        }
+        WM_WINDOWPOSCHANGED => {
+            // Moved, resized or shown: repaint in full. A pure z-order touch
+            // (BringWindowToTop from the layout/timer) must not repaint every time.
+            let pos = &*(lp as *const WINDOWPOS);
+            if IsWindowVisible(h) != 0 && (pos.flags & (SWP_NOMOVE | SWP_NOSIZE) != SWP_NOMOVE | SWP_NOSIZE || pos.flags & SWP_SHOWWINDOW != 0) {
+                repaint_all(h);
+            }
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_KEYDOWN if wp == 0x1B => {
             command(h, ID_PANEL_CLOSE, 0);
             0
         }
         WM_TIMER => {
-            let parent = GetParent(h);
-            if !parent.is_null() && IsWindowVisible(h) != 0 {
-                let (mut cr, mut wr): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
-                GetClientRect(parent, &mut cr);
-                GetWindowRect(h, &mut wr);
-                if wr.right - wr.left != cr.right || wr.bottom - wr.top != cr.bottom {
-                    MoveWindow(h, 0, 0, cr.right, cr.bottom, 1);
+            // Self-healing once a second: while TeleDrive is the active tab the
+            // explorer lists stay hidden and disabled and the view stays exactly
+            // over their place, whatever else moved or re-showed them (a split
+            // toggle, a pane switch, a layout this view was not told about).
+            if IsWindowVisible(h) != 0 && is_cloud(&cur_dir()) {
+                let (main_list, glist) = ST.with_borrow(|st| (st.main_list, st.glist));
+                let hid = PANEL.with_borrow(|p| p.as_ref().map_or((false, false), |p| (p.hid_main, p.hid_glist)));
+                if (hid.0 && IsWindowVisible(main_list) != 0) || (hid.1 && IsWindowVisible(glist) != 0) {
+                    hide_lists();
+                    if GetFocus() == main_list || GetFocus() == glist {
+                        SetFocus(h);
+                    }
+                    repaint_all(h);
                 }
-                // Resizing can make the list re-show its own header over this view;
-                // while TeleDrive is the active tab, only its header may show.
-                if IsWindowVisible(h) != 0 && is_cloud(&cur_dir()) {
-                    set_list_header(parent, false);
-                }
+                place_over_list();
+            } else if IsWindowVisible(h) != 0 || is_cloud(&cur_dir()) {
+                // Shown on a folder tab, or hidden on a TeleDrive tab (a pane
+                // switch that did not go through a folder load): sync settles it.
+                sync(GetAncestor(h, GA_ROOT));
             }
             // A deferred helper start (previous helper still exiting) lands here.
             let pending = PANEL.with_borrow(|p| p.as_ref().is_some_and(|p| p.pending_spawn));
@@ -3097,7 +3549,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             0
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
-            SetTextColor(wp as _, pal().text);
+            let quiet = [ID_BACKUP_HINT, ID_BACKUP_STATUS].iter().any(|id| GetDlgItem(h, *id as i32) == lp as HWND);
+            SetTextColor(wp as _, if quiet { pal().dim } else { pal().text });
             SetBkColor(wp as _, pal().bg);
             PANEL.with_borrow(|p| p.as_ref().map_or(0, |p| p.brush)) as LRESULT
         }
@@ -3164,9 +3617,11 @@ unsafe fn ensure(main: HWND) -> Option<HWND> {
     let inst = GetModuleHandleW(ptr::null());
     let class = w("RxCloud");
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() });
-    let mut cr: RECT = std::mem::zeroed();
-    GetClientRect(main_list, &mut cr);
-    let win = CreateWindowExW(0, class.as_ptr(), w("TeleDrive").as_ptr(), WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, cr.right, cr.bottom, main_list, ptr::null_mut(), inst, ptr::null());
+    // A sibling of the file lists in the main window, over the main list's place:
+    // as the list's child it was painted over by the list itself (see the module
+    // note). `place_over_list` keeps it on that place from here on.
+    let at = rect_in_parent(main_list);
+    let win = CreateWindowExW(0, class.as_ptr(), w("TeleDrive").as_ptr(), WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, at.left, at.top, (at.right - at.left).max(0), (at.bottom - at.top).max(0), main, ptr::null_mut(), inst, ptr::null());
     if win.is_null() {
         return None;
     }
@@ -3203,6 +3658,8 @@ unsafe fn ensure(main: HWND) -> Option<HWND> {
         sig_folders: String::new(),
         side_shown: true,
         drawer_open: false,
+        hid_main: false,
+        hid_glist: false,
     }));
     let btn = |text: &str, id: usize| control(win, inst, font, "BUTTON", text, WS_TABSTOP, id);
     btn(t!("Загрузить", "Upload", ja: "アップロード", pt: "Enviar", zh: "上传", cs: "Nahrát", es: "Subir", de: "Hochladen", fr: "Envoyer", tr: "Yükle", tw: "上傳", ko: "업로드"), ID_UPLOAD);
@@ -3240,11 +3697,17 @@ unsafe fn ensure(main: HWND) -> Option<HWND> {
     control(win, inst, font, "EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, ID_PASSWORD);
     // Side panel (background first, so the drawer covers the table beneath it).
     control(win, inst, font, "STATIC", "", SS_OWNERDRAW, ID_PANEL_BG);
-    control(win, inst, font, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, ID_BACKUP_LIST);
+    let backup_list = control(win, inst, font, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, ID_BACKUP_LIST);
+    if !backup_list.is_null() {
+        let old = SetWindowLongPtrW(backup_list, GWLP_WNDPROC, backup_list_proc as *const () as isize);
+        BACKUP_LIST_OLD.set(old);
+    }
+    control(win, inst, font_small, "STATIC", backup_hint_text(), 0, ID_BACKUP_HINT);
+    control(win, inst, font_small, "STATIC", "", 0x4000, ID_BACKUP_STATUS); // SS_ENDELLIPSIS: a long folder path ends in …
     btn(t!("Добавить папку…", "Add folder…", ja: "フォルダを追加…", pt: "Adicionar pasta…", zh: "添加文件夹…", cs: "Přidat složku…", es: "Añadir carpeta…", de: "Ordner hinzufügen…", fr: "Ajouter un dossier…", tr: "Klasör ekle…", tw: "加入資料夾…", ko: "폴더 추가…"), ID_BACKUP_ADD);
     btn(t!("Убрать", "Remove", ja: "削除", pt: "Remover", zh: "移除", cs: "Odebrat", es: "Quitar", de: "Entfernen", fr: "Retirer", tr: "Kaldır", tw: "移除", ko: "제거"), ID_BACKUP_REMOVE);
     btn(t!("Вкл / выкл", "On / off", ja: "オン / オフ", pt: "Ligar / desligar", zh: "开 / 关", cs: "Zap / vyp", es: "Activar / desactivar", de: "An / aus", fr: "Marche / arrêt", tr: "Aç / kapat", tw: "開 / 關", ko: "켜기 / 끄기"), ID_BACKUP_TOGGLE);
-    btn(t!("Когда копировать", "When to copy", ja: "コピーのタイミング", pt: "Quando copiar", zh: "何时复制", cs: "Kdy kopírovat", es: "Cuándo copiar", de: "Wann kopieren", fr: "Quand copier", tr: "Ne zaman kopyala", tw: "何時複製", ko: "복사 시점"), ID_BACKUP_MODE);
+    btn(when_to_copy_text(), ID_BACKUP_MODE);
     control(win, inst, font, "STATIC", t!("Время каждый день", "Daily time", ja: "毎日の時刻", pt: "Hora diária", zh: "每日时间", cs: "Denní čas", es: "Hora diaria", de: "Tägliche Zeit", fr: "Heure quotidienne", tr: "Günlük saat", tw: "每日時間", ko: "매일 시간"), 0, 206);
     control(win, inst, font, "EDIT", "21:00", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, ID_BACKUP_TIME);
     btn(t!("Копировать сейчас", "Copy now", ja: "今すぐコピー", pt: "Copiar agora", zh: "立即复制", cs: "Kopírovat teď", es: "Copiar ahora", de: "Jetzt kopieren", fr: "Copier maintenant", tr: "Şimdi kopyala", tw: "立即複製", ko: "지금 복사"), ID_BACKUP_NOW);
@@ -3297,22 +3760,21 @@ pub(super) unsafe fn sync(main: HWND) {
                 }
             });
         }
-        // The grouped icon list would cover the view; the plain list hosts it.
+        // The explorer lists under the view go away completely (hidden and
+        // disabled): they cannot paint their background or column lines over
+        // the panel, take a click, or keep the keyboard focus.
         let (main_list, glist) = ST.with_borrow(|st| (st.main_list, st.glist));
-        if !glist.is_null() {
-            ShowWindow(glist, SW_HIDE);
-            set_list_header(glist, false);
-        }
-        if !main_list.is_null() {
-            ShowWindow(main_list, SW_SHOW);
-            set_list_header(main_list, false); // one header: TeleDrive's own, painted below
-            let mut cr: RECT = std::mem::zeroed();
-            GetClientRect(main_list, &mut cr);
-            MoveWindow(win, 0, 0, cr.right, cr.bottom, 1);
-        }
+        let focus_was_list = GetFocus() == main_list || GetFocus() == glist;
+        hide_lists();
         ShowWindow(win, SW_SHOW);
-        BringWindowToTop(win);
+        place_over_list();
         layout(win);
+        if focus_was_list {
+            // The focus was on a list that just went away: it lands on the view,
+            // never on a hidden list. Focus elsewhere (address box, a field in
+            // the panel) is left alone on a reload of the same tab.
+            SetFocus(win);
+        }
         if rs_cloud::settings::load().enabled {
             if !helper_running() {
                 spawn_helper(win);
@@ -3325,13 +3787,14 @@ pub(super) unsafe fn sync(main: HWND) {
             set_status(win, off_text());
         }
         refresh_lists(win);
+        repaint_all(win);
         ui::status_dirty(main);
     } else {
         ShowWindow(win, SW_HIDE);
-        // Back to folder tabs: the list gets its own header again (details view only),
-        // however fast the tabs were switched, and the status line counts folders again.
-        let main_list = ST.with_borrow(|st| st.main_list);
-        set_list_header(main_list, true);
+        // Back to folder tabs: the lists work and show again (header included in
+        // details view), however fast the tabs were switched, repainted in full
+        // so no TeleDrive remnant stays, and the status line counts folders again.
+        restore_lists();
         ui::status_dirty(main);
         // Leaving the tab keeps transfers and auto backup going. With neither, the
         // helper stops instead of idling behind folder tabs.

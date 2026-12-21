@@ -4,9 +4,6 @@
 // Keys: Enter open, Backspace up, F2 rename, Del / Ctrl+D recycle, Ctrl+Z undo, Ctrl+Y redo, Ctrl+C/X/V copy/cut/paste,
 // Ctrl+N new folder, Ctrl+T new tab, Ctrl+W close tab/window, Ctrl+Tab switch tabs, Ctrl+M thumbnails, Ctrl+L/F4 address bar,
 // Ctrl+F or "? terms" in the bar = instant search through the rs service, right click / Menu key = shell context menu.
-// Fase 6: Ctrl+Shift+D split view (F6 switch pane, Ctrl+Alt+C/M copy/move to the other pane, Ctrl+Shift+[ ] divider),
-// search prefixes isi:/content: (file contents), nama:/name:, semua:/both: in this folder, async with Esc to cancel;
-// Ctrl+Shift+R batch rename; jobs queue one at a time, each pausable/cancellable in the progress dialog.
 // Look: topbar's palette, painted tabs / toolbar / address pill and status line (src/ui.rs), dark title bar and list.
 // Clipboard is the system one (Ctrl+C/X/V interoperate with Explorer). Also: Alt+Left/Right back/forward, Alt+Up up,
 // Alt+Enter properties, F5 refresh, Ctrl+H hidden files, click a column header to sort, right click on empty space = folder menu,
@@ -14,8 +11,8 @@
 // details), Ctrl+Shift+1..4 / 6 pick a thumbnail size / details (on the desktop: Ctrl+wheel and Ctrl+Shift+2..4 set the icon size).
 // F3 search, Alt+D address bar, Shift+drag moves.
 // shortcuts: std::fs listing (not FindFirstFileEx large fetch), icons are extension-based (exe/lnk/ico/url/scr
-// per file, user custom PNG > WinRust variant > shell icon, decoded on workers), internal copy/cut clipboard, silent rename errors,
-// the service pipe is admin-only so run as admin,
+// per file) and synchronous (thumbnails: four background threads, 96px, no disk cache), internal copy/cut clipboard, silent rename errors,
+// search blocks the UI while it waits for the service (no async), the service pipe is admin-only so run as admin,
 // drops always land in the current folder (not on a folder row), tabs remember only the folder (no selection/scroll).
 // upgrade: each of those one at a time; then register as the folder-open handler.
 // rust-explorer --desktop  - the desktop for rs-shell: borderless bottom-most color-keyed window with the Desktop folders
@@ -60,9 +57,6 @@ mod navigate;
 mod finding;
 mod edits;
 mod clipcue; // the cue on files waiting on the clipboard: cut = dimmed icon, copy = outline (#681)
-mod fase6; // Fase 6 pure logic: batch rename, in-folder search matching, job queue order, split layout, slideshow step, icon priority
-mod split; // Fase 6: two-pane split view (the active pane is State, the other a snapshot)
-mod batch; // Fase 6: batch rename dialog with live preview
 use places::*;
 use desktop::*;
 use listing::*;
@@ -165,8 +159,6 @@ const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<jobs::JobDone> (the error and optional undo record)
 const WM_LABEL_FULL: u32 = WM_APP + 40; // rename box in the thumbnail view: lp = Box<(Vec<u16>, usize)> whole name + stem length
 const WM_NET: u32 = WM_APP + 41; // network share login worker -> UI: wp = Box<(path, reached)> (#23)
-const WM_SEARCH: u32 = WM_APP + 42; // search worker -> UI: wp = Box<finding::SearchBatch> (hits so far, done/cut flags)
-const WM_CUSTOM_ICON: u32 = WM_APP + 43; // custom-icon worker -> UI: wp = Box<(cache key, stamp, HBITMAP)> (Fase 6)
 
 fn row(name: String, m: Option<&fs::Metadata>) -> Row {
     let dir = m.is_some_and(|m| m.is_dir());
@@ -200,10 +192,6 @@ const MENU_MORE: u32 = 0x9017;
 const MENU_WALLPAPER: u32 = 0x9018;
 const MENU_LOCATION: u32 = 0x9019;
 const MENU_OPEN_TAB: u32 = 0x901A;
-const MENU_BATCH_RENAME: u32 = 0x901B;
-const MENU_COPY_OTHER: u32 = 0x901C; // copy to the other split pane
-const MENU_MOVE_OTHER: u32 = 0x901D; // move to the other split pane
-const MENU_OPEN_LOCATION: u32 = 0x901E; // open the folder a search hit lives in
 
 
 
@@ -1451,10 +1439,6 @@ mod sh {
                 return None;
             }
             self.pin.set(false);
-            // a drop on the inactive split pane goes into that pane's folder
-            if let Some(dir) = super::split::inactive_dir(self.own) {
-                return (!super::this_pc(&dir) && super::zipx::split_zip(&dir).is_none()).then_some(dir);
-            }
             let list = super::ST.with_borrow(|st| st.list);
             unsafe { ScreenToClient(list, &mut p) };
             let mut ht: super::LVHITTESTINFO = unsafe { std::mem::zeroed() };
@@ -2299,7 +2283,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             return 0;
         }
         if !desk() && m == WM_ACTIVATE {
-            if (wp & 0xffff) != WA_INACTIVE as usize { ui::nav_refresh_quick(); } else { ui::dismiss_tip(); }
+            if (wp & 0xffff) != WA_INACTIVE as usize { ui::nav_refresh_quick(); cloud::repaint_if_active(); } else { ui::dismiss_tip(); }
         }
         let style_changed = m == winrust_common::style::msg();
         let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
@@ -2425,17 +2409,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_DRAWITEM | WM_MEASUREITEM => sh::menu_msg(m, wp, lp)
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_NOTIFY => on_notify(h, lp),
-            WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
+            // On a TeleDrive tab the file list is hidden and disabled: the focus
+            // goes to the TeleDrive view, never to the list under it.
+            WM_SETFOCUS => { if !cloud::focus_view() { SetFocus(ST.with_borrow(|st| st.list)); } 0 }
             WM_APP => { reload(h); 0 }
             WM_RETRY => { retry_rename(h); 0 }
-            WM_SEARCH => { search_batch(h, *Box::from_raw(wp as *mut SearchBatch)); 0 }
-            WM_CUSTOM_ICON => {
-                let (key, stamp, bmp) = *Box::from_raw(wp as *mut (String, Option<std::time::SystemTime>, isize));
-                custom_icon_arrived(key, stamp, bmp);
-                let list = ST.with_borrow(|st| st.list);
-                InvalidateRect(list, ptr::null(), 0);
-                0
-            }
             WM_RENAMED => { show_renamed(*Box::from_raw(wp as *mut (usize, String))); 0 }
             WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
             WM_NET => {
@@ -2451,7 +2429,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if done.invalidate_undo { record_unsupported(); }
                 else if let Some(undo) = done.undo { record(undo); }
                 reload(h);
-                split::refresh_other();
                 ui::status_dirty(h);
                 if let Some(e) = done.err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
                 actions::drain_queued(h); // a paste that waited for this job
@@ -2596,13 +2573,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     KillTimer(h, classic::TIMER);
                 }
                 0
-            }
-            WM_TIMER if desk() && wp == 13 => { slideshow_tick(h); 0 }
-            // WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE for GUID_MONITOR_POWER_ON: 0 off, 1 on, 2 dimmed
-            0x0218 if desk() && wp == 0x8013 => {
-                let data = (lp as *const u8).add(20) as *const u32; // POWERBROADCAST_SETTING: GUID + DataLength, then Data
-                set_display_on(*data != 0);
-                1
             }
             WM_TIMER if desk() && wp == 7 => {
                 follow_wallpaper(h);

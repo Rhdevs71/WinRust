@@ -213,6 +213,7 @@ pub unsafe fn restyle(h: HWND) {
     // the window class was registered with the old background brush (shows while a pane resizes)
     let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(pal().bg) as isize);
     DeleteObject(old as HGDIOBJ);
+    crate::cloud::restyle(); // TeleDrive's background brush and full repaint, if it exists
     RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
@@ -1516,7 +1517,14 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         redraw_row(h, ROWHOT.replace(-1));
         if HDRHOT.replace(-1) != -1 { InvalidateRect(h, ptr::null(), 0); }
     } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
-        InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
+        // On a TeleDrive tab this list is hidden and disabled under the TeleDrive
+        // view: a focus change must not make it paint its background or column
+        // lines over the panel. The view repaints itself in full instead.
+        if ST.with(|c| c.try_borrow().is_ok_and(|s| crate::cloud::is_cloud(&s.dir))) {
+            crate::cloud::repaint_if_active();
+        } else {
+            InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
+        }
     }
     if m == WM_NOTIFY {
         let nm = &*(lp as *const NMCUSTOMDRAW);
@@ -2576,6 +2584,7 @@ unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
             GetClientRect(main_list, &mut lr);
             fit_browser_columns_w(main_list, lr.right);
         }
+        crate::cloud::place_over_list(); // TeleDrive follows its pane and repaints in full
         return;
     }
     let live = NAV_DRAG.get().is_some() || NAV_ANIM_ON.get();
@@ -2607,6 +2616,7 @@ unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
         if !glist.is_null() { MoveWindow(glist, lx, top, new_list_w, h, 1); }
     }
     if !main_list.is_null() && new_client_w >= old_client_w { fit_browser_columns_w(main_list, new_client_w); }
+    crate::cloud::place_over_list(); // TeleDrive follows the list area and repaints in full
     if live {
         if !active_list.is_null() {
             SendMessageW(active_list, WM_SETREDRAW, 1, 0);

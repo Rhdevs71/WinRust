@@ -165,7 +165,7 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
     if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
         return;
     }
-    layer(hwnd, i18n::style::bar_opacity() < 100);
+    layer(hwnd, i18n::style::bar_opacity() < 100 || crate::personal_ui::any_bar_effect());
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
@@ -783,6 +783,10 @@ unsafe fn widget_rows() -> Vec<Row> {
             DeskWidget::Photo => t!("Слайд-шоу фото", "Photo slideshow"),
             DeskWidget::Agenda => t!("Расписание", "Agenda", ja: "予定", pt: "Agenda", zh: "日程", cs: "Program", es: "Agenda", de: "Termine", fr: "Agenda", tr: "Ajanda", tw: "行程", ko: "일정"),
             DeskWidget::Network => t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", cs: "Síť", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크"),
+            DeskWidget::AnalogClock => t!("Аналоговые часы", "Analog clock", ja: "アナログ時計", pt: "Relógio analógico", zh: "模拟时钟", cs: "Analogové hodiny", es: "Reloj analógico", de: "Analoguhr", fr: "Horloge analogique", tr: "Analog saat", tw: "類比時鐘", ko: "아날로그 시계"),
+            DeskWidget::Disk => t!("Диск", "Disk", ja: "ディスク", pt: "Disco", zh: "磁盘", cs: "Disk", es: "Disco", de: "Datenträger", fr: "Disque", tr: "Disk", tw: "磁碟", ko: "디스크"),
+            DeskWidget::Music => t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악"),
+            DeskWidget::Countdown => t!("Обратный отсчёт", "Countdown", ja: "カウントダウン", pt: "Contagem regressiva", zh: "倒计时", cs: "Odpočet", es: "Cuenta atrás", de: "Countdown", fr: "Compte à rebours", tr: "Geri sayım", tw: "倒數計時", ko: "카운트다운"),
         };
         v.push(toggle(label, c.desk(kind).on, move || {
             let mut c = crate::widgets::cfg();

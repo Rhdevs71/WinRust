@@ -26,10 +26,11 @@ thread_local! {
     static SEEN: RefCell<String> = const { RefCell::new(String::new()) }; // the cfg the cards were built from
 }
 
-/// The personalisation switch for a card (personal.txt, written by Settings), if it has one.
-/// Note/System/Photo stay bar-settings only; the five macOS glass widgets have both switches
-/// and either one shows the card. Placement, lock, monitor and opacity always come from the
-/// card's own saved state, so dragging/locking works the same whichever switch turned it on.
+/// The personalisation switch for a card (personal.txt, written by Settings).
+/// Every card has one now; the bar-settings switch in topbar-widgets.txt also
+/// shows it, and either one is enough. Placement, lock, monitor and opacity
+/// always come from the card's own saved state, so dragging/locking works the
+/// same whichever switch turned it on.
 fn personal_on(kind: DeskWidget) -> bool {
     let cfg = crate::personal_ui::cfg();
     match kind {
@@ -38,7 +39,13 @@ fn personal_on(kind: DeskWidget) -> bool {
         DeskWidget::Weather => cfg.widget_weather,
         DeskWidget::Agenda => cfg.widget_agenda,
         DeskWidget::Network => cfg.widget_network,
-        DeskWidget::Note | DeskWidget::System | DeskWidget::Photo => false,
+        DeskWidget::Note => cfg.widget_note,
+        DeskWidget::System => cfg.widget_system,
+        DeskWidget::Photo => cfg.widget_photo,
+        DeskWidget::AnalogClock => cfg.widget_analog_clock,
+        DeskWidget::Disk => cfg.widget_disk,
+        DeskWidget::Music => cfg.widget_music,
+        DeskWidget::Countdown => cfg.widget_countdown,
     }
 }
 
@@ -46,21 +53,31 @@ fn personal_on(kind: DeskWidget) -> bool {
 /// widget switch is on (those widgets are the glass ones by definition).
 fn glass_on() -> bool {
     let cfg = crate::personal_ui::cfg();
-    cfg.macos_frosted_glass || cfg.widget_clock || cfg.widget_calendar || cfg.widget_weather || cfg.widget_agenda || cfg.widget_network
+    cfg.macos_frosted_glass || cfg.any_widget()
 }
 
 fn seen_key(c: &Cfg) -> String {
     let cfg = crate::personal_ui::cfg();
     format!(
-        "{}|{}{}{}{}{}|{}|{}",
+        "{}|{}{}{}{}{}{}{}{}{}{}{}{}|{}|{}|{}|{}|{}",
         c.serialize(),
         cfg.widget_clock as u8,
         cfg.widget_calendar as u8,
         cfg.widget_weather as u8,
         cfg.widget_agenda as u8,
         cfg.widget_network as u8,
+        cfg.widget_note as u8,
+        cfg.widget_system as u8,
+        cfg.widget_photo as u8,
+        cfg.widget_analog_clock as u8,
+        cfg.widget_disk as u8,
+        cfg.widget_music as u8,
+        cfg.widget_countdown as u8,
         cfg.macos_frosted_glass as u8,
-        cfg.frost_intensity_pct
+        cfg.frost_intensity_pct,
+        cfg.countdown_label,
+        cfg.countdown_date,
+        cfg.weather_place
     )
 }
 
@@ -139,10 +156,9 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
     CARDS.with_borrow_mut(|v| v.push(Card { kind, hwnd, edit, last: String::new(), photo: 0, photos: Vec::new(), photo_dir: String::new() }));
     // each card wakes only as often as its content can change; the note never (typing drives it)
     let every = match kind {
-        DeskWidget::Clock => 1000,
-        DeskWidget::System => 2000,
-        DeskWidget::Calendar | DeskWidget::Weather | DeskWidget::Agenda => 60_000,
-        DeskWidget::Network => 2000,
+        DeskWidget::Clock | DeskWidget::AnalogClock => 1000,
+        DeskWidget::System | DeskWidget::Network | DeskWidget::Music => 2000,
+        DeskWidget::Calendar | DeskWidget::Weather | DeskWidget::Agenda | DeskWidget::Disk | DeskWidget::Countdown => 60_000,
         DeskWidget::Photo => 30_000,
         DeskWidget::Note => 0,
     };
@@ -319,6 +335,10 @@ fn content(kind: DeskWidget, c: &Cfg) -> String {
         DeskWidget::Note => note_text(),
         DeskWidget::System => system_text(),
         DeskWidget::Photo => String::new(), // the picture itself is the content; its timer advances it
+        DeskWidget::AnalogClock => format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond),
+        DeskWidget::Disk => disk_text(),
+        DeskWidget::Music => music_text(),
+        DeskWidget::Countdown => countdown_text(),
     }
 }
 
@@ -430,6 +450,57 @@ fn system_text() -> String {
     format!("CPU {cpu}%\nRAM {}%\n\u{2193}{} \u{2191}{}", m.dwMemoryLoad, crate::widgets::rate(down), crate::widgets::rate(up))
 }
 
+/// System-drive space for the disk card: (drive, free bytes, total bytes).
+fn disk_space() -> (String, u64, u64) {
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let root: Vec<u16> = format!("{drive}\\").encode_utf16().chain([0]).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut());
+    }
+    (drive, free, total)
+}
+
+fn disk_text() -> String {
+    let (drive, free, total) = disk_space();
+    format!("{drive}|{free}|{total}")
+}
+
+/// The music card reads the shared media session (quick.rs). The WinRT read
+/// itself runs on a worker, at most one at a time, like the island's poll:
+/// the card's timer and paint only look at the last answer.
+fn music_text() -> String {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !BUSY.swap(true, Ordering::Relaxed) {
+        let spawned = std::thread::Builder::new().name("desk-music".into()).spawn(|| {
+            crate::quick::read_media();
+            BUSY.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            BUSY.store(false, Ordering::Relaxed);
+        }
+    }
+    match crate::quick::MEDIA.lock().ok().and_then(|m| m.clone()) {
+        Some(m) if !m.title.is_empty() => {
+            let pos = if m.playing { m.pos + (crate::quick::wall_ms().saturating_sub(m.at)) as i64 } else { m.pos };
+            format!("{}|{}|{}|{}|{}", m.title, m.artist, m.playing as u8, pos.clamp(0, m.len.max(0)), m.len)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Days from today to the countdown target (negative: it passed), with its label.
+fn countdown_text() -> String {
+    let cfg = crate::personal_ui::cfg();
+    let mut t: SYSTEMTIME = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    let days = winrust_common::personal::parse_countdown_date(&cfg.countdown_date).map(|(y, m, d)| {
+        winrust_common::personal::days_from_civil(y, m, d) - winrust_common::personal::days_from_civil(t.wYear as i32, t.wMonth as u32, t.wDay as u32)
+    });
+    format!("{}|{}|{}", cfg.countdown_label, cfg.countdown_date, days.map_or_else(|| "?".into(), |d| d.to_string()))
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(kind) = kind_of(hwnd) else {
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -469,6 +540,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             } else {
                 HTCAPTION as LRESULT // the whole card is its own handle
             }
+        }
+        WM_LBUTTONUP if kind == DeskWidget::Music => {
+            // unlocked card: left third previous, middle play/pause, right third next
+            let st = *crate::widgets::cfg().desk(kind);
+            if !st.locked && !st.click_through {
+                let mut r: RECT = zeroed();
+                GetClientRect(hwnd, &mut r);
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let third = ((r.right - r.left) / 3).max(1);
+                crate::quick::media(if x < third { 0 } else if x < third * 2 { 1 } else { 2 });
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
         }
         WM_RBUTTONUP => {
             menu(hwnd, kind);
@@ -639,6 +723,10 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
         DeskWidget::Photo => t!("Фото", "Photos", ja: "写真", pt: "Fotos", zh: "照片", cs: "Fotky", es: "Fotos", de: "Fotos", fr: "Photos", tr: "Fotoğraflar", tw: "照片", ko: "사진"),
         DeskWidget::Agenda => t!("Расписание", "Agenda", ja: "予定", pt: "Agenda", zh: "日程", cs: "Program", es: "Agenda", de: "Termine", fr: "Agenda", tr: "Ajanda", tw: "行程", ko: "일정"),
         DeskWidget::Network => t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", cs: "Síť", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크"),
+        DeskWidget::AnalogClock => t!("Часы", "Clock", ja: "時計", pt: "Relógio", zh: "时钟", cs: "Hodiny", es: "Reloj", de: "Uhr", fr: "Horloge", tr: "Saat", tw: "時鐘", ko: "시계"),
+        DeskWidget::Disk => t!("Диск", "Disk", ja: "ディスク", pt: "Disco", zh: "磁盘", cs: "Disk", es: "Disco", de: "Datenträger", fr: "Disque", tr: "Disk", tw: "磁碟", ko: "디스크"),
+        DeskWidget::Music => t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악"),
+        DeskWidget::Countdown => t!("Обратный отсчёт", "Countdown", ja: "カウントダウン", pt: "Contagem regressiva", zh: "倒计时", cs: "Odpočet", es: "Cuenta atrás", de: "Countdown", fr: "Compte à rebours", tr: "Geri sayım", tw: "倒數計時", ko: "카운트다운"),
     };
     line(dc, title, RECT { top: cr.top + sc(18), bottom: cr.top + sc(40), ..inner }, p.dim, 12, 600, DT_LEFT);
     let body = RECT { top: cr.top + sc(42), ..inner };
@@ -742,9 +830,147 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
             line(dc, &format!("\u{2193} {down}   \u{2191} {up}"), RECT { top: body.top + sc(34), bottom: body.top + sc(66), ..body }, p.text, 19, 600, DT_LEFT);
             line(dc, t!("Всего по компьютеру", "Whole computer total", ja: "パソコン全体の合計", pt: "Total do computador", zh: "整机总计", cs: "Celkem za počítač", es: "Total del equipo", de: "Gesamt für den Computer", fr: "Total de l'ordinateur", tr: "Bilgisayar toplamı", tw: "整機總計", ko: "컴퓨터 전체 합계"), RECT { top: body.top + sc(66), bottom: body.top + sc(90), ..body }, p.dim, 12, 400, DT_LEFT);
         }
+        DeskWidget::AnalogClock => paint_analog(dc, body, &t),
+        DeskWidget::Disk => {
+            let (drive, free, total) = disk_space();
+            let used = total.saturating_sub(free);
+            let pct = if total > 0 { (used as u128 * 100 / total as u128) as i32 } else { 0 };
+            let gb = |v: u64| format!("{:.0} GB", v as f64 / 1_000_000_000.0);
+            line(dc, &format!("{drive}  {pct}%"), RECT { bottom: body.top + sc(36), ..body }, p.text, 24, 600, DT_LEFT);
+            let bar = RECT { left: body.left, right: body.right, top: body.top + sc(44), bottom: body.top + sc(54) };
+            fill(dc, bar, mix(p.bg, p.text, 0.16), sc(5));
+            fill(dc, RECT { right: bar.left + (bar.right - bar.left) * pct.clamp(0, 100) / 100, ..bar }, if pct >= 90 { p.accent } else { p.accent }, sc(5));
+            line(dc, &tf!("{} свободно из {}", "{} free of {}", ja: "{} 中 {} 空き", pt: "{} livres de {}", zh: "{} 可用，共 {}", cs: "{} volných z {}", es: "{} libres de {}", de: "{} frei von {}", fr: "{} libres sur {}", tr: "{} / {} boş", tw: "{} 可用，共 {}", ko: "{} 중 {} 사용 가능", gb(free), gb(total)), RECT { top: body.top + sc(60), bottom: body.top + sc(84), ..body }, p.dim, 13, 400, DT_LEFT);
+        }
+        DeskWidget::Music => paint_music(dc, body),
+        DeskWidget::Countdown => {
+            let cfg = crate::personal_ui::cfg();
+            let label = if cfg.countdown_label.trim().is_empty() { t!("Событие", "Event", ja: "イベント", pt: "Evento", zh: "事件", cs: "Událost", es: "Evento", de: "Ereignis", fr: "Événement", tr: "Etkinlik", tw: "事件", ko: "이벤트").to_string() } else { cfg.countdown_label.clone() };
+            match winrust_common::personal::parse_countdown_date(&cfg.countdown_date) {
+                Some((y, m, d)) => {
+                    let days = winrust_common::personal::days_from_civil(y, m, d) - winrust_common::personal::days_from_civil(t.wYear as i32, t.wMonth as u32, t.wDay as u32);
+                    let big = if days > 0 {
+                        tf!("{} дн.", "{} days", ja: "{} 日", pt: "{} dias", zh: "{} 天", cs: "{} dní", es: "{} días", de: "{} Tage", fr: "{} jours", tr: "{} gün", tw: "{} 天", ko: "{}일", days)
+                    } else if days == 0 {
+                        t!("Сегодня", "Today", ja: "今日", pt: "Hoje", zh: "今天", cs: "Dnes", es: "Hoy", de: "Heute", fr: "Aujourd'hui", tr: "Bugün", tw: "今天", ko: "오늘").to_string()
+                    } else {
+                        tf!("{} дн. назад", "{} days ago", ja: "{} 日前", pt: "há {} dias", zh: "{} 天前", cs: "před {} dny", es: "hace {} días", de: "vor {} Tagen", fr: "il y a {} jours", tr: "{} gün önce", tw: "{} 天前", ko: "{}일 전", -days)
+                    };
+                    line(dc, &big, RECT { bottom: body.top + sc(48), ..body }, p.text, 34, 600, DT_LEFT);
+                    line(dc, &format!("{label} · {:04}-{:02}-{:02}", y, m, d), RECT { top: body.top + sc(52), bottom: body.top + sc(76), ..body }, p.dim, 13, 400, DT_LEFT);
+                }
+                None => {
+                    line(dc, &label, RECT { bottom: body.top + sc(32), ..body }, p.text, 16, 600, DT_LEFT);
+                    line(dc, t!("Укажите дату в настройках", "Set a date in Settings", ja: "設定で日付を指定", pt: "Defina uma data nas Configurações", zh: "在设置中选择日期", cs: "Nastavte datum v Nastavení", es: "Elige una fecha en Configuración", de: "Datum in den Einstellungen wählen", fr: "Choisissez une date dans les Paramètres", tr: "Ayarlarda tarih seçin", tw: "在設定中選擇日期", ko: "설정에서 날짜 선택"), RECT { top: body.top + sc(34), bottom: body.top + sc(58), ..body }, p.dim, 13, 400, DT_LEFT);
+                }
+            }
+        }
         DeskWidget::Photo => paint_photo(dc, body),
     }
     EndPaint(hwnd, &ps);
+}
+
+fn argb(c: u32) -> u32 {
+    0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255)
+}
+
+/// The analog clock: a vector face, ticks and three hands (no image, no font glyph).
+unsafe fn paint_analog(dc: HDC, body: RECT, t: &SYSTEMTIME) {
+    let p = pal();
+    let (cx, cy) = ((body.left + body.right) / 2, (body.top + body.bottom) / 2);
+    let r = ((body.right - body.left).min(body.bottom - body.top) / 2 - sc(6)).max(sc(20)) as f32;
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let pen = |c: u32, w: f32| {
+        let mut pen: *mut GpPen = null_mut();
+        if GdipCreatePen1(argb(c), w, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            pen
+        } else {
+            null_mut()
+        }
+    };
+    let ring = pen(mix(p.bg, p.text, 0.35), (sc(2) as f32).max(1.5));
+    if !ring.is_null() {
+        GdipDrawArc(g, ring, cx as f32 - r, cy as f32 - r, r * 2.0, r * 2.0, 0.0, 360.0);
+        GdipDeletePen(ring);
+    }
+    let tick = pen(p.dim, (sc(2) as f32).max(1.0));
+    if !tick.is_null() {
+        for i in 0..12 {
+            let a = i as f32 * std::f32::consts::TAU / 12.0;
+            let (inner, outer) = if i % 3 == 0 { (r * 0.82, r * 0.94) } else { (r * 0.88, r * 0.94) };
+            GdipDrawLine(g, tick, cx as f32 + a.sin() * inner, cy as f32 - a.cos() * inner, cx as f32 + a.sin() * outer, cy as f32 - a.cos() * outer);
+        }
+        GdipDeletePen(tick);
+    }
+    let hand = |turns: f32, len: f32, c: u32, w: f32| {
+        let pen = pen(c, w);
+        if !pen.is_null() {
+            let a = turns * std::f32::consts::TAU;
+            GdipDrawLine(g, pen, cx as f32, cy as f32, cx as f32 + a.sin() * len, cy as f32 - a.cos() * len);
+            GdipDeletePen(pen);
+        }
+    };
+    hand(((t.wHour % 12) as f32 + t.wMinute as f32 / 60.0) / 12.0, r * 0.52, p.text, (sc(5) as f32).max(2.5));
+    hand((t.wMinute as f32 + t.wSecond as f32 / 60.0) / 60.0, r * 0.76, p.text, (sc(3) as f32).max(1.8));
+    hand(t.wSecond as f32 / 60.0, r * 0.84, p.accent, (sc(1) as f32).max(1.0));
+    let dot = sc(5).max(3);
+    fill(dc, RECT { left: cx - dot, top: cy - dot, right: cx + dot, bottom: cy + dot }, p.accent, dot * 2);
+    GdipDeleteGraphics(g);
+}
+
+/// The music card: title, artist, progress and vector transport marks.
+/// Clicking the unlocked card's thirds is previous / play-pause / next.
+unsafe fn paint_music(dc: HDC, body: RECT) {
+    let p = pal();
+    let m = crate::quick::MEDIA.lock().ok().and_then(|m| m.clone());
+    match m.filter(|m| !m.title.is_empty()) {
+        Some(m) => {
+            line(dc, &m.title, RECT { bottom: body.top + sc(30), ..body }, p.text, 17, 600, DT_LEFT);
+            line(dc, &m.artist, RECT { top: body.top + sc(30), bottom: body.top + sc(52), ..body }, p.dim, 13, 400, DT_LEFT);
+            if m.len > 0 {
+                let pos = if m.playing { m.pos + crate::quick::wall_ms().saturating_sub(m.at) as i64 } else { m.pos };
+                let part = (pos.clamp(0, m.len) as f32 / m.len as f32).clamp(0.0, 1.0);
+                let bar = RECT { left: body.left, right: body.right, top: body.top + sc(58), bottom: body.top + sc(64) };
+                fill(dc, bar, mix(p.bg, p.text, 0.16), sc(3));
+                fill(dc, RECT { right: bar.left + ((bar.right - bar.left) as f32 * part) as i32, ..bar }, p.accent, sc(3));
+            }
+            // transport marks: bars + triangles drawn as shapes, never glyphs
+            let cy = body.bottom - sc(16);
+            let third = (body.right - body.left) / 3;
+            let tri = |cx: i32, dir: i32, c: u32| {
+                let pts = [POINT { x: cx - dir * sc(7), y: cy - sc(8) }, POINT { x: cx - dir * sc(7), y: cy + sc(8) }, POINT { x: cx + dir * sc(8), y: cy }];
+                let b = CreateSolidBrush(c);
+                let (ob, op) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(NULL_PEN)));
+                Polygon(dc, pts.as_ptr(), 3);
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+                DeleteObject(b);
+            };
+            let prev_cx = body.left + third / 2;
+            fill(dc, RECT { left: prev_cx - sc(10), top: cy - sc(8), right: prev_cx - sc(7), bottom: cy + sc(8) }, p.dim, 0);
+            tri(prev_cx + sc(3), -1, p.dim);
+            let mid_cx = body.left + third + third / 2;
+            if m.playing {
+                fill(dc, RECT { left: mid_cx - sc(8), top: cy - sc(9), right: mid_cx - sc(3), bottom: cy + sc(9) }, p.text, sc(2));
+                fill(dc, RECT { left: mid_cx + sc(3), top: cy - sc(9), right: mid_cx + sc(8), bottom: cy + sc(9) }, p.text, sc(2));
+            } else {
+                tri(mid_cx, 1, p.text);
+            }
+            let next_cx = body.left + third * 2 + third / 2;
+            tri(next_cx - sc(3), 1, p.dim);
+            fill(dc, RECT { left: next_cx + sc(7), top: cy - sc(8), right: next_cx + sc(10), bottom: cy + sc(8) }, p.dim, 0);
+        }
+        None => {
+            line(dc, t!("Ничего не играет", "Nothing playing", ja: "再生中のものはありません", pt: "Nada tocando", zh: "没有正在播放", cs: "Nic nehraje", es: "Nada en reproducción", de: "Nichts spielt", fr: "Rien en lecture", tr: "Çalan bir şey yok", tw: "沒有正在播放", ko: "재생 중인 항목 없음"), RECT { bottom: body.top + sc(32), ..body }, p.dim, 14, 400, DT_LEFT);
+            line(dc, t!("Музыка из любого приложения появится здесь", "Music from any app shows up here", ja: "どのアプリの音楽もここに表示されます", pt: "Música de qualquer app aparece aqui", zh: "任何应用的音乐都会显示在这里", cs: "Hudba z jakékoli aplikace se zobrazí zde", es: "La música de cualquier app aparece aquí", de: "Musik aus jeder App erscheint hier", fr: "La musique de toute app apparaît ici", tr: "Her uygulamanın müziği burada görünür", tw: "任何應用程式的音樂都會顯示在這裡", ko: "모든 앱의 음악이 여기에 표시됩니다"), RECT { top: body.top + sc(34), bottom: body.top + sc(58), ..body }, p.dim, 12, 400, DT_LEFT);
+        }
+    }
 }
 
 unsafe fn paint_photo(dc: HDC, body: RECT) {

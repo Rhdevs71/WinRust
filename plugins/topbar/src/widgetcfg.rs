@@ -52,9 +52,13 @@ pub(crate) enum DeskWidget {
     Photo,
     Agenda,
     Network,
+    AnalogClock,
+    Disk,
+    Music,
+    Countdown,
 }
 
-pub(crate) const DESK_ALL: [DeskWidget; 8] = [
+pub(crate) const DESK_ALL: [DeskWidget; 12] = [
     DeskWidget::Clock,
     DeskWidget::Calendar,
     DeskWidget::Weather,
@@ -63,6 +67,10 @@ pub(crate) const DESK_ALL: [DeskWidget; 8] = [
     DeskWidget::Photo,
     DeskWidget::Agenda,
     DeskWidget::Network,
+    DeskWidget::AnalogClock,
+    DeskWidget::Disk,
+    DeskWidget::Music,
+    DeskWidget::Countdown,
 ];
 
 impl DeskWidget {
@@ -76,6 +84,10 @@ impl DeskWidget {
             DeskWidget::Photo => "photo",
             DeskWidget::Agenda => "agenda",
             DeskWidget::Network => "network",
+            DeskWidget::AnalogClock => "analog-clock",
+            DeskWidget::Disk => "disk",
+            DeskWidget::Music => "music",
+            DeskWidget::Countdown => "countdown",
         }
     }
     /// Logical size of the card.
@@ -89,6 +101,10 @@ impl DeskWidget {
             DeskWidget::Photo => (300, 220),
             DeskWidget::Agenda => (280, 190),
             DeskWidget::Network => (260, 150),
+            DeskWidget::AnalogClock => (220, 220),
+            DeskWidget::Disk => (260, 150),
+            DeskWidget::Music => (300, 150),
+            DeskWidget::Countdown => (260, 150),
         }
     }
 }
@@ -108,8 +124,10 @@ pub(crate) struct DeskState {
 
 impl DeskState {
     fn default_for(i: usize) -> DeskState {
-        // a quiet column down the right side, locked behind the icons until the user unlocks to move it
-        DeskState { on: false, locked: true, click_through: false, monitor: 0, rx: 1000, ry: (40 + i as i32 * 150).min(900), opacity: 92 }
+        // a quiet column down the right side, locked behind the icons until the user unlocks to move it;
+        // the later cards start down the left so a fresh set does not stack in one corner
+        let (rx, ry) = if i < 8 { (1000, (40 + i as i32 * 150).min(900)) } else { (0, 40 + (i as i32 - 8) * 220) };
+        DeskState { on: false, locked: true, click_through: false, monitor: 0, rx, ry, opacity: 92 }
     }
 }
 
@@ -119,7 +137,7 @@ pub(crate) struct Cfg {
     /// the caller seeds it from the older per-widget option files.
     pub bar: Vec<BarWidget>,
     pub bar_chosen: bool,
-    pub desk: [DeskState; 8],
+    pub desk: [DeskState; 12],
     /// Manual weather place: a city name, or "lat,lon". Empty = no weather is fetched at all,
     /// unless `weather_auto` is on.
     pub weather_loc: String,

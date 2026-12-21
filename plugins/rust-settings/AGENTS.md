@@ -16,7 +16,7 @@ shell, no strings run as commands.
 | `labels.rs`, `prompts.rs` | current values as text; text prompt and Wi-Fi dialogs |
 | `sys.rs` | registry reads and writes |
 | `display.rs` | resolution, refresh rate, orientation, scale, HDR, night light |
-| `audio.rs` | volume, mute, device lists (uses `winrust-common` feature `audio`) |
+| `audio.rs` | volume, mute, device lists, the custom volume mixer (per-app slider/mute/meter on every output device, per-app output choice via the GUID-validated undocumented AudioPolicyConfig factory; unknown GUID = routing unavailable, never called) |
 | `net.rs`, `wifi.rs`, `hotspot.rs`, `bt.rs` | adapters, WLAN API, mobile hotspot, Bluetooth and airplane mode |
 | `power.rs` | battery, power plan, drive space |
 | `security.rs`, `wu.rs` | Security Center and Defender; Windows Update Agent |

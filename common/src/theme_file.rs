@@ -188,7 +188,9 @@ pub fn slug(name: &str) -> String {
 /// The user's themes in `dir`: (file stem, theme), sorted by stem; unreadable or broken files are skipped
 /// only when they cannot be read at all - a readable file always parses (tolerantly).
 pub fn user_themes_in(dir: &Path) -> Vec<(String, ThemeFile)> {
-    let mut v: Vec<(String, ThemeFile)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+    // bounded scan: a themes folder stuffed with files must not be read
+    // whole on every Personalization open
+    let mut v: Vec<(String, ThemeFile)> = std::fs::read_dir(dir).into_iter().flatten().take(1024).flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wrtheme")))
         .filter_map(|p| {
@@ -228,6 +230,11 @@ pub fn by_id(id: &str) -> Option<ThemeFile> {
         return None;
     }
     let path = themes_dir()?.join(format!("{stem}.wrtheme"));
+    // the same cap as the gallery and import: active() re-reads this on a
+    // timer from paint paths, so a giant file is refused unread
+    if std::fs::metadata(&path).map_or(true, |m| !m.is_file() || m.len() > 64 * 1024) {
+        return None;
+    }
     let mut t = ThemeFile::parse(&std::fs::read_to_string(path).ok()?);
     if t.name.is_empty() { t.name = stem.into(); }
     Some(t)

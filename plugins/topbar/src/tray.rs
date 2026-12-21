@@ -430,7 +430,8 @@ unsafe fn drawn_icon_bounds(index: usize) -> Option<RECT> {
     let main = client_bounds(bar).and_then(|client| {
         let axis = if vert() { client.bottom } else { client.right };
         let tray_start = layout(axis).apps.0;
-        let along = tray_start + sc(24) * slot.map_or(0, |i| i as i32 + 1);
+        // no overflow, no chevron cell: the first kept icon is cell 0, not cell 1 (#1004)
+        let along = tray_start + sc(24) * slot.map_or(0, |i| tray_slot(i, chevron_shown()) as i32);
         screen_bounds(bar, main_icon_bounds(client, along))
     });
     let fly = TRAYFLY.get();
@@ -645,6 +646,19 @@ pub(crate) fn tray_slot(k: usize, chevron: bool) -> usize {
     k + usize::from(chevron)
 }
 
+/// Hit id (offset from `TAPP`) of tray cell `cell`: the chevron is id 0 and kept icon `k` is id `k + 1` in every
+/// style, so without a chevron cell 0 is already the first icon. Paint, hit test and anchors must all go through
+/// this pair: the mac dock painted a chevron cell the layout had not reserved, shifting every icon one cell over
+/// the widgets and leaving the chevron itself unclickable (#1004).
+pub(crate) fn tray_id(cell: i32, chevron: bool) -> i32 {
+    cell + i32::from(!chevron)
+}
+
+/// Tray cell of hit id `id` (offset from `TAPP`), the inverse of `tray_id`.
+pub(crate) fn tray_cell(id: i32, chevron: bool) -> i32 {
+    if id <= 0 { 0 } else { tray_slot((id - 1) as usize, chevron) as i32 }
+}
+
 /// Indices into TAPPS of the icons only the flyout shows (everything not kept on the bar).
 pub(crate) fn over_idx() -> Vec<usize> {
     let bar = bar_idx();
@@ -681,6 +695,22 @@ mod tests {
         assert_eq!(tray_slot(0, true), 1); // chevron first, icon after it
         assert_eq!(tray_slot(0, false), 0); // nothing hidden: the first kept icon starts at the edge
         assert_eq!(tray_slot(2, false), 2);
+    }
+
+    #[test]
+    fn tray_cells_and_hit_ids_agree_with_and_without_the_chevron() {
+        // 3 kept icons: with overflow the cells are chevron + 3 icons, without it just the 3 icons,
+        // and no painted cell may pass the width `tray_count` reserves for them (#1004)
+        for (chevron, cells) in [(true, 4), (false, 3)] {
+            for cell in 0..cells {
+                assert_eq!(tray_cell(tray_id(cell, chevron), chevron), cell, "chevron={chevron} cell={cell}");
+            }
+            let last_icon_cell = tray_slot(2, chevron) as i32;
+            assert_eq!(last_icon_cell, cells - 1);
+            assert_eq!(tray_id(last_icon_cell, chevron), 3); // the last kept icon is id 3 either way
+        }
+        assert_eq!(tray_id(0, true), 0); // the chevron itself
+        assert_eq!(tray_id(0, false), 1); // no chevron: cell 0 is the first icon, a click there is not the chevron
     }
 
     #[test]

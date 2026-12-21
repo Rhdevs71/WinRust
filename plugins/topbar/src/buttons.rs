@@ -596,7 +596,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     if x >= l.apps.0 {
         // no chevron when nothing is hidden: the first kept icon then sits in its slot
-        return TAPP + (x - l.apps.0) / sc(24) + i32::from(!tray::chevron_shown());
+        return TAPP + tray::tray_id((x - l.apps.0) / sc(24), tray::chevron_shown());
     }
     if !l.btn_x.is_empty() {
         let lead_n = l.lead + i32::from(!sl);

@@ -967,19 +967,24 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     // the right group: the same pieces as the other styles, soft washes for hover
     let (top, bot) = (sc(6), h - sc(6));
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
-    let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
-    wash(dc, cell(l.apps.0, sc(24)), lit(TAPP, hot == TAPP || open_tf), sc(8));
-    let turn = ease(hv(TF_KEY, open_tf));
-    let cc = cell(l.apps.0, sc(24));
-    chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), 180.0 + 180.0 * turn, mix(ink, pal().accent, turn));
+    // the chevron cell exists only while the overflow does, as in the other styles: painting it unconditionally
+    // shifted every icon one cell into the widgets and the chevron took the first icon's click (#1004)
+    let has_chevron = tray::chevron_shown();
+    if has_chevron {
+        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
+        wash(dc, cell(l.apps.0, sc(24)), lit(TAPP, hot == TAPP || open_tf), sc(8));
+        let turn = ease(hv(TF_KEY, open_tf));
+        let cc = cell(l.apps.0, sc(24));
+        chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), 180.0 + 180.0 * turn, mix(ink, pal().accent, turn));
+    }
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
         for (k, &ix) in bar.iter().enumerate() {
             let (i, ti) = (k + 1, &t[ix]);
-            let x = l.apps.0 + i as i32 * sc(24);
+            let x = l.apps.0 + tray::tray_slot(k, has_chevron) as i32 * sc(24);
             wash(dc, cell(x, sc(24)), lit(TAPP + i as i32, hot == TAPP + i as i32), sc(8));
             if !ti.icon.is_null() {
-                let size = icon_sc(16);
+                let size = icon_sc(tray::tray_px()); // the chosen tray icon size, as in the other styles
                 DrawIconEx(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
             }
         }

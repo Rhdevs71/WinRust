@@ -67,6 +67,14 @@ pub(super) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
     if id != 0 || child != 0 || w.is_null() {
         return; // only whole windows (not carets, cursors, parts of controls)
     }
+    // Explorer's taskbar coming back (hover, restart, resume) is re-hidden at once, not on the 1 s tick;
+    // it is never an app button either, so nothing else here applies to it
+    if rehide_on_event(ev, w) {
+        return;
+    }
+    if ev == 0x800A {
+        return; // EVENT_OBJECT_STATECHANGE is hooked only for the taskbar above
+    }
     center_open_with_once(ev, w);
     if ev == 0x8001 || (ev == 0x8003 && IsWindowVisible(w) == 0) {
         if ev == 0x8001 { dnd::note_window(w, false); }

@@ -34,7 +34,8 @@ activation, registry, the live-wallpaper file) were the lag. `pages()` is titles
 timer re-reads only the pages that change by themselves. The Apps list and its icons are
 read/extracted on a background thread (`load_apps_async`, result as `WM_APPS`, loading row
 meanwhile); paint never extracts an icon, and an uninstall click starts its uninstaller in
-the background and reports through `note()` — no full page re-read for the click. Menu and
+the background, waits for it there, polls the entry for a grace period, then re-reads the
+list by itself (`note_reload_apps`) — no full page re-read for the click itself. Menu and
 startup switches flip their row in place instead of re-enumerating the registry. Personalization
 is read in the background in stages (`load_pers_async`, `WM_PERS` with a generation: skeleton,
 then everything but the live wallpapers, then the whole page; the rows on screen stay until a

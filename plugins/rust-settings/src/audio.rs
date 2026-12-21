@@ -537,9 +537,25 @@ unsafe fn release(this: *mut c_void) {
 /// know; "factory-missing": no activation path produced the factory at all.
 type RouteErr = &'static str;
 
-#[link(name = "combase")]
-unsafe extern "system" {
-    fn RoGetActivationFactory(class: *mut c_void, iid: *const GUID, factory: *mut *mut c_void) -> HRESULT;
+/// RoGetActivationFactory from combase.dll (System32 only), loaded at run
+/// time like AudioSes below: a `#[link(name = "combase")]` import needs
+/// combase.lib on the linker's search path, which the CI toolchain does
+/// not provide (LNK1181), while every other WinRT call here goes through
+/// the windows crate and needs no import library.
+unsafe fn ro_get_activation_factory(class: &HSTRING, iid: &GUID, factory: &mut *mut c_void) -> HRESULT {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    unsafe {
+        let dll: Vec<u16> = "combase.dll\0".encode_utf16().collect();
+        let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if module.is_null() {
+            return HRESULT::from_win32(126); // ERROR_MOD_NOT_FOUND
+        }
+        let Some(proc) = GetProcAddress(module, c"RoGetActivationFactory".as_ptr() as *const u8) else {
+            return HRESULT::from_win32(127); // ERROR_PROC_NOT_FOUND
+        };
+        let get: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(proc);
+        get(std::mem::transmute_copy(class), iid, factory)
+    }
 }
 
 /// QueryInterface on a factory pointer for one known GUID.
@@ -587,7 +603,7 @@ fn policy_factory() -> Result<*mut c_void, RouteErr> {
         // 1. each known IID directly
         for guid in &POLICY_GUIDS {
             let mut out = std::ptr::null_mut();
-            let hr = RoGetActivationFactory(std::mem::transmute_copy(&name), guid, &mut out);
+            let hr = ro_get_activation_factory(&name, guid, &mut out);
             if hr.is_ok() && !out.is_null() {
                 return Ok(out);
             }

@@ -223,6 +223,7 @@ thread_local! { static WP_SCREEN: std::cell::Cell<usize> = const { std::cell::Ce
 // they are cached for a second and dropped at once when this window changes them.
 thread_local! {
     static THEME_CACHE: std::cell::RefCell<Option<(u64, Vec<String>, usize)>> = const { std::cell::RefCell::new(None) };
+    static GALLERY_CACHE: std::cell::RefCell<Option<(u64, Vec<(String, theme_file::ThemeFile)>, Option<String>)>> = const { std::cell::RefCell::new(None) };
     static MONITOR_CACHE: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
     static SLIDESHOW_CACHE: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -248,6 +249,20 @@ fn theme_choices() -> (Vec<String>, Option<usize>) {
 
 fn forget_theme_cache() {
     THEME_CACHE.with(|c| *c.borrow_mut() = None);
+    GALLERY_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
+/// The gallery's themes, cached for a second: paint must never read the themes folder
+/// (a hover animation repaints at the display's rate).
+fn gallery_themes() -> (Vec<(String, theme_file::ThemeFile)>, Option<String>) {
+    GALLERY_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.as_ref().is_none_or(|(at, _, _)| now_ms().saturating_sub(*at) > 1000) {
+            *c = Some((now_ms(), theme_file::all_themes(), theme_file::active_id()));
+        }
+        let (_, themes, active) = c.as_ref().unwrap();
+        (themes.clone(), active.clone())
+    })
 }
 
 fn monitor_count() -> usize {
@@ -286,24 +301,101 @@ fn interval_text(secs: u32) -> String {
     }
 }
 
+/// Cards the gallery shows at most; the list under it reaches the rest.
+pub(super) const THEME_GALLERY_MAX: usize = 24;
+
+/// One theme card: a little screen in the theme's own colours, its name under it, a ring
+/// around the active one. Card 0 is "no theme" (the plain style).
+pub(super) unsafe fn theme_card(dc: HDC, r: RECT, i: usize, font: isize, t: &Theme, dpi: i32) {
+    let (themes, active_id) = gallery_themes();
+    if i > themes.len() || i >= THEME_GALLERY_MAX {
+        return;
+    }
+    let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
+    let (pal, name, active) = if i == 0 {
+        (*st::pal(), t!("Без темы", "No theme", ja: "テーマなし", pt: "Sem tema", zh: "无主题", cs: "Bez motivu", es: "Sin tema", de: "Kein Design", fr: "Aucun thème", tr: "Tema yok", tw: "無佈景主題", ko: "테마 없음").to_string(), active_id.is_none())
+    } else {
+        let (id, th) = &themes[i - 1];
+        let base = st::PALS[th.bar_style as usize % st::PALS.len()];
+        (th.pal(&base), th.name.clone(), active_id.as_deref() == Some(id.as_str()))
+    };
+    let inset = |r: RECT, d: i32| RECT { left: r.left + d, top: r.top + d, right: r.right - d, bottom: r.bottom - d };
+    let view = RECT { left: r.left + p(8), top: r.top + p(8), right: r.right - p(8), bottom: r.top + p(76) };
+    unsafe {
+        if active {
+            draw::shape(dc, inset(view, -p(3)), t.accent, p(22));
+            draw::shape(dc, inset(view, -p(1)), t.card, p(18));
+        }
+        draw::shape(dc, view, pal.bg, p(16));
+        let line = |top: i32, w: i32, h: i32, c: u32| draw::shape(dc, RECT { left: view.left + p(10), top: view.top + p(top), right: view.left + p(10) + w, bottom: view.top + p(top + h) }, c, p(4));
+        let w = view.right - view.left - p(20);
+        line(10, w * 2 / 3, 6, pal.text);
+        line(22, w / 2, 4, pal.dim);
+        line(33, w, 8, pal.hover);
+        let bar = RECT { left: view.left + p(5), top: view.bottom - p(17), right: view.right - p(5), bottom: view.bottom - p(5) };
+        draw::shape(dc, bar, pal.active, p(10));
+        for (k, c) in [pal.accent, pal.text, pal.dim, pal.line].into_iter().enumerate() {
+            let x = (bar.left + bar.right) / 2 - p(22) + p(12) * k as i32;
+            draw::shape(dc, RECT { left: x, top: bar.top + p(3), right: x + p(7), bottom: bar.bottom - p(2) }, c, p(6));
+        }
+        let name_r = RECT { left: r.left, top: view.bottom + p(4), right: r.right, bottom: r.bottom };
+        draw::text(dc, font, &name, name_r, if active { t.fg } else { t.dim }, DT_CENTER);
+    }
+}
+
+/// A click on the theme gallery's row `slot`: apply that theme at once (card 0 clears it).
+pub(super) fn pick_theme(x: i32, left: i32, right: i32, slot: u8) {
+    let card = column(x, left, right, GALLERY_COLS).map(|c| slot as usize / 2 * GALLERY_COLS + c);
+    let Some(i) = card.filter(|&i| i < THEME_GALLERY_MAX) else { return };
+    forget_theme_cache();
+    let res = if i == 0 {
+        theme_file::clear_active()
+    } else {
+        match theme_file::all_themes().get(i - 1) {
+            Some((id, t)) => theme_file::apply(id, t),
+            None => return,
+        }
+    };
+    if res.is_err() {
+        write_denied_note();
+    }
+}
+
+/// One-click export into Downloads; the note says the exact file, so it can be shared at once.
+pub(super) fn export_theme_downloads() {
+    let t = theme_file::active().unwrap_or_else(|| theme_file::current("My theme"));
+    match theme_file::export_to_downloads(&t) {
+        Ok(path) => note(tf!("Тема сохранена: {}", "Theme saved: {}", ja: "テーマを保存しました：{}", pt: "Tema salvo: {}", zh: "主题已保存：{}", cs: "Motiv uložen: {}", es: "Tema guardado: {}", de: "Design gespeichert: {}", fr: "Thème enregistré : {}", tr: "Tema kaydedildi: {}", tw: "佈景主題已儲存：{}", ko: "테마 저장됨: {}", path.display())),
+        Err(_) => write_denied_note(),
+    }
+}
+
 /// The theme section of Personalization: pick a theme, preview it, tune it, keep it.
 pub(super) fn theme_rows() -> Vec<Row> {
     fn cycle(label: &str, id: u8) -> Row {
         // the value is read live through choices(), like the bar rows
         Row::Cycle(label.into(), match id { 8 => value::<8>(), 9 => value::<9>(), _ => value::<4>() }, Op::Look(id))
     }
-    vec![
+    // the gallery: one card per theme (plus "no theme"), a click applies it at once; the list
+    // below stays for a long user collection the cards would flood
+    let cards = (gallery_themes().0.len() + 1).min(THEME_GALLERY_MAX);
+    let mut rows = vec![
         Row::Header(t!("Темы (.wrtheme)", "Themes (.wrtheme)", ja: "テーマ (.wrtheme)", pt: "Temas (.wrtheme)", zh: "主题 (.wrtheme)", tw: "佈景主題 (.wrtheme)", ko: "테마 (.wrtheme)").into()),
+    ];
+    rows.extend((0..(cards.div_ceil(GALLERY_COLS) * 2) as u8).map(Row::Themes));
+    rows.extend([
         cycle(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", tw: "佈景主題", ko: "테마"), 8),
         Row::ThemePreview(0),
         Row::ThemePreview(1),
         cycle(t!("Скругление углов", "Corner radius", ja: "角の丸み", pt: "Raio dos cantos", zh: "圆角半径", tw: "圓角半徑", ko: "모서리 반경"), 9),
         cycle(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), 4),
         Row::Item(t!("Сохранить как свою тему…", "Save as my theme…", ja: "自分のテーマとして保存…", pt: "Salvar como meu tema…", zh: "另存为我的主题…", tw: "另存為我的佈景主題…", ko: "내 테마로 저장…").into(), String::new(), Cmd::SaveTheme),
+        Row::Item(t!("Экспортировать в «Загрузки» (один клик)", "Export to Downloads (one click)", ja: "ダウンロードにエクスポート（ワンクリック）", pt: "Exportar para Downloads (um clique)", zh: "导出到下载（一键）", cs: "Exportovat do Stažených (jeden klik)", es: "Exportar a Descargas (un clic)", de: "In Downloads exportieren (ein Klick)", fr: "Exporter dans Téléchargements (un clic)", tr: "İndirilenler klasörüne aktar (tek tık)", tw: "匯出到下載（一鍵）", ko: "다운로드로 내보내기(한 번 클릭)").into(), ".wrtheme".into(), Cmd::ExportThemeDownloads),
         Row::Item(t!("Экспортировать тему…", "Export theme…", ja: "テーマをエクスポート…", pt: "Exportar tema…", zh: "导出主题…", tw: "匯出佈景主題…", ko: "테마 내보내기…").into(), String::new(), Cmd::ExportTheme),
         Row::Item(t!("Импортировать тему…", "Import theme…", ja: "テーマをインポート…", pt: "Importar tema…", zh: "导入主题…", tw: "匯入佈景主題…", ko: "테마 가져오기…").into(), String::new(), Cmd::ImportTheme),
         Row::Item(t!("Сбросить тему", "Reset theme", ja: "テーマをリセット", pt: "Redefinir tema", zh: "重置主题", tw: "重設佈景主題", ko: "테마 초기화").into(), String::new(), Cmd::ResetTheme),
-    ]
+    ]);
+    rows
 }
 
 /// The wallpaper rows under the picture: mode, display, slideshow.

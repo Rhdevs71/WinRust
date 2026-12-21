@@ -261,6 +261,78 @@ pub fn fill_crop(iw: i32, ih: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
     ((iw - cw) / 2, (ih - ch) / 2, cw, ch)
 }
 
+/// What the overlay layers actually paint on a `w`x`h` display, as one rectangle
+/// (left, top, right, bottom): the particles' bounds (plus the parallax shift), the audio
+/// bars' strip and the clock's corner. None = nothing to paint. The player invalidates the
+/// union of the previous and this rectangle, so a clock-only overlay repaints its corner
+/// instead of the whole screen and particles never leave trails outside it.
+pub fn overlay_dirty(particles: &[Particle], audio: bool, clock: bool, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+    let mut r: Option<(i32, i32, i32, i32)> = None;
+    let mut grow = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        let c = (x0.clamp(0, w), y0.clamp(0, h), x1.clamp(0, w), y1.clamp(0, h));
+        if c.0 < c.2 && c.1 < c.3 {
+            r = Some(match r {
+                None => c,
+                Some(o) => (o.0.min(c.0), o.1.min(c.1), o.2.max(c.2), o.3.max(c.3)),
+            });
+        }
+    };
+    for p in particles {
+        let s = p.size as i32 + 14; // the dot plus the widest parallax shift
+        grow(p.x as i32 - s, p.y as i32 - s, p.x as i32 + s + 1, p.y as i32 + s + 1);
+    }
+    if audio {
+        grow(16, h - 24 - (h as f32 * 0.18) as i32 - 4, 24 + 24 * ((w / 48).max(4) + 4), h - 20);
+    }
+    if clock {
+        grow(w / 2, h - 160, w, h - 20);
+    }
+    r
+}
+
+/// The union of two dirty rectangles (the previous frame's and this one's).
+pub fn dirty_union(a: Option<(i32, i32, i32, i32)>, b: Option<(i32, i32, i32, i32)>) -> Option<(i32, i32, i32, i32)> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some((x.0.min(y.0), x.1.min(y.1), x.2.max(y.2), x.3.max(y.3))),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// Measured cost of the player, written to `wallpaper-perf.txt` beside the settings every
+/// few seconds while it runs: the owner's PC numbers, not a claim. CPU is this process's own
+/// kernel+user time; GPU is this process's share of the busiest GPU engine (the PDH counter
+/// Task Manager reads), -1 when the counter is unavailable.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Perf {
+    pub ticks: u64,        // 500 ms housekeeping ticks
+    pub paused_ticks: u64, // ticks where every surface was paused (covered/locked/off)
+    pub frames: u64,       // overlay paints
+    pub paint_us: u64,     // total overlay paint time
+    pub paint_max_us: u64,
+    pub surfaces: usize,
+    pub overlay: bool,
+}
+
+impl Perf {
+    pub fn note_paint(&mut self, us: u64) {
+        self.frames += 1;
+        self.paint_us += us;
+        self.paint_max_us = self.paint_max_us.max(us);
+    }
+    pub fn paint_avg_us(&self) -> u64 {
+        if self.frames == 0 { 0 } else { self.paint_us / self.frames }
+    }
+    /// `cpu_ms` = process CPU time since start, `cpu_pct` = its share of one core over the
+    /// last interval, `gpu_pct` = own GPU share (-1 unknown), `ws_kb` = working set.
+    pub fn text(&self, cpu_ms: u64, cpu_pct: f64, gpu_pct: i32, ws_kb: u64) -> String {
+        format!(
+            "cpu_ms={cpu_ms}\ncpu_pct_one_core={cpu_pct:.1}\ngpu_pct={gpu_pct}\nworking_set_kb={ws_kb}\nsurfaces={}\noverlay={}\nticks={}\npaused_ticks={}\noverlay_frames={}\npaint_avg_us={}\npaint_max_us={}\n",
+            self.surfaces, self.overlay as u8, self.ticks, self.paused_ticks, self.frames, self.paint_avg_us(), self.paint_max_us
+        )
+    }
+}
+
 /// A monitor: its stable key (`bar_displays::monitor_key`) and where it is.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Display {
@@ -350,6 +422,38 @@ mod tests {
         audio_bars(&[1.0; 16], &mut bars);
         assert_eq!(bars, [1.0; 4]);
         assert_eq!(clock_lines(9, 5, 3, 1, 2027), ("09:05".into(), "03.01.2027".into()));
+    }
+
+    #[test]
+    fn dirty_rect_covers_only_what_paints() {
+        assert_eq!(overlay_dirty(&[], false, false, 1920, 1080), None);
+        // a clock alone repaints its corner, not the screen
+        let clock = overlay_dirty(&[], false, true, 1920, 1080).unwrap();
+        assert!(clock.0 >= 960 && clock.1 >= 920 && clock.2 == 1920);
+        let ps = seed_particles(1920.0, 1080.0, 7);
+        let r = overlay_dirty(&ps, false, false, 1920, 1080).unwrap();
+        for p in &ps {
+            assert!(r.0 <= p.x as i32 && r.2 >= p.x as i32 && r.1 <= p.y as i32 && r.3 >= p.y as i32);
+        }
+        assert_eq!(dirty_union(Some((0, 0, 10, 10)), Some((5, 20, 30, 40))), Some((0, 0, 30, 40)));
+        assert_eq!(dirty_union(None, Some((1, 2, 3, 4))), Some((1, 2, 3, 4)));
+        assert_eq!(dirty_union(None, None), None);
+        // off-screen particles clamp instead of producing a negative rectangle
+        let far = [Particle { x: -500.0, y: -500.0, speed: 0.0, size: 2.0, phase: 0.0 }];
+        assert_eq!(overlay_dirty(&far, false, false, 800, 600), None);
+    }
+
+    #[test]
+    fn perf_text_carries_the_measurements() {
+        let mut p = Perf { ticks: 20, paused_ticks: 5, surfaces: 2, overlay: true, ..Perf::default() };
+        p.note_paint(100);
+        p.note_paint(300);
+        assert_eq!((p.frames, p.paint_avg_us(), p.paint_max_us), (2, 200, 300));
+        let s = p.text(1234, 2.5, 7, 45678);
+        for line in ["cpu_ms=1234", "cpu_pct_one_core=2.5", "gpu_pct=7", "working_set_kb=45678", "surfaces=2", "overlay=1", "paused_ticks=5", "paint_avg_us=200", "paint_max_us=300"] {
+            assert!(s.lines().any(|l| l == line), "{line} in {s}");
+        }
+        assert_eq!(Perf::default().paint_avg_us(), 0); // no frames yet: no division by zero
     }
 
     #[test]

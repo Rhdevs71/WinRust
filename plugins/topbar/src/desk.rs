@@ -263,10 +263,10 @@ fn content(kind: DeskWidget, c: &Cfg) -> String {
         DeskWidget::Clock => format!("{:02}:{:02}\n{:02}.{:02}.{}", t.wHour, t.wMinute, t.wDay, t.wMonth, t.wYear),
         DeskWidget::Calendar => format!("{}-{}-{}", t.wYear, t.wMonth, t.wDay),
         DeskWidget::Weather => {
-            crate::weather::ensure_fresh(&c.weather_loc);
+            if let Some(key) = c.weather_key() { crate::weather::ensure_fresh(&key); }
             match crate::weather::current() {
                 Some((w, stale)) => format!("{:.0}°{}|{}|{}", w.temp, crate::widgetcfg::weather_label(w.code), w.place, stale),
-                None if c.weather_loc.trim().is_empty() => "no-place".into(),
+                None if c.weather_key().is_none() => "no-place".into(),
                 None => "waiting".into(),
             }
         }
@@ -547,7 +547,7 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
                     line(dc, &sub, RECT { top: body.top + sc(52), bottom: body.top + sc(76), ..body }, p.dim, 13, 400, DT_LEFT);
                 }
                 None => {
-                    let msg = if c.weather_loc.trim().is_empty() {
+                    let msg = if c.weather_key().is_none() {
                         t!("Укажите город в настройках панели", "Set a city in the bar settings")
                     } else {
                         t!("Загрузка…", "Loading…")

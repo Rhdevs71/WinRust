@@ -192,6 +192,7 @@ pub(super) fn bt_rows() -> Vec<Row> {
         rows.push(Row::Item(t!("Отправить файлы", "Send files", ja: "ファイルを送信", pt: "Enviar arquivos", zh: "发送文件", es: "Enviar archivos", de: "Dateien senden", fr: "Envoyer des fichiers", tr: "Dosya gönder", tw: "傳送檔案").into(), String::new(), Cmd::BtFiles("-send")));
         rows.push(Row::Item(t!("Получить файлы", "Receive files", ja: "ファイルを受信", pt: "Receber arquivos", zh: "接收文件", es: "Recibir archivos", de: "Dateien empfangen", fr: "Recevoir des fichiers", tr: "Dosya al", tw: "接收檔案").into(), String::new(), Cmd::BtFiles("-receive")));
     }
+    rows.extend(extra::mouse_printer_rows());
     rows
 }
 
@@ -209,12 +210,38 @@ pub(super) fn filter_apps(a: &mut App, text: &str) {
     (a.scroll, a.hover, a.armed) = (0, None, None);
 }
 
+/// (label, current default) for the associations people actually change.
+fn default_apps() -> Vec<(String, String)> {
+    let user_choice = |key: String| {
+        sys::string(HKEY_CURRENT_USER, &key, "ProgId")
+            .map(|p| p.split('.').next().unwrap_or(&p).to_string())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "?".into())
+    };
+    let proto = |p: &str| user_choice(format!(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{p}\UserChoice"));
+    let ext = |e: &str| user_choice(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{e}\UserChoice"));
+    vec![
+        (t!("Браузер", "Browser", ja: "ブラウザー", pt: "Navegador", zh: "浏览器", cs: "Prohlížeč", es: "Navegador", de: "Browser", fr: "Navigateur", tr: "Tarayıcı", tw: "瀏覽器", ko: "브라우저").into(), proto("https")),
+        (t!("Почта", "Mail", ja: "メール", pt: "E-mail", zh: "邮件", cs: "Pošta", es: "Correo", de: "Mail", fr: "Courrier", tr: "Posta", tw: "郵件", ko: "메일").into(), proto("mailto")),
+        ("PDF".into(), ext(".pdf")),
+        (t!("Изображения", "Pictures", ja: "画像", pt: "Imagens", zh: "图片", cs: "Obrázky", es: "Imágenes", de: "Bilder", fr: "Images", tr: "Resimler", tw: "圖片", ko: "사진").into(), ext(".jpg")),
+        (t!("Видео", "Videos", ja: "ビデオ", pt: "Vídeos", zh: "视频", cs: "Videa", es: "Vídeos", de: "Videos", fr: "Vidéos", tr: "Videolar", tw: "影片", ko: "동영상").into(), ext(".mp4")),
+        (t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악").into(), ext(".mp3")),
+    ]
+}
+
 pub(super) fn apps_rows(apps: &[ext::App], query: &str, by_date: bool) -> Vec<Row> {
     let mut list: Vec<_> = apps.iter().filter(|a| query.is_empty() || a.search_name.contains(query)).collect();
     let count = if query.is_empty() { apps.len().to_string() } else { format!("{} / {}", list.len(), apps.len()) };
     let mut rows = vec![Row::Header(tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", es: "Programas instalados: {}", de: "Installierte Programme: {}", fr: "Programmes installés\u{00a0}: {}", tr: "Kurulu programlar: {}", tw: "已安裝程式：{}", count))];
     let order = if by_date { t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期", es: "fecha de instalación", de: "nach Installationsdatum", fr: "date d’installation", tr: "kurulum tarihi", tw: "安裝日期") } else { t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称", es: "nombre", de: "nach Name", fr: "nom", tr: "ad", tw: "名稱") };
     rows.push(Row::Item(t!("Приложения по умолчанию", "Default apps", ja: "既定のアプリ", pt: "Aplicativos padrão", zh: "默认应用", es: "Aplicaciones predeterminadas", de: "Standard-Apps", fr: "Applications par défaut", tr: "Varsayılan uygulamalar", tw: "預設應用程式").into(), t!("открыть параметры Windows", "open Windows Settings", ja: "Windows の設定を開く", pt: "abrir as Configurações do Windows", zh: "打开 Windows 设置", es: "abrir Configuración de Windows", de: "Windows-Einstellungen öffnen", fr: "ouvrir les paramètres Windows", tr: "Windows Ayarları'nı aç", tw: "開啟 Windows 設定").into(), Cmd::DefaultApps));
+    // the current defaults, read from UserChoice: changing them is hash-protected by Windows
+    // (a written ProgId without the hash is ignored), so the change itself stays in Windows'
+    // page above, but what is chosen now is shown here for real
+    for (label, prog) in default_apps() {
+        rows.push(Row::Info(label, prog));
+    }
     rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式").into(), order.into(), Cmd::AppsSort));
     if list.is_empty() && !query.is_empty() {
         rows.push(Row::Info(t!("Ничего не найдено", "No matching apps", ja: "該当するアプリはありません", pt: "Nenhum aplicativo encontrado", zh: "没有匹配的应用", es: "No se encontraron aplicaciones", de: "Keine passenden Apps", fr: "Aucune application trouvée", tr: "Eşleşen uygulama yok", tw: "沒有符合的應用程式", ko: "일치하는 앱 없음").into(), String::new()));

@@ -22,7 +22,7 @@ shell, no strings run as commands.
 | `live.rs` | video wallpapers from the Wallpaper Engine Workshop (played by `plugins/rs-wallpaper`) |
 | `ext.rs`, `menu.rs` | proxy, VPN, disk cleanup; the right-click menu extensions |
 | `startup.rs` | startup apps: Run keys and Startup folders, the StartupApproved on/off word |
-| `extra.rs` | Notifications, Accounts, Time & language, Accessibility, Gaming, Clipboard pages |
+| `extra.rs` | Notifications (real QUNS state), Accounts (local users), Time & language (NTP/auto-zone read), Accessibility (high-contrast switch), Gaming, Clipboard (cloud-sync switches), privacy ConsentStore switches, mouse/printer rows |
 | `backup.rs` | old HKCU values before a change (`%APPDATA%\WinRust\settings-backup.txt`), restored by the uninstaller |
 
 Row values are read when a page is built (`dynamic()`), never in paint: a hover/scroll animation

@@ -1,8 +1,8 @@
 //! Widget choices, order and desktop placement: pure text-file logic, no Windows calls, host-tested.
 //! The file is `%APPDATA%\topbar-widgets.txt`, one `key=value` per line; unknown lines are ignored so a
-//! hand edit (or a newer build's keys) never breaks an older bar. Third-party/command widgets are
-//! deliberately not read here: running someone else's text as a command from an elevated bar is a
-//! security decision for its own phase.
+//! hand edit (or a newer build's keys) never breaks an older bar. Third-party widgets are declarative
+//! text only (`.wrwidget` files, see `DeclWidget`): never a command, never network, off by default
+//! behind a master switch and a per-widget allowance, because the bar runs elevated.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BarWidget {
@@ -112,9 +112,17 @@ pub(crate) struct Cfg {
     pub bar: Vec<BarWidget>,
     pub bar_chosen: bool,
     pub desk: [DeskState; 6],
-    /// Manual weather place: a city name, or "lat,lon". Empty = no weather is fetched at all.
+    /// Manual weather place: a city name, or "lat,lon". Empty = no weather is fetched at all,
+    /// unless `weather_auto` is on.
     pub weather_loc: String,
+    /// Automatic weather location (Windows' own location permission). Off by default; the
+    /// user turning it on is the explicit consent, and a typed place still wins over it.
+    pub weather_auto: bool,
     pub photo_dir: String,
+    /// Third-party declarative widgets: master switch, off by default.
+    pub thirdparty: bool,
+    /// The declarative widget ids the user allowed, one by one. Empty = none run, master or not.
+    pub thirdparty_allow: Vec<String>,
 }
 
 impl Default for Cfg {
@@ -124,7 +132,10 @@ impl Default for Cfg {
             bar_chosen: false,
             desk: std::array::from_fn(DeskState::default_for),
             weather_loc: String::new(),
+            weather_auto: false,
             photo_dir: String::new(),
+            thirdparty: false,
+            thirdparty_allow: Vec::new(),
         }
     }
 }
@@ -148,7 +159,13 @@ impl Cfg {
                     }
                 }
                 "weather" => c.weather_loc = v.chars().take(80).collect(),
+                "weather-auto" => c.weather_auto = v == "1",
                 "photos" => c.photo_dir = v.chars().take(260).collect(),
+                "thirdparty" => c.thirdparty = v == "1",
+                "thirdparty.allow" => {
+                    c.thirdparty_allow = v.split(',').map(str::trim).filter(|id| decl_id_ok(id)).map(str::to_string).collect();
+                    c.thirdparty_allow.dedup();
+                }
                 _ => {
                     if let Some(name) = k.strip_prefix("desk.") {
                         if let Some(i) = DESK_ALL.iter().position(|w| w.name() == name) {
@@ -183,8 +200,17 @@ impl Cfg {
         if !self.weather_loc.is_empty() {
             s += &format!("weather={}\n", self.weather_loc);
         }
+        if self.weather_auto {
+            s += "weather-auto=1\n";
+        }
         if !self.photo_dir.is_empty() {
             s += &format!("photos={}\n", self.photo_dir);
+        }
+        if self.thirdparty {
+            s += "thirdparty=1\n";
+        }
+        if !self.thirdparty_allow.is_empty() {
+            s += &format!("thirdparty.allow={}\n", self.thirdparty_allow.join(","));
         }
         s
     }
@@ -197,11 +223,115 @@ impl Cfg {
         &mut self.desk[i]
     }
 
-    /// Weather is fetched only when a weather widget is actually on and a place was typed in:
-    /// a switched-off widget polls nothing and the network stays quiet.
+    /// Weather is fetched only when a weather widget is actually on and a place was typed in
+    /// (or automatic location was explicitly switched on): a switched-off widget polls
+    /// nothing and the network stays quiet.
     pub(crate) fn weather_wanted(&self) -> bool {
-        !self.weather_loc.trim().is_empty()
+        (!self.weather_loc.trim().is_empty() || self.weather_auto)
             && (self.bar.contains(&BarWidget::Weather) || self.desk(DeskWidget::Weather).on)
+    }
+
+    /// The place key a fetch is keyed by: the typed place wins, else "auto" when the user
+    /// switched automatic location on, else nothing is fetched.
+    pub(crate) fn weather_key(&self) -> Option<String> {
+        let loc = self.weather_loc.trim();
+        if !loc.is_empty() {
+            Some(loc.to_string())
+        } else if self.weather_auto {
+            Some("auto".into())
+        } else {
+            None
+        }
+    }
+
+    /// A declarative widget runs only behind both switches: the master and its own allowance.
+    pub(crate) fn decl_allowed(&self, id: &str) -> bool {
+        self.thirdparty && self.thirdparty_allow.iter().any(|a| a == id)
+    }
+}
+
+/// A declarative widget id (its file stem): plain letters, digits, dash and underscore, so an
+/// allowance line can never name a path.
+pub(crate) fn decl_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// A third-party widget, declarative only: a name and a text with placeholders. There is no
+/// command, no script and no network in the format on purpose — the bar is elevated, so a
+/// widget file someone else wrote must not be able to run anything. Placeholders: `{time}`,
+/// `{date}`, `{env:NAME}` (an environment variable of the bar) and `{file:name.txt}` (a file
+/// beside the widgets, read by the caller under the widgets folder only).
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct DeclWidget {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+    pub refresh_secs: u32, // 5..=3600: how often placeholders are re-read
+}
+
+impl DeclWidget {
+    /// Tolerant like the theme parser: unknown keys ignored, broken values defaulted, caps on
+    /// every field. None only when the id itself is not a plain file stem.
+    pub(crate) fn parse(id: &str, s: &str) -> Option<DeclWidget> {
+        if !decl_id_ok(id) {
+            return None;
+        }
+        let mut w = DeclWidget { id: id.into(), name: id.into(), text: String::new(), refresh_secs: 60 };
+        for line in s.trim_start_matches('\u{FEFF}').lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "name" => w.name = v.trim().chars().take(48).collect(),
+                // \n in the file is a line break on the card; the bar pill shows the first line
+                "text" => w.text = v.trim().replace("\\n", "\n").chars().take(500).collect(),
+                "refresh" => w.refresh_secs = v.trim().parse().map_or(w.refresh_secs, |n: u32| n.clamp(5, 3600)),
+                _ => {} // a command= line from another widget system is ignored, never run
+            }
+        }
+        if w.name.is_empty() {
+            w.name = w.id.clone();
+        }
+        Some(w)
+    }
+
+    /// The text with placeholders filled. `env` and `file` are the caller's lookups (file gets
+    /// a bare file name only; anything path-like resolves to nothing). Unknown placeholders
+    /// are dropped, the result is capped, and nothing here can execute or fetch.
+    pub(crate) fn render(&self, time: &str, date: &str, env: &dyn Fn(&str) -> Option<String>, file: &dyn Fn(&str) -> Option<String>) -> String {
+        let mut out = String::new();
+        let mut rest = self.text.as_str();
+        while let Some(open) = rest.find('{') {
+            out += &rest[..open];
+            let Some(close) = rest[open..].find('}') else {
+                out += &rest[open..];
+                rest = "";
+                break;
+            };
+            let key = &rest[open + 1..open + close];
+            let value = match key {
+                "time" => Some(time.to_string()),
+                "date" => Some(date.to_string()),
+                _ => {
+                    if let Some(name) = key.strip_prefix("env:") {
+                        (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then(|| env(name)).flatten()
+                    } else if let Some(name) = key.strip_prefix("file:") {
+                        // a bare file name beside the widget, never a path out of the folder
+                        (!name.is_empty() && !name.contains(['/', '\\', ':']) && name != "..").then(|| file(name)).flatten()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(v) = value {
+                out += v.trim();
+            }
+            rest = &rest[open + close + 1..];
+        }
+        out += rest;
+        out.chars().take(500).collect()
     }
 }
 
@@ -450,7 +580,10 @@ mod tests {
         c.desk_mut(DeskWidget::Note).monitor = 1;
         c.desk_mut(DeskWidget::Note).opacity = 55;
         c.weather_loc = "Jakarta".into();
+        c.weather_auto = true;
         c.photo_dir = r"C:\Pictures".into();
+        c.thirdparty = true;
+        c.thirdparty_allow = vec!["clock-id".into(), "note_1".into()];
         let text = c.serialize();
         assert_eq!(Cfg::parse(&text), c);
         // junk, duplicates and out-of-range values are dropped or clamped, never a panic
@@ -546,6 +679,41 @@ mod tests {
         c.bar.clear();
         c.desk_mut(DeskWidget::Weather).on = true;
         assert!(c.weather_wanted());
+    }
+
+    #[test]
+    fn weather_auto_and_thirdparty_are_off_until_switched_on() {
+        let mut c = Cfg::default();
+        assert!(!c.weather_auto && !c.thirdparty && c.thirdparty_allow.is_empty());
+        c.bar = vec![BarWidget::Weather];
+        assert!(!c.weather_wanted() && c.weather_key().is_none()); // widget on, no place, no consent: quiet
+        c.weather_auto = true;
+        assert!(c.weather_wanted());
+        assert_eq!(c.weather_key().as_deref(), Some("auto"));
+        c.weather_loc = "Jakarta".into();
+        assert_eq!(c.weather_key().as_deref(), Some("Jakarta")); // a typed place wins over auto
+        // both switches, or the widget does not run
+        assert!(!c.decl_allowed("mine"));
+        c.thirdparty_allow = vec!["mine".into()];
+        assert!(!c.decl_allowed("mine")); // allowed per widget, master still off
+        c.thirdparty = true;
+        assert!(c.decl_allowed("mine") && !c.decl_allowed("other"));
+        // junk in the allowance line is dropped, never a path
+        let messy = Cfg::parse("thirdparty=1\nthirdparty.allow=ok,../evil,a/b,ok\nweather-auto=yes\n");
+        assert_eq!(messy.thirdparty_allow, ["ok"]);
+        assert!(!messy.weather_auto); // only an explicit 1 is consent
+    }
+
+    #[test]
+    fn declarative_widgets_render_text_and_nothing_else() {
+        let w = DeclWidget::parse("mine", "name=My Widget\ntext=Hi {env:USER} {time} {file:note.txt} {command:calc} {file:../secret}\nrefresh=1\ncommand=calc.exe\n").unwrap();
+        assert_eq!((w.name.as_str(), w.refresh_secs), ("My Widget", 5)); // clamped, command= ignored
+        let out = w.render("12:30", "2026-12-21", &|n| (n == "USER").then(|| "Rhdevs".into()), &|n| (n == "note.txt").then(|| "hello".into()));
+        assert_eq!(out, "Hi Rhdevs 12:30 hello  "); // unknown + path placeholders drop to nothing
+        assert!(DeclWidget::parse("../evil", "text=x").is_none());
+        assert!(DeclWidget::parse("a/b", "text=x").is_none());
+        let plain = DeclWidget::parse("p", "text=line1\\nline2 {date}").unwrap();
+        assert_eq!(plain.render("", "2026-12-21", &|_| None, &|_| None), "line1\nline2 2026-12-21");
     }
 
     #[test]

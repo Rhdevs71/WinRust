@@ -92,8 +92,15 @@ const SETTINGS_VALUES: &[(&str, &str)] = &[
     (r"HKCU\Software\Microsoft\GameBar", "AllowAutoGameMode"),
     (r"HKCU\Software\Microsoft\GameBar", "UseNexusForGameBarEnabled"),
     (r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR", "HistoricalCaptureEnabled"),
     (r"HKCU\System\GameConfigStore", "GameDVR_Enabled"),
     (r"HKCU\Software\Microsoft\Clipboard", "EnableClipboardHistory"),
+    (r"HKCU\Software\Microsoft\Clipboard", "EnableCloudClipboard"),
+    (r"HKCU\Software\Microsoft\Clipboard", "CloudClipboardAutomaticUpload"),
+    (r"HKCU\Control Panel\Mouse", "MouseSensitivity"),
+    (r"HKCU\Control Panel\Mouse", "SwapMouseButtons"),
+    (r"HKCU\Control Panel\Desktop", "WheelScrollLines"),
+    (r"HKCU\Control Panel\Accessibility\HighContrast", "Flags"),
     (r"HKCU\Control Panel\Desktop", "DelayLockInterval"),
     (r"HKCU\Control Panel\Desktop", "UserPreferencesMask"),
     (r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "RestartApps"),
@@ -116,6 +123,16 @@ pub fn settings_restorable(e: &Entry) -> bool {
         && key.to_ascii_lowercase().starts_with(r"hkcu\software\microsoft\windows\currentversion\notifications\settings\")
         && !key[r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\".len()..].contains('\\');
     let listed = SETTINGS_VALUES.iter().any(|(k, n)| k.eq_ignore_ascii_case(key) && n.eq_ignore_ascii_case(name));
+    // a privacy capability switch: ConsentStore\<capability> (and its NonPackaged child for
+    // desktop apps), the value always the text Allow or Deny
+    let consent_prefix = r"hkcu\software\microsoft\windows\currentversion\capabilityaccessmanager\consentstore\";
+    let consent = name.eq_ignore_ascii_case("Value")
+        && key.to_ascii_lowercase().starts_with(consent_prefix)
+        && {
+            let rest = &key[consent_prefix.len()..];
+            let cap = rest.strip_suffix(r"\NonPackaged").unwrap_or(rest);
+            !cap.is_empty() && cap.len() <= 64 && cap.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        };
     // a StartupApproved on/off word the Startup page switched (either hive): the key is one of
     // the three fixed subkeys and the name a plain Run value / Startup-folder file name
     let startup_word = [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
@@ -126,17 +143,23 @@ pub fn settings_restorable(e: &Entry) -> bool {
         r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"]
         .iter().any(|k| k.eq_ignore_ascii_case(key))
         && !name.is_empty() && name.len() <= 255 && !name.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | '|'));
-    if !listed && !per_app && !startup_word {
+    if !listed && !per_app && !startup_word && !consent {
         return false;
     }
     // the type each value actually holds: a planted entry of another type is refused too
-    let text_value = ["sShortDate", "sTimeFormat", "iTime", "Flags"].iter().any(|n| n.eq_ignore_ascii_case(name));
+    let text_value = ["sShortDate", "sTimeFormat", "iTime", "Flags", "MouseSensitivity", "SwapMouseButtons", "WheelScrollLines"].iter().any(|n| n.eq_ignore_ascii_case(name));
     match old {
         None => true,
         Some((ty, d)) => match ty.as_str() {
-            "REG_DWORD" => !text_value && d.parse::<u32>().is_ok(),
+            "REG_DWORD" => !text_value && !consent && d.parse::<u32>().is_ok(),
             "REG_BINARY" => (name.eq_ignore_ascii_case("UserPreferencesMask") || (startup_word && d.len() == 24)) && e.line().is_some(),
-            "REG_SZ" | "REG_EXPAND_SZ" => text_value && e.line().is_some(),
+            "REG_SZ" | "REG_EXPAND_SZ" => {
+                if consent {
+                    matches!(d.as_str(), "Allow" | "Deny") && e.line().is_some()
+                } else {
+                    text_value && e.line().is_some()
+                }
+            }
             _ => false,
         },
     }
@@ -223,6 +246,15 @@ mod tests {
         assert!(!ok(r"HKCU\Software\Microsoft\GameBar", "AutoGameModeEnabled", Some(("REG_SZ", "1"))));
         assert!(!ok(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\a\b", "Enabled", None));
         assert!(!settings_restorable(&Entry::Svc { name: "WSearch".into(), mode: "auto".into() }));
+        // Fase 9 values: clipboard sync, mouse, high contrast and privacy capabilities
+        assert!(ok(r"HKCU\Software\Microsoft\Clipboard", "EnableCloudClipboard", Some(("REG_DWORD", "0"))));
+        assert!(ok(r"HKCU\Control Panel\Mouse", "MouseSensitivity", Some(("REG_SZ", "10"))));
+        assert!(ok(r"HKCU\Control Panel\Accessibility\HighContrast", "Flags", Some(("REG_SZ", "126"))));
+        let consent = r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
+        assert!(ok(consent, "Value", Some(("REG_SZ", "Allow"))));
+        assert!(ok(&format!(r"{consent}\NonPackaged"), "Value", Some(("REG_SZ", "Deny"))));
+        assert!(!ok(consent, "Value", Some(("REG_SZ", "calc.exe")))); // only Allow/Deny ever restore
+        assert!(!ok(&format!(r"{consent}\evil\deep"), "Value", Some(("REG_SZ", "Allow"))));
         // a binary journal line round-trips
         let e = Entry::Reg { key: r"HKCU\Control Panel\Desktop".into(), name: "UserPreferencesMask".into(), old: Some(("REG_BINARY".into(), "9e3e".into())) };
         assert_eq!(Entry::parse(&e.line().unwrap()), Some(e));

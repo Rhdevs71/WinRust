@@ -26,6 +26,7 @@ mod widgets; // the mods' widgets on the bar
 mod widgetcfg; // widget choices/order/placement: pure, host-tested
 mod weather; // Open-Meteo over WinHTTP, cached half-hourly
 mod desk; // desktop widget cards behind the icons
+mod decl; // third-party declarative widgets (.wrwidget): text only, off by default
 mod emoji;
 mod hist;
 mod fly;

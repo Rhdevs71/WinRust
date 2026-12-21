@@ -302,8 +302,36 @@ pub fn save_user(t: &ThemeFile, over: Option<&str>) -> io::Result<String> {
     Ok(format!("user:{stem}"))
 }
 
+/// The first free `stem.ext`, `stem-2.ext`, ... in `dir` (an export never overwrites a file).
+pub fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut n = 1;
+    loop {
+        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") };
+        let p = dir.join(name);
+        if !p.exists() {
+            return p;
+        }
+        n += 1;
+    }
+}
+
+/// One-click export: the theme lands in the user's Downloads as `<slug>.wrtheme` (numbered when
+/// taken, never overwritten) and the path is returned so the caller can say where it went.
+pub fn export_to_downloads(t: &ThemeFile) -> io::Result<PathBuf> {
+    let dir = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "USERPROFILE"))?;
+    std::fs::create_dir_all(&dir)?;
+    let dst = unique_path(&dir, &slug(&t.name), "wrtheme");
+    export_file(t, &dst)?;
+    Ok(dst)
+}
+
 /// Imports a .wrtheme file into the user's themes (parsed tolerantly, saved canonically); returns its id.
+/// A theme is a few hundred bytes of text: anything past 64 KiB is not one and is refused unread.
 pub fn import_file(src: &Path) -> io::Result<(String, ThemeFile)> {
+    if std::fs::metadata(src)?.len() > 64 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "theme file too large"));
+    }
     let mut t = ThemeFile::parse(&std::fs::read_to_string(src)?);
     if t.name.is_empty() {
         t.name = src.file_stem().map_or_else(|| "Theme".into(), |s| s.to_string_lossy().into_owned());
@@ -399,6 +427,14 @@ mod tests {
         std::fs::write(dir.join("note.txt"), "name=No\n").unwrap();
         let v = user_themes_in(&dir);
         assert_eq!(v.iter().map(|(s, t)| (s.as_str(), t.name.as_str())).collect::<Vec<_>>(), [("A", "Alpha"), ("b", "b")]);
+        // one-click export naming never overwrites: taken names get a number
+        assert_eq!(unique_path(&dir, "kopi", "wrtheme"), dir.join("kopi.wrtheme"));
+        std::fs::write(dir.join("kopi.wrtheme"), "name=Kopi\n").unwrap();
+        assert_eq!(unique_path(&dir, "kopi", "wrtheme"), dir.join("kopi-2.wrtheme"));
+        // an oversized "theme" is refused before it is read into memory
+        let big = dir.join("big.wrtheme");
+        std::fs::write(&big, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(import_file(&big).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

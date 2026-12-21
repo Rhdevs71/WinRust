@@ -411,7 +411,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 if last {
                     shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
                 }
-                if !first && !matches!(row, Row::Styles(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(1..)) {
+                if !first && !matches!(row, Row::Styles(_) | Row::Themes(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(1..)) {
                     shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
                 }
                 if hover == Some(i) {
@@ -544,7 +544,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         picture(mem, RECT { left: mid - w / 2, top: top + p(10), right: mid - w / 2 + w, bottom: top + p(10) + h }, rd(12), shown.clone());
                         RestoreDC(mem, sv);
                     }
-                    Row::Styles(k) | Row::Swatches(k) | Row::ThemePreview(k) => {
+                    Row::Styles(k) | Row::Themes(k) | Row::Swatches(k) | Row::ThemePreview(k) => {
                         // drawn whole in each of its two rows, clipped to it
                         let top = r.top - p(ROW_H * (*k % 2) as i32);
                         let sv = SaveDC(mem);
@@ -557,7 +557,13 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                             let w = (r.right - r.left) / look::GALLERY_COLS as i32;
                             for c in 0..look::GALLERY_COLS {
                                 let x = r.left + w * c as i32;
-                                look::card(mem, RECT { left: x, top, right: x + w, bottom: top + p(ROW_H * 2) }, *k as usize / 2 * look::GALLERY_COLS + c, small, &t, a.dpi);
+                                let card_r = RECT { left: x, top, right: x + w, bottom: top + p(ROW_H * 2) };
+                                let idx = *k as usize / 2 * look::GALLERY_COLS + c;
+                                if matches!(row, Row::Themes(_)) {
+                                    look::theme_card(mem, card_r, idx, small, &t, a.dpi);
+                                } else {
+                                    look::card(mem, card_r, idx, small, &t, a.dpi);
+                                }
                             }
                         }
                         RestoreDC(mem, sv);

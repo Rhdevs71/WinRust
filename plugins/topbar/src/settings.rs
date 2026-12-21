@@ -826,6 +826,39 @@ unsafe fn widget_rows() -> Vec<Row> {
         c.weather_loc.clone()
     };
     v.push(Row::new(t!("Город для погоды (текстовый файл)", "Weather city (text file)"), Kind::Action, |_| edit_widgets_file()).hint(place));
+    v.push(toggle(
+        t!("Погода: место автоматически", "Weather: automatic location", ja: "天気：位置を自動取得", pt: "Clima: localização automática", zh: "天气：自动定位", cs: "Počasí: automatická poloha", es: "Clima: ubicación automática", de: "Wetter: automatischer Standort", fr: "Météo : position automatique", tr: "Hava durumu: otomatik konum", tw: "天氣：自動定位", ko: "날씨: 자동 위치"),
+        c.weather_auto,
+        || {
+            let mut c = crate::widgets::cfg();
+            c.weather_auto = !c.weather_auto;
+            crate::widgets::save_cfg(&c);
+        },
+    ).hint(t!("выключено по умолчанию; Windows спросит разрешение на геолокацию, заданный город важнее", "off by default; Windows asks for location permission, a typed city wins", ja: "既定でオフ。Windows が位置情報の許可を求め、入力した都市が優先されます", pt: "desligado por padrão; o Windows pede permissão de localização, a cidade digitada vence", zh: "默认关闭；Windows 会请求定位权限，手动输入的城市优先", cs: "ve výchozím stavu vypnuto; Windows se zeptá na polohu, zadané město má přednost", es: "apagado por defecto; Windows pide permiso de ubicación, la ciudad escrita manda", de: "standardmäßig aus; Windows fragt nach Standorterlaubnis, eine eingetippte Stadt gewinnt", fr: "désactivé par défaut ; Windows demande l’autorisation de position, la ville saisie prime", tr: "varsayılan kapalı; Windows konum izni ister, yazılan şehir önceliklidir", tw: "預設關閉；Windows 會要求定位權限，手動輸入的城市優先", ko: "기본 꺼짐; Windows가 위치 권한을 묻고, 입력한 도시가 우선합니다")));
+    v.push(head(t!("Виджеты других авторов", "Third-party widgets", ja: "サードパーティ製ウィジェット", pt: "Widgets de terceiros", zh: "第三方小组件", cs: "Widgety třetích stran", es: "Widgets de terceros", de: "Widgets von Drittanbietern", fr: "Widgets tiers", tr: "Üçüncü taraf widget'lar", tw: "第三方小工具", ko: "타사 위젯")));
+    v.push(toggle(
+        t!("Разрешить виджеты других авторов", "Allow third-party widgets", ja: "サードパーティ製ウィジェットを許可", pt: "Permitir widgets de terceiros", zh: "允许第三方小组件", cs: "Povolit widgety třetích stran", es: "Permitir widgets de terceros", de: "Widgets von Drittanbietern erlauben", fr: "Autoriser les widgets tiers", tr: "Üçüncü taraf widget'lara izin ver", tw: "允許第三方小工具", ko: "타사 위젯 허용"),
+        c.thirdparty,
+        || {
+            let mut c = crate::widgets::cfg();
+            c.thirdparty = !c.thirdparty;
+            crate::widgets::save_cfg(&c);
+        },
+    ).hint(t!("выключено по умолчанию; файл .wrwidget показывает только текст: без команд и сети", "off by default; a .wrwidget file shows text only: no commands, no network", ja: "既定でオフ。.wrwidget ファイルはテキストのみ表示：コマンドも通信もなし", pt: "desligado por padrão; um arquivo .wrwidget só mostra texto: sem comandos, sem rede", zh: "默认关闭；.wrwidget 文件只显示文本：无命令、无网络", cs: "ve výchozím stavu vypnuto; soubor .wrwidget ukazuje jen text: žádné příkazy, žádná síť", es: "apagado por defecto; un archivo .wrwidget solo muestra texto: sin comandos ni red", de: "standardmäßig aus; eine .wrwidget-Datei zeigt nur Text: keine Befehle, kein Netzwerk", fr: "désactivé par défaut ; un fichier .wrwidget n’affiche que du texte : aucune commande, aucun réseau", tr: "varsayılan kapalı; .wrwidget dosyası yalnızca metin gösterir: komut yok, ağ yok", tw: "預設關閉；.wrwidget 檔案只顯示文字：無命令、無網路", ko: "기본 꺼짐; .wrwidget 파일은 텍스트만 표시합니다: 명령도 네트워크도 없음")));
+    // one switch per widget file: allowing the master alone runs nothing
+    for (id, name) in crate::decl::list() {
+        let on = c.thirdparty_allow.iter().any(|a| a == &id);
+        let file_id = id.clone();
+        v.push(toggle(name, on, move || {
+            let mut c = crate::widgets::cfg();
+            if let Some(i) = c.thirdparty_allow.iter().position(|a| a == &id) {
+                c.thirdparty_allow.remove(i);
+            } else {
+                c.thirdparty_allow.push(id.clone());
+            }
+            crate::widgets::save_cfg(&c);
+        }).hint(tf!("файл {}.wrwidget", "file {}.wrwidget", ja: "ファイル {}.wrwidget", pt: "arquivo {}.wrwidget", zh: "文件 {}.wrwidget", cs: "soubor {}.wrwidget", es: "archivo {}.wrwidget", de: "Datei {}.wrwidget", fr: "fichier {}.wrwidget", tr: "dosya {}.wrwidget", tw: "檔案 {}.wrwidget", ko: "파일 {}.wrwidget", file_id)));
+    }
     let folder = if c.photo_dir.trim().is_empty() {
         t!("папка не задана", "no folder set").to_string()
     } else {
@@ -839,7 +872,7 @@ unsafe fn widget_rows() -> Vec<Row> {
         }
     }).hint(folder));
     v.push(Row::new(
-        t!("Правый клик по карточке: закрепить, клики, прозрачность, скрыть. Чужие виджеты и команды не выполняются.", "Right-click a card: lock, click-through, opacity, hide. Third-party and command widgets are not run."),
+        t!("Правый клик по карточке: закрепить, клики, прозрачность, скрыть. Файлы виджетов: %APPDATA%\\WinRust\\widgets\\*.wrwidget (только текст).", "Right-click a card: lock, click-through, opacity, hide. Widget files: %APPDATA%\\WinRust\\widgets\\*.wrwidget (text only).", ja: "カードを右クリック：固定、クリック透過、不透明度、非表示。ウィジェット ファイル：%APPDATA%\\WinRust\\widgets\\*.wrwidget（テキストのみ）。", pt: "Clique com o botão direito num cartão: fixar, cliques, opacidade, ocultar. Arquivos de widget: %APPDATA%\\WinRust\\widgets\\*.wrwidget (só texto).", zh: "右键单击卡片：锁定、点击穿透、不透明度、隐藏。小组件文件：%APPDATA%\\WinRust\\widgets\\*.wrwidget（仅文本）。", cs: "Pravý klik na kartu: zamknout, proklikávání, neprůhlednost, skrýt. Soubory widgetů: %APPDATA%\\WinRust\\widgets\\*.wrwidget (jen text).", es: "Clic derecho en una tarjeta: fijar, clics, opacidad, ocultar. Archivos de widgets: %APPDATA%\\WinRust\\widgets\\*.wrwidget (solo texto).", de: "Rechtsklick auf eine Karte: fixieren, Klicks, Deckkraft, ausblenden. Widget-Dateien: %APPDATA%\\WinRust\\widgets\\*.wrwidget (nur Text).", fr: "Clic droit sur une carte : verrouiller, clics, opacité, masquer. Fichiers de widgets : %APPDATA%\\WinRust\\widgets\\*.wrwidget (texte seulement).", tr: "Karta sağ tıklayın: kilitle, tıklamalar, opaklık, gizle. Widget dosyaları: %APPDATA%\\WinRust\\widgets\\*.wrwidget (yalnızca metin).", tw: "右鍵按一下卡片：鎖定、點擊穿透、不透明度、隱藏。小工具檔案：%APPDATA%\\WinRust\\widgets\\*.wrwidget（僅文字）。", ko: "카드를 마우스 오른쪽 버튼으로 클릭: 잠금, 클릭 통과, 불투명도, 숨기기. 위젯 파일: %APPDATA%\\WinRust\\widgets\\*.wrwidget(텍스트만)."),
         Kind::Note,
         |_| {},
     ));
@@ -852,8 +885,8 @@ unsafe fn edit_widgets_file() {
     let file = appdata_file("topbar-widgets.txt");
     if !file.is_file() {
         let mut c = crate::widgets::cfg();
-        if c.weather_loc.is_empty() {
-            c.weather_loc = "Jakarta".into();
+        if c.weather_loc.is_empty() && !c.weather_auto {
+            c.weather_loc = "Jakarta".into(); // an example to edit; automatic location needs no city
         }
         crate::widgets::save_cfg(&c);
     }

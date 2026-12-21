@@ -266,7 +266,7 @@ fn pill(w: BarWidget, c: &Cfg, meter_changed: &mut bool) -> Option<String> {
             (pct >= 0).then(|| format!("BAT {pct}%{}", if ac { "+" } else { "" }))
         }
         BarWidget::Weather => {
-            crate::weather::ensure_fresh(&c.weather_loc);
+            if let Some(key) = c.weather_key() { crate::weather::ensure_fresh(&key); }
             crate::weather::current().map(|(w, stale)| {
                 format!("{:.0}\u{b0}{}{}", w.temp, crate::widgetcfg::weather_label(w.code), if stale { " \u{b7}" } else { "" })
             })
@@ -282,10 +282,11 @@ fn pill(w: BarWidget, c: &Cfg, meter_changed: &mut bool) -> Option<String> {
 fn own() -> (Vec<String>, bool) {
     let c = cfg();
     if c.weather_wanted() {
-        crate::weather::ensure_fresh(&c.weather_loc); // a desktop-only weather card still refreshes
+        if let Some(key) = c.weather_key() { crate::weather::ensure_fresh(&key); } // a desktop-only weather card still refreshes
     }
     let mut meter_changed = false;
-    let v = c.bar.iter().filter_map(|&w| pill(w, &c, &mut meter_changed)).collect();
+    let mut v: Vec<String> = c.bar.iter().filter_map(|&w| pill(w, &c, &mut meter_changed)).collect();
+    v.extend(crate::decl::pills(&c)); // allowed declarative widgets, after the built-ins
     (v, meter_changed)
 }
 

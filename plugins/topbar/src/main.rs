@@ -26,6 +26,7 @@ mod widgets; // the mods' widgets on the bar
 mod widgetcfg; // widget choices/order/placement: pure, host-tested
 mod weather; // Open-Meteo over WinHTTP, cached half-hourly
 mod desk; // desktop widget cards behind the icons
+mod decl; // third-party declarative widgets (.wrwidget): text only, off by default
 mod emoji;
 mod hist;
 mod fly;
@@ -793,8 +794,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         WIFI_I => l.sys.0 + sc(lang_slot()) + sc(SYS_WIFI) / 2,
         VOL_I => l.sys.0 + sc(lang_slot()) + sc(SYS_WIFI) + sc(SYS_VOL) / 2,
         BAT_I => l.sys.0 + sc(lang_slot()) + sc(SYS_WIFI) + sc(SYS_VOL) + sc(SYS_BAT) / 2,
-        // the cell the id is painted in: without a chevron the first icon (id 1) is cell 0 (#1004)
-        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + tray::tray_cell(t - TAPP, tray::chevron_shown()) * sc(24) + sc(12),
+        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
         i => l.btn_pos(i) + l.btn_width(i) / 2,
     }
 }
@@ -940,7 +940,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         EXPLORER_GONE => explorer_gone(hwnd),
         CLOSE_HOST => if wp == 0 { release_host(hwnd); } else { restore_host(); },
         WM_TIMER if wp == HOST_TIMER => host_back(hwnd),
-        WM_TIMER if wp == RESUME_TIMER => resume_settle(hwnd),
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
             let (tid, before, next) = LANG_TRY.get();
@@ -1035,8 +1034,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             second::follow_hidden(); // a display taken off or put back on the list in rust-settings
-            // no taskbar re-hide poll here: win_event re-hides Explorer's taskbar the moment it shows,
-            // TaskbarCreated covers its restart, and resume_settle covers waking from sleep
+            hide_taskbar_if_shown();
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
             refresh_status();
             note_front();
@@ -1183,13 +1181,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             reset_drift_gate();
             DISPLAY_AT.set(now_ms());
             place(hwnd);
-            hide_taskbar_if_shown(); // a display change can bring Explorer's taskbar back with it
-        }
-        // sleep/hibernate resume (#1071): broadcast to every top-level window, no registration needed
-        WM_POWERBROADCAST => on_power_broadcast(hwnd, wp),
-        WM_TIMECHANGE => {
-            clear_clock_date(); // the clock jumped (resume, time set): the cached date is stale
-            InvalidateRect(hwnd, null(), 0);
         }
         // the wallpaper changed: the glass shows the new one (a moment later, once it is on screen)
         WM_SETTINGCHANGE if wp == 0x14 && mac_dock() => {
@@ -1420,10 +1411,9 @@ fn main() {
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
         // Foreground includes our own popups, so opening Start or another panel dismisses the tray.
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x0003, 0x0003, null_mut(), Some(win_event), 0, 0, 0);
-        // Minimize start/end, create..hide, name, state (Explorer's taskbar re-hide only, see win_event),
-        // cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not LOCATIONCHANGE: it fires for every caret
-        // and cursor move; a fullscreen switch comes as ABN_FULLSCREENAPP and the 1 s tick
-        for (a, b) in [(0x0016, 0x0017), (0x8000, 0x8003), (0x800A, 0x800A), (0x800C, 0x800C), (0x8017, 0x8018)] {
+        // Minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
+        // LOCATIONCHANGE: it fires for every caret and cursor move; a fullscreen switch comes as ABN_FULLSCREENAPP and the 1 s tick
+        for (a, b) in [(0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
         i18n::shortcuts::reload();

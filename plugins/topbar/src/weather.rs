@@ -1,8 +1,12 @@
 //! Weather from Open-Meteo (free, no API key) over WinHTTP, which Windows already ships: no new
 //! dependency and no tracking — the place is a city name or coordinates the user typed, resolved by
-//! Open-Meteo's geocoding only when it is not already coordinates. One background fetch at most every
-//! 30 minutes, only while a weather widget is on; a failure keeps the last good reading (marked
-//! stale by the painters), never a spinner or a crash.
+//! Open-Meteo's geocoding only when it is not already coordinates. Automatic location is opt-in
+//! (`weather-auto=1`, off by default): only then does the fetch ask Windows' own Geolocator, which
+//! shows the system permission prompt and honours the Windows location switch; a denied permission
+//! fetches nothing. Coordinates go to Open-Meteo rounded to two decimals (~1 km), never to anyone
+//! else, and a typed place always wins. One background fetch at most every 30 minutes, only while
+//! a weather widget is on; a failure keeps the last good reading (marked stale by the painters),
+//! never a spinner or a crash.
 use super::widgetcfg::{Weather, parse_coords, parse_forecast, parse_geocode, parse_weather_cache, url_encode, weather_cache};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -59,16 +63,36 @@ pub(crate) fn ensure_fresh(loc: &str) {
 }
 
 fn fetch(loc: &str) -> Option<Weather> {
-    let (lat, lon, _name) = match parse_coords(loc) {
-        Some((lat, lon)) => (lat, lon, String::new()),
-        None => {
-            let url = format!("/v1/search?name={}&count=1&language=en&format=json", url_encode(loc));
-            parse_geocode(&get("geocoding-api.open-meteo.com", &url)?)?
+    let (lat, lon, _name) = if loc == "auto" {
+        let (lat, lon) = auto_coords()?;
+        // rounded before it leaves the machine: a city-level forecast needs no street precision
+        ((lat * 100.0).round() / 100.0, (lon * 100.0).round() / 100.0, String::new())
+    } else {
+        match parse_coords(loc) {
+            Some((lat, lon)) => (lat, lon, String::new()),
+            None => {
+                let url = format!("/v1/search?name={}&count=1&language=en&format=json", url_encode(loc));
+                parse_geocode(&get("geocoding-api.open-meteo.com", &url)?)?
+            }
         }
     };
     let url = format!("/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code&timezone=auto");
-    // the cache keeps the typed place, so editing it is what makes the next reading "due" above
+    // the cache keeps the typed place (or "auto"), so editing it is what makes the next reading "due" above
     parse_forecast(&get("api.open-meteo.com", &url)?, unix_now(), loc)
+}
+
+/// Windows' own location, on the fetch thread. Reached only when the user switched automatic
+/// location on; Windows shows its permission prompt and a denial (or the location switch being
+/// off) returns None, so no weather is fetched and nothing is retried until the next due time.
+fn auto_coords() -> Option<(f64, f64)> {
+    use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
+    let access = Geolocator::RequestAccessAsync().ok()?.join().ok()?;
+    if access != GeolocationAccessStatus::Allowed {
+        return None;
+    }
+    let pos = Geolocator::new().ok()?.GetGeopositionAsync().ok()?.join().ok()?;
+    let point = pos.Coordinate().ok()?.Point().ok()?.Position().ok()?;
+    ((-90.0..=90.0).contains(&point.Latitude) && (-180.0..=180.0).contains(&point.Longitude)).then_some((point.Latitude, point.Longitude))
 }
 
 /// One HTTPS GET with WinHTTP, capped in time and size: a hung network must not hold the thread.

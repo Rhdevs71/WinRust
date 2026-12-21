@@ -1522,10 +1522,13 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::Mute => toggle_mute(),
         Act::Mixer => {
             close();
-            // Windows' own mixer (SndVol.exe): it opens at once, needs no Explorer, and the bar keeps nothing running for it;
-            // Settings' Volume mixer page takes seconds
-            let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
-            let _ = Command::new(windows.join(r"System32\SndVol.exe")).creation_flags(NO_WINDOW).spawn();
+            // WinRust's own volume mixer (the Sound page: per-app slider, mute, meter and output choice);
+            // Windows' SndVol only when rust-settings is not installed
+            let opened = crate::winrust_settings().is_some_and(|exe| Command::new(exe).arg("sound").creation_flags(NO_WINDOW).spawn().is_ok());
+            if !opened {
+                let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+                let _ = Command::new(windows.join(r"System32\SndVol.exe")).creation_flags(NO_WINDOW).spawn();
+            }
         }
         Act::Outputs => output_menu(true),
         Act::Menu(i) => pick_menu(i as usize),

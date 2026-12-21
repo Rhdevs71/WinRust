@@ -140,6 +140,13 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
 }
 
 pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
+    // rust-explorer needs topbar (the window's switches are linked the same way): removing topbar alone
+    // from the command line left rs-shell respawning a deleted bar and handing the shell back mid-session
+    if PLUGINS[i].name == "topbar" {
+        if let Some(rx) = PLUGINS.iter().position(|p| p.name == RUST_EXPLORER && (p.installed)()) {
+            uninstall_plugin(rx)?;
+        }
+    }
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用", es: "la desinstalación no está disponible", de: "Deinstallation nicht verfügbar", fr: "la désinstallation n’est pas disponible", tr: "gerikaldırma'n mümkün değil", tw: "解除安裝功能無法使用"))?;
     WARN.lock().unwrap().clear();

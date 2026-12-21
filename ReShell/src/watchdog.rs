@@ -2,6 +2,9 @@
 //! the user would have no taskbar at all. reshell is already running from the Run key, so it watches: first
 //! `topbar.exe --restore` (the taskbar is back at once), then it starts the bar again. A bar that keeps dying is given up
 //! after `MAX_RESTARTS` tries in a row, so a bar that crashes on start cannot loop forever; the taskbar then stays.
+//! One watchdog per session: while rs-shell holds `Local\winrust-shell-watchdog` it is the one recovering the bar
+//! (its overlay_watch/supervise), and this guard stands down instead of restoring the taskbar under it — the two
+//! recovering at once was the boot flicker. When rs-shell exits or gives up and releases the mutex, this takes over.
 use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
 
@@ -32,8 +35,16 @@ struct Guard {
 }
 
 impl Guard {
-    /// One look (every 5 s): what to do now.
-    fn step(&mut self, bar_up: bool, broke: bool) -> Act {
+    /// One look (every 5 s): what to do now. `rs_shell_owns`: rs-shell is this session's watchdog.
+    fn step(&mut self, bar_up: bool, broke: bool, rs_shell_owns: bool) -> Act {
+        if rs_shell_owns {
+            self.strikes = 0; // a takeover later needs two fresh broken checks, not a stale strike
+            self.stable = if bar_up { self.stable + 1 } else { 0 };
+            if self.stable >= STABLE_CHECKS {
+                self.restarts = 0;
+            }
+            return Act::Nothing;
+        }
         self.stable = if bar_up { self.stable + 1 } else { 0 };
         if self.stable >= STABLE_CHECKS {
             self.restarts = 0;
@@ -49,13 +60,27 @@ impl Guard {
     }
 }
 
+/// rs-shell holds the session watchdog mutex (see the module note). Opened, never created: creating it here
+/// would block rs-shell from claiming it later. The handle is closed at once, so holding nothing ourselves.
+fn rs_shell_owns() -> bool {
+    unsafe {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::OpenMutexW};
+        let h = OpenMutexW(0x0010_0000, 0, wide("Local\\winrust-shell-watchdog").as_ptr()); // SYNCHRONIZE
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
 pub fn run() {
     let mut g = Guard::default();
     loop {
         thread::sleep(Duration::from_secs(5));
         let (bar, tray) = unsafe { (FindWindowW(wide("topbar").as_ptr(), std::ptr::null()), FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())) };
         let broke = broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
-        if g.step(!bar.is_null(), broke) == Act::Recover {
+        if g.step(!bar.is_null(), broke, rs_shell_owns()) == Act::Recover {
             if let Ok(exe) = std::env::current_exe() {
                 let topbar = exe.with_file_name("topbar.exe");
                 let _ = Command::new(&topbar).arg("--restore").creation_flags(0x0800_0000).status();
@@ -79,8 +104,21 @@ mod tests {
     #[test]
     fn recovers_after_two_broken_checks() {
         let mut g = Guard::default();
-        assert_eq!(g.step(false, true), Act::Nothing);
-        assert_eq!(g.step(false, true), Act::Recover);
+        assert_eq!(g.step(false, true, false), Act::Nothing);
+        assert_eq!(g.step(false, true, false), Act::Recover);
+    }
+
+    #[test]
+    fn stands_down_while_rs_shell_owns_the_watchdog() {
+        let mut g = Guard::default();
+        // broken the whole time, but rs-shell is recovering it: never restore under it
+        for _ in 0..10 {
+            assert_eq!(g.step(false, true, true), Act::Nothing);
+        }
+        assert_eq!(g.restarts, 0);
+        // rs-shell gone or gave up: takeover still needs two fresh broken checks
+        assert_eq!(g.step(false, true, false), Act::Nothing);
+        assert_eq!(g.step(false, true, false), Act::Recover);
     }
 
     #[test]
@@ -89,7 +127,7 @@ mod tests {
         let mut recovered = 0;
         for _ in 0..40 {
             // the bar starts, dies at once: broken again
-            if g.step(false, true) == Act::Recover {
+            if g.step(false, true, false) == Act::Recover {
                 recovered += 1;
             }
         }
@@ -100,11 +138,11 @@ mod tests {
     fn a_stable_bar_gives_the_tries_back() {
         let mut g = Guard::default();
         for _ in 0..4 {
-            g.step(false, true);
+            g.step(false, true, false);
         }
         assert_eq!(g.restarts, 2);
         for _ in 0..STABLE_CHECKS {
-            g.step(true, false);
+            g.step(true, false, false);
         }
         assert_eq!(g.restarts, 0);
     }

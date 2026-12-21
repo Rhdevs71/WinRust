@@ -44,7 +44,7 @@ fn wz_drop_old() {
 
 /// Runs a delete again for ~6 s while Windows or an antivirus still holds a file of a process that was just ended (#422).
 /// Gone already counts as done.
-fn retry(mut f: impl FnMut() -> std::io::Result<()>) -> Result<(), String> {
+pub(crate) fn retry(mut f: impl FnMut() -> std::io::Result<()>) -> Result<(), String> {
     let mut r = f();
     for _ in 0..30 {
         match &r {

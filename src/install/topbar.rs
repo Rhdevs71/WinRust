@@ -92,12 +92,16 @@ pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
     let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
     let _ = run("taskkill", &["/f", "/im", "oxid-settings.exe"]);
-    let _ = profile_uninstall();
-    let r = run(bar_dir().join("topbar.exe").to_str().unwrap(), &["--restore"]); // a killed bar cannot restore the taskbar itself
+    soft(t!("профиль PowerShell не убран", "PowerShell profile was not removed"), profile_uninstall());
+    // a killed bar cannot restore the taskbar itself; a missing exe (half-removed install) must not make
+    // every retry fail the same way — ensure_explorer_shell below still hands the session back
+    let exe = bar_dir().join("topbar.exe");
+    let r = if exe.is_file() { run(exe.to_str().unwrap(), &["--restore"]) } else { Ok(()) };
     if !rx_dir().join("rust-explorer.exe").is_file() {
         winrust_common::settings::ensure_explorer_shell(); // with rust-explorer still there, rs-shell keeps the session
     }
-    let _ = fs::remove_dir_all(bar_dir());
+    // a just-killed exe can stay locked for a moment: retry, and say so instead of leaving the folder silently
+    soft(&bar_dir().display().to_string(), retry(|| fs::remove_dir_all(bar_dir())));
     cleaner_release(tm_dir().join("rtaskmgr-win32.exe").is_file());
     r
 }

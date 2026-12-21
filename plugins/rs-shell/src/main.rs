@@ -170,6 +170,42 @@ fn find_exe(name: &str) -> PathBuf {
 
 fn bar_up() -> bool { unsafe { !FindWindowW(wide("topbar").as_ptr(), std::ptr::null()).is_null() } }
 
+/// The one shell watchdog of this session. rs-shell (overlay_watch / supervise) and reshell's watchdog used to
+/// recover a dying bar independently: reshell restored the taskbar and restarted the bar while rs-shell was
+/// already respawning it, so boot flickered taskbar -> bar -> taskbar. Whoever holds this mutex recovers the
+/// bar; reshell stands down while it exists and takes over only when rs-shell is gone or has given up.
+const WATCHDOG_MUTEX: &str = "Local\\winrust-shell-watchdog";
+static WATCHDOG_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True when this process is the session's watchdog. A second rs-shell (logon task plus Run fallback, an
+/// update that could not kill the old copy) must not run a second overlay/autostart takeover next to it.
+fn claim_watchdog() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if WATCHDOG_HANDLE.load(Relaxed) != 0 {
+        return true; // already ours
+    }
+    unsafe {
+        use windows_sys::Win32::{Foundation::{ERROR_ALREADY_EXISTS, GetLastError}, System::Threading::CreateMutexW};
+        let h = CreateMutexW(std::ptr::null(), 0, wide(WATCHDOG_MUTEX).as_ptr());
+        if h.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            if !h.is_null() { windows_sys::Win32::Foundation::CloseHandle(h); }
+            return false;
+        }
+        WATCHDOG_HANDLE.store(h as usize, Relaxed); // held until release_watchdog or process exit
+        true
+    }
+}
+
+/// Hands recovery to reshell: called when overlay_watch gives up on the bar (in replace mode this process
+/// stays alive for the hotkeys, so the mutex would otherwise block reshell for the rest of the session).
+fn release_watchdog() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let h = WATCHDOG_HANDLE.swap(0, Relaxed);
+    if h != 0 {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(h as windows_sys::Win32::Foundation::HANDLE) };
+    }
+}
+
 /// Explorer is not the shell, so the dialogs it normally places (Windows' "How do you want to open this file?" chooser,
 /// Properties, ...) can be created at (0,0) or off the monitor and get clipped (#191). Pull a shown top-level window back
 /// inside its monitor when it sticks out. Small windows only, so a maximized or full-screen one is never touched.
@@ -244,6 +280,10 @@ fn log(msg: &str) {
 
 fn run_shell() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    if !claim_watchdog() {
+        log("start skipped: another rs-shell already watches this session");
+        return;
+    }
     log("start");
     start_app_runtime();
     watch_stray_windows(); // Explorer is gone here: keep its dialogs (the "open this file" chooser) on screen (#191)
@@ -582,6 +622,10 @@ fn start_native_explorer() {
 
 fn overlay() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    if !claim_watchdog() {
+        log("overlay skipped: another rs-shell already watches this session");
+        return;
+    }
     let policy = DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1));
     let replace = policy.replace;
     log(&format!("overlay start (replace explorer: {replace}, native desktop: {})", !policy.custom_desktop));
@@ -696,6 +740,7 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
             let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
             if replace { start_shell_explorer(); }
             log("overlay: topbar keeps dying, system shell restored");
+            release_watchdog(); // reshell may try from here; the two never recover at the same time
             return;
         }
         misses = 0;

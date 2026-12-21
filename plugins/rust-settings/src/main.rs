@@ -735,18 +735,18 @@ mod tests {
         assert_eq!((a.scroll, a.armed, a.hover), (0, None, None));
         for (by_date, first) in [(false, "Alpha Éditeur"), (true, "Éditeur Pro")] {
             let rows = apps_rows(&apps, &a.app_query, by_date);
-            assert_eq!(rows.len(), 5);
+            assert_eq!(rows.len(), 11); // header + default apps + 6 current defaults + sort + 2 matches
             assert!(matches!(&rows[0], Row::Header(s) if s.contains("2 / 3")));
-            assert!(matches!(&rows[3], Row::Item(name, _, Cmd::Uninstall(cmd, _)) if name == first && cmd == &format!("remove {first}")));
+            assert!(matches!(&rows[9], Row::Item(name, _, Cmd::Uninstall(cmd, _)) if name == first && cmd == &format!("remove {first}")));
         }
     }
 
     #[test]
     fn search_includes_late_entries_and_no_match_is_inert() {
         let apps: Vec<_> = (0..501).map(|i| program(&format!("Tool {i:03}"), "")).collect();
-        assert_eq!(apps_rows(&apps, "", false).len(), 504);
-        assert!(matches!(&apps_rows(&apps, "500", false)[3], Row::Item(name, _, _) if name == "Tool 500"));
-        assert!(matches!(&apps_rows(&apps, "missing", false)[..], [Row::Header(_), Row::Item(_, _, Cmd::DefaultApps), Row::Item(_, _, Cmd::AppsSort), Row::Info(_, _)]));
+        assert_eq!(apps_rows(&apps, "", false).len(), 510); // 501 apps + 9 prefix rows
+        assert!(matches!(&apps_rows(&apps, "500", false)[9], Row::Item(name, _, _) if name == "Tool 500"));
+        assert!(matches!(&apps_rows(&apps, "missing", false)[..], [Row::Header(_), Row::Item(_, _, Cmd::DefaultApps), Row::Info(_, _), Row::Info(_, _), Row::Info(_, _), Row::Info(_, _), Row::Info(_, _), Row::Info(_, _), Row::Item(_, _, Cmd::AppsSort), Row::Info(_, _)]));
     }
 
     #[test]

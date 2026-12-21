@@ -870,6 +870,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             appbar_new(hwnd);
             hide_taskbar();
             place(hwnd);
+        } else if !t.is_null() {
+            // the same tray window, shown again (our own announce() lands here too, with it hidden: a no-op then)
+            hide_taskbar_if_shown();
         }
         return 0;
     }
@@ -1433,6 +1436,10 @@ fn main() {
         for (a, b) in [(0x0016, 0x0017), (0x8000, 0x8003), (0x800A, 0x800A), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
+        // Explorer's taskbar may have been created/shown between hide_taskbar() above and the hooks going up
+        // (an update's --restore respawns the shell Explorer while the new bar starts): that show event was
+        // missed, and the 1 s tick deliberately does not poll for it, so look once now that the hooks are live.
+        hide_taskbar_if_shown();
         i18n::shortcuts::reload();
         let legacy_shot = opt(Opt::ShotKey);
         if legacy_shot != 0 {

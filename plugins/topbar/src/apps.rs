@@ -48,13 +48,19 @@ pub(super) unsafe fn exe_raw(h: HWND) -> String {
     if ok == 0 { String::new() } else { String::from_utf16_lossy(&b[..n as usize]) }
 }
 
+/// Shell surfaces, never app buttons: our bar, Explorer's taskbars, and the desktop (Progman carries the
+/// "Program Manager" title, so the title rule alone let it through whenever it was visible at a refresh).
+pub(super) fn shell_class(class: &str) -> bool {
+    matches!(class, "topbar" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW")
+}
+
 pub(super) unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
     let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
     DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
     let mut cls = [0u16; 32];
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
-    let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
+    let ours = shell_class(&String::from_utf16_lossy(&cls[..n]));
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
     if IsWindowVisible(h) != 0 && winrust_common::window_list::owner_allows(!GetWindow(h, GW_OWNER).is_null(), ex) && cloaked == 0 && !ours && winrust_common::window_list::listed(GetWindowTextLengthW(h) > 0, ex, GetWindowLongW(h, GWL_STYLE) as u32) && app_style(ex) && !skipped {
         (*(lp as *mut Vec<HWND>)).push(h);
@@ -743,6 +749,16 @@ mod tests {
     fn a_window_named_like_its_process_is_the_process() {
         assert!(!own_app_id("microsoft.windowscalculator_8wekyb3d8bbwe!app", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
         assert!(!own_app_id("", "chrome"), "a window with no id has nothing to tell");
+    }
+
+    #[test]
+    fn shell_surfaces_never_get_a_button() {
+        for class in ["topbar", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"] {
+            assert!(shell_class(class), "{class}");
+        }
+        // a real Explorer folder window is an app window and keeps its button
+        assert!(!shell_class("CabinetWClass"));
+        assert!(!shell_class("Chrome_WidgetWin_1"));
     }
 
     #[test]

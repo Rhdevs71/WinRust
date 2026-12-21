@@ -1,4 +1,4 @@
-# rs-cloud — WinRust Cloud (Fase 5)
+# rs-cloud — WinRust Cloud (Fase 5 + 7)
 
 The user's own Telegram account as a file drive, inside the WinRust suite, in Rust.
 Behaviour reference: TeleDrive-style Telegram drives. No Kotlin, no TDLib, no foreign runtime.
@@ -6,44 +6,86 @@ Behaviour reference: TeleDrive-style Telegram drives. No Kotlin, no TDLib, no fo
 ## Shape
 
 - **Off by default.** The Cloud row in rust-explorer's navigation pane opens a panel; nothing
-  runs, polls or touches the network until the user enables Cloud there and stores credentials.
+  runs, polls or touches the network until the user enables Cloud there. The helper connects
+  to Telegram lazily, only on an explicit sign-in / refresh / transfer action, and `status`
+  never connects. Before sign-in there is no background process doing anything.
 - **Separate helper process.** `rs-cloud.exe` is started by the explorer only while the Cloud
-  node is open and enabled, speaks a line protocol on stdin/stdout (`src/ipc.rs`), and exits on
-  `quit` or when the pipe closes. The Telegram MTProto client will live in this process, never
-  in the file manager, so its weight and any crash stay out of the shell.
-- **Credentials** (the user's own api_id/api_hash from my.telegram.org, later the session) are
-  DPAPI-encrypted for the current Windows user in `%APPDATA%\WinRust\cloud\creds.bin`, never
-  logged, never sent anywhere except Telegram, and never carried over the explorer↔helper pipe
-  (the helper reads the store itself). They can be deleted from the panel.
-- **Pure logic, unit-tested** (`cargo test -p rs-cloud`, no Windows needed): chunk planning for
-  files over Telegram's per-document cap (`plan`), the transfer queue state machine with
-  pause/resume (`queue`), drive metadata parse/serialize with trash and dedup (`meta`), SHA-256
-  content hashing (`hash`), the IPC protocol (`ipc`), settings (`settings`).
+  panel is open and enabled, speaks a line protocol on stdin/stdout (`src/ipc.rs`), and exits
+  on `quit` or when the pipe closes. The Telegram MTProto client (grammers) lives in this
+  process behind the `telegram` cargo feature (off by default), never in the file manager,
+  so its weight and any crash stay out of the shell. `scripts/build-plugins.ps1` builds the
+  shipped helper with the feature; a plain build honestly reports `telegram=not-connected`.
+- **Credentials** (the user's own api_id/api_hash from my.telegram.org, the Telegram session,
+  the drive channel id) are DPAPI-encrypted for the current Windows user in
+  `%APPDATA%\WinRust\cloud\creds.bin`, never logged, never sent anywhere except Telegram, and
+  never carried over the explorer↔helper pipe (the helper reads the store itself). The session
+  is kept in memory + DPAPI only; grammers' plaintext session file is never used. The phone,
+  login code and 2FA password are the one exception on the pipe: typed in the panel, sent to
+  the helper once, cleared from the edit boxes, redacted from `Debug` and error text.
+- **Drive layout.** One private channel ("WinRust Cloud", created on first use, no username).
+  One document message per chunk (caption `winrust-cloud chunk v1 entry=<id> index=<n>`,
+  neutral document name), one text message per entry holding its metadata record. Trash and
+  restore edit the record; purge deletes the record plus chunk messages no other entry
+  references (deduped entries share chunks, so purge is refcounted). Orphan chunks from an
+  interrupted upload are counted and reported, never auto-deleted.
+- **Transfers** run as queue jobs (2 parallel) with pause/resume/cancel. Upload pause parks
+  the reader feeding the MTProto upload, so it bites mid-chunk (default chunk 512 MiB), and
+  the bytes fed to Telegram are hashed again so a file changed mid-upload is refused before
+  its record is written; download pause holds the stream mid-chunk. Downloads write a
+  `.partial-<job>` file and rename only after size + SHA-256 verify. Dedup by size+hash
+  uploads nothing for a second copy. Closing the panel stops the helper and therefore any
+  transfer in flight; interrupted uploads leave orphan chunks (reported, not deleted), and
+  re-uploading starts the file again — there is no cross-restart chunk resume yet.
+- **Pure logic, unit-tested** (`cargo test -p rs-cloud`, no Windows or account needed):
+  sign-in state machine (`auth`), drive index/record/purge rules (`drive`, incl. a full
+  upload→browse→dedup→trash→download→purge loop on a fake channel), chunk planning (`plan`),
+  transfer queue (`queue`), metadata (`meta`), SHA-256 (`hash`), IPC (`ipc`), settings,
+  credential encode/decode incl. the Fase 5 v1 format (`creds`).
 
 ## Stage
 
-This stage is the safe foundation: node + panel + toggle, DPAPI credential store, tested logic,
-helper skeleton. The helper honestly reports `telegram=not-connected`; there is no sign-in and
-no file transfer yet.
+Fase 7 connects Telegram for real in the helper: sign-in (phone → code → optional 2FA),
+private-channel browse, upload/download with the queue, large-file splitting, dedup, trash /
+restore / purge. What is **not** proven until the owner signs in on Windows: the live MTProto
+session, channel creation, and real transfers — everything here is compile/clippy/unit-test
+evidence plus code reading of grammers 0.7.0, not a live account test.
 
-Next stages, in order: evaluate/ship the MTProto client inside the helper (grammers is the
-candidate — see below), sign-in flow, upload/download with the queue and metadata, then
-AES-256-GCM file encryption and automatic backup.
+Not in this stage: per-drive AES-256-GCM encryption and scheduled folder backup. Both wait
+until the connected basics prove out with a real sign-in; file encryption will use an audited
+crate, never hand-rolled crypto.
 
-## grammers evaluation (2026-12-20, scratch crate outside the repo)
+Known limits, honestly:
 
-`grammers-client 0.7.0` + tokio, release profile matching the workspace (`opt-level = "s"`,
-LTO, `panic = "abort"`, stripped), Linux x86-64:
+- The panel is the drive UI for now; the explorer listing itself does not browse the channel
+  yet (that integration waits for the Fase 6 explorer work to land, to avoid merge conflicts).
+- An entry record fits one Telegram message (≤ 4000 bytes), which at 512 MiB chunks covers
+  files well over 100 GiB; beyond that the upload is refused, not truncated.
+- First channel lookup scans up to 1000 dialogs; afterwards the stored channel id is used.
+  Index rebuild scans up to 100 000 channel messages and refuses beyond that.
+- A wrong 2FA password is retryable only if Telegram accepts the cloned SRP token again;
+  if it does not, the flow restarts with a fresh code. Unproven without an account.
+- grammers has panic paths on some server answers (`check_password` parameter checks,
+  `request_login_code` unexpected success). They are inside the helper process, so the worst
+  case is the helper dying and the panel reporting it — the shell and the drive data survive.
 
-- 86 unique crates in `cargo tree`, 108 packages in the lockfile — by far the heaviest
-  dependency the suite would carry; cold build ≈ 72 s on this machine.
-- A binary that constructs a client config and links `Client::connect` is ≈ 512 KiB stripped.
-  That is a floor, not the shipped size: code paths only reached while actually connected
-  (sender, crypto, update handling) are partly dead-stripped in that test, and Windows size is
-  unverified.
-- The grammers crates declare no `rust-version`; edition 2021 (tl-parser 2024). MSRV against
-  the suite's Rust 1.85 is therefore unverified, and the crypto is unaudited and pre-1.0.
+## MTProto evaluation (Fase 5, re-checked Fase 7)
 
-Conclusion: plausible inside the separate helper (never in the explorer), but not proven light
-or safe enough to vendor into the workspace yet. It stays out until a connected prototype in
-the helper measures real size/CPU on Windows.
+Alternatives considered: TDLib (C++ foreign runtime — rejected by the owner), hand-writing
+MTProto (DH exchange, RSA, AES-IGE, SRP, the full TL schema — hand-rolled crypto, rejected),
+other Rust clients (unmaintained), grammers (pure Rust, MIT OR Apache-2.0, actively the
+maintained option). Decision: grammers in the helper only, feature off by default.
+
+`grammers-client 0.7.0` with no html/markdown/proxy features + tokio (rt/fs/io-util/
+sync/time/net), measured offline from the local registry cache:
+
+- 65 dependency crates in the Linux tree (66 lines incl. the scratch root), 108 packages in
+  the all-platform lockfile. Still by far the heaviest dependency the suite carries — which
+  is exactly why it is feature-gated out of the library and the explorer.
+- Crypto surface: `aes`, `sha1`, `sha2`, `hmac`, `pbkdf2`, `num-bigint`, `glass_pumpkin`
+  (prime generation), `getrandom`, `rand`. RustCrypto-family primitives, but grammers itself
+  is pre-1.0 and unaudited; treat the session as a credential and keep it DPAPI-only.
+- The grammers crates declare no `rust-version`; MSRV against the suite's Rust 1.85 must be
+  proven by building with that toolchain, not assumed.
+- Binary size on Windows is unproven until CI builds the feature; the Fase 5 Linux floor was
+  ≈ 512 KiB stripped for a config-only binary, which understates a connected client.
+

@@ -6,8 +6,8 @@ license = "MIT OR Apache-2.0"
 description = "WinRust Cloud: the user's own Telegram account as a drive. Pure logic plus a separate helper process; off by default."
 
 # The library is linked into rust-explorer (panel, settings, credential store) and into the helper
-# below. It has no dependencies of its own: the MTProto client, when it lands, lives only in the
-# helper process so the file manager never carries it.
+# below. It has no dependencies of its own: the MTProto client lives only in the helper process
+# (behind the `telegram` feature, off by default) so the file manager never carries it.
 [lib]
 name = "rs_cloud"
 path = "src/lib.rs"
@@ -16,9 +16,24 @@ path = "src/lib.rs"
 name = "rs-cloud"
 path = "src/main.rs"
 
+[features]
+default = []
+# The real Telegram connection (grammers, pure Rust MTProto) inside the helper only.
+# Off by default: a plain `cargo build -p rs-cloud` and the library rust-explorer links stay
+# dependency-free and honestly report `telegram=not-connected`. The shipped helper is built
+# with this feature by scripts/build-plugins.ps1; check.ps1 clippy/tests it too.
+telegram = ["dep:grammers-client", "dep:tokio"]
+
 [target.'cfg(windows)'.dependencies]
 # DPAPI only (CryptProtectData / CryptUnprotectData) for the credential store.
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dependencies]
+# No html/markdown/proxy features: the drive needs none of them, and every crate not pulled
+# in is a crate not shipped. See README.md for the dependency evaluation.
+grammers-client = { version = "0.7.0", optional = true }
+# No `macros`: the runtime is built by hand in main.rs, so no proc-macro is shipped.
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "fs", "io-util", "sync", "time", "net"] }
 
 [lints]
 workspace = true

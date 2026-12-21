@@ -4,12 +4,9 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 
 | File under `src/` | What |
 |---|---|
-| `fase6.rs` | Fase 6 pure logic, unit-tested: batch-rename planning, in-folder search matching (name/content), job-queue ordering, split layout, slideshow due step, listing icon priority. |
-| `split.rs` | Fase 6 two-pane split view: the active pane is `State`, the other a snapshot with its own list; F6 swaps, Ctrl+Shift+D toggles, layout saved. |
-| `batch.rs` | Fase 6 batch rename dialog: pattern rules + live preview with per-row conflicts, two-phase rename, one undo for the batch. |
 | `actions.rs` | open, new, rename, paste, properties and ZIP handling. |
 | `appchooser.rs` | the "Choose an app" window of "Open with…" (#667): search field, every app that can open the file (Windows' handlers + Start menu programs), "Browse…" last. |
-| `cloud.rs` | Fase 5 Cloud panel: own Telegram as a drive, off by default, DPAPI credentials, starts the rs-cloud helper only while open+enabled. |
+| `cloud.rs` | Fase 5+7 Cloud panel: own Telegram as a drive, off by default, DPAPI credentials, sign-in/browse/transfers via the rs-cloud helper, started only while open+enabled. |
 | `clipcue.rs` | the cue on files waiting on the clipboard (#681): cut = dimmed icon, copy = outline. |
 | `desk_alpha.rs` | Unified Windows 11-style desktop compositor for rust-explorer --desktop. Replaces LWA_COLORKEY with 32-bit pre |
 | `desk_icons.rs` | High-DPI desktop shell icon extraction (SHIL_LARGE / EXTRALARGE / JUMBO with GDI+ bicubic scaling) and translu |

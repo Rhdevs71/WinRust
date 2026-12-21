@@ -209,17 +209,32 @@ struct DesktopWallpaperVtbl {
 
 struct DesktopWallpaper {
     ptr: *mut core::ffi::c_void,
+    /// This call initialized COM on its thread and must balance it: a
+    /// background thread that exits with an unbalanced STA (the shell's
+    /// wallpaper object was created in it) leaves COM to tear the apartment
+    /// down under whatever the thread touched last.
+    com_init: bool,
 }
 
 impl DesktopWallpaper {
     fn new() -> Option<DesktopWallpaper> {
-        use windows_sys::{core::GUID, Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx}};
+        use windows_sys::{core::GUID, Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize}};
         const CLSID: GUID = GUID { data1: 0xC2CF_3110, data2: 0x460E, data3: 0x4FC1, data4: [0xB9, 0xD0, 0x8A, 0x1C, 0x0C, 0x9C, 0xC4, 0xBD] };
         const IID: GUID = GUID { data1: 0xB92B_56A9, data2: 0x8B55, data3: 0x4E14, data4: [0x9A, 0x89, 0x01, 0x99, 0xBB, 0xB6, 0xF9, 0x3B] };
         unsafe {
-            CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32); // S_FALSE (already) is fine too
+            // S_OK and S_FALSE both count as an initialization to balance;
+            // RPC_E_CHANGED_MODE (the thread is MTA) does not, and creating
+            // the object there is still fine
+            let com_init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
             let mut ptr = ptr::null_mut();
-            (CoCreateInstance(&CLSID, ptr::null_mut(), CLSCTX_ALL, &IID, &mut ptr) >= 0 && !ptr.is_null()).then_some(DesktopWallpaper { ptr })
+            if CoCreateInstance(&CLSID, ptr::null_mut(), CLSCTX_ALL, &IID, &mut ptr) >= 0 && !ptr.is_null() {
+                Some(DesktopWallpaper { ptr, com_init })
+            } else {
+                if com_init {
+                    CoUninitialize();
+                }
+                None
+            }
         }
     }
     fn vtbl(&self) -> &DesktopWallpaperVtbl {
@@ -229,7 +244,12 @@ impl DesktopWallpaper {
 
 impl Drop for DesktopWallpaper {
     fn drop(&mut self) {
-        unsafe { (self.vtbl().release)(self.ptr) };
+        unsafe {
+            (self.vtbl().release)(self.ptr);
+            if self.com_init {
+                windows_sys::Win32::System::Com::CoUninitialize();
+            }
+        }
     }
 }
 

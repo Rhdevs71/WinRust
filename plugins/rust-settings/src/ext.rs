@@ -552,6 +552,7 @@ pub fn programs() -> Vec<App> {
     let base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     let wow = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
     let mut out: Vec<App> = vec![];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (root, path) in [(HKEY_LOCAL_MACHINE, base), (HKEY_LOCAL_MACHINE, wow), (HKEY_CURRENT_USER, base)] {
         for sub in sys::subkeys(root, path) {
             let mut h = null_mut();
@@ -563,7 +564,7 @@ pub fn programs() -> Vec<App> {
             if sys::dword(key.0, "", "SystemComponent") == Some(1) || sys::string_long(key.0, "", "ParentKeyName").is_some() {
                 continue;
             }
-            if !out.iter().any(|a| a.name == name) {
+            if seen.insert(name.clone()) {
                 let icon = app_icon(key.0, "", &sub, &cmd);
                 out.push(App { date: sys::string(key.0, "", "InstallDate").unwrap_or_default(), kb: sys::dword(key.0, "", "EstimatedSize").unwrap_or(0), version: sys::string_long(key.0, "", "DisplayVersion").unwrap_or_default(), search_name: name.to_lowercase(), name, uninstall: cmd, icon });
             }

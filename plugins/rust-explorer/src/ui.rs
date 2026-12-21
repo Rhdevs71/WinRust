@@ -2454,9 +2454,9 @@ pub fn nav_init(h: HWND) {
     if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
         v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
     }
-    // Cloud sits with Quick access, always visible so it can be switched on; off by default and
+    // TeleDrive sits with Quick access, always visible so it can be switched on; off by default and
     // opening the row only shows its panel (no helper process, no network) until enabled there.
-    v.push(NavItem { title: t!("Облако", "Cloud", ja: "クラウド", pt: "Nuvem", zh: "云盘", es: "Nube", de: "Cloud", fr: "Cloud", tr: "Bulut", tw: "雲端", ko: "클라우드").into(), path: PathBuf::from(CLOUD), glyph: "\u{E753}", cap: None });
+    v.push(NavItem { title: "TeleDrive".into(), path: PathBuf::from(CLOUD), glyph: "\u{E753}", cap: None });
     v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
     let drives = drive_inventory();
@@ -2480,7 +2480,7 @@ pub fn nav_init(h: HWND) {
 /// Not a folder: the left-pane row that opens the "Map network drive" dialog.
 pub const MAPDRIVE: &str = "::mapdrive";
 
-/// Not a folder: the Cloud row, which opens the Cloud panel (see `cloud.rs`).
+/// Not a folder: the TeleDrive row, which opens the TeleDrive panel (see `cloud.rs`).
 pub const CLOUD: &str = "::cloud";
 
 /// A left-pane row that is an action, not a folder: no context menu, no drop target, no pinning.

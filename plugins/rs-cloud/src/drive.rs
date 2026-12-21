@@ -16,9 +16,16 @@ use std::collections::BTreeMap;
 
 /// Title of the private channel the drive lives in. Created by the helper on first use,
 /// never public (no username), and recognized again by title + creator + stored id.
-pub const CHANNEL_TITLE: &str = "WinRust Cloud";
+pub const CHANNEL_TITLE: &str = "TeleDrive";
+/// Title channels created before the TeleDrive rename carry; still recognized so an
+/// existing signed-in drive keeps working untouched.
+pub const LEGACY_CHANNEL_TITLE: &str = "WinRust Cloud";
+
+pub fn is_channel_title(title: &str) -> bool {
+    title == CHANNEL_TITLE || title == LEGACY_CHANNEL_TITLE
+}
 /// About text set at creation, so the user can see in Telegram what the channel is for.
-pub const CHANNEL_ABOUT: &str = "WinRust Cloud drive: files stored by WinRust in your own Telegram account. Do not edit or delete messages here by hand.";
+pub const CHANNEL_ABOUT: &str = "TeleDrive: files stored by WinRust in your own Telegram account. Do not edit or delete messages here by hand.";
 /// A record travels as one Telegram text message, capped well under Telegram's message limit.
 /// At the default 512 MiB chunk size this still covers files of well over 100 GiB.
 pub const MAX_RECORD_BYTES: usize = 4000;

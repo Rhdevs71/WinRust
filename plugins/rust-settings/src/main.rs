@@ -8,8 +8,9 @@
 // Accounts, Time & language, Accessibility, Gaming, Clipboard. What only Windows' own Settings can do (Do not disturb, PIN/Hello,
 // contrast themes, clipboard sync) is a row that opens that page and says so; every HKCU value written here first records its old
 // value in %APPDATA%\WinRust\settings-backup.txt (backup.rs) so the uninstaller can put it back.
-// Without `page` (or with a bare ms-settings:, Win+I) it opens the home grid of pages. `page` is a name or an ms-settings: address;
-// anything unknown opens the first page. Esc goes back to the grid and closes from it, Up/Down change the page.
+// Without `page` (or with a bare ms-settings:, Win+I) it opens the home dashboard: six status cards, favorite/recent chips and the nine
+// categories of `common::settings_nav`, with a global search over every page. `page` is a name or an ms-settings: address;
+// anything unknown opens the first page. Esc goes back one level (search, page to its category, category to home) and closes from home, Up/Down change the page.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
 // Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
 // written are the HKCU values in `pages()`, the StartupApproved words of the Startup page, the proxy values, the display mode and layout, the audio volume/mute/default device,
@@ -23,6 +24,7 @@
 extern crate winrust_common;
 mod glyphs;
 mod handlers;
+mod nav;
 mod home;
 use handlers::*;
 mod audio;
@@ -119,6 +121,8 @@ enum Op {
     Hz,
     Mute,
     MicMute,
+    AppMute(u32, u64), // one app's mute in the volume mixer (pid, output-device hash)
+    AppOut(u32), // one app's output device in the volume mixer (pid), picked from a list
     Orient,
     Scale,
     Hdr,
@@ -289,7 +293,14 @@ struct App {
     arr: Option<ArrDrag>,   // a display of the arrangement picture is being dragged
     layout: Vec<display::Mon>, // the displays as the picture shows them
     armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
-    apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
+    apps: Option<Vec<ext::App>>, // the installed programs, read in the background when the page opens
+    apps_loading: bool,          // a background read of `apps` is running (the page shows a loading row)
+    apps_gen: u32,               // generation of that read: a stale result never replaces a newer one
+    cat: Option<nav::Category>, // the category view on screen while `home`; None is the dashboard home
+    nav_query: String,      // the global settings search text on home / a category
+    nav_tiles: Vec<nav::NavTile>, // the tiles of that view, rebuilt when it changes (paint only draws them)
+    history: nav::PageHistory, // favorites and recents, in %APPDATA%\WinRust\settings-nav.txt
+    dash: Option<(winrust_common::settings_nav::Dashboard, winrust_common::settings_nav::DashboardInput)>, // cached dashboard readings
 }
 
 /// A display being dragged in the arrangement picture (desktop pixels).
@@ -439,6 +450,7 @@ const MSG_MS: u32 = 2500;
 
 const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the bottom bar
 const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the page again
+const WM_APPS: u32 = 0x8000 + 5; // WM_APP + 5: lParam is a Box<(generation, Vec<ext::App>)> from the background read
 
 const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
 const APP_SEARCH: i32 = 101;
@@ -448,8 +460,18 @@ const EM_SETMARGINS: u32 = 0xD3;
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        // A message pumped from inside paint (shell thumbnail COM on the STA
+        // thread) would borrow APP/THUMBS against paint's own borrows and
+        // abort the process. Drop nested input/paint/timers; Windows keeps
+        // the invalid region, so the frame is repainted right after.
+        if draw::painting() && msg != WM_DESTROY && msg != WM_ERASEBKGND {
+            return 0;
+        }
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
+            if APP.with_borrow(|a| a.home) {
+                refresh_dashboard(hwnd);
+            }
             frame(hwnd);
             winrust_common::icons::apply(hwnd, 1);
             InvalidateRect(hwnd, null(), 0);
@@ -477,7 +499,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if ed != 0 || !search.is_null() {
                     let mut rc: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc);
-                    let (field, e) = if ed != 0 { (ed as HWND, bar(rc.right, rc.bottom, dpi).1) } else { (search, search_rect(rc.right, dpi).1) };
+                    let (field, e) = if ed != 0 { (ed as HWND, bar(rc.right, rc.bottom, dpi).1) } else if APP.with_borrow(|a| a.home) { (search, nav::search_rect(rc.right, dpi).1) } else { (search, search_rect(rc.right, dpi).1) };
                     MoveWindow(field, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
                 }
                 InvalidateRect(hwnd, null(), 0); // a changed theme repaints in it
@@ -485,8 +507,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_COMMAND if wp & 0xffff == APP_SEARCH as usize && wp >> 16 == EN_CHANGE as usize && lp != 0 && GetDlgItem(hwnd, APP_SEARCH) == lp as HWND => {
                 let text = edit_text(lp);
-                APP.with_borrow_mut(|a| filter_apps(a, &text));
-                refresh_page(hwnd);
+                if APP.with_borrow(|a| a.home) {
+                    APP.with_borrow_mut(|a| {
+                        a.nav_query = text;
+                        (a.scroll, a.hover, a.focus) = (0, None, None);
+                        nav::rebuild(a);
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                } else {
+                    APP.with_borrow_mut(|a| filter_apps(a, &text));
+                    refresh_page(hwnd);
+                }
                 0
             }
             WM_CTLCOLOREDIT => {
@@ -534,12 +565,31 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 refresh_page(hwnd);
                 0
             }
+            WM_APPS => {
+                let (generation, list) = *Box::from_raw(lp as *mut (u32, Vec<ext::App>));
+                let current = APP.with_borrow_mut(|a| {
+                    let current = generation == a.apps_gen;
+                    if current {
+                        a.apps = Some(list);
+                        a.apps_loading = false;
+                    }
+                    current
+                });
+                if current && APP.with_borrow(|a| a.page == APPS_PAGE && !a.home) {
+                    refresh_page(hwnd);
+                }
+                0
+            }
             WM_REFRESH => {
                 if let Some(m) = bt::take_note() {
                     APP.with_borrow_mut(|a| a.msg = Some(m));
                     SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
                 }
-                refresh_page(hwnd);
+                if APP.with_borrow(|a| a.home) {
+                    refresh_dashboard(hwnd);
+                } else {
+                    refresh_page(hwnd);
+                }
                 0
             }
             WM_TIMER if wp == MSG_TIMER => {
@@ -555,6 +605,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some((ssid, ..)) = APP.with_borrow_mut(|a| a.connecting.take()) {
                     APP.with_borrow_mut(|a| a.msg = Some(tf!("«{}» не ответила за 30 с", "\"{}\" did not answer in 30 s", ja: "「{}」が 30 秒以内に応答しませんでした", pt: "\"{}\" não respondeu em 30 s", zh: "“{}”在 30 s 内未响应", es: "«{}» no respondió en 30 s", de: "„{}“ hat nicht innerhalb von 30 s geantwortet", fr: "« {} » n’a pas répondu en 30 s", tr: "\"{}\" 30 saniyede yanıt vermedi", tw: "「{}」在 30 秒內未回應", ssid)));
                     InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_TIMER if wp == 5 => {
+                // the volume-mixer meters: repaint only while the Sound page is open, then stop (no cost when closed)
+                if APP.with_borrow(|a| a.page == 1 && !a.home) && IsIconic(hwnd) == 0 {
+                    InvalidateRect(hwnd, null(), 0);
+                    SetTimer(hwnd, 5, 150, None);
+                } else {
+                    KillTimer(hwnd, 5);
                 }
                 0
             }
@@ -599,7 +659,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // re-scan the live videos, About/Accounts/Gaming/Clipboard have nothing to re-read),
                 // not in the middle of a scroll and not while minimized.
                 let live = matches!(page, 0..=4 | WU_PAGE | MENU_PAGE | SECURITY_PAGE | SHORTCUTS_PAGE | STARTUP_PAGE | NOTIF_PAGE | TIME_PAGE);
-                if live && IsIconic(hwnd) == 0 && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
+                if APP.with_borrow(|a| a.home && a.cat.is_none() && a.nav_query.trim().is_empty()) && IsIconic(hwnd) == 0 && !home::FX.with_borrow(|f| f.moving()) {
+                    refresh_dashboard(hwnd);
+                } else if live && IsIconic(hwnd) == 0 && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
                     refresh_page(hwnd);
                 }
                 SetTimer(hwnd, 2, 4000, None);
@@ -648,7 +710,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONDOWN => on_lbuttondown(hwnd, lp),
             WM_RBUTTONUP => {
-                wifi_menu(hwnd, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                if APP.with_borrow(|a| a.home) {
+                    nav_right_click(hwnd, x, y);
+                } else {
+                    wifi_menu(hwnd, x, y);
+                }
                 0
             }
             WM_KEYDOWN => on_keydown(hwnd, wp),
@@ -691,7 +758,7 @@ fn main() {
         let dpi = GetDpiForSystem() as i32;
         let start = start_page(std::env::args().nth(1).as_deref());
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
-        APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start.unwrap_or(0), dpi, lay));
+        APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout, a.history) = (pg, start.unwrap_or(0), dpi, lay, nav::load_history()));
         refresh_fonts();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
@@ -706,6 +773,8 @@ fn main() {
             goto(hwnd, page); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
         } else {
             APP.with_borrow_mut(|a| a.home = true);
+            refresh_dashboard(hwnd);
+            open_app_search(hwnd);
         }
         SetTimer(hwnd, 2, 4000, None);
         let mut m: MSG = std::mem::zeroed();

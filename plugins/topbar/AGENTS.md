@@ -42,6 +42,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `notif.rs` | The notifications under the calendar (#126): Windows keeps them, UserNotificationListener reads and dismisses |
 | `options.rs` | the settings files and use counters. |
 | `paint.rs` | drawing the bar. |
+| `personal_ui.rs` | personalisation wiring (scheduled theme, mood profile, wallpaper accent, hot corners, panic): opt-in via `%ProgramData%\WinRust\personal.txt`, off writes nothing. |
 | `pinmatch.rs` | Which pin a window belongs to: the rule that puts a window on a pinned button, kept apart from the Win32 code |
 | `pins.rs` | pinned apps: load, pin, unpin, drop a file on the bar. |
 | `placement.rs` | the work area and how windows fit around the bar. |

@@ -224,7 +224,9 @@ fn remove_all_with(p: &Path, step: &mut dyn FnMut(&Path) -> bool) -> io::Result<
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true), // already gone: the goal is met
         Err(e) => return Err(e),
     };
-    if m.permissions().readonly() {
+    // a link's own permissions are not the target's: set_permissions follows it, so a read-only
+    // junction/symlink must not unlock whatever it points at (#644; rs-launcher's wipe guards the same)
+    if m.permissions().readonly() && !m.file_type().is_symlink() {
         let mut pm = m.permissions();
         #[allow(clippy::permissions_set_readonly_false)] // Windows only: no Unix mode bits to widen
         pm.set_readonly(false);

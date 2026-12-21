@@ -57,8 +57,8 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
             if a.home && now.is_some() {
                 a.focus = None; // the pointer takes over from the arrow keys
             }
-            let b = home::back_rect(rc.right, a.dpi);
-            (std::mem::replace(&mut a.hover, now) != now, !a.home && PtInRect(&b, POINT { x, y }) != 0)
+            let b = if a.home { nav::back_rect(rc.right, a.dpi) } else { home::back_rect(rc.right, a.dpi) };
+            (std::mem::replace(&mut a.hover, now) != now, (!a.home || a.cat.is_some()) && PtInRect(&b, POINT { x, y }) != 0)
         });
         let back = home::FX.with_borrow_mut(|f| std::mem::replace(&mut f.back_hover, on_back) != on_back);
         if changed || back {
@@ -74,12 +74,25 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
             let search = GetDlgItem(hwnd, APP_SEARCH);
             if !search.is_null() {
-                let r = search_rect(rc.right, APP.with_borrow(|a| a.dpi)).0;
+                let dpi = APP.with_borrow(|a| a.dpi);
+                let r = if APP.with_borrow(|a| a.home) { nav::search_rect(rc.right, dpi).0 } else { search_rect(rc.right, dpi).0 };
                 if PtInRect(&r, POINT { x, y }) != 0 {
                     SetFocus(search);
                     return 0;
                 }
             }
+        // the category view's back button and a page tile's star act on the press
+        if APP.with_borrow(|a| a.home) {
+            let (cat, dpi) = APP.with_borrow(|a| (a.cat, a.dpi));
+            if cat.is_some() && PtInRect(&nav::back_rect(rc.right, dpi), POINT { x, y }) != 0 {
+                go_back(hwnd);
+                return 0;
+            }
+            if let Some(idx) = APP.with_borrow(|a| nav::star_at(a, rc.right, x, y)) {
+                toggle_favorite(hwnd, idx);
+                return 0;
+            }
+        }
         if let Some(picked) = APP.with_borrow_mut(|a| {
             let it = pick_item(a, rc.right, rc.bottom, x, y);
             a.pick.take().map(|pk| it.map(|i| (pk.op, i)))
@@ -151,7 +164,7 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
                     SetCapture(hwnd);
                 }
             }
-            Some(Act::Home) => go_home(hwnd),
+            Some(Act::Home) => go_back(hwnd),
             Some(Act::Flip(k, n, v)) => {
                 backup::record_old(&k, n); // the value before WinRust touched it, for the uninstaller
                 if sys::set_hkcu_dword(&k, n, v) {
@@ -179,11 +192,45 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
             }
             Some(Act::Menu(clsid, on)) => {
                 menu::set(&clsid, on);
-                refresh_page(hwnd);
+                // update the row in place: refresh_page re-enumerates every handler in the
+                // registry for one switch, which was the visible lag after the click
+                APP.with_borrow_mut(|a| {
+                    let page = a.page;
+                    if let Some(p) = a.pages.get_mut(page) {
+                        for row in &mut p.rows {
+                            if let Row::Menu(e) = row {
+                                if e.clsid == clsid {
+                                    e.on = on;
+                                }
+                            }
+                        }
+                    }
+                });
+                InvalidateRect(hwnd, null(), 0);
             }
             Some(Act::Startup(entry)) => {
-                startup::set(&entry, !entry.on);
-                refresh_page(hwnd);
+                let on = !entry.on;
+                let done = startup::set(&entry, on);
+                if done && !entry.admin {
+                    // written synchronously: flip the row in place instead of re-enumerating
+                    // every Run key and Startup folder. An all-users entry goes through UAC
+                    // in the background and its ping/note re-reads the real state.
+                    APP.with_borrow_mut(|a| {
+                        let page = a.page;
+                        if let Some(p) = a.pages.get_mut(page) {
+                            for row in &mut p.rows {
+                                if let Row::Startup(e) = row {
+                                    if e.name == entry.name && e.source == entry.source && e.detail == entry.detail {
+                                        e.on = on;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                } else {
+                    refresh_page(hwnd);
+                }
             }
             Some(Act::Wifi(n)) => wifi_click(hwnd, n),
             Some(Act::Adapter(name)) => {
@@ -229,7 +276,7 @@ pub(super) unsafe fn on_keydown(hwnd: HWND, wp: WPARAM) -> LRESULT {
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
-            VK_F if GetKeyState(VK_CONTROL as i32) < 0 && APP.with_borrow(|a| a.page == APPS_PAGE) => {
+            VK_F if GetKeyState(VK_CONTROL as i32) < 0 && APP.with_borrow(|a| a.home || a.page == APPS_PAGE) => {
                 let search = GetDlgItem(hwnd, APP_SEARCH);
                 SetFocus(search);
                 SendMessageW(search, EM_SETSEL, 0, -1);
@@ -243,33 +290,33 @@ pub(super) unsafe fn on_keydown(hwnd: HWND, wp: WPARAM) -> LRESULT {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
                 let open = APP.with_borrow_mut(|a| {
-                    let (n, cols) = (a.pages.len(), home::columns(rc.right, a.dpi));
-                    let Some(at) = a.focus else {
-                        a.focus = Some(a.page); // the first key only shows where the focus is
-                        return matches!(k, VK_RETURN | VK_SPACE).then_some(a.page);
+                    if a.nav_tiles.is_empty() {
+                        return None;
+                    }
+                    let Some(at) = a.focus.filter(|&i| i < a.nav_tiles.len()) else {
+                        // the first key shows the focus; Enter in a search jumps to its first result
+                        if k == VK_RETURN && !a.nav_query.trim().is_empty() {
+                            return Some(0);
+                        }
+                        a.focus = Some(0);
+                        return None;
                     };
                     match k {
-                        VK_LEFT => a.focus = Some(at.saturating_sub(1)),
-                        VK_RIGHT => a.focus = Some((at + 1).min(n - 1)),
-                        VK_UP => a.focus = Some(if at >= cols { at - cols } else { at }),
-                        VK_DOWN => a.focus = Some((at + cols).min(n - 1)),
+                        VK_LEFT => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, -1, 0)),
+                        VK_RIGHT => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, 1, 0)),
+                        VK_UP => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, 0, -1)),
+                        VK_DOWN => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, 0, 1)),
                         _ => return Some(at),
                     }
                     None
                 });
                 if let Some(i) = open {
-                    open_tile(hwnd, i);
+                    activate_tile(hwnd, i);
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
-            VK_BACK if APP.with_borrow(|a| !a.home && a.prompt.is_none()) => {
-                if APP.with_borrow(|a| a.page == SECURITY_PAGE) && !security::is_home() {
-                    security::close_view();
-                    APP.with_borrow_mut(|a| { (a.scroll, a.hover, a.armed) = (0, None, None); });
-                    refresh_page(hwnd);
-                } else {
-                    go_home(hwnd);
-                }
+            VK_BACK if APP.with_borrow(|a| a.prompt.is_none() && (!a.home || a.cat.is_some())) => {
+                go_back(hwnd);
             }
             VK_ESCAPE => {
                 if APP.with_borrow(|a| a.pending > 0) {
@@ -277,12 +324,17 @@ pub(super) unsafe fn on_keydown(hwnd: HWND, wp: WPARAM) -> LRESULT {
                 } else if APP.with_borrow(|a| a.prompt.is_some()) {
                     close_prompt(hwnd);
                     InvalidateRect(hwnd, null(), 0);
-                } else if APP.with_borrow(|a| !a.home && a.page == SECURITY_PAGE) && !security::is_home() {
-                    security::close_view();
-                    APP.with_borrow_mut(|a| { (a.scroll, a.hover, a.armed) = (0, None, None); });
-                    refresh_page(hwnd);
-                } else if APP.with_borrow(|a| !a.home) {
-                    go_home(hwnd);
+                } else if APP.with_borrow(|a| a.home && !a.nav_query.is_empty()) {
+                    let search = GetDlgItem(hwnd, APP_SEARCH);
+                    if !search.is_null() {
+                        SetWindowTextW(search, wide("").as_ptr()); // EN_CHANGE: back to the normal view
+                        SetFocus(search);
+                    } else {
+                        APP.with_borrow_mut(|a| { a.nav_query.clear(); nav::rebuild(a); });
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                } else if APP.with_borrow(|a| !a.home || a.cat.is_some()) {
+                    go_back(hwnd);
                 } else {
                     DestroyWindow(hwnd);
                 }

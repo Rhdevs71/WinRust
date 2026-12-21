@@ -61,6 +61,14 @@ const LB_RESETCONTENT: u32 = 0x0184;
 const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
 const LBN_DBLCLK: usize = 2;
+const BS_OWNERDRAW: u32 = 0x000B;
+const LBS_OWNERDRAWFIXED: u32 = 0x0010;
+const LBS_HASSTRINGS: u32 = 0x0040;
+const WM_DRAWITEM: u32 = 0x002B;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_DISABLED: u32 = 0x0004;
+const ODS_FOCUS: u32 = 0x0010;
 
 /// Which request a response belongs to, so the panel knows how to read it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,18 +211,18 @@ fn auth_status(auth: &str, phone: Option<&str>, hint: Option<&str>) -> String {
             .into(),
         },
         "signed-in" => t!(
-            "Вход выполнен. Файлы лежат в вашем закрытом канале WinRust Cloud.",
-            "Signed in. Files live in your private WinRust Cloud channel.",
-            ja: "サインイン済み。ファイルは非公開の WinRust Cloud チャンネルにあります。",
-            pt: "Login feito. Os arquivos ficam no seu canal privado WinRust Cloud.",
-            zh: "已登录。文件存放在您的私人 WinRust Cloud 频道中。",
-            cs: "Přihlášeno. Soubory jsou ve vašem soukromém kanálu WinRust Cloud.",
-            es: "Sesión iniciada. Los archivos viven en tu canal privado WinRust Cloud.",
-            de: "Angemeldet. Dateien liegen in Ihrem privaten WinRust-Cloud-Kanal.",
-            fr: "Connecté. Les fichiers vivent dans votre canal privé WinRust Cloud.",
-            tr: "Giriş yapıldı. Dosyalar özel WinRust Cloud kanalınızda.",
-            tw: "已登入。檔案存放在您的私人 WinRust Cloud 頻道中。",
-            ko: "로그인했습니다. 파일은 비공개 WinRust Cloud 채널에 있습니다."
+            "Вход выполнен. Файлы лежат в вашем закрытом канале TeleDrive.",
+            "Signed in. Files live in your private TeleDrive channel.",
+            ja: "サインイン済み。ファイルは非公開の TeleDrive チャンネルにあります。",
+            pt: "Login feito. Os arquivos ficam no seu canal privado TeleDrive.",
+            zh: "已登录。文件存放在您的私人 TeleDrive 频道中。",
+            cs: "Přihlášeno. Soubory jsou ve vašem soukromém kanálu TeleDrive.",
+            es: "Sesión iniciada. Los archivos viven en tu canal privado TeleDrive.",
+            de: "Angemeldet. Dateien liegen in Ihrem privaten TeleDrive-Kanal.",
+            fr: "Connecté. Les fichiers vivent dans votre canal privé TeleDrive.",
+            tr: "Giriş yapıldı. Dosyalar özel TeleDrive kanalınızda.",
+            tw: "已登入。檔案存放在您的私人 TeleDrive 頻道中。",
+            ko: "로그인했습니다. 파일은 비공개 TeleDrive 채널에 있습니다."
         )
         .into(),
         _ => t!(
@@ -431,8 +439,8 @@ fn error_text(code: &str, message: &str) -> String {
         "already-exists" => t!("Файл с таким именем уже есть там; ничего не перезаписано.", "A file with that name already exists there; nothing was overwritten.", ja: "その名前のファイルが既にあります。上書きはされていません。", pt: "Já existe um arquivo com esse nome lá; nada foi sobrescrito.", zh: "那里已有同名文件；没有覆盖任何内容。", cs: "Soubor s tímto názvem tam už existuje; nic nebylo přepsáno.", es: "Ya existe un archivo con ese nombre allí; no se sobrescribió nada.", de: "Eine Datei mit diesem Namen existiert dort bereits; nichts wurde überschrieben.", fr: "Un fichier portant ce nom existe déjà là ; rien n'a été écrasé.", tr: "Orada bu adda bir dosya zaten var; hiçbir şeyin üzerine yazılmadı.", tw: "那裡已有同名檔案；沒有覆寫任何內容。", ko: "그 이름의 파일이 이미 있습니다. 덮어쓴 것은 없습니다."),
         "not-trashed" => t!("Сначала отправьте файл в корзину, потом удаляйте навсегда.", "Trash the file first, then purge it.", ja: "まずファイルをゴミ箱へ入れ、それから完全削除してください。", pt: "Mova o arquivo para a lixeira primeiro, depois exclua de vez.", zh: "请先将文件移至回收站，再永久删除。", cs: "Nejprve soubor přesuňte do koše, pak ho smažte natrvalo.", es: "Mueve el archivo a la papelera primero y luego elimínalo para siempre.", de: "Datei zuerst in den Papierkorb, dann endgültig löschen.", fr: "Mettez d'abord le fichier à la corbeille, puis supprimez-le définitivement.", tr: "Önce dosyayı çöp kutusuna taşıyın, sonra kalıcı silin.", tw: "請先將檔案移至回收筒，再永久刪除。", ko: "먼저 파일을 휴지통으로 옮긴 뒤 영구 삭제하세요."),
         "flood-wait" => t!("Telegram просит подождать. Попробуйте позже.", "Telegram asks to wait. Try again later.", ja: "Telegram が待機を求めています。後で再試行してください。", pt: "O Telegram pede para esperar. Tente mais tarde.", zh: "Telegram 要求等待。请稍后重试。", cs: "Telegram žádá o počkání. Zkuste to později.", es: "Telegram pide esperar. Inténtalo más tarde.", de: "Telegram bittet zu warten. Später erneut versuchen.", fr: "Telegram demande d'attendre. Réessayez plus tard.", tr: "Telegram beklemenizi istiyor. Daha sonra tekrar deneyin.", tw: "Telegram 要求等待。請稍後重試。", ko: "Telegram이 대기를 요청합니다. 나중에 다시 시도하세요."),
-        "channel-missing" => t!("Канал WinRust Cloud не найден в этом аккаунте; возможно, он удалён в Telegram.", "The WinRust Cloud channel was not found in this account; it may have been deleted in Telegram.", ja: "このアカウントに WinRust Cloud チャンネルが見つかりません。Telegram で削除された可能性があります。", pt: "O canal WinRust Cloud não foi encontrado nesta conta; pode ter sido excluído no Telegram.", zh: "此账户中未找到 WinRust Cloud 频道；它可能已在 Telegram 中被删除。", cs: "Kanál WinRust Cloud nebyl v tomto účtu nalezen; možná byl v Telegramu smazán.", es: "No se encontró el canal WinRust Cloud en esta cuenta; puede haberse eliminado en Telegram.", de: "Der WinRust-Cloud-Kanal wurde in diesem Konto nicht gefunden; er wurde vielleicht in Telegram gelöscht.", fr: "Le canal WinRust Cloud est introuvable dans ce compte ; il a peut-être été supprimé dans Telegram.", tr: "WinRust Cloud kanalı bu hesapta bulunamadı; Telegram'da silinmiş olabilir.", tw: "此帳戶中未找到 WinRust Cloud 頻道；它可能已在 Telegram 中被刪除。", ko: "이 계정에서 WinRust Cloud 채널을 찾을 수 없습니다. Telegram에서 삭제됐을 수 있습니다."),
-        "channel-ambiguous" => t!("Несколько закрытых каналов называются WinRust Cloud; переименуйте лишние в Telegram и повторите.", "More than one private channel is titled WinRust Cloud; rename the others in Telegram, then retry.", ja: "WinRust Cloud という非公開チャンネルが複数あります。他を Telegram で改名して再試行してください。", pt: "Mais de um canal privado se chama WinRust Cloud; renomeie os outros no Telegram e tente de novo.", zh: "有多个私人频道名为 WinRust Cloud；请在 Telegram 中重命名其他频道后重试。", cs: "Více soukromých kanálů se jmenuje WinRust Cloud; ostatní v Telegramu přejmenujte a zkuste znovu.", es: "Más de un canal privado se llama WinRust Cloud; renombra los demás en Telegram y reintenta.", de: "Mehrere private Kanäle heißen WinRust Cloud; die anderen in Telegram umbenennen und erneut versuchen.", fr: "Plusieurs canaux privés s'appellent WinRust Cloud ; renommez les autres dans Telegram, puis réessayez.", tr: "Birden çok özel kanalın adı WinRust Cloud; diğerlerini Telegram'da yeniden adlandırıp tekrar deneyin.", tw: "有多個私人頻道名為 WinRust Cloud；請在 Telegram 中重新命名其他頻道後重試。", ko: "WinRust Cloud라는 비공개 채널이 여러 개입니다. 나머지를 Telegram에서 이름 변경하고 다시 시도하세요."),
+        "channel-missing" => t!("Канал TeleDrive не найден в этом аккаунте; возможно, он удалён в Telegram.", "The TeleDrive channel was not found in this account; it may have been deleted in Telegram.", ja: "このアカウントに TeleDrive チャンネルが見つかりません。Telegram で削除された可能性があります。", pt: "O canal TeleDrive não foi encontrado nesta conta; pode ter sido excluído no Telegram.", zh: "此账户中未找到 TeleDrive 频道；它可能已在 Telegram 中被删除。", cs: "Kanál TeleDrive nebyl v tomto účtu nalezen; možná byl v Telegramu smazán.", es: "No se encontró el canal TeleDrive en esta cuenta; puede haberse eliminado en Telegram.", de: "Der TeleDrive-Kanal wurde in diesem Konto nicht gefunden; er wurde vielleicht in Telegram gelöscht.", fr: "Le canal TeleDrive est introuvable dans ce compte ; il a peut-être été supprimé dans Telegram.", tr: "TeleDrive kanalı bu hesapta bulunamadı; Telegram'da silinmiş olabilir.", tw: "此帳戶中未找到 TeleDrive 頻道；它可能已在 Telegram 中被刪除。", ko: "이 계정에서 TeleDrive 채널을 찾을 수 없습니다. Telegram에서 삭제됐을 수 있습니다."),
+        "channel-ambiguous" => t!("Несколько закрытых каналов называются TeleDrive; переименуйте лишние в Telegram и повторите.", "More than one private channel is titled TeleDrive; rename the others in Telegram, then retry.", ja: "TeleDrive という非公開チャンネルが複数あります。他を Telegram で改名して再試行してください。", pt: "Mais de um canal privado se chama TeleDrive; renomeie os outros no Telegram e tente de novo.", zh: "有多个私人频道名为 TeleDrive；请在 Telegram 中重命名其他频道后重试。", cs: "Více soukromých kanálů se jmenuje TeleDrive; ostatní v Telegramu přejmenujte a zkuste znovu.", es: "Más de un canal privado se llama TeleDrive; renombra los demás en Telegram y reintenta.", de: "Mehrere private Kanäle heißen TeleDrive; die anderen in Telegram umbenennen und erneut versuchen.", fr: "Plusieurs canaux privés s'appellent TeleDrive ; renommez les autres dans Telegram, puis réessayez.", tr: "Birden çok özel kanalın adı TeleDrive; diğerlerini Telegram'da yeniden adlandırıp tekrar deneyin.", tw: "有多個私人頻道名為 TeleDrive；請在 Telegram 中重新命名其他頻道後重試。", ko: "TeleDrive라는 비공개 채널이 여러 개입니다. 나머지를 Telegram에서 이름 변경하고 다시 시도하세요."),
         "helper-died" => t!("Помощник rs-cloud остановился. Закройте и снова откройте панель.", "The rs-cloud helper stopped. Close and reopen the panel.", ja: "rs-cloud ヘルパーが停止しました。パネルを閉じて開き直してください。", pt: "O ajudante rs-cloud parou. Feche e reabra o painel.", zh: "rs-cloud 辅助程序已停止。请关闭并重新打开面板。", cs: "Pomocník rs-cloud se zastavil. Zavřete a znovu otevřete panel.", es: "El ayudante rs-cloud se detuvo. Cierra y reabre el panel.", de: "Der rs-cloud-Helfer wurde beendet. Panel schließen und erneut öffnen.", fr: "L'assistant rs-cloud s'est arrêté. Fermez et rouvrez le panneau.", tr: "rs-cloud yardımcısı durdu. Paneli kapatıp yeniden açın.", tw: "rs-cloud 輔助程式已停止。請關閉並重新開啟面板。", ko: "rs-cloud 도우미가 중지됐습니다. 패널을 닫았다가 다시 여세요."),
         "sign-up-required" => t!("У этого номера ещё нет аккаунта Telegram; сначала зарегистрируйтесь в официальном приложении.", "This number has no Telegram account yet; register in the official Telegram app first.", ja: "この番号にはまだ Telegram アカウントがありません。まず公式アプリで登録してください。", pt: "Este número ainda não tem conta no Telegram; registre-se primeiro no aplicativo oficial.", zh: "此号码还没有 Telegram 账户；请先在官方应用中注册。", cs: "Toto číslo ještě nemá účet Telegram; nejprve se zaregistrujte v oficiální aplikaci.", es: "Este número aún no tiene cuenta de Telegram; regístrate primero en la aplicación oficial.", de: "Diese Nummer hat noch kein Telegram-Konto; zuerst in der offiziellen App registrieren.", fr: "Ce numéro n'a pas encore de compte Telegram ; inscrivez-vous d'abord dans l'application officielle.", tr: "Bu numaranın henüz Telegram hesabı yok; önce resmi uygulamada kayıt olun.", tw: "此號碼還沒有 Telegram 帳戶；請先在官方應用程式中註冊。", ko: "이 번호에는 아직 Telegram 계정이 없습니다. 먼저 공식 앱에서 가입하세요."),
         _ => return message.to_string(),
@@ -693,7 +701,7 @@ unsafe fn delete_creds(win: HWND) {
         tw: "刪除此電腦上儲存的 Telegram 憑證和工作階段？",
         ko: "이 PC에 저장된 Telegram 자격 증명과 세션을 삭제하시겠습니까?"
     );
-    if MessageBoxW(win, w(prompt).as_ptr(), w("WinRust Cloud").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+    if MessageBoxW(win, w(prompt).as_ptr(), w("TeleDrive").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return;
     }
     // Stop the helper first: deleting the store under a live connection would leave the
@@ -805,10 +813,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             0
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
             SetTextColor(wp as _, pal().text);
             SetBkColor(wp as _, pal().bg);
             PANEL.with_borrow(|p| p.as_ref().map_or(0, |p| p.brush)) as LRESULT
+        }
+        WM_DRAWITEM => {
+            draw_item(lp);
+            1
         }
         WM_COMMAND => {
             let (id, code) = (wp & 0xffff, (wp >> 16) & 0xffff);
@@ -824,8 +836,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         fill_list(h, ID_ENTRIES, &[]);
                         fill_list(h, ID_JOBS, &[]);
                         set_status(h, t!(
-                            "Облако выключено: фоновых процессов и сети нет.",
-                            "Cloud is off: no background process, no network.",
+                            "TeleDrive выключен: фоновых процессов и сети нет.",
+                            "TeleDrive is off: no background process, no network.",
                             ja: "クラウドはオフです。バックグラウンド処理も通信もありません。",
                             pt: "A nuvem está desligada: sem processo em segundo plano, sem rede.",
                             zh: "云盘已关闭：无后台进程，无网络。",
@@ -891,8 +903,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 (ID_PURGE, 0) => {
                     if let Some(entry) = selected_entry(h) {
                         let prompt = t!(
-                            "Удалить этот файл из облака навсегда? Части, нужные другим копиям, останутся.",
-                            "Permanently delete this file from the cloud? Chunks other copies need will stay.",
+                            "Удалить этот файл из TeleDrive навсегда? Части, нужные другим копиям, останутся.",
+                            "Permanently delete this file from TeleDrive? Chunks other copies need will stay.",
                             ja: "このファイルをクラウドから完全に削除しますか？他のコピーに必要なチャンクは残ります。",
                             pt: "Excluir este arquivo da nuvem permanentemente? As partes de que outras cópias precisam ficam.",
                             zh: "从云盘永久删除此文件？其他副本需要的块会保留。",
@@ -904,7 +916,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             tw: "從雲端永久刪除此檔案？其他副本需要的區塊會保留。",
                             ko: "이 파일을 클라우드에서 영구 삭제하시겠습니까? 다른 사본에 필요한 청크는 남습니다."
                         );
-                        if MessageBoxW(h, w(prompt).as_ptr(), w("WinRust Cloud").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                        if MessageBoxW(h, w(prompt).as_ptr(), w("TeleDrive").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                             send(Request::Purge { entry });
                         }
                     }
@@ -944,8 +956,75 @@ fn restore_text() -> &'static str {
     t!("Восстановить", "Restore", ja: "復元", pt: "Restaurar", zh: "恢复", cs: "Obnovit", es: "Restaurar", de: "Wiederherstellen", fr: "Restaurer", tr: "Geri yükle", tw: "還原", ko: "복원")
 }
 
+/// Explorer-style owner drawing: themed rounded buttons (accent for the primary
+/// actions) and file rows on the palette surface, instead of plain Win32 gray.
+unsafe fn draw_item(lp: LPARAM) {
+    use windows_sys::Win32::Graphics::Gdi::{DrawTextW, SelectObject, SetBkMode, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, TRANSPARENT};
+    #[repr(C)]
+    struct DrawItem {
+        ctl_type: u32, ctl_id: u32, item_id: u32, item_action: u32, item_state: u32,
+        hwnd_item: HWND, hdc: isize, rc: RECT, item_data: usize,
+    }
+    let di = &*(lp as *const DrawItem);
+    let pal = pal();
+    let primary = matches!(di.ctl_id as usize, ID_SIGN_IN | ID_UPLOAD);
+    let selected = di.item_state & ODS_SELECTED != 0;
+    let disabled = di.item_state & ODS_DISABLED != 0;
+    let bg = if primary && !disabled { pal.accent } else if selected { pal.active } else { pal.hover };
+    let fg = if disabled { pal.dim } else if primary { 0x00FF_FFFF } else { pal.text };
+    ui::fill(di.hdc as _, di.rc, bg, sc(6));
+    if di.item_state & ODS_FOCUS != 0 {
+        let mut r = di.rc;
+        r.left += 2; r.top += 2; r.right -= 2; r.bottom -= 2;
+        ui::fill(di.hdc as _, r, bg, sc(5));
+    }
+    let font = PANEL.with_borrow(|p| p.as_ref().map_or(0, |p| p.font));
+    if font != 0 {
+        SelectObject(di.hdc as _, font as _);
+    }
+    SetBkMode(di.hdc as _, TRANSPARENT as i32);
+    SetTextColor(di.hdc as _, fg);
+    let mut text = String::new();
+    if di.ctl_id as usize == ID_ENTRIES || di.ctl_id as usize == ID_JOBS {
+        // List rows carry their text in the listbox itself.
+        let len = SendMessageW(di.hwnd_item, 0x018A, di.item_id as usize, 0); // LB_GETTEXTLEN
+        if len > 0 {
+            let mut buf = vec![0u16; len as usize + 1];
+            SendMessageW(di.hwnd_item, 0x0189, di.item_id as usize, buf.as_mut_ptr() as isize); // LB_GETTEXT
+            text = String::from_utf16_lossy(&buf[..len as usize]);
+        }
+    } else {
+        let len = GetWindowTextLengthW(di.hwnd_item);
+        if len > 0 {
+            let mut buf = vec![0u16; len as usize + 1];
+            GetWindowTextW(di.hwnd_item, buf.as_mut_ptr(), buf.len() as i32);
+            text = String::from_utf16_lossy(&buf[..len as usize]);
+        }
+    }
+    let mut r = di.rc;
+    let flags = if di.ctl_id as usize == ID_ENTRIES || di.ctl_id as usize == ID_JOBS {
+        r.left += sc(10);
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER
+    } else {
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER
+    };
+    DrawTextW(di.hdc as _, w(&text).as_ptr(), -1, &mut r, flags);
+}
+
 unsafe fn control(win: HWND, inst: HINSTANCE, font: isize, class: &str, text: &str, style: u32, x: i32, y: i32, wdt: i32, hgt: i32, id: usize) -> HWND {
+    // Push buttons and lists are owner-drawn in the explorer palette; checkboxes stay
+    // native so their tick remains the system one.
+    let style = if class == "BUTTON" && style & BS_AUTOCHECKBOX == 0 {
+        style | BS_OWNERDRAW
+    } else if class == "LISTBOX" {
+        style | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS
+    } else {
+        style
+    };
     let c = CreateWindowExW(0, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE | style, sc(x), sc(y), sc(wdt), sc(hgt), win, id as HMENU, inst, ptr::null());
+    if class == "LISTBOX" && !c.is_null() {
+        SendMessageW(c, 0x01A0, 0, sc(26) as isize); // LB_SETITEMHEIGHT: explorer-like rows
+    }
     if !c.is_null() {
         SendMessageW(c, WM_SETFONT, font as usize, 1);
     }
@@ -968,18 +1047,18 @@ pub(super) unsafe fn open(h: HWND) {
     GetWindowRect(if owner.is_null() { GetDesktopWindow() } else { owner }, &mut orc);
     let (x, y) = ((orc.left + orc.right - ww) / 2, (orc.top + orc.bottom - wh) / 2);
     let title = w(t!(
-        "Облако — ваш Telegram как диск",
-        "Cloud — your Telegram as a drive",
-        ja: "クラウド — あなたの Telegram をドライブに",
-        pt: "Nuvem — seu Telegram como unidade",
-        zh: "云盘 — 将您的 Telegram 用作磁盘",
-        cs: "Cloud — váš Telegram jako disk",
-        es: "Nube — tu Telegram como unidad",
-        de: "Cloud — Ihr Telegram als Laufwerk",
-        fr: "Cloud — votre Telegram comme disque",
-        tr: "Bulut — Telegram'ınız bir sürücü olarak",
-        tw: "雲端 — 將您的 Telegram 用作磁碟",
-        ko: "클라우드 — 내 Telegram을 드라이브로"
+        "TeleDrive — ваш Telegram как диск",
+        "TeleDrive — your Telegram as a drive",
+        ja: "TeleDrive — あなたの Telegram をドライブに",
+        pt: "TeleDrive — seu Telegram como unidade",
+        zh: "TeleDrive — 将您的 Telegram 用作磁盘",
+        cs: "TeleDrive — váš Telegram jako disk",
+        es: "TeleDrive — tu Telegram como unidad",
+        de: "TeleDrive — Ihr Telegram als Laufwerk",
+        fr: "TeleDrive — votre Telegram comme disque",
+        tr: "TeleDrive — Telegram'ınız bir sürücü olarak",
+        tw: "TeleDrive — 將您的 Telegram 用作磁碟",
+        ko: "TeleDrive — 내 Telegram을 드라이브로"
     ));
     let win = CreateWindowExW(ex, class.as_ptr(), title.as_ptr(), style, x, y, ww, wh, owner, ptr::null_mut(), inst, ptr::null());
     if win.is_null() {
@@ -1003,21 +1082,21 @@ pub(super) unsafe fn open(h: HWND) {
     }));
 
     let intro = t!(
-        "Файлы хранятся документами в закрытом канале вашего собственного аккаунта Telegram — не на серверах WinRust. Нужны api_id и api_hash с my.telegram.org; они и сессия шифруются DPAPI. Пределы — правила Telegram: до 2 ГБ на документ (Premium — 4 ГБ), большие файлы режутся на части. Облако выключено по умолчанию.",
-        "Files are stored as documents in a private channel of your own Telegram account — not on WinRust servers. You need an api_id and api_hash from my.telegram.org; they and the session are DPAPI-encrypted. The limits are Telegram's: up to 2 GB per document (4 GB with Premium), big files are split into chunks. Cloud is off by default.",
-        ja: "ファイルは、あなた自身の Telegram アカウントの非公開チャンネルにドキュメントとして保存されます。WinRust のサーバーではありません。my.telegram.org の api_id と api_hash が必要で、それらとセッションは DPAPI で暗号化されます。制限は Telegram の規則です。ドキュメントあたり最大 2 GB（Premium は 4 GB）、大きなファイルは分割されます。クラウドは既定でオフです。",
-        pt: "Os arquivos ficam como documentos em um canal privado da sua própria conta do Telegram — não em servidores do WinRust. Você precisa de api_id e api_hash de my.telegram.org; eles e a sessão são criptografados com DPAPI. Os limites são do Telegram: até 2 GB por documento (4 GB com Premium), arquivos grandes são divididos. A nuvem vem desligada.",
-        zh: "文件以文档形式存放在您自己的 Telegram 账户的私人频道中，而不是 WinRust 服务器上。您需要 my.telegram.org 的 api_id 和 api_hash；它们和会话都经 DPAPI 加密。限制来自 Telegram：每个文档最大 2 GB（Premium 为 4 GB），大文件会被拆分。云盘默认关闭。",
-        cs: "Soubory jsou uloženy jako dokumenty v soukromém kanálu vašeho vlastního účtu Telegram — ne na serverech WinRust. Potřebujete api_id a api_hash z my.telegram.org; ty i relace jsou šifrovány DPAPI. Limity určuje Telegram: až 2 GB na dokument (4 GB s Premium), velké soubory se dělí na části. Cloud je ve výchozím stavu vypnutý.",
-        es: "Los archivos se guardan como documentos en un canal privado de tu propia cuenta de Telegram, no en servidores de WinRust. Necesitas un api_id y un api_hash de my.telegram.org; ellos y la sesión se cifran con DPAPI. Los límites son de Telegram: hasta 2 GB por documento (4 GB con Premium), los archivos grandes se dividen. La nube viene desactivada.",
-        de: "Dateien liegen als Dokumente in einem privaten Kanal Ihres eigenen Telegram-Kontos — nicht auf WinRust-Servern. Sie brauchen api_id und api_hash von my.telegram.org; sie und die Sitzung sind DPAPI-verschlüsselt. Die Grenzen setzt Telegram: bis 2 GB pro Dokument (4 GB mit Premium), große Dateien werden geteilt. Cloud ist standardmäßig aus.",
-        fr: "Les fichiers sont stockés comme documents dans un canal privé de votre propre compte Telegram — pas sur des serveurs WinRust. Il faut un api_id et un api_hash de my.telegram.org ; eux et la session sont chiffrés par DPAPI. Les limites sont celles de Telegram : jusqu'à 2 Go par document (4 Go avec Premium), les gros fichiers sont découpés. Le cloud est désactivé par défaut.",
-        tr: "Dosyalar, kendi Telegram hesabınızın özel bir kanalında belge olarak saklanır; WinRust sunucularında değil. my.telegram.org adresinden api_id ve api_hash gerekir; bunlar ve oturum DPAPI ile şifrelenir. Sınırlar Telegram'ın: belge başına 2 GB'a kadar (Premium ile 4 GB), büyük dosyalar parçalara bölünür. Bulut varsayılan olarak kapalıdır.",
-        tw: "檔案以文件形式存放在您自己的 Telegram 帳戶的私人頻道中，而不是 WinRust 伺服器上。您需要 my.telegram.org 的 api_id 和 api_hash；它們和工作階段都經 DPAPI 加密。限制來自 Telegram：每個文件最大 2 GB（Premium 為 4 GB），大檔案會被拆分。雲端預設關閉。",
-        ko: "파일은 WinRust 서버가 아닌 본인 Telegram 계정의 비공개 채널에 문서로 저장됩니다. my.telegram.org의 api_id와 api_hash가 필요하며, 이것들과 세션은 DPAPI로 암호화됩니다. 제한은 Telegram 규칙입니다. 문서당 최대 2GB(Premium 4GB), 큰 파일은 나뉩니다. 클라우드는 기본적으로 꺼져 있습니다."
+        "Файлы хранятся документами в закрытом канале вашего собственного аккаунта Telegram — не на серверах WinRust. Нужны api_id и api_hash с my.telegram.org; они и сессия шифруются DPAPI. Ограничения на размер файла нет: файл любого размера автоматически режется на части по 512 МБ в Telegram, в списке остаётся исходный размер, а при скачивании части собираются обратно в один файл. TeleDrive выключен по умолчанию.",
+        "Files are stored as documents in a private channel of your own Telegram account — not on WinRust servers. You need an api_id and api_hash from my.telegram.org; they and the session are DPAPI-encrypted. There is no per-file size limit: a file of any size is split automatically into 512 MB pieces in Telegram, the list here keeps its original size, and downloading joins the pieces back into one file. TeleDrive is off by default.",
+        ja: "ファイルはあなた自身の Telegram アカウントの非公開チャンネルに保存されます。my.telegram.org の api_id と api_hash が必要で、セッションとともに DPAPI で暗号化されます。ファイルサイズの上限はありません。どんな大きさのファイルも Telegram 上で 512 MB ごとに自動分割され、一覧には元のサイズが表示され、ダウンロード時に再び一つのファイルに戻ります。TeleDrive は既定でオフです。",
+        pt: "Os arquivos ficam em um canal privado da sua própria conta do Telegram. Você precisa de api_id e api_hash de my.telegram.org, criptografados com DPAPI junto da sessão. Não há limite de tamanho por arquivo: qualquer arquivo é dividido automaticamente em partes de 512 MB no Telegram, a lista mantém o tamanho original e o download junta tudo de volta. O TeleDrive vem desligado.",
+        zh: "文件存放在您自己的 Telegram 账户的私人频道中。需要 my.telegram.org 的 api_id 和 api_hash，它们与会话都经 DPAPI 加密。没有单文件大小限制：任何大小的文件都会在 Telegram 中自动拆成 512 MB 的块，列表中保留原始大小，下载时再合并回一个文件。TeleDrive 默认关闭。",
+        cs: "Soubory jsou v soukromém kanálu vašeho vlastního účtu Telegram. Potřebujete api_id a api_hash z my.telegram.org, šifrované DPAPI spolu s relací. Limit velikosti souboru není: soubor libovolné velikosti se v Telegramu automaticky dělí na části po 512 MB, seznam ukazuje původní velikost a stažení části zase spojí. TeleDrive je ve výchozím stavu vypnutý.",
+        es: "Los archivos viven en un canal privado de tu propia cuenta de Telegram. Necesitas api_id y api_hash de my.telegram.org, cifrados con DPAPI junto a la sesión. No hay límite de tamaño por archivo: cualquier archivo se divide automáticamente en partes de 512 MB en Telegram, la lista conserva el tamaño original y la descarga lo vuelve a unir. TeleDrive viene desactivado.",
+        de: "Dateien liegen in einem privaten Kanal Ihres eigenen Telegram-Kontos. Sie brauchen api_id und api_hash von my.telegram.org, mit DPAPI samt Sitzung verschlüsselt. Es gibt kein Größenlimit pro Datei: Jede Datei wird in Telegram automatisch in 512-MB-Stücke geteilt, die Liste zeigt die Originalgröße, und der Download fügt sie wieder zusammen. TeleDrive ist standardmäßig aus.",
+        fr: "Les fichiers vivent dans un canal privé de votre propre compte Telegram. Il faut un api_id et un api_hash de my.telegram.org, chiffrés par DPAPI avec la session. Aucune limite de taille par fichier : tout fichier est découpé automatiquement en morceaux de 512 Mo dans Telegram, la liste garde la taille d'origine et le téléchargement recolle les morceaux. TeleDrive est désactivé par défaut.",
+        tr: "Dosyalar kendi Telegram hesabınızın özel bir kanalında saklanır. my.telegram.org adresinden api_id ve api_hash gerekir; oturumla birlikte DPAPI ile şifrelenirler. Dosya boyutu sınırı yoktur: her dosya Telegram'da otomatik olarak 512 MB parçalara bölünür, listede özgün boyut görünür, indirme parçaları yeniden birleştirir. TeleDrive varsayılan olarak kapalıdır.",
+        tw: "檔案存放在您自己的 Telegram 帳戶的私人頻道中。需要 my.telegram.org 的 api_id 和 api_hash，它們與工作階段都經 DPAPI 加密。沒有單一檔案大小限制：任何大小的檔案都會在 Telegram 中自動拆成 512 MB 的區塊，清單保留原始大小，下載時再合併回一個檔案。TeleDrive 預設關閉。",
+        ko: "파일은 본인 Telegram 계정의 비공개 채널에 저장됩니다. my.telegram.org의 api_id와 api_hash가 필요하며 세션과 함께 DPAPI로 암호화됩니다. 파일 크기 제한은 없습니다. 어떤 파일이든 Telegram에서 512MB 조각으로 자동 분할되고, 목록에는 원래 크기가 표시되며, 다운로드하면 다시 하나의 파일로 합쳐집니다. TeleDrive는 기본적으로 꺼져 있습니다."
     );
     control(win, inst, font, "STATIC", intro, 0, 18, 12, 524, 72, 0);
-    control(win, inst, font, "BUTTON", t!("Включить облако", "Enable Cloud", ja: "クラウドを有効にする", pt: "Ativar a nuvem", zh: "启用云盘", cs: "Povolit cloud", es: "Activar la nube", de: "Cloud aktivieren", fr: "Activer le cloud", tr: "Bulutu etkinleştir", tw: "啟用雲端", ko: "클라우드 사용"), BS_AUTOCHECKBOX | WS_TABSTOP, 18, 90, 220, 24, ID_ENABLE);
+    control(win, inst, font, "BUTTON", t!("Включить TeleDrive", "Enable TeleDrive", ja: "TeleDrive を有効にする", pt: "Ativar o TeleDrive", zh: "启用 TeleDrive", cs: "Povolit TeleDrive", es: "Activar TeleDrive", de: "TeleDrive aktivieren", fr: "Activer TeleDrive", tr: "TeleDrive etkinleştir", tw: "啟用 TeleDrive", ko: "TeleDrive 사용"), BS_AUTOCHECKBOX | WS_TABSTOP, 18, 90, 220, 24, ID_ENABLE);
     control(win, inst, font, "BUTTON", t!("Выйти", "Sign out", ja: "サインアウト", pt: "Sair", zh: "退出登录", cs: "Odhlásit se", es: "Cerrar sesión", de: "Abmelden", fr: "Se déconnecter", tr: "Çıkış yap", tw: "登出", ko: "로그아웃"), WS_TABSTOP, 412, 88, 130, 28, ID_SIGN_OUT);
     control(win, inst, font, "STATIC", "api_id", 0, 18, 124, 110, 20, 0);
     control(win, inst, font, "EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 132, 120, 410, 26, ID_API_ID);
@@ -1061,8 +1140,8 @@ pub(super) unsafe fn open(h: HWND) {
         send(Request::Status);
     } else {
         set_status(win, t!(
-            "Облако выключено: фоновых процессов и сети нет.",
-            "Cloud is off: no background process, no network.",
+            "TeleDrive выключен: фоновых процессов и сети нет.",
+            "TeleDrive is off: no background process, no network.",
             ja: "クラウドはオフです。バックグラウンド処理も通信もありません。",
             pt: "A nuvem está desligada: sem processo em segundo plano, sem rede.",
             zh: "云盘已关闭：无后台进程，无网络。",

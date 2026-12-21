@@ -1,0 +1,256 @@
+//! Personalisation wiring (common::personal): scheduled theme, mood profile, accent from the
+//! wallpaper, hot corners and the panic button. Everything is opt-in through
+//! %ProgramData%\WinRust\personal.txt; with no file (or every switch off) this module writes
+//! nothing and only re-checks the file's mtime on its 30 s timer.
+use super::*;
+use std::time::SystemTime;
+use winrust_common::personal::{self, Corner, MoodProfile, PersonalConfig, Rgb};
+
+pub(super) const TICK_TIMER: usize = 47; // 41..46 are the dock width, previews, glass, edge, host and resume timers
+pub(super) const CORNER_TIMER: usize = 48; // only runs while hot corners or the panic button are on
+
+static PANIC_ON: AtomicBool = AtomicBool::new(false); // read by the keyboard hook (run.rs), which must not touch files
+
+struct State {
+    cfg: PersonalConfig,
+    mtime: Option<SystemTime>,
+    loaded: bool,
+    dark_applied: Option<bool>,             // the scheduled phase last put on screen
+    profile_applied: Option<MoodProfile>,   // the mood profile last put on screen
+    wallpaper_seen: Option<(PathBuf, Option<SystemTime>)>,
+    corner: Option<(Corner, u64, bool)>,    // corner the pointer rests in, since when, already fired
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State {
+        cfg: PersonalConfig::default(),
+        mtime: None,
+        loaded: false,
+        dark_applied: None,
+        profile_applied: None,
+        wallpaper_seen: None,
+        corner: None,
+    });
+}
+
+/// Re-reads personal.txt when its mtime moved (a deleted file is the all-off default again).
+/// A changed config forgets what was applied, so the new choices land on the next tick.
+fn reload() {
+    let path = i18n::style::data_file("personal.txt");
+    let mtime = path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    STATE.with_borrow_mut(|st| {
+        if st.loaded && st.mtime == mtime {
+            return;
+        }
+        st.cfg = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(PersonalConfig::default, |t| PersonalConfig::from_text(&t));
+        st.mtime = mtime;
+        st.loaded = true;
+        st.dark_applied = None;
+        st.profile_applied = None;
+        st.wallpaper_seen = None;
+        st.corner = None;
+        PANIC_ON.store(st.cfg.panic_button, Relaxed);
+    });
+}
+
+fn cfg() -> PersonalConfig {
+    STATE.with_borrow(|st| st.cfg.clone())
+}
+
+/// The panic shortcut is live only while the user switched it on (hook thread: atomic only).
+pub(super) fn panic_on() -> bool {
+    PANIC_ON.load(Relaxed)
+}
+
+/// Dock magnification for mac.rs: (max scale, radius px), None while switched off.
+pub(super) fn magnification() -> Option<(f32, f32)> {
+    STATE.with_borrow(|st| st.cfg.macos_dock_magnification.then(|| (st.cfg.dock_max_scale_pct as f32 / 100.0, st.cfg.dock_radius_px as f32)))
+}
+
+/// Writes `accent=RRGGBB` into colors.txt, keeping every other line (the oxid-settings
+/// write_accent pattern), and tells the other windows. Already that colour: no write at all.
+fn write_accent(c: Rgb) {
+    let Some(p) = i18n::style::data_file("colors.txt") else { return };
+    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    let want = format!("accent={:02X}{:02X}{:02X}", c.r, c.g, c.b);
+    if old.lines().any(|l| l.trim().eq_ignore_ascii_case(&want)) {
+        return;
+    }
+    let mut lines: Vec<String> = old.lines().filter(|l| !l.trim_start().starts_with("accent=") && !l.trim().is_empty()).map(str::to_string).collect();
+    lines.push(want);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::write(&p, lines.join("\n") + "\n").is_ok() {
+        i18n::style::broadcast();
+    }
+}
+
+fn apply_theme(dark: bool) {
+    let id = if dark { "hutan-lumut" } else { "glass-terang" };
+    if let Some(t) = i18n::theme_file::builtin(id) {
+        let _ = i18n::theme_file::apply(&format!("builtin:{id}"), &t);
+    }
+}
+
+unsafe fn now_minute() -> u32 {
+    let mut t: SYSTEMTIME = zeroed();
+    GetLocalTime(&mut t);
+    t.wHour as u32 * 60 + t.wMinute as u32
+}
+
+/// The current wallpaper file (SPI_GETDESKWALLPAPER; Windows' transcoded copy as the fallback,
+/// as oxid-settings reads it), None when there is none.
+unsafe fn wallpaper_path() -> Option<PathBuf> {
+    let mut buf = [0u16; 520];
+    SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr() as _, 0);
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let path = String::from_utf16_lossy(&buf[..n]);
+    if !path.is_empty() && PathBuf::from(&path).is_file() {
+        return Some(PathBuf::from(path));
+    }
+    let fallback = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+    fallback.is_file().then_some(fallback)
+}
+
+/// A grid of sampled pixels from an image file, decoded by GDI+ (lock bits, 32bpp ARGB).
+unsafe fn sample_pixels(path: &std::path::Path) -> Option<Vec<Rgb>> {
+    use windows_sys::Win32::Graphics::GdiPlus::{
+        BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromFile, GdipDisposeImage, GdipGetImageHeight, GdipGetImageWidth, GpBitmap, GpImage, ImageLockModeRead,
+        Rect as GpRect,
+    };
+    let mut bmp: *mut GpBitmap = null_mut();
+    if GdipCreateBitmapFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut bmp) != 0 || bmp.is_null() {
+        return None;
+    }
+    let (mut w, mut h) = (0u32, 0u32);
+    GdipGetImageWidth(bmp as *mut GpImage, &mut w);
+    GdipGetImageHeight(bmp as *mut GpImage, &mut h);
+    let mut pixels = Vec::new();
+    if w > 0 && h > 0 {
+        let rect = GpRect { X: 0, Y: 0, Width: w as i32, Height: h as i32 };
+        let mut data: BitmapData = zeroed();
+        // PixelFormat32bppARGB, the same constant mac.rs uses for icon bitmaps
+        if GdipBitmapLockBits(bmp, &rect, ImageLockModeRead as u32, 0x0026_200A, &mut data) == 0 && !data.Scan0.is_null() {
+            let (sx, sy) = ((w / 48).max(1), (h / 27).max(1));
+            let mut y = sy / 2;
+            while y < h {
+                let row = (data.Scan0 as *const u8).offset(y as isize * data.Stride as isize);
+                let mut x = sx / 2;
+                while x < w {
+                    let px = *(row.add(x as usize * 4) as *const u32); // ARGB
+                    if px >> 24 >= 128 {
+                        pixels.push(Rgb::new((px >> 16) as u8, (px >> 8) as u8, px as u8));
+                    }
+                    x += sx;
+                }
+                y += sy;
+            }
+            GdipBitmapUnlockBits(bmp, &mut data);
+        }
+    }
+    GdipDisposeImage(bmp as *mut GpImage);
+    (!pixels.is_empty()).then_some(pixels)
+}
+
+/// Accent from the wallpaper, only when the wallpaper file (path or mtime) actually changed.
+unsafe fn wallpaper_accent() {
+    let Some(path) = wallpaper_path() else { return };
+    let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+    if STATE.with_borrow(|st| st.wallpaper_seen.as_ref() == Some(&key)) {
+        return;
+    }
+    STATE.with_borrow_mut(|st| st.wallpaper_seen = Some(key)); // marked before decoding: a broken file is not retried every tick
+    let Some(pixels) = sample_pixels(&path) else { return };
+    if let Some(accent) = personal::accent_from_pixels(&pixels, 4) {
+        write_accent(personal::readable_accent(accent, Rgb::from_colorref(pal().bg), 0.3));
+    }
+}
+
+/// Starts the personalisation timers and applies whatever is switched on right away.
+pub(super) unsafe fn init(hwnd: HWND) {
+    tick(hwnd);
+    SetTimer(hwnd, TICK_TIMER, 30_000, None);
+}
+
+/// Every 30 s: reload the config if it changed, then put the switched-on choices on screen.
+/// Each feature writes only when its phase/profile/wallpaper actually changed.
+pub(super) unsafe fn tick(hwnd: HWND) {
+    reload();
+    let cfg = cfg();
+    if cfg.scheduled_theme {
+        let dark = cfg.schedule.dark_at(now_minute());
+        if STATE.with_borrow(|st| st.dark_applied) != Some(dark) {
+            apply_theme(dark);
+            STATE.with_borrow_mut(|st| st.dark_applied = Some(dark));
+        }
+    }
+    match cfg.effective_preset() {
+        Some(preset) => {
+            if STATE.with_borrow(|st| st.profile_applied) != cfg.mood_profile {
+                if !cfg.scheduled_theme {
+                    apply_theme(preset.dark);
+                }
+                write_accent(preset.accent);
+                STATE.with_borrow_mut(|st| st.profile_applied = cfg.mood_profile);
+            }
+        }
+        None => STATE.with_borrow_mut(|st| st.profile_applied = None),
+    }
+    if cfg.accent_from_wallpaper {
+        wallpaper_accent();
+    }
+    if cfg.hot_corners || cfg.panic_button {
+        SetTimer(hwnd, CORNER_TIMER, 200, None);
+    } else {
+        KillTimer(hwnd, CORNER_TIMER);
+        STATE.with_borrow_mut(|st| st.corner = None);
+    }
+}
+
+/// The 200 ms corner watch, running only while hot corners or the panic button are on.
+/// A corner fires once after the pointer rests in it ~350 ms, then not again until it leaves.
+pub(super) unsafe fn corner_tick(hwnd: HWND) {
+    reload(); // switching the feature off stops this timer within one tick, not 30 s
+    let cfg = cfg();
+    if !cfg.hot_corners && !cfg.panic_button {
+        KillTimer(hwnd, CORNER_TIMER);
+        STATE.with_borrow_mut(|st| st.corner = None);
+        return;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    let screen = personal::Rect::new(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let at = personal::hot_corner_at(pt.x, pt.y, screen, cfg.hot_corner_margin.max(1));
+    let now = now_ms();
+    let fire = STATE.with_borrow_mut(|st| match (at, st.corner) {
+        (None, _) => {
+            st.corner = None;
+            None
+        }
+        (Some(c), Some((held, since, fired))) if held == c => {
+            if !fired && now.saturating_sub(since) >= 350 {
+                st.corner = Some((c, since, true));
+                Some(c)
+            } else {
+                None
+            }
+        }
+        (Some(c), _) => {
+            st.corner = Some((c, now, false));
+            None
+        }
+    });
+    // the bottom-right corner is the panic/desktop toggle: the panic button alone arms it,
+    // the other three corners belong to hot corners proper
+    match fire {
+        Some(Corner::TopLeft) if cfg.hot_corners => winrust_common::desktop::toggle(),
+        Some(Corner::TopRight) if cfg.hot_corners => match winrust_settings().map(|exe| i18n::launch::program(&exe.to_string_lossy())) {
+            Some(true) => {}
+            _ => bar_settings(),
+        },
+        Some(Corner::BottomLeft) if cfg.hot_corners => fly::toggle(fly::Kind::Start),
+        Some(Corner::BottomRight) => winrust_common::desktop::toggle(),
+        _ => {}
+    }
+}

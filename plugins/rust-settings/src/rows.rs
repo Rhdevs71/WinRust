@@ -136,11 +136,36 @@ pub(super) fn sound_rows() -> Vec<Row> {
         Row::Switch(t!("Микрофон выключен", "Microphone muted", ja: "マイクをミュート中", pt: "Microfone silenciado", zh: "麦克风已静音", es: "Micrófono silenciado", de: "Mikrofon stummgeschaltet", fr: "Microphone coupé", tr: "Mikrofon sessizde", tw: "麥克風已靜音", ko: "마이크 음소거").into(), mic_muted(), Op::MicMute),
         head(t!("Громкость приложений", "Volume per app", ja: "アプリごとの音量", pt: "Volume por app", zh: "应用音量", es: "Volumen por aplicación", de: "Lautstärke pro App", fr: "Volume par application", tr: "Uygulama başına ses düzeyi", tw: "應用程式音量", ko: "앱별 볼륨")),
     ];
+    // the custom volume mixer: one slider + mute per app per output device it plays on, a level meter
+    // under the slider, and an output choice per app (see audio.rs for the routing path and its guard).
     let apps = audio::apps();
     if apps.is_empty() {
         rows.push(Row::Info(t!("Приложения со звуком", "Apps with sound", ja: "音を出しているアプリ", pt: "Apps com som", zh: "正在发声的应用", es: "Aplicaciones con sonido", de: "Apps mit Ton", fr: "Applications avec du son", tr: "Ses kullanan uygulamalar", tw: "正在播放音效的應用程式").into(), t!("сейчас нет", "none right now", ja: "現在なし", pt: "nenhum no momento", zh: "当前没有", es: "ninguna por ahora", de: "derzeit keine", fr: "aucune pour le moment", tr: "şu anda yok", tw: "目前無項目").into()));
     }
-    rows.extend(apps.into_iter().map(|(pid, name)| Row::Slider(name, audio::Src::App(pid))));
+    // every sounding app gets its own output choice here: apps with an internal setting (Discord)
+    // keep theirs, apps without one (a browser) are routed from this mixer, like Windows' own.
+    let routing = audio::routing_available();
+    let mut routed: Vec<u32> = vec![];
+    for a in apps {
+        rows.push(Row::Slider(format!("{} · {}", a.name, a.device), audio::Src::App(a.pid, a.dev)));
+        rows.push(Row::Switch(tf!("Без звука: {}", "Mute {}", ja: "{} をミュート", pt: "Silenciar {}", zh: "静音 {}", es: "Silenciar {}", de: "{} stumm", fr: "Couper {}", tr: "{} sessize al", tw: "靜音 {}", a.name), a.muted, Op::AppMute(a.pid, a.dev)));
+        if routing && a.pid != 0 && !routed.contains(&a.pid) {
+            routed.push(a.pid);
+            let cur = audio::app_output(a.pid);
+            let value = cur
+                .as_ref()
+                .and_then(|id| audio::devices(false).into_iter().find(|d| &d.id == id))
+                .map(|d| d.name)
+                .unwrap_or_else(|| t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string());
+            rows.push(Row::Cycle(tf!("Вывод: {}", "Output: {}", ja: "出力: {}", pt: "Saída: {}", zh: "输出：{}", es: "Salida: {}", de: "Ausgabe: {}", fr: "Sortie : {}", tr: "Çıkış: {}", tw: "輸出：{}", a.name), value, Op::AppOut(a.pid)));
+        }
+    }
+    if !routing {
+        rows.push(Row::Info(
+            t!("Вывод для каждого приложения", "Output per app", ja: "アプリごとの出力", pt: "Saída por app", zh: "每个应用的输出", es: "Salida por aplicación", de: "Ausgabe pro App", fr: "Sortie par application", tr: "Uygulama başına çıkış", tw: "每個應用程式的輸出").into(),
+            t!("недоступно в этой сборке Windows", "unavailable on this Windows build", ja: "この Windows ビルドでは利用できません", pt: "indisponível nesta compilação do Windows", zh: "此 Windows 版本不可用", es: "no disponible en esta compilación de Windows", de: "in diesem Windows-Build nicht verfügbar", fr: "indisponible sur cette version de Windows", tr: "bu Windows derlemesinde kullanılamıyor", tw: "此 Windows 組建無法使用").into(),
+        ));
+    }
     rows
 }
 
@@ -210,8 +235,28 @@ pub(super) fn filter_apps(a: &mut App, text: &str) {
     (a.scroll, a.hover, a.armed) = (0, None, None);
 }
 
+thread_local! {
+    /// The current defaults, read once per Apps-page visit: apps_rows runs on every search
+    /// keystroke and refresh, and six registry reads there were part of the lag.
+    static DEFAULT_APPS: std::cell::RefCell<Option<Vec<(String, String)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Drops the cached defaults; the next Apps visit reads them again.
+pub(super) fn forget_default_apps() {
+    DEFAULT_APPS.with_borrow_mut(|c| *c = None);
+}
+
 /// (label, current default) for the associations people actually change.
 fn default_apps() -> Vec<(String, String)> {
+    if let Some(cached) = DEFAULT_APPS.with_borrow(|c| c.clone()) {
+        return cached;
+    }
+    let fresh = read_default_apps();
+    DEFAULT_APPS.with_borrow_mut(|c| *c = Some(fresh.clone()));
+    fresh
+}
+
+fn read_default_apps() -> Vec<(String, String)> {
     let user_choice = |key: String| {
         sys::string(HKEY_CURRENT_USER, &key, "ProgId")
             .map(|p| p.split('.').next().unwrap_or(&p).to_string())
@@ -369,10 +414,15 @@ pub(super) fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<V
         2 => Some(power_rows()),
         NET_PAGE => Some(network_rows()),
         BT_PAGE => Some(bt_rows()),
-        APPS_PAGE => {
-            let list = apps.get_or_insert_with(ext::programs);
-            Some(APP.with_borrow(|a| apps_rows(list, &a.app_query, BY_DATE.load(std::sync::atomic::Ordering::Relaxed))))
-        }
+        APPS_PAGE => match apps {
+            // the list itself is read in the background (input::load_apps_async); until it
+            // lands the page says so instead of freezing on the registry enumeration
+            Some(list) => Some(APP.with_borrow(|a| apps_rows(list, &a.app_query, BY_DATE.load(std::sync::atomic::Ordering::Relaxed)))),
+            None => Some(vec![
+                Row::Header(t!("Установленные программы", "Installed programs", ja: "インストール済みのプログラム", pt: "Programas instalados", zh: "已安装程序", es: "Programas instalados", de: "Installierte Programme", fr: "Programmes installés", tr: "Kurulu programlar", tw: "已安裝程式").into()),
+                Row::Info(t!("Загрузка списка…", "Loading the list…", ja: "一覧を読み込んでいます…", pt: "Carregando a lista…", zh: "正在加载列表…", es: "Cargando la lista…", de: "Liste wird geladen …", fr: "Chargement de la liste…", tr: "Liste yükleniyor…", tw: "正在載入清單…").into(), String::new()),
+            ]),
+        },
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
         SECURITY_PAGE => Some(security::rows()),

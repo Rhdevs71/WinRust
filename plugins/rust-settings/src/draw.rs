@@ -164,33 +164,47 @@ pub(super) fn refresh_fonts() {
 }
 
 thread_local! {
+    /// True while paint() runs. Thumbnail extraction inside paint (shell COM,
+    /// STA) can pump messages; a nested message must not touch APP/THUMBS
+    /// while paint holds their borrows (RefCell panic = abort). proc() drops
+    /// nested input/paint while this is set; the invalid region repaints after.
+    static PAINTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The window's picture, kept between paints: (bitmap, width, height).
     static SURFACE: std::cell::Cell<Option<(HBITMAP, i32, i32)>> = const { std::cell::Cell::new(None) };
     /// (page, scroll in device px) of the rows in that picture.
     static SCROLLED: std::cell::Cell<Option<(usize, i32)>> = const { std::cell::Cell::new(None) };
 }
 
-thread_local! {
-    /// Program icons of the Apps page by (file, index, size): loaded when a row is first drawn, then kept for the
-    /// process (null: the file has no such icon).
-    static PROGRAM_ICONS: RefCell<std::collections::HashMap<(String, i32, i32), HICON>> = RefCell::new(std::collections::HashMap::new());
+/// Program icons of the Apps page by (file, index, size), as HICON values (0: the file has
+/// no such icon). Filled by the background read (preload_program_icons); paint only looks
+/// up, because SHDefExtractIconW in paint blocked on disk/antivirus for every new row.
+static PROGRAM_ICONS: std::sync::Mutex<Option<std::collections::HashMap<(String, i32, i32), isize>>> = std::sync::Mutex::new(None);
+
+/// Extracts every program's icon at `px` pixels into the cache. Background thread only.
+pub(super) fn preload_program_icons(apps: &[ext::App], px: i32) {
+    for app in apps {
+        let Some((file, index)) = &app.icon else { continue };
+        let key = (file.clone(), *index, px);
+        if PROGRAM_ICONS.lock().is_ok_and(|c| c.as_ref().is_some_and(|m| m.contains_key(&key))) {
+            continue;
+        }
+        let mut ic: HICON = null_mut();
+        let w = wide(file);
+        let ok = unsafe { windows_sys::Win32::UI::Shell::SHDefExtractIconW(w.as_ptr(), *index, 0, &mut ic, null_mut(), px as u32 & 0xFFFF) } == 0;
+        if let Ok(mut cache) = PROGRAM_ICONS.lock() {
+            cache.get_or_insert_with(std::collections::HashMap::new).entry(key).or_insert(if ok { ic as isize } else { 0 });
+        }
+    }
 }
 
 /// The icon of an installed program at `px` pixels, or the generic program icon.
+/// Never extracts: a size that was not preloaded (DPI changed) draws generic until the
+/// next Apps visit preloads it.
 unsafe fn program_icon(src: &Option<(String, i32)>, px: i32) -> HICON {
-    unsafe {
-        let ic = src.as_ref().map_or(null_mut(), |(file, index)| {
-            PROGRAM_ICONS.with_borrow_mut(|m| {
-                *m.entry((file.clone(), *index, px)).or_insert_with(|| {
-                    let mut ic: HICON = null_mut();
-                    let w = wide(file);
-                    let ok = windows_sys::Win32::UI::Shell::SHDefExtractIconW(w.as_ptr(), *index, 0, &mut ic, null_mut(), px as u32 & 0xFFFF) == 0;
-                    if ok { ic } else { null_mut() }
-                })
-            })
-        });
-        if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic }
-    }
+    let ic = src.as_ref().and_then(|(file, index)| {
+        PROGRAM_ICONS.lock().ok().and_then(|c| c.as_ref().and_then(|m| m.get(&(file.clone(), *index, px)).copied()))
+    }).unwrap_or(0);
+    if ic == 0 { unsafe { LoadIconW(null_mut(), IDI_APPLICATION) } } else { ic as HICON }
 }
 
 type WallKey = ((Option<std::path::PathBuf>, Option<std::time::SystemTime>), i32, i32);
@@ -249,14 +263,24 @@ unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>,
     }
     let key = (source, w, h);
     unsafe {
-        let bmp = THUMBS.with_borrow_mut(|m| match m.get(&key) {
-            Some(&b) => b,
+        // decode outside the cache borrow: shell thumbnail COM can pump STA
+        // messages, and a nested picture() must not hit a held borrow_mut
+        let bmp = match THUMBS.with_borrow(|m| m.get(&key).copied()) {
+            Some(b) => b,
             None => {
                 let b = scaled_wallpaper(dc, key.0 .0.as_deref(), w, h);
-                m.insert(key.clone(), b);
-                b
+                THUMBS.with_borrow_mut(|m| match m.get(&key) {
+                    Some(&kept) => {
+                        DeleteObject(b as _);
+                        kept
+                    }
+                    None => {
+                        m.insert(key.clone(), b);
+                        b
+                    }
+                })
             }
-        });
+        };
         let mem = CreateCompatibleDC(dc);
         let old = SelectObject(mem, bmp);
         let saved = SaveDC(dc);
@@ -270,8 +294,13 @@ unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>,
     }
 }
 
+pub(super) fn painting() -> bool {
+    PAINTING.with(|c| c.get())
+}
+
 pub(super) unsafe fn paint(hwnd: HWND) {
     unsafe {
+        PAINTING.with(|c| c.set(true));
         refresh_fonts();
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -341,7 +370,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 winrust_common::style::backdrop(mem, rc, a.dpi as f32 / 96.0);
             }
             if a.home {
-                paint_home(mem, a, &t, cw);
+                paint_home(mem, a, &t, cw, ch);
             } else if sec_home {
                 security::paint_home(mem, a, &t, cw, ch);
             } else if let Some(pg) = a.pages.get(a.page) {
@@ -367,7 +396,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             text(mem, icon_s, "\u{E72B}", RECT { left: b.left - nudge, right: b.right - nudge, ..b }, t.fg, DT_CENTER);
             let (ix, iy, is) = title_icon(cw, a.dpi);
             // while its cube is breaking the small one beside the title is not there yet
-            let whole = home::FX.with_borrow_mut(|f| f.morph()).map_or(1.0, |(_, k, _)| ((k - 0.6) / 0.4).max(0.0));
+            let whole = home::FX.with_borrow_mut(|f| f.morph()).map_or(1.0, |(_, k, _, _)| ((k - 0.6) / 0.4).max(0.0));
             home::icon(mem, a.page, ix, iy, is, whole, 0.0, t.square.then_some(t.accent));
             text(mem, title, &pg.title, RECT { left: cl + p(100), top: p(18), right: title_right, bottom: p(70) }, t.fg, DT_LEFT);
             }
@@ -607,6 +636,15 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                             shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
                             shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
                         }
+                        if let audio::Src::App(pid, dev) = *src {
+                            // the level meter: how loud this app is right now on its own output path
+                            let peak = audio::peak(pid, dev);
+                            let my = cy + p(13);
+                            shape(mem, RECT { left: l, top: my, right: rt, bottom: my + p(3) }, t.off, rd(p(3)));
+                            if peak > 0.01 {
+                                shape(mem, RECT { left: l, top: my, right: l + ((rt - l) as f32 * peak) as i32, bottom: my + p(3) }, t.accent, rd(p(3)));
+                            }
+                        }
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
                         text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
                     }
@@ -686,10 +724,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 RestoreDC(mem, saved);
             }
             // the cube of the tile breaks apart over its page, or flies back together on the grid
-            if let Some((i, k, opening)) = home::FX.with_borrow_mut(|f| f.morph())
-                && let Some(&from) = home::tiles(a.pages.len(), cw, a.dpi).get(i)
-            {
-                let (cx, cy) = ((from.left + from.right) as f32 / 2.0, (from.top + p(48)) as f32);
+            if let Some((i, k, opening, at)) = home::FX.with_borrow_mut(|f| f.morph()) {
+                // the tile that was clicked, or the old grid position as a fallback
+                let (cx, cy) = at.map_or_else(
+                    || home::tiles(a.pages.len(), cw, a.dpi).get(i).map_or((cw as f32 / 2.0, p(140) as f32), |from| ((from.left + from.right) as f32 / 2.0, (from.top + p(48)) as f32)),
+                    |(x, y)| (x as f32, y as f32),
+                );
                 let apart = home::burst(if opening { k } else { 1.0 - k });
                 if opening {
                     home::veil(mem, rc, t.bg, 1.0 - home::ease_out((k - 0.15) / 0.6), 0);
@@ -710,6 +750,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             SCROLLED.set(None);
             InvalidateRect(hwnd, null(), 0);
         }
+        PAINTING.with(|c| c.set(false));
     }
 }
 
@@ -720,44 +761,135 @@ pub(super) fn title_icon(cw: i32, dpi: i32) -> (f32, f32, f32) {
     ((b.right + p(34)) as f32, (b.top + b.bottom) as f32 / 2.0, p(38) as f32)
 }
 
-/// The grid of pages: tiles rise in one after another, lift under the pointer and sink when pressed.
-unsafe fn paint_home(mem: HDC, a: &App, t: &Theme, cw: i32) {
+/// The home views: dashboard cards, favorite/recent chips and the nine
+/// categories; one category's page tiles; or the global search results.
+/// Tiles rise in one after another, lift under the pointer, sink when pressed.
+unsafe fn paint_home(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
     unsafe {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-        let [body, title, ..] = a.fonts;
+        let [body, title, icon, small, section, icon_s] = a.fonts;
         let rd = |v: i32| if t.square { 0 } else { p(v) };
         let scroll = home::FX.with_borrow_mut(|f| f.scroll(p(a.scroll)));
         // the cube being glued back is drawn by the pieces, not by its tile
         let glued = home::FX.with_borrow_mut(|f| f.morph()).filter(|m| !m.2).map(|m| m.0);
-        let head = home::FX.with_borrow_mut(|f| f.appear(0, 0.4));
-        let top = p(22) - scroll - ((1.0 - home::ease_out(head)) * p(16) as f32) as i32;
-        let name = t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定");
-        let hr = RECT { left: 0, top, right: cw, bottom: top + p(56) };
-        text(mem, title, name, hr, mix(t.bg, t.fg, head), DT_CENTER);
-        for (i, (pg, r)) in a.pages.iter().zip(home::tiles(a.pages.len(), cw, a.dpi)).enumerate() {
+        let (rects, labels) = nav::layout(&a.nav_tiles, cw, a.dpi);
+        let saved = SaveDC(mem);
+        IntersectClipRect(mem, 0, p(84), cw, ch); // tiles scroll under the fixed title and search
+        for (r, label) in &labels {
+            let r = RECT { top: r.top - scroll, bottom: r.bottom - scroll, ..*r };
+            text(mem, section, label, RECT { left: r.left + p(2), ..r }, t.dim, DT_LEFT);
+        }
+        if a.nav_tiles.is_empty() && !a.nav_query.trim().is_empty() {
+            let none = t!("Ничего не найдено", "Nothing found", ja: "見つかりませんでした", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何內容", ko: "찾은 항목이 없습니다");
+            text(mem, body, none, RECT { left: 0, top: p(140), right: cw, bottom: p(180) }, t.dim, DT_CENTER);
+        }
+        for (i, (tile, r)) in a.nav_tiles.iter().zip(&rects).enumerate() {
             let (ap, (lit, press)) = home::FX.with_borrow_mut(|f| (f.appear(i, 0.42), f.tile(i, a.hover == Some(i) || a.focus == Some(i))));
             let e = home::ease_out(ap);
             let dy = -scroll + ((1.0 - e) * p(40) as f32 - lit * p(6) as f32 + press * p(4) as f32) as i32;
             let grow = (lit * p(3) as f32 - press * p(7) as f32 - (1.0 - e) * p(12) as f32) as i32;
             let c = RECT { left: r.left - grow, top: r.top + dy - grow, right: r.right + grow, bottom: r.bottom + dy + grow };
+            if c.bottom < p(84) || c.top > ch {
+                continue;
+            }
             let d = rd(18) * 2;
-            // the shadow deepens as the tile lifts
-            for k in [3, 2, 1] {
-                let s = p(4 * k);
-                home::veil(mem, RECT { left: c.left - s / 3, top: c.top + s, right: c.right + s / 3, bottom: c.bottom + s }, 0, 0.09 * lit, d + s);
+            if tile.kind != nav::TileKind::Chip {
+                // the shadow deepens as the tile lifts
+                for k in [3, 2, 1] {
+                    let s = p(4 * k);
+                    home::veil(mem, RECT { left: c.left - s / 3, top: c.top + s, right: c.right + s / 3, bottom: c.bottom + s }, 0, 0.09 * lit, d + s);
+                }
             }
             if a.focus == Some(i) {
                 shape(mem, RECT { left: c.left - p(2), top: c.top - p(2), right: c.right + p(2), bottom: c.bottom + p(2) }, t.accent, d + p(4));
             }
             shape(mem, c, mix(t.card, t.fg, 0.055 * lit), d);
-            let size = p(54) as f32 * (1.0 + 0.13 * lit) * (0.6 + 0.4 * home::ease_back(ap));
             let mx = (c.left + c.right) as f32 / 2.0;
-            if glued != Some(i) {
-                home::icon(mem, i, mx, (c.top + p(48)) as f32 - lit * p(2) as f32, size, 1.0, press, t.square.then_some(mix(t.dim, t.accent, lit)));
+            let ink = mix(mix(t.dim, t.fg, 0.75), t.fg, lit);
+            match tile.kind {
+                nav::TileKind::Card => {
+                    if let Some(page) = tile.icon {
+                        home::icon(mem, page, (c.left + p(36)) as f32, ((c.top + c.bottom) / 2) as f32, p(42) as f32 * (1.0 + 0.1 * lit), 1.0, press, t.square.then_some(mix(t.dim, t.accent, lit)));
+                    }
+                    let x = c.left + p(66);
+                    text(mem, small, &tile.title, RECT { left: x, top: c.top + p(10), right: c.right - p(30), bottom: c.top + p(30) }, t.dim, DT_LEFT);
+                    text(mem, body, &tile.value, RECT { left: x, top: c.top + p(29), right: c.right - p(14), bottom: c.top + p(55) }, ink, DT_LEFT);
+                    text(mem, small, &tile.sub, RECT { left: x, top: c.top + p(54), right: c.right - p(14), bottom: c.bottom - p(8) }, t.dim, DT_LEFT);
+                    let dot = p(10);
+                    let color = match tile.severity {
+                        Some(nav::Severity::Ok) => winrust_common::style::GOOD,
+                        Some(nav::Severity::Warning) => winrust_common::style::WARN,
+                        Some(nav::Severity::Critical) => winrust_common::style::BAD,
+                        Some(nav::Severity::Info) => t.accent,
+                        _ => t.off,
+                    };
+                    shape(mem, RECT { left: c.right - p(24), top: c.top + p(14), right: c.right - p(24) + dot, bottom: c.top + p(14) + dot }, color, rd(dot));
+                }
+                nav::TileKind::Chip => {
+                    if let Some(page) = tile.icon {
+                        home::icon(mem, page, (c.left + p(20)) as f32, ((c.top + c.bottom) / 2) as f32, p(24) as f32, 1.0, press, t.square.then_some(mix(t.dim, t.accent, lit)));
+                    }
+                    text(mem, body, &tile.title, RECT { left: c.left + p(38), right: c.right - p(30), ..c }, ink, DT_LEFT);
+                    let (glyph, color) = if tile.star == Some(true) { ("\u{E735}", t.accent) } else { ("\u{E81C}", t.dim) };
+                    text(mem, icon_s, glyph, RECT { left: c.right - p(30), right: c.right - p(8), ..c }, color, DT_CENTER);
+                }
+                nav::TileKind::Category => {
+                    let s = p(48);
+                    let box_r = RECT { left: (mx as i32) - s / 2, top: c.top + p(16), right: (mx as i32) + s / 2, bottom: c.top + p(16) + s };
+                    shape(mem, box_r, tile.color, rd(12) * 2);
+                    if let Some(glyph) = tile.glyph {
+                        text(mem, icon, glyph, box_r, rgb(255, 255, 255), DT_CENTER);
+                    }
+                    text(mem, body, &tile.title, RECT { left: c.left + p(8), top: c.bottom - p(50), right: c.right - p(8), bottom: c.bottom - p(26) }, ink, DT_CENTER);
+                    text(mem, small, &tile.sub, RECT { left: c.left + p(8), top: c.bottom - p(26), right: c.right - p(8), bottom: c.bottom - p(8) }, t.dim, DT_CENTER);
+                }
+                nav::TileKind::Page => {
+                    let size = p(54) as f32 * (1.0 + 0.13 * lit) * (0.6 + 0.4 * home::ease_back(ap));
+                    if glued.is_none() || tile.legacy != glued {
+                        if let Some(page) = tile.icon {
+                            home::icon(mem, page, mx, (c.top + p(48)) as f32 - lit * p(2) as f32, size, 1.0, press, t.square.then_some(mix(t.dim, t.accent, lit)));
+                        }
+                    }
+                    if tile.sub.is_empty() {
+                        text(mem, body, &tile.title, RECT { left: c.left + p(8), top: c.bottom - p(40), right: c.right - p(8), bottom: c.bottom - p(12) }, ink, DT_CENTER);
+                    } else {
+                        text(mem, body, &tile.title, RECT { left: c.left + p(8), top: c.bottom - p(48), right: c.right - p(8), bottom: c.bottom - p(24) }, ink, DT_CENTER);
+                        text(mem, small, &tile.sub, RECT { left: c.left + p(8), top: c.bottom - p(24), right: c.right - p(8), bottom: c.bottom - p(6) }, t.dim, DT_CENTER);
+                    }
+                    if let Some(fav) = tile.star {
+                        let (glyph, color) = if fav { ("\u{E735}", t.accent) } else { ("\u{E734}", t.dim) };
+                        text(mem, icon_s, glyph, RECT { left: c.right - p(38), top: c.top + p(4), right: c.right - p(6), bottom: c.top + p(36) }, color, DT_CENTER);
+                    }
+                }
             }
-            text(mem, body, &pg.title, RECT { left: c.left + p(8), top: c.bottom - p(40), right: c.right - p(8), bottom: c.bottom - p(12) }, mix(mix(t.dim, t.fg, 0.75), t.fg, lit), DT_CENTER);
             home::veil(mem, c, t.bg, 1.0 - e, d);
         }
+        RestoreDC(mem, saved);
+        // the fixed header: back (in a category), the title, the global search
+        let head = home::FX.with_borrow_mut(|f| f.appear(0, 0.4));
+        let (gl, _) = nav::grid(cw, a.dpi);
+        let (box_r, ed) = nav::search_rect(cw, a.dpi);
+        shape(mem, box_r, t.card, rd(12) * 2);
+        text(mem, icon, "\u{E721}", RECT { right: box_r.left + p(36), ..box_r }, t.dim, DT_CENTER);
+        if ed.left - box_r.left > p(40) {
+            let label = t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색");
+            text(mem, small, label, RECT { left: box_r.left + p(34), right: ed.left - p(3), ..box_r }, t.dim, DT_LEFT);
+        }
+        shape(mem, RECT { left: box_r.left + p(6), top: box_r.bottom - p(2), right: box_r.right - p(6), ..box_r }, t.accent, 0);
+        let mut title_left = gl;
+        if a.cat.is_some() {
+            let lit = home::FX.with_borrow_mut(|f| f.back());
+            let b = nav::back_rect(cw, a.dpi);
+            shape(mem, b, mix(t.card, t.fg, 0.12 * lit), rd(40));
+            let nudge = (p(3) as f32 * lit) as i32;
+            text(mem, icon_s, "\u{E72B}", RECT { left: b.left - nudge, right: b.right - nudge, ..b }, t.fg, DT_CENTER);
+            title_left = b.right + p(14);
+        }
+        let name = match a.cat {
+            Some(cat) => cat.label(),
+            None => t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정"),
+        };
+        text(mem, title, name, RECT { left: title_left, top: p(18), right: box_r.left - p(12), bottom: p(70) }, mix(t.bg, t.fg, head), DT_LEFT);
     }
 }
 

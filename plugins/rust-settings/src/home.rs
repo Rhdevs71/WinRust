@@ -16,7 +16,7 @@ pub(super) struct Fx {
     /// When the view on screen appeared (None until its first paint, so a slow start does not eat the animation).
     shown: Option<Instant>,
     /// The page whose cube is breaking (true: it opens) or being glued back (false: home again).
-    morph: Option<(Instant, usize, bool)>,
+    morph: Option<(Instant, usize, bool, Option<(i32, i32)>)>, // page, opening, and the tile centre it breaks from / glues to
     morph_start: bool,
     tiles: Vec<f32>,    // hover / focus, 0..1 (grown dynamically to match the number of pages)
     press: f32,         // the tile under a held button
@@ -78,9 +78,9 @@ impl Fx {
         n
     }
     /// A new view appears; with `morph` the cube of a tile breaks apart or comes together.
-    pub(super) fn enter(&mut self, morph: Option<(usize, bool)>) {
+    pub(super) fn enter(&mut self, morph: Option<(usize, bool, Option<(i32, i32)>)>) {
         self.shown = None;
-        self.morph = morph.map(|(i, opening)| (Instant::now(), i, opening));
+        self.morph = morph.map(|(i, opening, at)| (Instant::now(), i, opening, at));
         self.morph_start = true;
         self.row = (None, 0.0);
         self.switches.clear();
@@ -144,16 +144,16 @@ impl Fx {
     pub(super) fn settled(&self) -> bool {
         self.morph.is_none() && self.shown.is_some_and(|s| s.elapsed().as_secs_f32() > 1.4)
     }
-    /// The running break or glue: (page, 0..1, opening).
-    pub(super) fn morph(&mut self) -> Option<(usize, f32, bool)> {
-        let (t0, page, opening) = self.morph?;
+    /// The running break or glue: (page, 0..1, opening, tile centre).
+    pub(super) fn morph(&mut self) -> Option<(usize, f32, bool, Option<(i32, i32)>)> {
+        let (t0, page, opening, at) = self.morph?;
         let t = if self.still { 1.0 } else if self.morph_start { 0.0 } else { t0.elapsed().as_secs_f32() / if opening { BREAK } else { GLUE } };
         if t >= 1.0 {
             self.morph = None;
             return None;
         }
         self.moving = true;
-        Some((page, t, opening))
+        Some((page, t, opening, at))
     }
 }
 
@@ -181,12 +181,14 @@ pub(super) fn columns(cw: i32, dpi: i32) -> usize {
     if w >= 800 { 4 } else if w >= 560 { 3 } else { 2 }
 }
 
-/// The most the home grid can be scrolled (logical px).
+/// The most the old home grid could be scrolled (logical px); kept for its tests.
+#[cfg(test)]
 pub(super) fn home_max_scroll(n: usize, cw: i32, ch: i32, dpi: i32) -> i32 {
     let end = tiles(n, cw, dpi).last().map_or(0, |r| r.bottom * 96 / dpi.max(1));
     (end + 24 - ch * 96 / dpi.max(1)).max(0)
 }
 
+#[cfg(test)]
 pub(super) fn tile_at(n: usize, cw: i32, dpi: i32, scroll: i32, x: i32, y: i32) -> Option<usize> {
     let y = y + scroll * dpi / 96;
     tiles(n, cw, dpi).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)

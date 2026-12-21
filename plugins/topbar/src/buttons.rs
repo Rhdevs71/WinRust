@@ -9,9 +9,19 @@ thread_local! {
     // hwnd -> (pid, when read, AppUserModelID, icon): the AUMID is a COM call and a host app's icon up to two 40 ms
     // WM_GETICON round trips, too much for every refresh; re-read after META_TTL (apps set both shortly after start)
     pub(super) static META: RefCell<HashMap<usize, (u32, u64, String, HICON)>> = RefCell::new(HashMap::new());
+    // expired META entries re-read per refresh: they all expire together (one TTL), and re-reading every window's
+    // AUMID/icon on the UI thread in one burst is a lag spike right when the user switches apps; the rest serve
+    // their stale entry and refresh on a later pass
+    static META_BUDGET: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether an expired META entry may be re-read now, given the refresh's remaining budget.
+fn meta_reread(age: u64, ttl: u64, budget: u32) -> bool {
+    age >= ttl && budget > 0
 }
 
 pub(crate) fn refresh_buttons() {
+    META_BUDGET.set(2);
     if file_manager::replacement() != i18n::replacement_file_manager() {
         unsafe { load_pins(); }
     }
@@ -216,8 +226,11 @@ pub(super) unsafe fn win_meta(w: HWND) -> (String, HICON) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
     let now = now_ms();
-    if let Some(v) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid && now.saturating_sub(e.1) < META_TTL).map(|e| (e.2.clone(), e.3))) {
-        return v;
+    if let Some(v) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid).map(|e| (now.saturating_sub(e.1), e.2.clone(), e.3))) {
+        if !meta_reread(v.0, META_TTL, META_BUDGET.get()) {
+            return (v.1, v.2); // fresh, or expired but this refresh's re-read budget is spent: serve stale
+        }
+        META_BUDGET.set(META_BUDGET.get() - 1);
     }
     let aumid = match win_aumid(w) {
         id if !id.is_empty() => id,
@@ -629,5 +642,12 @@ mod seen_tests {
         super::note_seen(&mut seen, &[3, 2, 1]);
         super::note_seen(&mut seen, &[1, 4, 3]); // 1 came to the front, 2 closed, 4 is new
         assert_eq!(seen, [1, 3, 4]);
+    }
+
+    #[test]
+    fn expired_meta_rereads_are_budgeted_per_refresh() {
+        assert!(!super::meta_reread(3_999, 4_000, 2)); // still fresh
+        assert!(super::meta_reread(4_000, 4_000, 2)); // expired, budget left
+        assert!(!super::meta_reread(60_000, 4_000, 0)); // expired, budget spent: serve stale
     }
 }

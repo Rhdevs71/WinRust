@@ -83,6 +83,23 @@ mod tests {
     }
 
     #[test]
+    fn five_gib_file_chunks_without_total_cap() {
+        // TeleDrive behaviour: no per-file cap; a 5 GiB file is ten 512 MiB documents,
+        // each safely under Telegram's per-document limit, covering the original size.
+        let size = 5 * 1024 * 1024 * 1024u64;
+        let chunks = plan(size, 0).unwrap();
+        assert_eq!(chunks.len(), 10);
+        assert!(chunks.iter().all(|c| c.len <= DEFAULT_CHUNK));
+        assert_eq!(chunks.iter().map(|c| c.len).sum::<u64>(), size);
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.index as usize, i);
+            assert_eq!(c.offset, i as u64 * DEFAULT_CHUNK);
+        }
+        // Past 4 GiB Premium document cap too: still just more chunks.
+        assert_eq!(plan(9 * 1024 * 1024 * 1024, 0).unwrap().len(), 18);
+    }
+
+    #[test]
     fn requested_size_is_clamped() {
         assert_eq!(chunk_size(0), DEFAULT_CHUNK);
         assert_eq!(chunk_size(10), MIN_CHUNK);

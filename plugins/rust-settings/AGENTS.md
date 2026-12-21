@@ -10,12 +10,13 @@ shell, no strings run as commands.
 | File under `src/` | What |
 |---|---|
 | `rows.rs` | the rows of every page |
+| `nav.rs` | home dashboard cards, the nine categories, favorites/recents (`settings-nav.txt`), global search tiles over `common::settings_nav` |
 | `draw.rs` | drawing the window |
 | `handlers.rs`, `input.rs` | window-procedure arms; clicks, navigation, running commands |
 | `labels.rs`, `prompts.rs` | current values as text; text prompt and Wi-Fi dialogs |
 | `sys.rs` | registry reads and writes |
 | `display.rs` | resolution, refresh rate, orientation, scale, HDR, night light |
-| `audio.rs` | volume, mute, device lists (uses `winrust-common` feature `audio`) |
+| `audio.rs` | volume, mute, device lists, the custom volume mixer (per-app slider/mute/meter on every output device, per-app output choice via the GUID-validated undocumented AudioPolicyConfig factory; unknown GUID = routing unavailable, never called) |
 | `net.rs`, `wifi.rs`, `hotspot.rs`, `bt.rs` | adapters, WLAN API, mobile hotspot, Bluetooth and airplane mode |
 | `power.rs` | battery, power plan, drive space |
 | `security.rs`, `wu.rs` | Security Center and Defender; Windows Update Agent |
@@ -28,6 +29,10 @@ shell, no strings run as commands.
 Row values are read when a page is built (`dynamic()`), never in paint: a hover/scroll animation
 repaints at the display's rate, and the old paint-time reads (QueryDisplayConfig, COM endpoint
 activation, registry, the live-wallpaper file) were the lag. `pages()` is titles only; the 4 s
-timer re-reads only the pages that change by themselves.
+timer re-reads only the pages that change by themselves. The Apps list and its icons are
+read/extracted on a background thread (`load_apps_async`, result as `WM_APPS`, loading row
+meanwhile); paint never extracts an icon, and an uninstall click starts its uninstaller in
+the background and reports through `note()` — no full page re-read for the click. Menu and
+startup switches flip their row in place instead of re-enumerating the registry.
 
 A page that has no own implementation opens Windows' Settings page (`common::settings`), which works only while Explorer is the shell.

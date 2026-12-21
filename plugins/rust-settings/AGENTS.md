@@ -10,6 +10,7 @@ shell, no strings run as commands.
 | File under `src/` | What |
 |---|---|
 | `rows.rs` | the rows of every page |
+| `nav.rs` | home dashboard cards, the nine categories, favorites/recents (`settings-nav.txt`), global search tiles over `common::settings_nav` |
 | `draw.rs` | drawing the window |
 | `handlers.rs`, `input.rs` | window-procedure arms; clicks, navigation, running commands |
 | `labels.rs`, `prompts.rs` | current values as text; text prompt and Wi-Fi dialogs |

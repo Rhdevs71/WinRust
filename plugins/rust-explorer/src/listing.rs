@@ -337,6 +337,7 @@ pub(super) fn date_text(ft: u64) -> String {
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable. The rows carry their date group; headings are added by the caller.
 pub(super) fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+    if crate::cloud::is_cloud(dir) { return Some(Vec::new()); } // the TeleDrive view draws its own table
     if this_pc(dir) { return Some(ui::drive_rows()); }
     if let Some(server) = unc_server(dir) { // bare \\server: its shares, like Explorer's network computer
         let mut rows: Vec<Row> = shares_of_cached(&server)?.into_iter().map(|name| Row { name, dir: true, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect();
@@ -387,7 +388,7 @@ pub(super) fn changed_at(dir: &Path) -> Option<std::time::SystemTime> {
 pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
     if RENAMING.load(Relaxed) { return; }
     let (list, dir, paths) = selected();
-    if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
+    if ui::searching() || this_pc(&dir) || crate::cloud::is_cloud(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
     let root: PathBuf = dir.components().take(2).collect();
     if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
     let now = changed_at(&dir);
@@ -561,7 +562,7 @@ mod folder_view_tests {
 pub(super) fn load(h: HWND, dir: PathBuf) {
     let from = cur_dir(); // going up from it selects the folder we were in (#879)
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
-    if !desk() { cancel_search(); ui::set_search(None); } // a folder again: the pill shows its path, and rows group again
+    if !desk() { ui::set_search(None); } // a folder again: the pill shows its path, and rows group again
     if !desk() && !this_pc(&dir) {
         if let Some(v) = recall_folder_view(&dir) {
             SORT_COL.store(v.col, Relaxed);
@@ -575,7 +576,7 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     let (same, thumbs, prev_collapsed, old_active) = ST.with_borrow(|st| (st.dir == dir, st.thumbs, st.collapsed, st.list));
     let collapsed = if same { prev_collapsed } else { 0 };
     let grouped = group_on(&dir);
-    let grouped_icons = thumbs && grouped && ST.with_borrow(|st| !st.glist.is_null()); // the split view's second pane has no grouped list
+    let grouped_icons = thumbs && grouped;
     let mut hidden: [Vec<Row>; 8] = std::array::from_fn(|_| Vec::new());
     if grouped && !grouped_icons { hidden = insert_headers(&mut rows, collapsed); }
     SEEN_CHANGE.set(seen);
@@ -606,6 +607,7 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     shellwin::navigated(&dir);
     if !desk() { list_view(list, this_pc(&dir)); unsafe { ui::measure_columns(main_list, same) }; ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
+    if !desk() { unsafe { crate::cloud::sync(h) }; } // TeleDrive tab shows its view, folder tabs hide it
     if !desk() && from != dir {
         // a real navigation (not a reload of the same folder): feed Frequent/Recent, then show it
         pins::record_visit(&dir);

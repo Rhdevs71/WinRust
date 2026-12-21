@@ -125,47 +125,69 @@ pub(super) fn display_rows() -> Vec<Row> {
 
 pub(super) fn sound_rows() -> Vec<Row> {
     let head = |s: &str| Row::Header(s.into());
+    let on = |muted: Option<bool>| muted.map(|m| !m);
     let mut rows = vec![
-        head(t!("Вывод", "Output", ja: "出力", pt: "Saída", zh: "输出", es: "Salida", de: "Ausgabe", fr: "Sortie", tr: "Çıkış", tw: "輸出", ko: "출력")),
-        Row::Cycle(t!("Устройство вывода", "Output device", ja: "出力デバイス", pt: "Dispositivo de saída", zh: "输出设备", es: "Dispositivo de salida", de: "Ausgabegerät", fr: "Périphérique de sortie", tr: "Çıkış aygıtı", tw: "輸出裝置", ko: "출력 장치").into(), out_dev_text(), Op::OutDev),
-        Row::Slider(t!("Громкость", "Volume", ja: "音量", pt: "Volume", zh: "音量", es: "Volumen", de: "Lautstärke", tr: "Ses düzeyi", tw: "音量", ko: "볼륨").into(), audio::Src::Out),
-        Row::Switch(t!("Без звука", "Mute", ja: "ミュート", pt: "Silenciar", zh: "静音", es: "Silenciar", de: "Stumm", fr: "Muet", tr: "Sessize al", tw: "靜音", ko: "음소거").into(), sound_muted(), Op::Mute),
-        head(t!("Ввод", "Input", ja: "入力", pt: "Entrada", zh: "输入", es: "Entrada", de: "Eingabe", fr: "Entrée", tr: "Giriş", tw: "輸入", ko: "입력")),
-        Row::Cycle(t!("Устройство ввода", "Input device", ja: "入力デバイス", pt: "Dispositivo de entrada", zh: "输入设备", es: "Dispositivo de entrada", de: "Eingabegerät", fr: "Périphérique d’entrée", tr: "Giriş aygıtı", tw: "輸入裝置", ko: "입력 장치").into(), in_dev_text(), Op::InDev),
-        Row::Slider(t!("Микрофон", "Microphone", ja: "マイク", pt: "Microfone", zh: "麦克风", es: "Micrófono", de: "Mikrofon", tr: "Mikrofon", tw: "麥克風", ko: "마이크").into(), audio::Src::Mic),
-        Row::Switch(t!("Микрофон выключен", "Microphone muted", ja: "マイクをミュート中", pt: "Microfone silenciado", zh: "麦克风已静音", es: "Micrófono silenciado", de: "Mikrofon stummgeschaltet", fr: "Microphone coupé", tr: "Mikrofon sessizde", tw: "麥克風已靜音", ko: "마이크 음소거").into(), mic_muted(), Op::MicMute),
-        head(t!("Громкость приложений", "Volume per app", ja: "アプリごとの音量", pt: "Volume por app", zh: "应用音量", es: "Volumen por aplicación", de: "Lautstärke pro App", fr: "Volume par application", tr: "Uygulama başına ses düzeyi", tw: "應用程式音量", ko: "앱별 볼륨")),
+        head(t!("Вывод", "Output", ja: "出力", pt: "Saída", zh: "输出", cs: "Výstup", es: "Salida", de: "Ausgabe", fr: "Sortie", tr: "Çıkış", tw: "輸出", ko: "출력")),
+        Row::Mixer {
+            label: t!("Основной вывод", "Main output", ja: "メイン出力", pt: "Saída principal", zh: "主输出", cs: "Hlavní výstup", es: "Salida principal", de: "Hauptausgabe", fr: "Sortie principale", tr: "Ana çıkış", tw: "主要輸出", ko: "기본 출력").into(),
+            sub: out_dev_text(),
+            src: audio::Src::Out,
+            on: on(sound_muted()),
+            mute: Op::Mute,
+            out: Some((t!("Сменить вывод", "Change output", ja: "出力を変更", pt: "Mudar saída", zh: "更改输出", cs: "Změnit výstup", es: "Cambiar salida", de: "Ausgabe ändern", fr: "Changer de sortie", tr: "Çıkışı değiştir", tw: "變更輸出", ko: "출력 변경").into(), Op::OutDev)),
+        },
+        head(t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用", cs: "Aplikace", es: "Aplicaciones", de: "Apps", fr: "Applications", tr: "Uygulamalar", tw: "應用程式", ko: "앱")),
     ];
-    // the custom volume mixer: one slider + mute per app per output device it plays on, a level meter
-    // under the slider, and an output choice per app (see audio.rs for the routing path and its guard).
+    // One row per app on each output it plays on. An app with its own output
+    // setting keeps it; the choice here routes apps that do not have one.
     let apps = audio::apps();
     if apps.is_empty() {
-        rows.push(Row::Info(t!("Приложения со звуком", "Apps with sound", ja: "音を出しているアプリ", pt: "Apps com som", zh: "正在发声的应用", es: "Aplicaciones con sonido", de: "Apps mit Ton", fr: "Applications avec du son", tr: "Ses kullanan uygulamalar", tw: "正在播放音效的應用程式").into(), t!("сейчас нет", "none right now", ja: "現在なし", pt: "nenhum no momento", zh: "当前没有", es: "ninguna por ahora", de: "derzeit keine", fr: "aucune pour le moment", tr: "şu anda yok", tw: "目前無項目").into()));
+        rows.push(Row::Info(
+            t!("Приложения со звуком", "Apps with sound", ja: "音を出しているアプリ", pt: "Apps com som", zh: "正在发声的应用", cs: "Aplikace se zvukem", es: "Aplicaciones con sonido", de: "Apps mit Ton", fr: "Applications avec du son", tr: "Ses kullanan uygulamalar", tw: "正在播放音效的應用程式", ko: "소리가 나는 앱").into(),
+            t!("сейчас нет", "none right now", ja: "現在なし", pt: "nenhum no momento", zh: "当前没有", cs: "teď žádné", es: "ninguna por ahora", de: "derzeit keine", fr: "aucune pour le moment", tr: "şu anda yok", tw: "目前無項目", ko: "지금은 없음").into(),
+        ));
     }
-    // every sounding app gets its own output choice here: apps with an internal setting (Discord)
-    // keep theirs, apps without one (a browser) are routed from this mixer, like Windows' own.
     let routing = audio::routing_available();
     let mut routed: Vec<u32> = vec![];
     for a in apps {
-        rows.push(Row::Slider(format!("{} · {}", a.name, a.device), audio::Src::App(a.pid, a.dev)));
-        rows.push(Row::Switch(tf!("Без звука: {}", "Mute {}", ja: "{} をミュート", pt: "Silenciar {}", zh: "静音 {}", es: "Silenciar {}", de: "{} stumm", fr: "Couper {}", tr: "{} sessize al", tw: "靜音 {}", a.name), a.muted, Op::AppMute(a.pid, a.dev)));
-        if routing && a.pid != 0 && !routed.contains(&a.pid) {
+        let out = if routing && a.pid != 0 && !routed.contains(&a.pid) {
             routed.push(a.pid);
             let cur = audio::app_output(a.pid);
             let value = cur
                 .as_ref()
                 .and_then(|id| audio::devices(false).into_iter().find(|d| &d.id == id))
                 .map(|d| d.name)
-                .unwrap_or_else(|| t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string());
-            rows.push(Row::Cycle(tf!("Вывод: {}", "Output: {}", ja: "出力: {}", pt: "Saída: {}", zh: "输出：{}", es: "Salida: {}", de: "Ausgabe: {}", fr: "Sortie : {}", tr: "Çıkış: {}", tw: "輸出：{}", a.name), value, Op::AppOut(a.pid)));
-        }
+                .unwrap_or_else(|| t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", cs: "Výchozí", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string());
+            Some((value, Op::AppOut(a.pid)))
+        } else {
+            None
+        };
+        rows.push(Row::Mixer {
+            label: a.name,
+            sub: tf!("Вывод: {}", "Output: {}", ja: "出力: {}", pt: "Saída: {}", zh: "输出：{}", cs: "Výstup: {}", es: "Salida: {}", de: "Ausgabe: {}", fr: "Sortie : {}", tr: "Çıkış: {}", tw: "輸出：{}", ko: "출력: {}", a.device),
+            src: audio::Src::App(a.pid, a.dev),
+            on: on(a.muted),
+            mute: Op::AppMute(a.pid, a.dev),
+            out,
+        });
     }
     if !routing {
         rows.push(Row::Info(
-            t!("Вывод для каждого приложения", "Output per app", ja: "アプリごとの出力", pt: "Saída por app", zh: "每个应用的输出", es: "Salida por aplicación", de: "Ausgabe pro App", fr: "Sortie par application", tr: "Uygulama başına çıkış", tw: "每個應用程式的輸出").into(),
-            t!("недоступно в этой сборке Windows", "unavailable on this Windows build", ja: "この Windows ビルドでは利用できません", pt: "indisponível nesta compilação do Windows", zh: "此 Windows 版本不可用", es: "no disponible en esta compilación de Windows", de: "in diesem Windows-Build nicht verfügbar", fr: "indisponible sur cette version de Windows", tr: "bu Windows derlemesinde kullanılamıyor", tw: "此 Windows 組建無法使用").into(),
+            t!("Вывод для каждого приложения", "Output per app", ja: "アプリごとの出力", pt: "Saída por app", zh: "每个应用的输出", cs: "Výstup pro každou aplikaci", es: "Salida por aplicación", de: "Ausgabe pro App", fr: "Sortie par application", tr: "Uygulama başına çıkış", tw: "每個應用程式的輸出", ko: "앱별 출력").into(),
+            t!("недоступно на этом компьютере", "not available on this PC", ja: "この PC では利用できません", pt: "indisponível neste PC", zh: "此电脑上不可用", cs: "na tomto počítači není k dispozici", es: "no disponible en este PC", de: "auf diesem PC nicht verfügbar", fr: "indisponible sur ce PC", tr: "bu bilgisayarda kullanılamıyor", tw: "此電腦上無法使用", ko: "이 PC에서는 사용할 수 없음").into(),
         ));
     }
+    rows.extend([
+        head(t!("Микрофон", "Microphone", ja: "マイク", pt: "Microfone", zh: "麦克风", cs: "Mikrofon", es: "Micrófono", de: "Mikrofon", fr: "Microphone", tr: "Mikrofon", tw: "麥克風", ko: "마이크")),
+        Row::Mixer {
+            label: t!("Микрофон", "Microphone", ja: "マイク", pt: "Microfone", zh: "麦克风", cs: "Mikrofon", es: "Micrófono", de: "Mikrofon", fr: "Microphone", tr: "Mikrofon", tw: "麥克風", ko: "마이크").into(),
+            sub: in_dev_text(),
+            src: audio::Src::Mic,
+            on: on(mic_muted()),
+            mute: Op::MicMute,
+            out: Some((t!("Сменить микрофон", "Change microphone", ja: "マイクを変更", pt: "Mudar microfone", zh: "更改麦克风", cs: "Změnit mikrofon", es: "Cambiar micrófono", de: "Mikrofon ändern", fr: "Changer de microphone", tr: "Mikrofonu değiştir", tw: "變更麥克風", ko: "마이크 변경").into(), Op::InDev)),
+        },
+    ]);
     rows
 }
 
@@ -428,7 +450,7 @@ pub(super) fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<V
         SECURITY_PAGE => Some(security::rows()),
         SHORTCUTS_PAGE => Some(shortcuts_rows()),
         STARTUP_PAGE => Some(startup_rows()),
-        7 => Some(personalization_rows()),
+        // 7 (Personalization) is read in the background in stages, see input::load_pers_async
         11 => Some(about_rows()),
         NOTIF_PAGE => Some(extra::notifications_rows()),
         ACCOUNTS_PAGE => Some(extra::accounts_rows()),
@@ -514,35 +536,102 @@ pub(super) fn about_storage_rows() -> Vec<Row> {
     rows
 }
 
-fn personalization_rows() -> Vec<Row> {
+/// One stage of the Personalization page, read in the background: stage 1 is
+/// everything but the live wallpapers (their folders take the time), stage 2 is
+/// the whole page. `base` is where the live section starts in `rows`, so stage 1
+/// can land over the old page without dropping the live rows already on screen.
+pub(super) struct PersStage {
+    pub generation: u32,
+    pub stage: u8,
+    pub base: usize,
+    pub rows: Vec<Row>,
+    pub shown: (Option<std::path::PathBuf>, Option<std::time::SystemTime>),
+    /// The playing videos, lower-case paths; stage 1 does not know them yet.
+    pub chosen: Option<std::collections::HashSet<String>>,
+}
+
+fn loading_live_row() -> Row {
+    Row::Info(t!("Загружаем живые обои…", "Loading live wallpapers…", ja: "ライブ壁紙を読み込んでいます…", pt: "Carregando planos de fundo animados…", zh: "正在加载动态壁纸…", cs: "Načítáme živé tapety…", es: "Cargando fondos animados…", de: "Live-Hintergründe werden geladen …", fr: "Chargement des fonds animés…", tr: "Canlı duvar kâğıtları yükleniyor…", tw: "正在載入動態桌布…", ko: "라이브 배경 화면을 불러오는 중…").into(), String::new())
+}
+
+/// The page before anything is read: its shape only, nothing from disk, so
+/// opening Personalization never waits on a folder. The stages replace it.
+pub(super) fn personalization_skeleton() -> Vec<Row> {
     let head = |s: &str| Row::Header(s.into());
-    let mut rows = vec![head(t!("Стиль WinRust", "WinRust style", ja: "WinRust のスタイル", pt: "Estilo WinRust", zh: "WinRust 风格", es: "Estilo WinRust", de: "WinRust-Stil", fr: "Style WinRust", tr: "WinRust stili", tw: "WinRust 風格", ko: "WinRust 스타일"))];
+    let mut rows = vec![head(t!("Темы", "Themes", ja: "テーマ", pt: "Temas", zh: "主题", cs: "Motivy", es: "Temas", de: "Designs", fr: "Thèmes", tr: "Temalar", tw: "佈景主題", ko: "테마"))];
+    rows.extend((0..2).map(Row::Themes));
+    rows.push(head(t!("Стиль WinRust", "WinRust style", ja: "WinRust のスタイル", pt: "Estilo WinRust", zh: "WinRust 风格", cs: "Styl WinRust", es: "Estilo WinRust", de: "WinRust-Stil", fr: "Style WinRust", tr: "WinRust stili", tw: "WinRust 風格", ko: "WinRust 스타일")));
     rows.extend((0..look::GALLERY_SLOTS).map(Row::Styles));
-    rows.push(head(t!("Свои цвета", "Your colors", ja: "カスタム カラー", pt: "Suas cores", zh: "自定义颜色", es: "Tus colores", de: "Eigene Farben", fr: "Vos couleurs", tr: "Renkleriniz", tw: "自訂色彩", ko: "사용자 색상")));
+    rows.push(head(t!("Свои цвета", "Your colors", ja: "カスタム カラー", pt: "Suas cores", zh: "自定义颜色", cs: "Vlastní barvy", es: "Tus colores", de: "Eigene Farben", fr: "Vos couleurs", tr: "Renkleriniz", tw: "自訂色彩", ko: "사용자 색상")));
     rows.extend((0..2).map(Row::Swatches));
-    rows.extend(look::theme_rows());
-    rows.push(Row::Item(t!("Вернуть цвета темы", "Back to the theme's colors", ja: "テーマの色に戻す", pt: "Voltar às cores do tema", zh: "恢复主题颜色", es: "Volver a los colores del tema", de: "Zurück zu den Farben des Designs", fr: "Rétablir les couleurs du thème", tr: "Temanın renklerine dön", tw: "還原為佈景主題色彩", ko: "테마 색상으로 되돌리기").into(), String::new(), Cmd::ResetColors));
-    rows.extend(look::bar_rows());
-    rows.extend([
-    head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경")),
-    ]);
+    rows.push(head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", cs: "Pozadí plochy", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경")));
     rows.extend((0..4).map(Row::Preview));
-    rows.extend([
-    Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), String::new(), Cmd::Wallpaper),
-    ]);
+    rows.push(loading_live_row());
+    rows
+}
+
+/// The preview picture of the page: the playing video's still, else the
+/// desktop picture. Read with the page, in the background, never in paint.
+fn personalization_shown() -> (Option<std::path::PathBuf>, Option<std::time::SystemTime>) {
+    let playing = winrust_common::live_wallpaper::Live::load();
+    live::shown(&playing).unwrap_or_else(winrust_common::wallpaper::stamp)
+}
+
+/// Stage 1: the whole page but the live wallpapers, with a loading row where
+/// they will land.
+pub(super) fn personalization_stage1(generation: u32) -> PersStage {
+    let mut rows = personalization_base();
+    let base = rows.len();
+    rows.push(loading_live_row());
+    PersStage { generation, stage: 1, base, rows, shown: personalization_shown(), chosen: None }
+}
+
+/// Stage 2: the whole page, live wallpapers and all. Enumerating their
+/// folders (the user's own and the Steam Workshop subscriptions) is the slow
+/// part this staging keeps off the window.
+pub(super) fn personalization_stage2(generation: u32) -> PersStage {
+    let mut rows = personalization_base();
+    let base = rows.len();
+    rows.extend(live::rows());
+    let playing = winrust_common::live_wallpaper::Live::load();
+    let chosen = rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Item(_, _, Cmd::Video(v)) if live::chosen(&playing, &v.path) => Some(v.path.to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    PersStage { generation, stage: 2, base, rows, shown: personalization_shown(), chosen: Some(chosen) }
+}
+
+/// The page above the live wallpapers, in the mockup order.
+fn personalization_base() -> Vec<Row> {
+    let head = |s: &str| Row::Header(s.into());
+    // The mockup order: theme cards, WinRust style, accent colors, wallpaper,
+    // then the live wallpapers that follow this base, appearance, bar, language.
+    let mut rows = look::theme_rows();
+    rows.push(head(t!("Стиль WinRust", "WinRust style", ja: "WinRust のスタイル", pt: "Estilo WinRust", zh: "WinRust 风格", cs: "Styl WinRust", es: "Estilo WinRust", de: "WinRust-Stil", fr: "Style WinRust", tr: "WinRust stili", tw: "WinRust 風格", ko: "WinRust 스타일")));
+    rows.extend((0..look::GALLERY_SLOTS).map(Row::Styles));
+    rows.push(head(t!("Свои цвета", "Your colors", ja: "カスタム カラー", pt: "Suas cores", zh: "自定义颜色", cs: "Vlastní barvy", es: "Tus colores", de: "Eigene Farben", fr: "Vos couleurs", tr: "Renkleriniz", tw: "自訂色彩", ko: "사용자 색상")));
+    rows.extend((0..2).map(Row::Swatches));
+    rows.push(Row::Item(t!("Вернуть цвета темы", "Back to the theme's colors", ja: "テーマの色に戻す", pt: "Voltar às cores do tema", zh: "恢复主题颜色", cs: "Vrátit barvy motivu", es: "Volver a los colores del tema", de: "Zurück zu den Farben des Designs", fr: "Rétablir les couleurs du thème", tr: "Temanın renklerine dön", tw: "還原為佈景主題色彩", ko: "테마 색상으로 되돌리기").into(), String::new(), Cmd::ResetColors));
+    rows.push(head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", cs: "Pozadí plochy", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경")));
+    rows.extend((0..4).map(Row::Preview));
+    rows.push(Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", cs: "Vybrat obrázek…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), String::new(), Cmd::Wallpaper));
     rows.extend(look::wallpaper_rows());
     rows.extend([
-    head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양")),
-    toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题", es: "Tema oscuro para las aplicaciones", de: "Dunkles Design für Apps", fr: "Thème sombre pour les applications", tr: "Uygulamalar için koyu tema", tw: "應用程式深色主題", ko: "앱에 어두운 테마 사용"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
-    toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题", es: "Tema oscuro para el sistema", de: "Dunkles Design für das System", fr: "Thème sombre pour le système", tr: "Sistem için koyu tema", tw: "系統深色主題", ko: "시스템에 어두운 테마 사용"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
-    toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果", es: "Efectos de transparencia", de: "Transparenzeffekte", fr: "Effets de transparence", tr: "Saydamlık efektleri", tw: "透明效果", ko: "투명 효과"), PERSONALIZE, "EnableTransparency", 1, 1),
-    toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色", es: "Color de énfasis en las barras de título", de: "Akzentfarbe auf Titelleisten", fr: "Couleur d’accentuation des barres de titre", tr: "Başlık çubuklarında vurgu rengi", tw: "標題列上的輔色"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
-        head(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어")),
-    Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어").into(), lang_text(), Op::UiLang),
+        head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观", cs: "Vzhled", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양")),
+        toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题", cs: "Tmavý motiv pro aplikace", es: "Tema oscuro para las aplicaciones", de: "Dunkles Design für Apps", fr: "Thème sombre pour les applications", tr: "Uygulamalar için koyu tema", tw: "應用程式深色主題", ko: "앱에 어두운 테마 사용"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
+        toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题", cs: "Tmavý motiv pro systém", es: "Tema oscuro para el sistema", de: "Dunkles Design für das System", fr: "Thème sombre pour le système", tr: "Sistem için koyu tema", tw: "系統深色主題", ko: "시스템에 어두운 테마 사용"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
+        toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果", cs: "Efekty průhlednosti", es: "Efectos de transparencia", de: "Transparenzeffekte", fr: "Effets de transparence", tr: "Saydamlık efektleri", tw: "透明效果", ko: "투명 효과"), PERSONALIZE, "EnableTransparency", 1, 1),
+        toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色", cs: "Barva zvýraznění v záhlavích oken", es: "Color de énfasis en las barras de título", de: "Akzentfarbe auf Titelleisten", fr: "Couleur d’accentuation des barres de titre", tr: "Başlık çubuklarında vurgu rengi", tw: "標題列上的輔色", ko: "제목 표시줄에 강조 색상 표시"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
     ]);
-    rows.extend(live::rows());
+    rows.extend(look::bar_rows());
+    rows.extend([
+        head(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", cs: "Jazyk", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어")),
+        Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", cs: "Jazyk rozhraní", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어").into(), lang_text(), Op::UiLang),
+    ]);
     rows
-
 }
 
 fn about_rows() -> Vec<Row> {

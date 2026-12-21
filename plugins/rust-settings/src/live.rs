@@ -18,6 +18,16 @@ const INTERVALS: [u32; 5] = [5, 15, 30, 60, 120];
 
 thread_local! { static SCREEN: Cell<usize> = const { Cell::new(0) } } // 0 = every display, n = the n-th
 
+/// The chosen display, for the background read of the page: it builds the rows
+/// on its own thread, where this choice would otherwise read as "every display".
+pub(super) fn screen_index() -> usize {
+    SCREEN.get()
+}
+
+pub(super) fn set_screen_index(n: usize) {
+    SCREEN.set(n);
+}
+
 #[derive(Clone)]
 pub struct Video {
     pub title: String,
@@ -103,16 +113,6 @@ pub fn add(src: &Path) -> Result<(), String> {
     let _ = live.save();
     // a picture joins the gallery (particles/clock go over the desktop picture); video/GIF plays at once
     if kind_of(&path) == Kind::Image { ensure_player(&live); Ok(()) } else { play(Some(&path)) }
-}
-
-/// The frame Windows shows for a video in a folder.
-pub fn thumbnail(path: &Path, size: i32) -> Option<HBITMAP> {
-    use windows::Win32::{Foundation::SIZE, UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY}};
-    use windows::core::HSTRING;
-    unsafe {
-        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
-        item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY).ok().map(|b| b.0 as HBITMAP)
-    }
 }
 
 fn videos() -> Vec<Video> {
@@ -353,7 +353,7 @@ pub(super) fn rows() -> Vec<Row> {
     rows.extend(live.gallery.iter().filter(|i| !known.contains(&i.path.to_lowercase())).map(|i| {
         let title = Path::new(&i.path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let kind = match kind_of(&i.path) { Kind::Gif => "GIF", Kind::Image => "picture", _ => "video" };
-        Row::Item(if i.fav { format!("★ {title}") } else { title }, kind.into(), Cmd::Video(Video { title: String::new(), path: i.path.clone(), preview: None }))
+        Row::Item(if i.fav { format!("★ {title}") } else { title }, kind.into(), Cmd::Video(Video { title: String::new(), path: i.path.clone(), preview: Some(i.path.clone().into()) }))
     }));
     rows
 }

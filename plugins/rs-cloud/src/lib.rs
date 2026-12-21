@@ -16,10 +16,12 @@
 //!   reads the store itself. Only the phone/code/2FA password cross that local pipe, once,
 //!   from the panel that collected them.
 //!
-//! Not in this stage: per-drive AES-256-GCM file encryption and automatic backup. Both wait
-//! until the connected basics have proven out with a real sign-in.
+//! Automatic backup folders live in `backup` (config + change detection only; the explorer
+//! watches, schedules and uploads, and only while TeleDrive is enabled and signed in).
+//! Not in this stage: per-drive AES-256-GCM file encryption.
 
 pub mod auth;
+pub mod backup;
 pub mod creds;
 pub mod drive;
 pub mod hash;

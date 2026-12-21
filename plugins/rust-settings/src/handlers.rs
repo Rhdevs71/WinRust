@@ -5,17 +5,31 @@
 use super::*;
 
 pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
+        let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
         if let Some(src) = APP.with_borrow(|a| a.drag) {
-            let (mut rc, dpi) = (std::mem::zeroed::<RECT>(), APP.with_borrow(|a| a.dpi));
-            GetClientRect(hwnd, &mut rc);
-            let (l, r) = track(rc.right, dpi);
-            audio::set_volume(src, slider_value((lp & 0xFFFF) as i16 as i32, l, r));
+            // a mixer row's slider is narrower than a plain slider row's;
+            // find the row that owns this source so the drag follows it
+            let (l, r) = APP.with_borrow(|a| {
+                let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
+                let rows = a.pages.get(a.page).map(|pg| &pg.rows[..]).unwrap_or(&[]);
+                for row in rows {
+                    match row {
+                        Row::Mixer { src: s, out, .. } if *s == src => {
+                            let (cl, cr) = col(rc.right, a.dpi);
+                            let inner = RECT { left: cl + p(16), top: 0, right: cr - p(16), bottom: p(ROW_H) };
+                            return mixer_geom(inner, a.dpi, out.is_some()).slider;
+                        }
+                        _ => {}
+                    }
+                }
+                track(rc.right, a.dpi)
+            });
+            audio::set_volume(src, slider_value(x, l, r));
             InvalidateRect(hwnd, null(), 0);
         }
         if APP.with_borrow(|a| a.arr.is_some()) {
-            let mut rc = std::mem::zeroed::<RECT>();
-            GetClientRect(hwnd, &mut rc);
-            let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
             APP.with_borrow_mut(|a| {
                 let Some(bx) = arr_box(a, rc.right) else { return };
                 let (px, py) = arr_map(&a.layout, bx).desk(x, y);
@@ -29,9 +43,6 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
         }
         let mut te = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
         TrackMouseEvent(&mut te);
-        let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
         let over = APP.with_borrow_mut(|a| {
             let it = pick_item(a, rc.right, rc.bottom, x, y);
             let pk = a.pick.as_mut()?;
@@ -45,20 +56,26 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
             }
             return 0; // rows under an open list do not light up
         }
-        let tile = tile_under(rc.right, x, y);
         let (changed, on_back) = APP.with_borrow_mut(|a| {
-            let now = if a.home {
-                tile
+            let searching = !a.nav_query.trim().is_empty();
+            let side = nav::side_at(a, rc.right, x, y);
+            let found = if searching { nav::search_at(a, rc.right, x, y) } else { None };
+            let now = if searching || x < nav::side_width(rc.right, a.dpi) {
+                None
             } else if a.page == SECURITY_PAGE && security::is_home() {
                 security::card_at(rc.right, a.dpi, a.scroll, x, y)
             } else {
                 a.pages.get(a.page).and_then(|pg| row_at_scrolled(a, y).filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_) | Row::Styles(_) | Row::Themes(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(_))))
             };
-            if a.home && now.is_some() {
+            if found.is_some() {
                 a.focus = None; // the pointer takes over from the arrow keys
             }
-            let b = if a.home { nav::back_rect(rc.right, a.dpi) } else { home::back_rect(rc.right, a.dpi) };
-            (std::mem::replace(&mut a.hover, now) != now, (!a.home || a.cat.is_some()) && PtInRect(&b, POINT { x, y }) != 0)
+            let b = home::back_rect(rc.right, a.dpi);
+            let back = !searching && a.page == SECURITY_PAGE && !security::is_home() && PtInRect(&b, POINT { x, y }) != 0;
+            let changed = std::mem::replace(&mut a.hover, now) != now
+                || std::mem::replace(&mut a.side_hover, side) != side
+                || std::mem::replace(&mut a.search_hover, found) != found;
+            (changed, back)
         });
         let back = home::FX.with_borrow_mut(|f| std::mem::replace(&mut f.back_hover, on_back) != on_back);
         if changed || back {
@@ -70,29 +87,9 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
 pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        // an open list takes the click: an item is chosen, anywhere else only closes it
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-            let search = GetDlgItem(hwnd, APP_SEARCH);
-            if !search.is_null() {
-                let dpi = APP.with_borrow(|a| a.dpi);
-                let r = if APP.with_borrow(|a| a.home) { nav::search_rect(rc.right, dpi).0 } else { search_rect(rc.right, dpi).0 };
-                if PtInRect(&r, POINT { x, y }) != 0 {
-                    SetFocus(search);
-                    return 0;
-                }
-            }
-        // the category view's back button and a page tile's star act on the press
-        if APP.with_borrow(|a| a.home) {
-            let (cat, dpi) = APP.with_borrow(|a| (a.cat, a.dpi));
-            if cat.is_some() && PtInRect(&nav::back_rect(rc.right, dpi), POINT { x, y }) != 0 {
-                go_back(hwnd);
-                return 0;
-            }
-            if let Some(idx) = APP.with_borrow(|a| nav::star_at(a, rc.right, x, y)) {
-                toggle_favorite(hwnd, idx);
-                return 0;
-            }
-        }
+        // an open list takes the click first: an item is chosen, anywhere
+        // else only closes it
         if let Some(picked) = APP.with_borrow_mut(|a| {
             let it = pick_item(a, rc.right, rc.bottom, x, y);
             a.pick.take().map(|pk| it.map(|i| (pk.op, i)))
@@ -103,16 +100,58 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
+        // the two search fields keep their own clicks
+        let dpi = APP.with_borrow(|a| a.dpi);
+        for (id, r) in [(APP_SEARCH, nav::search_rect(rc.right, dpi).0), (APPS_FILTER, search_rect(rc.right, dpi).0)] {
+            let field = GetDlgItem(hwnd, id);
+            if !field.is_null() && PtInRect(&r, POINT { x, y }) != 0 {
+                SetFocus(field);
+                return 0;
+            }
+        }
+        // the sidebar: a star favorites, the rest of the line opens the page
+        if x < nav::side_width(rc.right, dpi) {
+            let hit = APP.with_borrow(|a| {
+                let star = nav::side_star_at(a, rc.right, x, y);
+                let line = star.or_else(|| nav::side_at(a, rc.right, x, y))?;
+                match a.side_items.get(line) {
+                    Some(nav::SideItem::Page { page, .. }) => Some((*page, star.is_some())),
+                    _ => None,
+                }
+            });
+            if let Some((page, star)) = hit {
+                SetFocus(hwnd);
+                if star {
+                    toggle_favorite_page(hwnd, page);
+                } else {
+                    goto(hwnd, page);
+                }
+            }
+            return 0;
+        }
+        // search results: a star favorites the page, the row opens it
+        if APP.with_borrow(|a| !a.nav_query.trim().is_empty()) {
+            let hit = APP.with_borrow(|a| {
+                let star = nav::search_star_at(a, rc.right, x, y);
+                let at = star.or_else(|| nav::search_at(a, rc.right, x, y))?;
+                a.search_hits.get(at).map(|h| (at, h.page, star.is_some()))
+            });
+            if let Some((at, page, star)) = hit {
+                SetFocus(hwnd);
+                if star {
+                    toggle_favorite_page(hwnd, page);
+                } else {
+                    activate_search(hwnd, at);
+                }
+            }
+            return 0;
+        }
         // a finished Wi-Fi message goes with the next click; a prompt or a running connection keeps its own
         APP.with_borrow_mut(|a| {
             if a.prompt.is_none() && a.connecting.is_none() && a.msg.take().is_some() {
                 KillTimer(hwnd, MSG_TIMER);
             }
         });
-        if let Some(i) = tile_under(rc.right, x, y) {
-            home::FX.with_borrow_mut(|f| f.pressed = Some(i));
-            SetCapture(hwnd);
-        }
         match click(x, y, rc.right) {
             Some(Act::Do(Op::Radio)) => {
                 wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
@@ -276,47 +315,14 @@ pub(super) unsafe fn on_keydown(hwnd: HWND, wp: WPARAM) -> LRESULT {
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
-            VK_F if GetKeyState(VK_CONTROL as i32) < 0 && APP.with_borrow(|a| a.home || a.page == APPS_PAGE) => {
-                let search = GetDlgItem(hwnd, APP_SEARCH);
-                SetFocus(search);
-                SendMessageW(search, EM_SETSEL, 0, -1);
-            }
-            VK_ESCAPE if APP.with_borrow(|a| a.page == APPS_PAGE && !a.app_query.is_empty()) => {
-                let search = GetDlgItem(hwnd, APP_SEARCH);
-                SetWindowTextW(search, wide("").as_ptr());
-                SetFocus(search);
-            }
-            k @ (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_RETURN | VK_SPACE) if APP.with_borrow(|a| a.home && a.pending == 0 && a.prompt.is_none()) => {
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let open = APP.with_borrow_mut(|a| {
-                    if a.nav_tiles.is_empty() {
-                        return None;
-                    }
-                    let Some(at) = a.focus.filter(|&i| i < a.nav_tiles.len()) else {
-                        // the first key shows the focus; Enter in a search jumps to its first result
-                        if k == VK_RETURN && !a.nav_query.trim().is_empty() {
-                            return Some(0);
-                        }
-                        a.focus = Some(0);
-                        return None;
-                    };
-                    match k {
-                        VK_LEFT => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, -1, 0)),
-                        VK_RIGHT => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, 1, 0)),
-                        VK_UP => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, 0, -1)),
-                        VK_DOWN => a.focus = Some(nav::neighbor(&a.nav_tiles, rc.right, a.dpi, at, 0, 1)),
-                        _ => return Some(at),
-                    }
-                    None
-                });
-                if let Some(i) = open {
-                    activate_tile(hwnd, i);
+            VK_F if GetKeyState(VK_CONTROL as i32) < 0 => {
+                // Ctrl+F: the Apps filter on its page, the sidebar search elsewhere
+                let id = if APP.with_borrow(|a| a.page == APPS_PAGE && a.nav_query.trim().is_empty()) { APPS_FILTER } else { APP_SEARCH };
+                let field = GetDlgItem(hwnd, id);
+                if !field.is_null() {
+                    SetFocus(field);
+                    SendMessageW(field, EM_SETSEL, 0, -1);
                 }
-                InvalidateRect(hwnd, null(), 0);
-            }
-            VK_BACK if APP.with_borrow(|a| a.prompt.is_none() && (!a.home || a.cat.is_some())) => {
-                go_back(hwnd);
             }
             VK_ESCAPE => {
                 if APP.with_borrow(|a| a.pending > 0) {
@@ -324,26 +330,66 @@ pub(super) unsafe fn on_keydown(hwnd: HWND, wp: WPARAM) -> LRESULT {
                 } else if APP.with_borrow(|a| a.prompt.is_some()) {
                     close_prompt(hwnd);
                     InvalidateRect(hwnd, null(), 0);
-                } else if APP.with_borrow(|a| a.home && !a.nav_query.is_empty()) {
+                } else if APP.with_borrow(|a| a.page == APPS_PAGE && !a.app_query.is_empty()) {
+                    let filter = GetDlgItem(hwnd, APPS_FILTER);
+                    if !filter.is_null() {
+                        SetWindowTextW(filter, wide("").as_ptr());
+                        SetFocus(filter);
+                    }
+                } else if APP.with_borrow(|a| !a.nav_query.trim().is_empty()) {
+                    clear_search(hwnd);
                     let search = GetDlgItem(hwnd, APP_SEARCH);
                     if !search.is_null() {
-                        SetWindowTextW(search, wide("").as_ptr()); // EN_CHANGE: back to the normal view
                         SetFocus(search);
-                    } else {
-                        APP.with_borrow_mut(|a| { a.nav_query.clear(); nav::rebuild(a); });
-                        InvalidateRect(hwnd, null(), 0);
                     }
-                } else if APP.with_borrow(|a| !a.home || a.cat.is_some()) {
+                } else if APP.with_borrow(|a| a.page == SECURITY_PAGE) && !security::is_home() {
                     go_back(hwnd);
                 } else {
                     DestroyWindow(hwnd);
                 }
             }
+            VK_BACK if APP.with_borrow(|a| a.prompt.is_none() && a.nav_query.trim().is_empty() && a.page == SECURITY_PAGE) && !security::is_home() => {
+                go_back(hwnd);
+            }
             VK_RETURN if APP.with_borrow(|a| a.pending > 0) => finish_confirm(hwnd, true),
-            k @ (VK_UP | VK_DOWN) => {
-                let to = APP.with_borrow(|a| if k == VK_UP { a.page.saturating_sub(1) } else { (a.page + 1).min(a.pages.len() - 1) });
-                goto(hwnd, to);
-                InvalidateRect(hwnd, null(), 0);
+            VK_RETURN | VK_SPACE if APP.with_borrow(|a| !a.nav_query.trim().is_empty() && a.pending == 0 && a.prompt.is_none()) => {
+                let at = APP.with_borrow(|a| a.focus.filter(|&i| i < a.search_hits.len()).or_else(|| (!a.search_hits.is_empty()).then_some(0)));
+                if let Some(at) = at {
+                    activate_search(hwnd, at);
+                }
+            }
+            k @ (VK_UP | VK_DOWN) if APP.with_borrow(|a| a.pending == 0 && a.prompt.is_none()) => {
+                if APP.with_borrow(|a| !a.nav_query.trim().is_empty()) {
+                    // walk the search results, scrolling the picked one into view
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    APP.with_borrow_mut(|a| {
+                        if a.search_hits.is_empty() {
+                            return;
+                        }
+                        let last = a.search_hits.len() - 1;
+                        let at = match a.focus {
+                            Some(i) if k == VK_UP => i.saturating_sub(1),
+                            Some(i) => (i + 1).min(last),
+                            None if k == VK_UP => last,
+                            None => 0,
+                        };
+                        a.focus = Some(at);
+                        let view = rc.bottom * 96 / a.dpi.max(1);
+                        let top = ROWS_TOP + ROW_H * at as i32;
+                        if top - a.scroll < ROWS_TOP {
+                            a.scroll = top - ROWS_TOP;
+                        } else if top + ROW_H - a.scroll > view - 12 {
+                            a.scroll = top + ROW_H - (view - 12);
+                        }
+                        a.scroll = a.scroll.clamp(0, nav::search_max_scroll(a.search_hits.len(), rc.bottom, a.dpi.max(1)));
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                } else {
+                    let to = APP.with_borrow(|a| if k == VK_UP { a.page.saturating_sub(1) } else { (a.page + 1).min(a.pages.len().saturating_sub(1)) });
+                    goto(hwnd, to);
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
             _ => {}
         }

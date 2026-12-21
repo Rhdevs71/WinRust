@@ -13,37 +13,107 @@ pub(super) fn search_rect(cw: i32, dpi: i32) -> (RECT, RECT) {
     (r, RECT { left: r.left + p(indent), top: p(34), right: right - p(8), bottom: p(56) })
 }
 
-pub(super) unsafe fn open_app_search(hwnd: HWND) {
+const EM_SETCUEBANNER: u32 = 0x1501;
+
+fn search_hint() -> &'static str {
+    t!("Поиск параметров", "Search settings", ja: "設定を検索", pt: "Buscar configurações", zh: "搜索设置", cs: "Hledat v nastavení", es: "Buscar en Configuración", de: "Einstellungen suchen", fr: "Rechercher dans les paramètres", tr: "Ayarlarda ara", tw: "搜尋設定", ko: "설정 검색")
+}
+
+/// Keeps the sidebar search hint in the language now in use.
+pub(super) unsafe fn refresh_search_hint(hwnd: HWND) {
     unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let (dpi, font, home) = APP.with_borrow(|a| (a.dpi, a.fonts[0], a.home));
-        let (_, e) = if home { nav::search_rect(rc.right, dpi) } else { search_rect(rc.right, dpi) };
+        let ed = GetDlgItem(hwnd, APP_SEARCH);
+        if !ed.is_null() {
+            SendMessageW(ed, EM_SETCUEBANNER, 1, wide(search_hint()).as_ptr() as isize);
+        }
+    }
+}
+
+unsafe fn open_field(hwnd: HWND, id: i32, rect: RECT, focus: bool) -> HWND {
+    unsafe {
+        let (dpi, font) = APP.with_borrow(|a| (a.dpi, a.fonts[0]));
+        let _ = dpi;
+        let old = GetDlgItem(hwnd, id);
+        if !old.is_null() {
+            MoveWindow(old, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, 1);
+            ShowWindow(old, SW_SHOW);
+            if focus {
+                SetFocus(old);
+            }
+            return old;
+        }
         let style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32;
-        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, e.left, e.top, e.right - e.left, e.bottom - e.top, hwnd, APP_SEARCH as HMENU, GetModuleHandleW(null()), null());
-        if ed.is_null() { return; }
+        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, hwnd, id as HMENU, GetModuleHandleW(null()), null());
+        if ed.is_null() {
+            return ed;
+        }
         SendMessageW(ed, WM_SETFONT, font as usize, 0);
         SendMessageW(ed, EM_LIMITTEXT, 256, 0);
         EDIT_PROC.store(SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
-        SetFocus(ed);
+        if focus {
+            SetFocus(ed);
+        }
+        ed
+    }
+}
+
+/// The global search in the sidebar. It stays for the life of the window;
+/// `focus` is set only when no page was named, so a named page keeps the keys.
+pub(super) unsafe fn open_search(hwnd: HWND, focus: bool) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let dpi = APP.with_borrow(|a| a.dpi);
+        let ed = open_field(hwnd, APP_SEARCH, nav::search_rect(rc.right, dpi).1, focus);
+        if !ed.is_null() {
+            SendMessageW(ed, EM_SETCUEBANNER, 1, wide(search_hint()).as_ptr() as isize);
+        }
+    }
+}
+
+/// The Apps page filter in the content title area. It does not take focus by
+/// itself: Up/Down still change pages until the user clicks it or presses
+/// Ctrl+F on the Apps page.
+pub(super) unsafe fn open_apps_filter(hwnd: HWND, focus: bool) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let dpi = APP.with_borrow(|a| a.dpi);
+        open_field(hwnd, APPS_FILTER, search_rect(rc.right, dpi).1, focus);
     }
 }
 
 pub(super) static EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// The field's own procedure, which keeps Enter and Esc (a single-line edit only beeps at them) for the window.
+/// The search fields' own procedure. Enter and Esc in the global search go to
+/// the window (open a result, clear, close); in the Apps filter Enter only
+/// leaves the field. Arrows walk results/pages from the global search, but
+/// stay in the Apps filter so filtering never changes the page by accident.
 pub(super) unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if msg == WM_KEYDOWN && GetDlgCtrlID(h) == APP_SEARCH {
+        let id = GetDlgCtrlID(h);
+        if msg == WM_KEYDOWN && matches!(id, APP_SEARCH | APPS_FILTER) {
             match wp as u16 {
-                VK_ESCAPE if GetWindowTextLengthW(h) > 0 => { SetWindowTextW(h, wide("").as_ptr()); return 0; }
-                // on the home views Enter opens the focused tile / first search result;
-                // on the Apps page it just leaves the field
-                VK_RETURN if APP.with_borrow(|a| a.home) => { PostMessageW(GetParent(h), msg, wp, lp); return 0; }
-                VK_RETURN => { SetFocus(GetParent(h)); return 0; }
-                VK_LEFT | VK_RIGHT if GetWindowTextLengthW(h) == 0 && APP.with_borrow(|a| a.home) => { PostMessageW(GetParent(h), msg, wp, lp); return 0; }
-                VK_ESCAPE | VK_UP | VK_DOWN => { PostMessageW(GetParent(h), msg, wp, lp); return 0; }
-                VK_F | VK_A if GetKeyState(VK_CONTROL as i32) < 0 => { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
+                VK_ESCAPE if GetWindowTextLengthW(h) > 0 => {
+                    SetWindowTextW(h, wide("").as_ptr());
+                    return 0;
+                }
+                VK_RETURN if id == APP_SEARCH => {
+                    PostMessageW(GetParent(h), msg, wp, lp);
+                    return 0;
+                }
+                VK_RETURN => {
+                    SetFocus(GetParent(h));
+                    return 0;
+                }
+                VK_ESCAPE | VK_UP | VK_DOWN if id == APP_SEARCH => {
+                    PostMessageW(GetParent(h), msg, wp, lp);
+                    return 0;
+                }
+                VK_F | VK_A if GetKeyState(VK_CONTROL as i32) < 0 => {
+                    SendMessageW(h, EM_SETSEL, 0, -1);
+                    return 0;
+                }
                 _ => {}
             }
         }
@@ -52,7 +122,7 @@ pub(super) unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp
                 PostMessageW(GetParent(h), WM_EDIT_KEY, wp, 0); // posted: the field is destroyed there
                 0
             }
-            WM_CHAR if wp == 13 || wp == 27 || (matches!(wp, 1 | 6) && GetDlgCtrlID(h) == APP_SEARCH) => 0,
+            WM_CHAR if wp == 13 || wp == 27 || (matches!(wp, 1 | 6) && matches!(id, APP_SEARCH | APPS_FILTER)) => 0,
             _ => CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed)), h, msg, wp, lp),
         }
     }
@@ -241,7 +311,7 @@ pub(super) unsafe fn wifi_click(hwnd: HWND, n: wifi::Net) {
 pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let device = APP.with_borrow(|a| {
-            (!a.home).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
+            row_at_scrolled(a, y).and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
                 Row::Item(name, _, Cmd::BtDevice(id)) => Some((name.clone(), id.clone())),
                 _ => None,
             })
@@ -249,11 +319,11 @@ pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
         if let Some((name, id)) = device {
             let connected = bt::state().paired.iter().any(|d| d.id == id && d.connected);
             let act_label = if connected {
-                wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線"))
+                wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線", cs: "Odpojit", ko: "연결 끊기"))
             } else {
-                wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線"))
+                wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線", cs: "Připojit", ko: "연결"))
             };
-            let remove = wide(t!("Удалить устройство", "Remove device", ja: "デバイスを削除", pt: "Remover dispositivo", zh: "删除设备", es: "Quitar dispositivo", de: "Gerät entfernen", fr: "Supprimer l’appareil", tr: "Cihazı kaldır", tw: "移除裝置"));
+            let remove = wide(t!("Удалить устройство", "Remove device", ja: "デバイスを削除", pt: "Remover dispositivo", zh: "删除设备", es: "Quitar dispositivo", de: "Gerät entfernen", fr: "Supprimer l’appareil", tr: "Cihazı kaldır", tw: "移除裝置", cs: "Odebrat zařízení", ko: "장치 제거"));
             let m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, 1, act_label.as_ptr());
             AppendMenuW(m, MF_STRING, 2, remove.as_ptr());
@@ -270,14 +340,14 @@ pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
             return;
         }
         let hit = APP.with_borrow(|a| {
-            (!a.home).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
+            row_at_scrolled(a, y).and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
                 Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),
                 _ => None,
             })
         });
         let Some(n) = hit else { return };
         let Some(profile) = n.profile.clone() else { return };
-        let (on, off, forget) = (wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線")), wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線")), wide(t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络", es: "Olvidar red", de: "Netzwerk entfernen", fr: "Oublier le réseau", tr: "Ağı unut", tw: "忘記網路")));
+        let (on, off, forget) = (wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線", cs: "Připojit", ko: "연결")), wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線", cs: "Odpojit", ko: "연결 끊기")), wide(t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络", es: "Olvidar red", de: "Netzwerk entfernen", fr: "Oublier le réseau", tr: "Ağı unut", tw: "忘記網路", cs: "Zapomenout síť", ko: "네트워크 지우기")));
         let m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, 1, if n.connected { off.as_ptr() } else { on.as_ptr() });
         AppendMenuW(m, MF_STRING, 2, forget.as_ptr());

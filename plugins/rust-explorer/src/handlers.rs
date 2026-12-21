@@ -126,13 +126,13 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             5 => nav(h, false),
             6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
             7 => { clear_shares(); ui::nav_refresh(); reload(h) }
-            8 => toggle_view(h),
-            9 => search_focus(),
+            8 if !crate::cloud::is_cloud(&cur_dir()) => toggle_view(h),
+            9 if !crate::cloud::is_cloud(&cur_dir()) => search_focus(),
             10..=14 => {
                 let (list, dir, paths) = selected();
                 match wp {
                     10 | 11 if !paths.is_empty() => match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, wp == 10 && !in_zip()); } Err(e) => warn(h, &e) },
-                    12 if !this_pc(&dir) => { paste(h, &dir); reload(h); }
+                    12 if !this_pc(&dir) && !crate::cloud::is_cloud(&dir) => { paste(h, &dir); reload(h); }
                     13 if !this_pc(&dir) && !in_zip() => {
                         let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                         if i >= 0 { SetFocus(list); put(list, LVM_EDITLABELW, i as usize, 0); }
@@ -149,10 +149,10 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     unsafe { PostMessageW(hw as HWND, ui::WM_UI, 7, 0) };
                 });
             }
-            20 if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::CLOUD) => crate::cloud::open(h),
+            20 if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::CLOUD) => load(h, PathBuf::from(ui::CLOUD)),
             20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { open_path(h, p); } } } // a folder in the left pane
-            23 => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
-            24 => new_menu(h, ui::new_menu_anchor()), // the New button's drop-down
+            23 if !crate::cloud::is_cloud(&cur_dir()) => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
+            24 if !crate::cloud::is_cloud(&cur_dir()) => new_menu(h, ui::new_menu_anchor()), // the New button's drop-down
             21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
             _ => {}
         }

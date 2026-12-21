@@ -57,8 +57,8 @@ fn run_address_cmd(h: HWND, raw: &str, dir: &Path) -> bool {
 /// can wait), virtual/portable/archive folders load directly, bare commands like `cmd` or `code .` run in the current
 /// folder, and everything else loads right away.
 pub(super) fn open_path(h: HWND, p: PathBuf) {
-    if p.as_os_str() == ui::CLOUD {
-        unsafe { crate::cloud::open(h) }; // typed or restored as an address: the panel, never a folder listing
+    if crate::cloud::is_cloud(&p) || p.to_string_lossy().eq_ignore_ascii_case("teledrive") {
+        load(h, PathBuf::from(ui::CLOUD)); // a drive location: the tab loads, the TeleDrive view covers the list
     } else if let Some(server) = unc_server(&p) {
         let hw = h as usize; // HWND is not Send
         std::thread::spawn(move || {
@@ -426,7 +426,15 @@ pub(super) fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
 pub(super) fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC") }
 
 pub(super) fn address_text(path: &Path) -> String {
-    if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
+    if crate::cloud::is_trash(path) {
+        format!("TeleDrive \\ {}", t!("Корзина", "Trash", ja: "ゴミ箱", pt: "Lixeira", zh: "回收站", cs: "Koš", es: "Papelera", de: "Papierkorb", fr: "Corbeille", tr: "Çöp kutusu", tw: "回收筒", ko: "휴지통"))
+    } else if crate::cloud::is_cloud(path) {
+        "TeleDrive".into()
+    } else if this_pc(path) {
+        pc_label().into()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
 }
 
 pub(super) fn window_target() -> (PathBuf, Option<String>) {
@@ -434,6 +442,8 @@ pub(super) fn window_target() -> (PathBuf, Option<String>) {
 }
 
 pub(super) fn up_target(path: &Path) -> Option<PathBuf> {
+    if crate::cloud::is_trash(path) { return Some(PathBuf::from(ui::CLOUD)); }
+    if crate::cloud::is_cloud(path) { return Some(THIS_PC.into()); }
     if unc_server(path).is_some() { return Some(THIS_PC.into()); } // \\server: up to This PC
     if let Some(server) = unc_root_server(path) { return Some(PathBuf::from(format!(r"\\{server}"))); } // \\server\share: up to the server's shares
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
@@ -447,6 +457,7 @@ pub(super) fn drive_at(i: isize) -> Option<PathBuf> {
 }
 
 pub(super) fn label(dir: &PathBuf) -> String {
+    if crate::cloud::is_cloud(dir) { return "TeleDrive".into(); }
     if this_pc(dir) { return pc_label().into(); }
     dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }

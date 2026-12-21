@@ -62,6 +62,13 @@ fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().p
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
+    if crate::cloud::is_cloud(dir) {
+        let mut crumbs = vec![("TeleDrive".into(), PathBuf::from(CLOUD))];
+        if crate::cloud::is_trash(dir) {
+            crumbs.push((t!("Корзина", "Trash", ja: "ゴミ箱", pt: "Lixeira", zh: "回收站", cs: "Koš", es: "Papelera", de: "Papierkorb", fr: "Corbeille", tr: "Çöp kutusu", tw: "回收筒", ko: "휴지통").into(), PathBuf::from(CLOUD_TRASH)));
+        }
+        return crumbs;
+    }
     if this_pc(dir) { return vec![(pc_label().into(), dir.to_path_buf())]; }
     let mut acc = PathBuf::new();
     dir.components().filter_map(|c| {
@@ -2455,7 +2462,7 @@ pub fn nav_init(h: HWND) {
         v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
     }
     // TeleDrive sits with Quick access, always visible so it can be switched on; off by default and
-    // opening the row only shows its panel (no helper process, no network) until enabled there.
+    // opening the row only shows its tab (no helper process, no network) until enabled there.
     v.push(NavItem { title: "TeleDrive".into(), path: PathBuf::from(CLOUD), glyph: "\u{E753}", cap: None });
     v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
@@ -2480,8 +2487,10 @@ pub fn nav_init(h: HWND) {
 /// Not a folder: the left-pane row that opens the "Map network drive" dialog.
 pub const MAPDRIVE: &str = "::mapdrive";
 
-/// Not a folder: the TeleDrive row, which opens the TeleDrive panel (see `cloud.rs`).
+/// Not a folder on disk: the TeleDrive drive location, a tab like a drive (see `cloud.rs`).
 pub const CLOUD: &str = "::cloud";
+/// TeleDrive's trash, the same drive's second location.
+pub const CLOUD_TRASH: &str = "::cloud\\trash";
 
 /// A left-pane row that is an action, not a folder: no context menu, no drop target, no pinning.
 pub fn nav_sentinel(p: &Path) -> bool {

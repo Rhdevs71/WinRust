@@ -17,24 +17,36 @@ pub(super) fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
 
 pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
     APP.with_borrow(|a| {
-        let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-        if a.home {
-            return None; // tiles open on button release, see `release_tile`
+        if !a.nav_query.trim().is_empty() || x < nav::side_width(cw, a.dpi) {
+            return None; // search results and the sidebar have their own clicks
         }
-        let b = home::back_rect(cw, a.dpi);
-        if x >= b.left && x < b.right && y >= b.top && y < b.bottom {
-            return Some(Act::Home);
+        let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
+        if a.page == SECURITY_PAGE && !security::is_home() {
+            let b = home::back_rect(cw, a.dpi);
+            if x >= b.left && x < b.right && y >= b.top && y < b.bottom {
+                return Some(Act::Home);
+            }
         }
         if a.page == SECURITY_PAGE && security::is_home() {
             return security::card_at(cw, a.dpi, a.scroll, x, y).map(Act::SecCard);
         }
-        let rows = &a.pages.get(a.page)?.rows;
-        match rows.get(row_at_scrolled(a, y)?)? {
-            Row::Cycle(_, _, op) if listed(*op) => Some(Act::Pick(*op, row_at_scrolled(a, y)?)),
+        let row = row_at_scrolled(a, y)?;
+        match a.pages.get(a.page)?.rows.get(row)? {
+            Row::Cycle(_, _, op) if listed(*op) => Some(Act::Pick(*op, row)),
             Row::Cycle(_, _, op) => Some(Act::Do(*op)),
-            Row::Slider(_, src) => {
-                let (l, r) = track(cw, a.dpi);
-                (x >= l - p(12) && x <= r + p(12)).then(|| Act::Volume(slider_value(x, l, r), *src))
+            Row::Mixer { src, on, mute, out, .. } => {
+                let (cl, cr) = col(cw, a.dpi);
+                let inner = RECT { left: cl + p(16), top: 0, right: cr - p(16), bottom: p(ROW_H) };
+                let g = mixer_geom(inner, a.dpi, out.is_some());
+                if on.is_some() && x >= g.switch.left - p(6) && x < g.switch.right + p(6) {
+                    Some(Act::Do(*mute))
+                } else if let (Some((_, op)), Some(btn)) = (out, g.out) {
+                    (x >= btn.left && x < btn.right).then_some(Act::Pick(*op, row))
+                } else if x >= g.slider.0 - p(12) && x <= g.slider.1 + p(12) {
+                    Some(Act::Volume(slider_value(x, g.slider.0, g.slider.1), *src))
+                } else {
+                    None
+                }
             }
             Row::Item(_, _, cmd) => Some(Act::Cmd(cmd.clone())),
             Row::Arrange(_) => Some(Act::Arr(x, y)),
@@ -129,8 +141,18 @@ pub(super) fn ping() {
 
 /// Shows `s` in the bottom bar and reads the page again (from any thread).
 pub(super) fn note(s: String) {
+    note_flag(s, 0);
+}
+
+/// Like `note`, and the installed programs are read again in the background:
+/// an uninstaller has finished, so the Apps list on screen is out of date.
+pub(super) fn note_reload_apps(s: String) {
+    note_flag(s, 1);
+}
+
+fn note_flag(s: String, reload_apps: usize) {
     let b = Box::into_raw(Box::new(s));
-    if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_NOTE, 0, b as isize) } == 0 {
+    if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_NOTE, reload_apps, b as isize) } == 0 {
         drop(unsafe { Box::from_raw(b) });
     }
 }
@@ -142,6 +164,9 @@ pub(super) fn note(s: String) {
 pub(super) fn load_apps_async() {
     let job = APP.with_borrow_mut(|a| {
         if a.apps_loading {
+            // a read already running may predate the change that asked for this
+            // one (an uninstall finishing): remember it and read once more after
+            a.apps_pending = true;
             return None;
         }
         a.apps_loading = true;
@@ -159,6 +184,69 @@ pub(super) fn load_apps_async() {
     });
 }
 
+/// The generation of the Personalization read running in the background, so a
+/// read a newer click has already replaced stops before its slow stage.
+static PERS_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Reads the Personalization page in the background, in stages (rows.rs): the
+/// page above the live wallpapers first, then the whole page. Enumerating the
+/// wallpaper folders on the window thread froze it on open and on every click.
+/// The rows already on screen stay until a stage lands (WM_PERS); a refresh
+/// asked for while a read runs is remembered and run once after it, not queued
+/// once per click.
+pub(super) fn load_pers_async() {
+    let job = APP.with_borrow_mut(|a| {
+        if a.pers_loading {
+            a.pers_pending = true;
+            return None;
+        }
+        a.pers_loading = true;
+        a.pers_gen += 1;
+        a.pers_stage = 0;
+        Some(a.pers_gen)
+    });
+    thumbs::warm();
+    let Some(generation) = job else { return };
+    PERS_GEN.store(generation, std::sync::atomic::Ordering::Relaxed);
+    // the choices the rows are built for, made on this thread
+    let (screen, wp_screen) = (live::screen_index(), look::wp_screen_index());
+    std::thread::spawn(move || {
+        live::set_screen_index(screen);
+        look::set_wp_screen_index(wp_screen);
+        look::forget_caches();
+        let post = |stage: rows::PersStage| {
+            let b = Box::into_raw(Box::new(stage));
+            if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_PERS, 0, b as isize) } == 0 {
+                drop(unsafe { Box::from_raw(b) });
+                false
+            } else {
+                true
+            }
+        };
+        // a read that fails must not leave the page loading for good: the
+        // skeleton lands as the final stage and the next refresh tries again
+        let stage = |build: fn(u32) -> rows::PersStage| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(generation))).unwrap_or_else(|_| rows::PersStage {
+                generation,
+                stage: 2,
+                base: 0,
+                rows: rows::personalization_skeleton(),
+                shown: (None, None),
+                chosen: Some(std::collections::HashSet::new()),
+            })
+        };
+        let first = stage(rows::personalization_stage1);
+        let done = first.stage == 2;
+        if !post(first) || done {
+            return;
+        }
+        if PERS_GEN.load(std::sync::atomic::Ordering::Relaxed) != generation {
+            return; // a newer read owns the page; its stages will land instead
+        }
+        post(stage(rows::personalization_stage2));
+    });
+}
+
 /// Reads the rows of the page on screen again (not while a list is open or something is being dragged). The rows are read
 /// outside the borrow of the state: the Win32/COM calls that read them can run the window procedure (STA message pumping).
 pub(super) unsafe fn refresh_page(hwnd: HWND) {
@@ -166,6 +254,19 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
         let (page, busy, mut apps) = APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take()));
         if page == APPS_PAGE && apps.is_none() {
             load_apps_async(); // the rows below are the loading row until WM_APPS lands
+        }
+        if page == PERS_PAGE && !busy {
+            // the page is read in the background in stages; until the first one
+            // lands the skeleton (first open) or the rows already shown stay
+            APP.with_borrow_mut(|a| {
+                if a.pages.get(PERS_PAGE).is_some_and(|p| p.rows.is_empty()) {
+                    a.pers_base = 0;
+                    if let Some(p) = a.pages.get_mut(PERS_PAGE) {
+                        p.rows = rows::personalization_skeleton();
+                    }
+                }
+            });
+            load_pers_async();
         }
         let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
         APP.with_borrow_mut(|a| {
@@ -188,25 +289,33 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
     }
 }
 
-/// Opens page `i` (the pages that change by themselves are read fresh).
+/// Opens page `i` from the sidebar, search, or Up/Down. The sidebar search
+/// field itself stays; opening a page clears its text and results.
 pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
     unsafe {
         close_prompt(hwnd);
-        let search = GetDlgItem(hwnd, APP_SEARCH);
-        if !search.is_null() {
-            SetFocus(hwnd);
-            DestroyWindow(search);
+        let filter = GetDlgItem(hwnd, APPS_FILTER);
+        if !filter.is_null() {
+            DestroyWindow(filter);
         }
+        let search = GetDlgItem(hwnd, APP_SEARCH);
+        if !search.is_null() && GetWindowTextLengthW(search) > 0 {
+            SetWindowTextW(search, wide("").as_ptr()); // EN_CHANGE clears the results
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
         APP.with_borrow_mut(|a| {
             (a.pick, a.armed, a.focus) = (None, None, None);
-            (a.page, a.scroll, a.hover, a.home) = (i, 0, None, false);
+            (a.page, a.scroll, a.hover, a.search_hover) = (i, 0, None, None);
             a.app_query.clear();
             a.nav_query.clear();
+            a.search_hits.clear();
             if let Some(id) = winrust_common::settings_nav::legacy_page(i) {
-                a.cat = Some(id.category()); // Back from the page lands on its category
                 a.history.record_open(id);
                 nav::save_history(&a.history);
             }
+            nav::rebuild_side(a);
+            a.side_scroll = nav::side_scroll_for(&a.side_items, rc.right, rc.bottom, a.dpi.max(1), a.side_scroll, i);
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again (in the background, see load_apps_async)
                 rows::forget_default_apps();
@@ -217,7 +326,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
             }
         });
         match i {
-            APPS_PAGE => open_app_search(hwnd),
+            APPS_PAGE => open_apps_filter(hwnd, false),
             NET_PAGE => {
                 wifi::scan();
                 hotspot::refresh(ping);
@@ -232,135 +341,52 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
             }
             _ => {}
         }
-        home::FX.with_borrow_mut(|f| f.enter(None));
+        home::FX.with_borrow_mut(|f| f.enter());
         refresh_page(hwnd);
     }
 }
 
-/// Grows the page into view from the tile that was clicked (its centre).
-pub(super) unsafe fn open_tile_at(hwnd: HWND, i: usize, at: Option<(i32, i32)>) {
-    unsafe {
-        goto(hwnd, i);
-        home::FX.with_borrow_mut(|f| f.enter(Some((i, true, at))));
-    }
-}
-
-/// A tile of the home / category / search view was chosen.
-pub(super) unsafe fn activate_tile(hwnd: HWND, idx: usize) {
-    unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let chosen = APP.with_borrow(|a| {
-            let tile = a.nav_tiles.get(idx)?;
-            let rect = nav::layout(&a.nav_tiles, rc.right, a.dpi).0.get(idx).copied()?;
-            let p = |v: i32| v * a.dpi / 96;
-            let cy = match tile.kind {
-                nav::TileKind::Page | nav::TileKind::Category => rect.top + p(48),
-                _ => (rect.top + rect.bottom) / 2,
-            };
-            Some((tile.kind, tile.category, tile.legacy, ((rect.left + rect.right) / 2, cy - a.scroll * a.dpi / 96)))
-        });
-        match chosen {
-            Some((nav::TileKind::Category, Some(cat), _, _)) => enter_category(hwnd, cat),
-            Some((_, _, Some(page), at)) => open_tile_at(hwnd, page, Some(at)),
-            _ => {}
-        }
-    }
-}
-
-/// The button came up: the tile it went down on opens, unless the pointer left it.
-pub(super) unsafe fn release_tile(hwnd: HWND, lp: LPARAM) {
-    unsafe {
-        let Some(i) = home::FX.with_borrow_mut(|f| {
-            let i = f.pressed;
-            f.release();
-            i
-        }) else { return };
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        if tile_under(rc.right, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32) == Some(i) {
-            activate_tile(hwnd, i);
-        }
-        InvalidateRect(hwnd, null(), 0);
-    }
-}
-
-pub(super) fn tile_under(cw: i32, x: i32, y: i32) -> Option<usize> {
-    APP.with_borrow(|a| if a.home { nav::tile_at(a, cw, x, y) } else { None })
-}
-
-/// The search edit of the home views, created when it is not there yet.
-unsafe fn ensure_nav_search(hwnd: HWND) {
-    unsafe {
-        if GetDlgItem(hwnd, APP_SEARCH).is_null() {
-            open_app_search(hwnd);
-        }
-    }
-}
-
-unsafe fn clear_nav_search(hwnd: HWND) {
+/// Clears the sidebar search and shows the open page again.
+pub(super) unsafe fn clear_search(hwnd: HWND) {
     unsafe {
         let search = GetDlgItem(hwnd, APP_SEARCH);
         if !search.is_null() && GetWindowTextLengthW(search) > 0 {
-            SetWindowTextW(search, wide("").as_ptr()); // EN_CHANGE rebuilds the view
+            SetWindowTextW(search, wide("").as_ptr()); // EN_CHANGE clears state and restores the Apps filter
+        } else {
+            APP.with_borrow_mut(|a| {
+                a.nav_query.clear();
+                a.search_hits.clear();
+                (a.scroll, a.focus, a.search_hover) = (0, None, None);
+            });
+            let filter = GetDlgItem(hwnd, APPS_FILTER);
+            if !filter.is_null() {
+                ShowWindow(filter, SW_SHOW);
+            }
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 }
 
-/// One category's page tiles, from the home tiles or a search.
-pub(super) unsafe fn enter_category(hwnd: HWND, cat: nav::Category) {
+/// Opens the page behind search result `idx`.
+pub(super) unsafe fn activate_search(hwnd: HWND, idx: usize) {
     unsafe {
-        APP.with_borrow_mut(|a| {
-            (a.home, a.cat, a.scroll, a.hover, a.focus) = (true, Some(cat), 0, None, None);
-            a.nav_query.clear();
-            nav::rebuild(a);
-        });
-        clear_nav_search(hwnd);
-        ensure_nav_search(hwnd);
-        home::FX.with_borrow_mut(|f| f.enter(None));
-        InvalidateRect(hwnd, null(), 0);
+        if let Some(page) = APP.with_borrow(|a| a.search_hits.get(idx).map(|hit| hit.page)) {
+            SetFocus(hwnd);
+            goto(hwnd, page);
+        }
     }
 }
 
-/// The dashboard home: fresh readings, favorites/recents, the categories.
-pub(super) unsafe fn enter_home(hwnd: HWND) {
+/// Favorites or unfavorites one page, from its sidebar/search star or a
+/// right click on its sidebar line. The page stays in its own group too.
+pub(super) unsafe fn toggle_favorite_page(hwnd: HWND, page: usize) {
     unsafe {
         APP.with_borrow_mut(|a| {
-            (a.home, a.cat, a.scroll, a.hover, a.focus) = (true, None, 0, None, None);
-            a.nav_query.clear();
-            nav::rebuild(a);
-        });
-        clear_nav_search(hwnd);
-        ensure_nav_search(hwnd);
-        refresh_dashboard(hwnd);
-        home::FX.with_borrow_mut(|f| f.enter(None));
-        InvalidateRect(hwnd, null(), 0);
-    }
-}
-
-/// Reads the dashboard values again (outside paint) and rebuilds the home
-/// tiles when they are what is on screen.
-pub(super) unsafe fn refresh_dashboard(hwnd: HWND) {
-    unsafe {
-        let dash = nav::read_dashboard(); // WLAN / registry / cache reads: not under the borrow
-        APP.with_borrow_mut(|a| {
-            a.dash = Some(dash);
-            if a.home && a.cat.is_none() && a.nav_query.trim().is_empty() {
-                nav::rebuild(a);
-            }
-        });
-        InvalidateRect(hwnd, null(), 0);
-    }
-}
-
-/// The star of a page tile, or a right click on a page / chip tile.
-pub(super) unsafe fn toggle_favorite(hwnd: HWND, idx: usize) {
-    unsafe {
-        APP.with_borrow_mut(|a| {
-            if let Some(id) = a.nav_tiles.get(idx).and_then(|t| t.page) {
+            if let Some(id) = winrust_common::settings_nav::legacy_page(page) {
                 a.history.toggle_favorite(id);
                 nav::save_history(&a.history);
-                nav::rebuild(a);
+                nav::rebuild_side(a);
+                nav::rebuild_search(a);
             }
         });
         clamp_scroll(hwnd, 0);
@@ -372,52 +398,28 @@ pub(super) unsafe fn nav_right_click(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        if let Some(idx) = tile_under(rc.right, x, y) {
-            let page_tile = APP.with_borrow(|a| a.nav_tiles.get(idx).is_some_and(|t| matches!(t.kind, nav::TileKind::Page | nav::TileKind::Chip)));
-            if page_tile {
-                toggle_favorite(hwnd, idx);
-            }
+        let page = APP.with_borrow(|a| {
+            nav::side_at(a, rc.right, x, y).and_then(|i| match a.side_items.get(i) {
+                Some(nav::SideItem::Page { page, .. }) => Some(*page),
+                _ => None,
+            })
+        });
+        if let Some(page) = page {
+            toggle_favorite_page(hwnd, page);
         }
     }
 }
 
-/// Back one level: a Security sub-page to its cards, a page to its category
-/// (the cube glues back into its tile there), a category to the home.
+/// Back from a Security sub-page to its cards. Every other page is reached
+/// from the sidebar, so there is no other level to go back to.
 pub(super) unsafe fn go_back(hwnd: HWND) {
     unsafe {
-        if APP.with_borrow(|a| !a.home && a.page == SECURITY_PAGE) && !security::is_home() {
+        if APP.with_borrow(|a| a.page == SECURITY_PAGE && a.nav_query.trim().is_empty()) && !security::is_home() {
             security::close_view();
             APP.with_borrow_mut(|a| { (a.scroll, a.hover, a.armed) = (0, None, None); });
             refresh_page(hwnd);
             InvalidateRect(hwnd, null(), 0);
-            return;
         }
-        if APP.with_borrow(|a| a.home) {
-            if APP.with_borrow(|a| a.cat.is_some()) {
-                enter_home(hwnd);
-            }
-            return;
-        }
-        close_prompt(hwnd);
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let (from, at) = APP.with_borrow_mut(|a| {
-            (a.pick, a.armed) = (None, None);
-            (a.scroll, a.hover, a.home) = (0, None, true);
-            a.app_query.clear();
-            a.nav_query.clear();
-            if let Some(id) = winrust_common::settings_nav::legacy_page(a.page) {
-                a.cat = Some(id.category());
-            }
-            nav::rebuild(a);
-            let at = nav::layout(&a.nav_tiles, rc.right, a.dpi).0.iter().zip(&a.nav_tiles)
-                .find(|(_, t)| t.kind == nav::TileKind::Page && t.legacy == Some(a.page))
-                .map(|(r, _)| ((r.left + r.right) / 2, r.top + 48 * a.dpi / 96));
-            (a.page, at)
-        });
-        ensure_nav_search(hwnd);
-        home::FX.with_borrow_mut(|f| f.enter(at.map(|at| (from, false, Some(at)))));
-        InvalidateRect(hwnd, null(), 0);
     }
 }
 
@@ -447,7 +449,30 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     say(tf!("Запуск удаления «{}»…", "Starting uninstall of \"{}\"…", ja: "「{}」のアンインストールを開始しています…", pt: "Iniciando a desinstalação de \"{}\"…", zh: "正在启动“{}”的卸载…", es: "Iniciando la desinstalación de «{}»…", de: "Deinstallation von „{}“ wird gestartet …", fr: "Démarrage de la désinstallation de « {} »…", tr: "\"{}\" kaldırma işlemi başlatılıyor…", tw: "正在啟動「{}」的解除安裝…", label));
                     let label = label.to_string();
                     std::thread::spawn(move || {
-                    note(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
+                        let Some(process) = ext::start_uninstall(&c) else {
+                            note(tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label));
+                            return;
+                        };
+                        note(tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label));
+                        // Wait here, not on the window thread: when the uninstaller is
+                        // done the list refreshes by itself. Some uninstallers only
+                        // start the real work, so the entry gets a grace period to
+                        // disappear before the program is called removed; a wizard
+                        // the person cancelled leaves it listed, and that is said.
+                        ext::wait_uninstall(process);
+                        let mut gone = !ext::still_listed(&label, &c);
+                        for _ in 0..30 {
+                            if gone {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            gone = !ext::still_listed(&label, &c);
+                        }
+                        note_reload_apps(if gone {
+                            tf!("Удаление «{}» завершено", "Finished uninstalling \"{}\"", ja: "「{}」のアンインストールが完了しました", pt: "Desinstalação de \"{}\" concluída", zh: "“{}”已卸载完成", es: "Desinstalación de «{}» completada", de: "Deinstallation von „{}“ abgeschlossen", fr: "Désinstallation de « {} » terminée", tr: "\"{}\" kaldırma işlemi tamamlandı", tw: "「{}」解除安裝完成", label)
+                        } else {
+                            tf!("«{}» всё ещё в списке", "\"{}\" is still in the list", ja: "「{}」はまだ一覧にあります", pt: "\"{}\" ainda está na lista", zh: "“{}”仍在列表中", es: "«{}» sigue en la lista", de: "„{}“ steht noch in der Liste", fr: "« {} » est toujours dans la liste", tr: "\"{}\" hâlâ listede", tw: "「{}」仍在清單中", label)
+                        });
                     });
                 }
             }
@@ -644,14 +669,17 @@ pub(super) unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         APP.with_borrow_mut(|a| {
-            let max = if a.home {
-                nav::max_scroll(&a.nav_tiles, rc.right, rc.bottom, a.dpi.max(1))
+            let dpi = a.dpi.max(1);
+            let max = if !a.nav_query.trim().is_empty() {
+                nav::search_max_scroll(a.search_hits.len(), rc.bottom, dpi)
             } else if a.page == SECURITY_PAGE && security::is_home() {
-                security::home_max_scroll(rc.right, rc.bottom, a.dpi.max(1))
+                security::home_max_scroll(rc.right, rc.bottom, dpi)
             } else {
-                max_scroll(a.pages.get(a.page).map_or(0, |p| p.rows.len()), rc.bottom * 96 / a.dpi.max(1))
+                max_scroll(a.pages.get(a.page).map_or(0, |p| p.rows.len()), rc.bottom * 96 / dpi)
             };
             a.scroll = (a.scroll + by).clamp(0, max);
+            let side_max = nav::side_max_scroll(&a.side_items, rc.right, rc.bottom, dpi);
+            a.side_scroll = a.side_scroll.clamp(0, side_max);
         });
     }
 }

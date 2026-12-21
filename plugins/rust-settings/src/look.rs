@@ -252,6 +252,23 @@ fn forget_theme_cache() {
     GALLERY_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
+/// The chosen picture display, for the background read of the page (see live.rs).
+pub(super) fn wp_screen_index() -> usize {
+    WP_SCREEN.with(|c| c.get())
+}
+
+pub(super) fn set_wp_screen_index(n: usize) {
+    WP_SCREEN.with(|c| c.set(n));
+}
+
+/// Every short-lived cache of this module, dropped: the background read starts
+/// from what is on disk now, not from a second ago on another thread.
+pub(super) fn forget_caches() {
+    forget_theme_cache();
+    MONITOR_CACHE.with(|c| c.set((0, 0)));
+    SLIDESHOW_CACHE.with(|c| c.set((0, 0)));
+}
+
 /// The gallery's themes, cached for a second: paint must never read the themes folder
 /// (a hover animation repaints at the display's rate).
 fn gallery_themes() -> (Vec<(String, theme_file::ThemeFile)>, Option<String>) {
@@ -380,20 +397,20 @@ pub(super) fn theme_rows() -> Vec<Row> {
     // below stays for a long user collection the cards would flood
     let cards = (gallery_themes().0.len() + 1).min(THEME_GALLERY_MAX);
     let mut rows = vec![
-        Row::Header(t!("Темы (.wrtheme)", "Themes (.wrtheme)", ja: "テーマ (.wrtheme)", pt: "Temas (.wrtheme)", zh: "主题 (.wrtheme)", tw: "佈景主題 (.wrtheme)", ko: "테마 (.wrtheme)").into()),
+        Row::Header(t!("Темы", "Themes", ja: "テーマ", pt: "Temas", zh: "主题", cs: "Motivy", es: "Temas", de: "Designs", fr: "Thèmes", tr: "Temalar", tw: "佈景主題", ko: "테마").into()),
     ];
     rows.extend((0..(cards.div_ceil(GALLERY_COLS) * 2) as u8).map(Row::Themes));
     rows.extend([
         cycle(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", tw: "佈景主題", ko: "테마"), 8),
         Row::ThemePreview(0),
         Row::ThemePreview(1),
-        cycle(t!("Скругление углов", "Corner radius", ja: "角の丸み", pt: "Raio dos cantos", zh: "圆角半径", tw: "圓角半徑", ko: "모서리 반경"), 9),
-        cycle(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), 4),
-        Row::Item(t!("Сохранить как свою тему…", "Save as my theme…", ja: "自分のテーマとして保存…", pt: "Salvar como meu tema…", zh: "另存为我的主题…", tw: "另存為我的佈景主題…", ko: "내 테마로 저장…").into(), String::new(), Cmd::SaveTheme),
-        Row::Item(t!("Экспортировать в «Загрузки» (один клик)", "Export to Downloads (one click)", ja: "ダウンロードにエクスポート（ワンクリック）", pt: "Exportar para Downloads (um clique)", zh: "导出到下载（一键）", cs: "Exportovat do Stažených (jeden klik)", es: "Exportar a Descargas (un clic)", de: "In Downloads exportieren (ein Klick)", fr: "Exporter dans Téléchargements (un clic)", tr: "İndirilenler klasörüne aktar (tek tık)", tw: "匯出到下載（一鍵）", ko: "다운로드로 내보내기(한 번 클릭)").into(), ".wrtheme".into(), Cmd::ExportThemeDownloads),
-        Row::Item(t!("Экспортировать тему…", "Export theme…", ja: "テーマをエクスポート…", pt: "Exportar tema…", zh: "导出主题…", tw: "匯出佈景主題…", ko: "테마 내보내기…").into(), String::new(), Cmd::ExportTheme),
-        Row::Item(t!("Импортировать тему…", "Import theme…", ja: "テーマをインポート…", pt: "Importar tema…", zh: "导入主题…", tw: "匯入佈景主題…", ko: "테마 가져오기…").into(), String::new(), Cmd::ImportTheme),
-        Row::Item(t!("Сбросить тему", "Reset theme", ja: "テーマをリセット", pt: "Redefinir tema", zh: "重置主题", tw: "重設佈景主題", ko: "테마 초기화").into(), String::new(), Cmd::ResetTheme),
+        cycle(t!("Скругление углов", "Corner rounding", ja: "角の丸み", pt: "Arredondamento dos cantos", zh: "圆角", cs: "Zaoblení rohů", es: "Redondeo de esquinas", de: "Eckenrundung", fr: "Arrondi des coins", tr: "Köşe yuvarlaklığı", tw: "圓角", ko: "모서리 둥글기"), 9),
+        cycle(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", cs: "Neprůhlednost panelu", es: "Opacidad de la barra", de: "Deckkraft der Leiste", fr: "Opacité de la barre", tr: "Çubuk opaklığı", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), 4),
+        Row::Item(t!("Сохранить как свою тему…", "Save as my theme…", ja: "自分のテーマとして保存…", pt: "Salvar como meu tema…", zh: "另存为我的主题…", cs: "Uložit jako můj motiv…", es: "Guardar como mi tema…", de: "Als eigenes Design speichern …", fr: "Enregistrer comme mon thème…", tr: "Kendi temam olarak kaydet…", tw: "另存為我的佈景主題…", ko: "내 테마로 저장…").into(), String::new(), Cmd::SaveTheme),
+        Row::Item(t!("Экспортировать в «Загрузки»", "Export to Downloads", ja: "ダウンロードにエクスポート", pt: "Exportar para Downloads", zh: "导出到下载", cs: "Exportovat do Stažených", es: "Exportar a Descargas", de: "In Downloads exportieren", fr: "Exporter dans Téléchargements", tr: "İndirilenler klasörüne aktar", tw: "匯出到下載", ko: "다운로드로 내보내기").into(), ".wrtheme".into(), Cmd::ExportThemeDownloads),
+        Row::Item(t!("Экспортировать тему…", "Export theme…", ja: "テーマをエクスポート…", pt: "Exportar tema…", zh: "导出主题…", cs: "Exportovat motiv…", es: "Exportar tema…", de: "Design exportieren …", fr: "Exporter le thème…", tr: "Temayı aktar…", tw: "匯出佈景主題…", ko: "테마 내보내기…").into(), String::new(), Cmd::ExportTheme),
+        Row::Item(t!("Импортировать тему…", "Import theme…", ja: "テーマをインポート…", pt: "Importar tema…", zh: "导入主题…", cs: "Importovat motiv…", es: "Importar tema…", de: "Design importieren …", fr: "Importer un thème…", tr: "Tema aktar…", tw: "匯入佈景主題…", ko: "테마 가져오기…").into(), String::new(), Cmd::ImportTheme),
+        Row::Item(t!("Сбросить тему", "Reset theme", ja: "テーマをリセット", pt: "Redefinir tema", zh: "重置主题", cs: "Obnovit motiv", es: "Restablecer tema", de: "Design zurücksetzen", fr: "Réinitialiser le thème", tr: "Temayı sıfırla", tw: "重設佈景主題", ko: "테마 초기화").into(), String::new(), Cmd::ResetTheme),
     ]);
     rows
 }

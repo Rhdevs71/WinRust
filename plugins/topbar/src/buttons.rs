@@ -459,7 +459,9 @@ pub(super) fn layout(w: i32) -> Layout {
         let n = primary_n() as i32;
         let a0 = mac::apps_x0();
         let stacks_w = mac::stacks_w();
-        let room = (apps.0 - mac::divider_room() - stacks_w - a0).max(0);
+        // room at rest: the grown window is wider by the magnification spread, and measuring the
+        // cell from that width un-compresses it, which spreads further, which widens again
+        let room = (apps.0 - mac::divider_room() - stacks_w - a0 - mac::spread_px()).max(0);
         let bw = fit::dock_cell(n - 1, room, start_w, sc(16));
         let (btn_x, btn_w) = unsafe { mac::spread(a0, bw, n) };
         let apps_end = if n > 1 { btn_x[(n - 1) as usize] + btn_w[(n - 1) as usize] } else { a0 - mac::divider_room() };

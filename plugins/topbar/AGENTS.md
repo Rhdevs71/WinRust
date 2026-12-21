@@ -44,6 +44,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `options.rs` | the settings files and use counters. |
 | `paint.rs` | drawing the bar. |
 | `personal_ui.rs` | personalisation wiring (scheduled theme, mood profile, wallpaper accent, configurable hot corners, panic, macOS/widget switches, taskbar material per shell state): opt-in via `%ProgramData%\WinRust\personal.txt`, reloaded on the style broadcast and by mtime every 5 s. |
+| `mac.rs` | the macOS dock paint/layout; magnification is one time-damped state (pointer + strength + window height) in `spread()`/`dock_cells()`, never per-frame fractions — cells, icons and shelf settle as one motion. |
 | `macui.rs` | macOS surfaces from personal.txt (menu bar, Mission Control, Launchpad, Spotlight, Stage Manager strip, dock stacks, genie): windows exist only while switched on, hide over fullscreen. |
 | `pinmatch.rs` | Which pin a window belongs to: the rule that puts a window on a pinned button, kept apart from the Win32 code |
 | `pins.rs` | pinned apps: load, pin, unpin, drop a file on the bar. |

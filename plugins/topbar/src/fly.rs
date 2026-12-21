@@ -8,6 +8,7 @@ mod bt;
 mod calendar;
 mod tiles;
 mod menus;
+mod mixer;
 mod admin;
 pub(super) use admin::{Launcher, start_admin_key};
 mod draw;
@@ -21,8 +22,9 @@ use start_pins_ui::*;
 use calendar::*;
 use tiles::*;
 pub(crate) use menus::*;
+use mixer::*;
 use menus::app_menu; // ours, not the bar's of the same name
-use draw::paint; // ours, not the bar's of the same name
+use draw::{edge, inset, paint, panel}; // ours, not the bar's of the same name
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
@@ -38,6 +40,7 @@ pub enum Kind {
     Cal,
     Start,
     Menu, // right-click menu of the bar
+    Mixer, // right click on the speaker: outputs + one slider per app
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,6 +48,10 @@ enum Act {
     VolSlide,
     Outputs,
     Mixer, // the button after the volume slider: Windows' volume mixer, one slider per app
+    MixOut(usize), // an output row of the mixer flyout
+    MixMute(usize), // an app row's mute button there
+    MixSlide(usize), // an app row's slider there
+    MixFull, // the mixer flyout's footer: the full mixer in Settings
     BrightSlide,
     Mute,
     WifiSwitch,
@@ -366,6 +373,7 @@ unsafe fn deliver_reads(hw: HWND, k: Kind) {
     let network = NET_READ.with_borrow_mut(|slot| slot.take(generation));
     let bright = BRIGHT_READ.with_borrow_mut(|slot| slot.take(generation));
     let bt_snap = BT_READ.with_borrow_mut(|slot| slot.take(generation));
+    let mix_snap = MIX_READ.with_borrow_mut(|slot| slot.take(generation));
     let mut redraw = false;
     if k == Kind::Quick {
         if let Some(s) = quick {
@@ -409,6 +417,12 @@ unsafe fn deliver_reads(hw: HWND, k: Kind) {
             redraw = true;
         }
     }
+    if k == Kind::Mixer {
+        if let Some(snap) = mix_snap {
+            mix_apply(snap);
+            redraw = true;
+        }
+    }
     if redraw {
         resize_state_panel(hw, k);
         InvalidateRect(hw, null(), 0);
@@ -428,6 +442,9 @@ unsafe fn deliver_reads(hw: HWND, k: Kind) {
     }
     if k == Kind::Bt {
         BT_READ.with_borrow_mut(|slot| slot.start(generation, read_bt));
+    }
+    if k == Kind::Mixer {
+        MIX_READ.with_borrow_mut(|slot| slot.start(generation, read_mixer));
     }
 }
 
@@ -622,6 +639,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v.push((r(w - 54, h - 50, w - 14, h - 10), Act::Settings("ms-settings:")));
             v
         }
+        Kind::Mixer => mix_rects(w),
         Kind::Cal => {
             let mut v = vec![(rm(CAL_W - 84, 10, CAL_W - 52, 42), Act::CalPrev), (rm(CAL_W - 48, 10, CAL_W - 16, 42), Act::CalNext), (rm(16, 10, CAL_W - 100, 42), Act::CalToday)];
             let (y, m) = CAL.get();
@@ -859,7 +877,7 @@ pub fn close() {
     unsafe {
         // closed mid-drag (it lost the focus with the button held): the release never comes here, so the slider
         // would stay grabbed and the next click in a later flyout would end it (with the volume sound)
-        if DRAG.replace(0) != 0 && GetCapture() == h {
+        if (DRAG.replace(0) != 0 || MIX_DRAG.replace(None).is_some()) && GetCapture() == h {
             ReleaseCapture();
         }
         repaint_bar(); // the search pill drops the typed text
@@ -1061,7 +1079,7 @@ unsafe fn resize_state_panel(hw: HWND, k: Kind) {
 }
 
 unsafe fn begin_state_reads(hw: HWND, k: Kind) {
-    if !matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt) {
+    if !matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Mixer) {
         return;
     }
     READ_GENERATION.set(READ_GENERATION.get() + 1);
@@ -1071,6 +1089,7 @@ unsafe fn begin_state_reads(hw: HWND, k: Kind) {
     QUICK_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Quick);
     BRIGHT_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Quick);
     BT_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Bt);
+    MIX_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Mixer);
     deliver_reads(hw, k);
 }
 
@@ -1124,7 +1143,7 @@ fn flyout_x(k: Kind, w: i32, sw: i32, bar_x: i32, bar_w: i32, start_left: bool, 
         Kind::Start if start_left => bar_x,
         Kind::Start => bar_x + (bar_w - w) / 2,
         Kind::Menu => menu_x,
-        Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Cal => bar_x + bar_w - w,
+        Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Cal | Kind::Mixer => bar_x + bar_w - w,
     };
     raw.min(hi).max(margin)
 }
@@ -1184,6 +1203,11 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
                 // a refusal that came back after the last panel closed is old news: do not open Settings for it now
                 crate::quick::take_radio_denied();
                 crate::quick::refresh();
+            }
+            Kind::Mixer => {
+                // refresh on open: no app or output from a previous opening
+                MIX.set(MixState::default());
+                MIX_DRAG.set(None);
             }
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
@@ -1284,6 +1308,9 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
+        if k == Kind::Mixer {
+            SetTimer(hw, 1, 250, None); // the level meters, and apps that come or go
+        }
         SetTimer(hw, 3, 15, None);
     }
 }
@@ -1295,6 +1322,8 @@ unsafe fn slide(a: Act, x: i32, rect: RECT) {
     let f = ((x - left) as f32 / len as f32).clamp(0.0, 1.0);
     if a == Act::VolSlide {
         set_volume((f * 100.0).round() as i32);
+    } else if let Act::MixSlide(i) = a {
+        mix_set_volume(i, f);
     } else {
         // the screen follows the drag, not only the release: write each level the pointer passes (#558)
         let (v, write) = crate::slider::brightness_at(BRIGHT.get(), x, left, len);
@@ -1531,6 +1560,27 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         Act::Outputs => output_menu(true),
+        Act::MixOut(i) => {
+            // switch the output and stay: the list and the app rows refresh under the pointer
+            let dev = MIX.with_borrow(|m| m.outputs.get(i).cloned());
+            if let Some((id, _, default)) = dev {
+                if !default && !winrust_common::audio::set_default(&id) {
+                    let msg = t!("Не удалось сменить устройство вывода", "Could not switch audio output", ja: "音声出力を切り替えられませんでした", pt: "Não foi possível trocar a saída de áudio", zh: "切换音频输出失败，请检查设备连接", es: "No se pudo cambiar la salida de audio", de: "Audioausgabe konnte nicht gewechselt werden", fr: "Impossible de changer la sortie audio", tr: "Ses çıkışı değiştirilemedi", tw: "切換音訊輸出失敗，請檢查裝置連線", cs: "Zvukový výstup se nepodařilo přepnout", ko: "오디오 출력을 전환하지 못했습니다");
+                    MessageBoxW(FH.get(), wide(msg).as_ptr(), wide(output_title()).as_ptr(), MB_OK | MB_ICONWARNING);
+                }
+                MIX_READ.with_borrow_mut(|slot| slot.requested = true);
+                deliver_reads(FH.get(), Kind::Mixer);
+            }
+        }
+        Act::MixMute(i) => {
+            mix_toggle_mute(i);
+        }
+        Act::MixSlide(i) => {
+            MIX_DRAG.set(Some(i));
+            SetCapture(FH.get());
+            slide(a, x, rect);
+        }
+        Act::MixFull => run_act(Act::Mixer, rect, x),
         Act::Menu(i) => pick_menu(i as usize),
         Act::MenuClose(i) => {
             close();
@@ -2339,7 +2389,10 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if k == Kind::Bt {
                 BT_READ.with_borrow_mut(|slot| slot.requested = true);
             }
-            if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt) {
+            if k == Kind::Mixer {
+                MIX_READ.with_borrow_mut(|slot| slot.requested = true);
+            }
+            if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Mixer) {
                 deliver_reads(hw, k);
             }
             InvalidateRect(hw, null(), 0);
@@ -2385,7 +2438,12 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     slide(a, x, rc);
                 }
             }
-            if DRAG.get() != 0 {
+            if let Some(i) = MIX_DRAG.get() {
+                if let Some((rc, a)) = rects(k).into_iter().find(|(_, a)| *a == Act::MixSlide(i)) {
+                    slide(a, x, rc);
+                }
+            }
+            if DRAG.get() != 0 || MIX_DRAG.get().is_some() {
                 InvalidateRect(hw, null(), 0);
             } else if !PIN_DRAG.get().is_some_and(|d| d.active) && now_ms().saturating_sub(T0.get()) >= 220 {
                 let o = act_at(k, x, y).map(|a| a.1);
@@ -2499,6 +2557,9 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if FLY.get().is_some() {
                     InvalidateRect(hw, null(), 0);
                 }
+            }
+            if MIX_DRAG.replace(None).is_some() {
+                ReleaseCapture();
             }
             let d = DRAG.replace(0);
             if d != 0 {

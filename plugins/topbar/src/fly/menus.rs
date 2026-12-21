@@ -310,7 +310,7 @@ unsafe fn app_menu_path_inner(hw: HWND, path: &str, app_idx: Option<usize>, x: i
 }
 
 pub(super) fn output_title() -> &'static str {
-    t!("Вывод звука", "Audio output", ja: "音声出力", pt: "Saída de áudio", zh: "音频输出")
+    t!("Вывод звука", "Audio output", ja: "音声出力", pt: "Saída de áudio", zh: "音频输出", es: "Salida de audio", de: "Audioausgabe", fr: "Sortie audio", tr: "Ses çıkışı", tw: "音訊輸出", cs: "Zvukový výstup", ko: "오디오 출력")
 }
 
 pub(super) fn output_items(devices: &[winrust_common::audio::Dev]) -> Vec<MItem> {

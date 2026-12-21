@@ -624,11 +624,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 });
             }
         },
-        // right click on the speaker: straight to the list of sound outputs
-        VOL_I if !left => {
-            fly::close_now();
-            fly::output_menu(false);
-        }
+        // right click on the speaker: the mixer flyout (outputs + one slider per app); left stays quick settings
+        VOL_I if !left => fly::toggle_click(fly::Kind::Mixer),
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
         CLOCK | BELL if left => fly::toggle_click(fly::Kind::Cal), // the notifications are under the calendar
         CLOCK => clock_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), CLOCK)), // right click: date and time and notifications (#126)

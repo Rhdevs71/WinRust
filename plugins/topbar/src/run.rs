@@ -365,6 +365,15 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Open files / Show desktop / Open settings / Open terminal: handled in this elevated hook
             // (default Win+E / Win+D / Win+I / Win+T)
             if let Some(act) = match_shell_hook(&sc::cached_table(), cur, k.vkCode) {
+                // Win+E with no active replacement file manager and Explorer still the shell is not ours
+                // to eat: passing it through lets Explorer (or a third-party handler like Arke, #1070)
+                // answer it. A remapped binding stays ours, and with Explorer replaced there is nobody
+                // to pass to, so the fallback below still opens a file manager.
+                let replacement_active = act == ShellHook::Files && winrust_common::replacement_file_manager().is_some();
+                if files_passthrough(act, sc::cached(Action::ShellOpenFiles) == Action::ShellOpenFiles.default(), EXPLORER_UP.load(Relaxed), replacement_active) {
+                    WIN_ALONE.store(false, Relaxed); // a chord, not a lone Win press: no Start on release
+                    return CallNextHookEx(null_mut(), n, w, l);
+                }
                 if !sc::is_modifier_vk(k.vkCode) {
                     if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
                         eat_win();
@@ -525,6 +534,13 @@ fn match_shell_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32) -> Option
     ]
     .into_iter()
     .find_map(|(act, hook)| table[act as usize].matches(cur, vk).then_some(hook))
+}
+
+/// Whether a shell-hook chord is handed to the system instead of eaten (#1070): only the default
+/// Win+E, only while Explorer is the shell to receive it, and only when no replacement file
+/// manager is active to open instead. Pure, so it is testable.
+fn files_passthrough(act: ShellHook, configured_is_default: bool, explorer_up: bool, replacement_active: bool) -> bool {
+    act == ShellHook::Files && configured_is_default && explorer_up && !replacement_active
 }
 
 fn match_window_mgmt_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32, explorer_up: bool) -> Option<(u32, usize, isize)> {
@@ -756,6 +772,19 @@ mod tests {
         let mut off = t;
         off[Action::ShellOpenTerminal as usize] = NONE;
         assert_eq!(match_shell_hook(&off, MOD_WIN, b'T' as u32), None);
+    }
+
+    #[test]
+    fn win_e_passes_through_only_without_a_replacement_and_with_explorer_up() {
+        use super::{files_passthrough, ShellHook};
+        // the #1070 machine: default Win+E, Explorer is the shell, rust-explorer not the replacement
+        assert!(files_passthrough(ShellHook::Files, true, true, false));
+        assert!(!files_passthrough(ShellHook::Files, true, true, true), "replacement active: ours to open");
+        assert!(!files_passthrough(ShellHook::Files, true, false, false), "Explorer replaced: nobody to pass to");
+        assert!(!files_passthrough(ShellHook::Files, false, true, false), "remapped binding stays ours");
+        assert!(!files_passthrough(ShellHook::Desktop, true, true, false));
+        assert!(!files_passthrough(ShellHook::Settings, true, true, false));
+        assert!(!files_passthrough(ShellHook::Terminal, true, true, false));
     }
 }
 

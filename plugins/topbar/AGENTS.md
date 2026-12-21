@@ -35,7 +35,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `grouping.rs` | Which taskbar buttons windows share. One button per app, but a generic host process (Store apps in Application |
 | `hist.rs` | Win+V without Explorer (#171): the bar listens to the clipboard and keeps the last texts copied; Win+V lists t |
 | `icon_contrast.rs` | readable variants of tray and app icons |
-| `island.rs` | the Dynamic Island, a pill (or a notch hanging from the top edge) in the middle of the top of the primary scre |
+| `island.rs` | the Dynamic Island, a pill (or a notch hanging from the top edge) in the middle of the top of the primary screen: HUD flashes, expanded music/clock + buttons, and live activities by priority (TeleDrive transfer from `%APPDATA%\WinRust\island-activity.txt` / growing Downloads partial > timer > music > last notification > system warning) in the compact pill and as a clickable strip under the expanded island; island options reload live via `options::reload_island_opts` on the style broadcast (`personal_ui::tick`); the `island_*` personalisation fields are snapshotted via `personal_ui::cfg()` into `Prefs` (position/size/material/colour/animation/expression face/show switches/priority preset/fullscreen/maximized/strip click, all defaulting to the old behaviour; size scales through this module's own `sc()`) |
 | `lang.rs` | the keyboard layout button |
 | `launch.rs` | starting our other programs and media keys. |
 | `link.rs` | Which network icon the bar shows: the connection in use, not just any adapter that happens to be connected. Pu |
@@ -67,7 +67,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `touchpad.rs` | the precision touchpad's contacts through Raw Input, put together into frames for `gesture.rs`; acts on a recognized swipe. |
 | `tray.rs` | the tray host and its icons |
 | `tray_icon.rs` | The rule for a tray icon update (NIF_ICON), kept free of Windows types so it can be tested on any host. |
-| `desk.rs` | desktop widget cards (clock, calendar, weather, agenda, network, note, system, photos) behind the icons when locked; all twelve cards also follow personal.txt switches (analog/digital clock, calendar, weather, system, disk, network, music, agenda, photo, countdown, note). |
+| `desk.rs` | desktop widget cards behind the icons when locked: the twelve classic cards (analog/digital clock, calendar, weather, system, disk, network, music, agenda, photo, countdown, note) plus eight drawn scene cards (sun/moon by the hour, vinyl that spins with the music, CPU/RAM orbit, polaroid on the photo folder, a plant that grows by the day, aquarium, countdown rocket, living weather); all twenty follow personal.txt switches and per-card scale (70–150%), shape (rounded/pill/square/round) and accent (theme/blue/pink/green/amber/violet/mono) from the choices file. |
 | `weather.rs` | Open-Meteo over WinHTTP, half-hour cache, stale marking; automatic location opt-in (`weather-auto=1`, Windows Geolocator permission, typed place wins). |
 | `decl.rs` | third-party declarative widgets (`.wrwidget` text only, no command/network), master + per-widget allowance, off by default. |
 | `widgetcfg.rs` | widget choices/order/placement text file: pure, tested. |

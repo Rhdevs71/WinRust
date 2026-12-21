@@ -42,8 +42,16 @@ pub(super) fn approach(v: f32, target: f32, dt: f32, speed: f32) -> f32 {
 }
 
 fn animations() -> bool {
+    // asked once a second, not once a frame: it is a system call in paint
+    thread_local! { static CACHE: std::cell::Cell<Option<(Instant, bool)>> = const { std::cell::Cell::new(None) } }
+    if let Some((at, on)) = CACHE.get() {
+        if at.elapsed() < std::time::Duration::from_secs(1) {
+            return on;
+        }
+    }
     let mut on: i32 = 1;
     unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as _, 0) };
+    CACHE.set(Some((Instant::now(), on != 0)));
     on != 0
 }
 
@@ -153,7 +161,9 @@ fn argb(color: u32, a: f32) -> u32 {
 unsafe fn rounded(x: f32, y: f32, w: f32, h: f32, d: f32) -> *mut GpPath {
     unsafe {
         let mut path = null_mut();
-        GdipCreatePath(FillModeAlternate, &mut path);
+        if GdipCreatePath(FillModeAlternate, &mut path) != Ok || path.is_null() {
+            return null_mut();
+        }
         let d = d.min(w).min(h).max(0.1);
         GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
         GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
@@ -166,17 +176,23 @@ unsafe fn rounded(x: f32, y: f32, w: f32, h: f32, d: f32) -> *mut GpPath {
 
 unsafe fn fill(g: *mut GpGraphics, path: *mut GpPath, color: u32) {
     unsafe {
+        if path.is_null() {
+            return;
+        }
         let mut br = null_mut();
-        GdipCreateSolidFill(color, &mut br);
-        GdipFillPath(g, br as *mut GpBrush, path);
-        GdipDeleteBrush(br as *mut GpBrush);
+        if GdipCreateSolidFill(color, &mut br) == Ok && !br.is_null() {
+            GdipFillPath(g, br as *mut GpBrush, path);
+            GdipDeleteBrush(br as *mut GpBrush);
+        }
     }
 }
 
 unsafe fn seg_path(segs: &[Seg], x: f32, y: f32, k: f32) -> *mut GpPath {
     unsafe {
         let mut path = null_mut();
-        GdipCreatePath(FillModeAlternate, &mut path);
+        if GdipCreatePath(FillModeAlternate, &mut path) != Ok || path.is_null() {
+            return null_mut();
+        }
         let at = |px: f32, py: f32| (x + px * k, y + py * k);
         let mut pen = (0.0, 0.0);
         for s in segs {
@@ -212,32 +228,27 @@ unsafe fn draw_segs(g: *mut GpGraphics, segs: &[Seg], x: f32, y: f32, k: f32, in
             return;
         }
         let path = seg_path(segs, x, y, k);
+        if path.is_null() {
+            return;
+        }
         if filled {
             fill(g, path, ink);
         }
         let mut pen = null_mut();
-        GdipCreatePen1(ink, width, UnitPixel, &mut pen);
-        GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
-        GdipSetPenLineJoin(pen, LineJoinRound);
-        GdipDrawPath(g, pen, path);
-        GdipDeletePen(pen);
+        if GdipCreatePen1(ink, width, UnitPixel, &mut pen) == Ok && !pen.is_null() {
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipDrawPath(g, pen, path);
+            GdipDeletePen(pen);
+        }
         GdipDeletePath(path);
     }
 }
 
+/// The paint's shared GDI+ graphics (draw::gp): one per paint, not one per
+/// icon or mark. None when GDI+ never started: no GDI+ call is allowed then.
 unsafe fn canvas(dc: HDC) -> Option<*mut GpGraphics> {
-    if !draw::gdiplus_ok() {
-        return None; // no GDI+ call is allowed before a successful startup
-    }
-    unsafe {
-        let mut g = null_mut();
-        if GdipCreateFromHDC(dc, &mut g) != Ok || g.is_null() {
-            return None;
-        }
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-        Some(g)
-    }
+    unsafe { draw::gp(dc) }
 }
 
 /// A small vector mark (`glyphs::SEARCH`, `STAR`, a chevron...) centred on
@@ -247,7 +258,6 @@ pub(super) unsafe fn mark(dc: HDC, segs: &[Seg], filled: bool, cx: f32, cy: f32,
         let Some(g) = canvas(dc) else { return };
         let k = s / 24.0;
         draw_segs(g, segs, cx - 12.0 * k, cy - 12.0 * k, k, argb(color, 1.0), filled, (1.9 * k).max(1.2));
-        GdipDeleteGraphics(g);
     }
 }
 
@@ -256,10 +266,7 @@ pub(super) unsafe fn mark(dc: HDC, segs: &[Seg], filled: bool, cx: f32, cy: f32,
 pub(super) unsafe fn icon(dc: HDC, i: usize, cx: f32, cy: f32, s: f32, alpha: f32, mono: Option<u32>) {
     unsafe {
         let Some(g) = canvas(dc) else { return };
-        let Some(gl) = GLYPHS.get(i) else {
-            GdipDeleteGraphics(g);
-            return;
-        };
+        let Some(gl) = GLYPHS.get(i) else { return };
         if let Some(ink) = mono {
             let k = s * 0.86 / 24.0;
             let c = argb(ink, alpha);
@@ -270,30 +277,32 @@ pub(super) unsafe fn icon(dc: HDC, i: usize, cx: f32, cy: f32, s: f32, alpha: f3
             let tile = ICONS.get(i).copied().unwrap_or(0x808080);
             let face = rounded(cx - s / 2.0, cy - s / 2.0, s, s, s * 0.28);
             fill(g, face, argb(tile, alpha));
-            GdipDeletePath(face);
+            if !face.is_null() {
+                GdipDeletePath(face);
+            }
             let k = s * 0.68 / 24.0;
             let white = argb(0xFF_FFFF, alpha);
             let width = if gl.body.is_empty() { 2.2 } else { 1.8 } * k;
             draw_segs(g, gl.body, cx - 12.0 * k, cy - 12.0 * k, k, white, true, width);
             draw_segs(g, gl.detail, cx - 12.0 * k, cy - 12.0 * k, k, if gl.cut { argb(tile, alpha) } else { white }, false, width);
         }
-        GdipDeleteGraphics(g);
     }
 }
 
 /// Lays `color` over `r` with opacity `a`: fading what is under it, GDI text included.
 pub(super) unsafe fn veil(dc: HDC, r: RECT, color: u32, a: f32, d: i32) {
     unsafe {
-        let mut g = null_mut();
-        if a <= 0.0 || GdipCreateFromHDC(dc, &mut g) != Ok {
+        // through the shared graphics, which also keeps the GDI+ startup
+        // guard this call used to skip: a failed startup must not be called
+        if a <= 0.0 {
             return;
         }
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf); // no seams at the edges of a square veil
+        let Some(g) = canvas(dc) else { return };
         let p = rounded(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, d as f32);
         fill(g, p, argb(color, a));
-        GdipDeletePath(p);
-        GdipDeleteGraphics(g);
+        if !p.is_null() {
+            GdipDeletePath(p);
+        }
     }
 }
 

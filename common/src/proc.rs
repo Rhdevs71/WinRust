@@ -46,6 +46,18 @@ pub fn list() -> Vec<(u32, String)> {
     v
 }
 
+/// `(pid, parent pid, exe name)` of every running process, from the same one snapshot as [`list`]: a caller that
+/// needs the running names, a shell Explorer and its children together (rs-shell's boot watch, every 500 ms while
+/// Explorer may still be starting the autostart) pays for one snapshot per look, not three.
+pub fn family() -> Vec<(u32, u32, String)> {
+    let mut v = vec![];
+    each(|e| {
+        let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+        v.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
+    });
+    v
+}
+
 /// Pids of the running processes that one of `parents` started.
 pub fn children(parents: &[u32]) -> Vec<u32> {
     let mut v = vec![];
@@ -150,7 +162,12 @@ fn is_shell_cmdline(c: &str) -> bool {
 
 /// Pids of the explorer.exe processes that are a shell.
 pub fn shell_explorers() -> Vec<u32> {
-    pids("explorer.exe").into_iter().filter(|&p| cmdline(p).is_some_and(|c| is_shell_cmdline(&c))).collect()
+    shell_explorers_in(&family())
+}
+
+/// [`shell_explorers`] over a snapshot the caller already took; the command line is still read per explorer.exe.
+pub fn shell_explorers_in(family: &[(u32, u32, String)]) -> Vec<u32> {
+    family.iter().filter(|(_, _, n)| n.eq_ignore_ascii_case("explorer.exe")).map(|(p, _, _)| *p).filter(|&p| cmdline(p).is_some_and(|c| is_shell_cmdline(&c))).collect()
 }
 
 /// How many shell Explorers were ended.

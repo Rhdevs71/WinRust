@@ -138,9 +138,17 @@ pub(super) fn toggle_row(label: &str, key: &str, name: &'static str, on_when: u3
 }
 
 pub(super) fn display_rows() -> Vec<Row> {
+    // Rows come from the display helper's snapshot (display.rs); building
+    // them runs no native display call on this thread. Until the first
+    // snapshot lands the page says so instead of reading the driver here.
+    display::refresh_async(false);
     let head = |s: &str| Row::Header(s.into());
     let mut rows = vec![head(t!("Дисплеи", "Displays", ja: "ディスプレイ", pt: "Telas", zh: "显示器", es: "Pantallas", de: "Bildschirme", fr: "Écrans", tr: "Ekranlar", tw: "顯示器", ko: "디스플레이"))];
-    if display::layout().len() > 1 {
+    let snap = display::snapshot();
+    if snap.is_none() {
+        rows.push(Row::Info(t!("Дисплеи", "Displays", ja: "ディスプレイ", pt: "Telas", zh: "显示器", cs: "Displeje", es: "Pantallas", de: "Bildschirme", fr: "Écrans", tr: "Ekranlar", tw: "顯示器", ko: "디스플레이").into(), t!("проверка…", "checking…", ja: "確認中…", pt: "verificando…", zh: "正在检查…", cs: "kontrola…", es: "comprobando…", de: "Prüfung läuft …", fr: "vérification…", tr: "kontrol ediliyor…", tw: "正在檢查…", ko: "확인 중…").into()));
+    }
+    if snap.as_ref().is_some_and(|s| s.layout.len() > 1) {
         rows.extend((0..4).map(Row::Arrange));
     }
     rows.extend([
@@ -155,7 +163,7 @@ pub(super) fn display_rows() -> Vec<Row> {
         Row::Switch(t!("HDR", "HDR", ja: "HDR", pt: "HDR", zh: "HDR").into(), hdr_on(), Op::Hdr),
     ]);
     // the topbar's bar on a second display, or none there; the main display always keeps its own
-    if display::layout().len() > 1 && topbar_installed() {
+    if snap.as_ref().is_some_and(|s| s.layout.len() > 1) && topbar_installed() {
         rows.push(Row::Switch(t!("Панель задач на этом дисплее", "Taskbar on this display", ja: "このディスプレイにタスクバーを表示", pt: "Barra de tarefas nesta tela", zh: "在此显示器上显示任务栏", es: "Barra de tareas en esta pantalla", de: "Taskleiste auf diesem Bildschirm", fr: "Barre des tâches sur cet écran", tr: "Bu ekranda görev çubuğu", tw: "在此顯示器上顯示工作列", ko: "이 디스플레이에 작업 표시줄 표시").into(), bar_here_on(), Op::BarHere));
     }
     rows.extend([
@@ -229,7 +237,13 @@ pub(super) fn sound_rows() -> Vec<Row> {
     if st.known && !st.routing {
         rows.push(Row::Info(
             t!("Вывод для каждого приложения", "Output per app", ja: "アプリごとの出力", pt: "Saída por app", zh: "每个应用的输出", cs: "Výstup pro každou aplikaci", es: "Salida por aplicación", de: "Ausgabe pro App", fr: "Sortie par application", tr: "Uygulama başına çıkış", tw: "每個應用程式的輸出", ko: "앱별 출력").into(),
-            t!("недоступно на этом компьютере", "not available on this PC", ja: "この PC では利用できません", pt: "indisponível neste PC", zh: "此电脑上不可用", cs: "na tomto počítači není k dispozici", es: "no disponible en este PC", de: "auf diesem PC nicht verfügbar", fr: "indisponible sur ce PC", tr: "bu bilgisayarda kullanılamıyor", tw: "此電腦上無法使用", ko: "이 PC에서는 사용할 수 없음").into(),
+            // the reason, not a shrug: each code is a different Windows answer
+            match st.routing_reason.as_str() {
+                "unknown-guid" => t!("эта сборка Windows отвечает незнакомым интерфейсом маршрутизации", "this Windows build answers with an unknown routing interface", ja: "この Windows ビルドは未知のルーティング インターフェイスで応答します", pt: "esta build do Windows responde com uma interface de roteamento desconhecida", zh: "此 Windows 版本返回了未知的路由接口", cs: "tato verze Windows odpovídá neznámým rozhraním směrování", es: "esta compilación de Windows responde con una interfaz de enrutamiento desconocida", de: "diese Windows-Version antwortet mit einer unbekannten Routing-Schnittstelle", fr: "cette version de Windows répond avec une interface de routage inconnue", tr: "bu Windows sürümü bilinmeyen bir yönlendirme arabirimiyle yanıt veriyor", tw: "此 Windows 版本傳回未知的路由介面", ko: "이 Windows 빌드는 알 수 없는 라우팅 인터페이스로 응답합니다"),
+                "helper-dead" => t!("служба маршрутизации Windows не ответила", "the Windows routing service did not answer", ja: "Windows のルーティング サービスが応答しませんでした", pt: "o serviço de roteamento do Windows não respondeu", zh: "Windows 路由服务没有响应", cs: "služba směrování Windows neodpověděla", es: "el servicio de enrutamiento de Windows no respondió", de: "der Windows-Routingdienst hat nicht geantwortet", fr: "le service de routage Windows n’a pas répondu", tr: "Windows yönlendirme hizmeti yanıt vermedi", tw: "Windows 路由服務沒有回應", ko: "Windows 라우팅 서비스가 응답하지 않았습니다"),
+                _ => t!("Windows не предоставляет маршрутизацию по приложениям на этом компьютере", "Windows does not offer per-app routing on this PC", ja: "この PC では Windows がアプリごとのルーティングを提供していません", pt: "o Windows não oferece roteamento por app neste PC", zh: "此电脑上的 Windows 不提供按应用路由", cs: "Windows na tomto počítači nenabízí směrování podle aplikací", es: "Windows no ofrece enrutamiento por aplicación en este PC", de: "Windows bietet auf diesem PC kein Routing pro App an", fr: "Windows ne propose pas le routage par application sur ce PC", tr: "Windows bu bilgisayarda uygulama başına yönlendirme sunmuyor", tw: "此電腦上的 Windows 不提供依應用程式路由", ko: "이 PC의 Windows는 앱별 라우팅을 제공하지 않습니다"),
+            }
+            .into(),
         ));
     }
     rows.extend([
@@ -727,6 +741,7 @@ fn personalization_base() -> Vec<Row> {
         toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色", cs: "Barva zvýraznění v záhlavích oken", es: "Color de énfasis en las barras de título", de: "Akzentfarbe auf Titelleisten", fr: "Couleur d’accentuation des barres de titre", tr: "Başlık çubuklarında vurgu rengi", tw: "標題列上的輔色", ko: "제목 표시줄에 강조 색상 표시"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
     ]);
     rows.extend(look::bar_rows());
+    rows.extend(personal::rows());
     rows.extend([
         head(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", cs: "Jazyk", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어")),
         Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", cs: "Jazyk rozhraní", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어").into(), lang_text(), Op::UiLang),

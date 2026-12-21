@@ -4,7 +4,7 @@
 //! nothing and only re-checks the file's mtime on its 30 s timer.
 use super::*;
 use std::time::SystemTime;
-use winrust_common::personal::{self, Corner, HotCornerAction, MoodProfile, PersonalConfig, Rgb};
+use winrust_common::personal::{self, BarEffect, Corner, HotCornerAction, MoodProfile, PersonalConfig, Rgb};
 
 pub(super) const TICK_TIMER: usize = 47; // 41..46 are the dock width, previews, glass, edge, host and resume timers
 pub(super) const CORNER_TIMER: usize = 48; // only runs while hot corners or the panic button are on
@@ -38,14 +38,24 @@ thread_local! {
 
 /// Re-reads personal.txt when its mtime moved (a deleted file is the all-off default again).
 /// A changed config forgets what was applied, so the new choices land on the next tick.
-fn reload() {
+fn reload() -> bool {
     let path = i18n::style::data_file("personal.txt");
     let mtime = path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     STATE.with_borrow_mut(|st| {
         if st.loaded && st.mtime == mtime {
-            return;
+            return false;
         }
-        st.cfg = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(PersonalConfig::default, |t| PersonalConfig::from_text(&t));
+        // bounded: a planted giant file is not read whole on the tick
+        let text = path.as_ref().and_then(|p| {
+            use std::io::Read;
+            if std::fs::metadata(p).map_or(true, |m| !m.is_file() || m.len() > 1024 * 1024) {
+                return None;
+            }
+            let mut t = String::new();
+            std::fs::File::open(p).ok()?.take(1024 * 1024).read_to_string(&mut t).ok()?;
+            Some(t)
+        });
+        st.cfg = text.map_or_else(PersonalConfig::default, |t| PersonalConfig::from_text(&t));
         st.mtime = mtime;
         st.loaded = true;
         st.dark_applied = None;
@@ -57,7 +67,30 @@ fn reload() {
             (st.cfg.macos_mission_control as u8) | (st.cfg.macos_launchpad as u8) << 1 | (st.cfg.macos_spotlight as u8) << 2,
             Relaxed,
         );
-    });
+        true
+    })
+}
+
+/// The taskbar material for the shell state paint is in: Start open wins,
+/// then any open (not minimized) window, else the desktop. Returns the
+/// effect with its background opacity and tint strength, percent.
+pub(super) fn bar_effect(start_open: bool, window_open: bool) -> (BarEffect, u8, u8) {
+    STATE.with_borrow(|st| {
+        let effect = if start_open {
+            st.cfg.bar_effect_start
+        } else if window_open {
+            st.cfg.bar_effect_window
+        } else {
+            st.cfg.bar_effect_desktop
+        };
+        (effect, st.cfg.bar_effect_opacity_pct, st.cfg.bar_tint_pct)
+    })
+}
+
+/// Any state has an effect: the bar then needs per-pixel alpha even at
+/// 100 % bar opacity, so apply_opacity asks this.
+pub(super) fn any_bar_effect() -> bool {
+    STATE.with_borrow(|st| st.cfg.bar_effect_desktop != BarEffect::Off || st.cfg.bar_effect_window != BarEffect::Off || st.cfg.bar_effect_start != BarEffect::Off)
 }
 
 pub(super) fn cfg() -> PersonalConfig {
@@ -92,7 +125,7 @@ pub(super) fn stack_folders() -> Vec<PathBuf> {
 /// (round-tripped through the model, so every other choice in the file survives).
 pub(super) fn hide_widget(kind: crate::widgetcfg::DeskWidget) {
     use crate::widgetcfg::DeskWidget;
-    reload();
+    let _ = reload();
     let mut cfg = cfg();
     let slot = match kind {
         DeskWidget::Clock => &mut cfg.widget_clock,
@@ -100,7 +133,21 @@ pub(super) fn hide_widget(kind: crate::widgetcfg::DeskWidget) {
         DeskWidget::Weather => &mut cfg.widget_weather,
         DeskWidget::Agenda => &mut cfg.widget_agenda,
         DeskWidget::Network => &mut cfg.widget_network,
-        DeskWidget::Note | DeskWidget::System | DeskWidget::Photo => return,
+        DeskWidget::Note => &mut cfg.widget_note,
+        DeskWidget::System => &mut cfg.widget_system,
+        DeskWidget::Photo => &mut cfg.widget_photo,
+        DeskWidget::AnalogClock => &mut cfg.widget_analog_clock,
+        DeskWidget::Disk => &mut cfg.widget_disk,
+        DeskWidget::Music => &mut cfg.widget_music,
+        DeskWidget::Countdown => &mut cfg.widget_countdown,
+        DeskWidget::SunMoon => &mut cfg.widget_sun_moon,
+        DeskWidget::Vinyl => &mut cfg.widget_vinyl,
+        DeskWidget::Orbit => &mut cfg.widget_orbit,
+        DeskWidget::Polaroid => &mut cfg.widget_polaroid,
+        DeskWidget::Plant => &mut cfg.widget_plant,
+        DeskWidget::Aquarium => &mut cfg.widget_aquarium,
+        DeskWidget::Rocket => &mut cfg.widget_rocket,
+        DeskWidget::LivingWeather => &mut cfg.widget_living_weather,
     };
     if !*slot {
         return;
@@ -234,7 +281,17 @@ pub(super) unsafe fn init(hwnd: HWND) {
 /// Every 5 s: reload the config if it changed, then put the switched-on choices on screen.
 /// Each feature writes only when its phase/profile/wallpaper actually changed.
 pub(super) unsafe fn tick(hwnd: HWND) {
-    reload();
+    // Settings presets write the island's option files and broadcast the style change,
+    // which lands here: the island follows at once (and this 5 s tick is the safety net)
+    if crate::reload_island_opts() {
+        crate::island::update();
+    }
+    if reload() {
+        // a Settings toggle lands now, not at the next repaint: the bar
+        // material and the desk cards follow the file that just changed
+        crate::settings::apply_opacity(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+    }
     let cfg = cfg();
     if cfg.scheduled_theme {
         let dark = cfg.schedule.dark_at(now_minute());
@@ -273,7 +330,7 @@ pub(super) unsafe fn tick(hwnd: HWND) {
 /// The 200 ms corner watch, running only while hot corners or the panic button are on.
 /// A corner fires once after the pointer rests in it ~350 ms, then not again until it leaves.
 pub(super) unsafe fn corner_tick(hwnd: HWND) {
-    reload(); // switching the feature off stops this timer within one tick, not 30 s
+    let _ = reload(); // switching the feature off stops this timer within one tick, not 30 s
     let cfg = cfg();
     if !cfg.hot_corners && !cfg.panic_button {
         KillTimer(hwnd, CORNER_TIMER);

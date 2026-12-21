@@ -16,11 +16,12 @@ shell, no strings run as commands.
 | `home.rs`, `glyphs.rs` | the pages' own flat vector icons and small marks (no emoji, no icon font), hover/scroll animation |
 | `labels.rs`, `prompts.rs` | current values as text; text prompt and Wi-Fi dialogs |
 | `sys.rs` | registry reads and writes |
-| `display.rs` | resolution, refresh rate, orientation, scale, HDR, night light |
-| `audio.rs` | volume, mute, device lists, the custom volume mixer (per-app slider/mute/meter on every output device, mix format, per-app output choice via the GUID-validated undocumented AudioPolicyConfig factory, called only in a `--audio-route` helper copy killed on a 3 s timeout; unknown GUID or a dead helper = routing unavailable row). All reading runs on one background worker with a generation (`refresh_async`, result as `WM_SOUND`: meters repaint, changed rows rebuild from state); the window never enumerates sessions |
+| `display.rs` | resolution, refresh rate, orientation, scale, HDR, night light. Page-open/refresh/paint reads come from a `--display-probe` helper snapshot (3 s timeout, coalesced, `WM_DISPLAY`); only user-clicked changes call Windows directly. Paint never enumerates displays |
+| `audio.rs` | volume, mute, device lists, the custom volume mixer (per-app slider/mute/meter on every output device, mix format, per-app output choice via the GUID-validated undocumented AudioPolicyConfig factory, called only in a `--audio-route` helper copy killed on a 3 s timeout. Activation asks for each known factory IID directly first (build 19041 refuses IInspectable activation), then AudioSes.dll `DllGetActivationFactory`, then IInspectable + GetIids; device ids are wrapped to the persisted SWD/MMDEVAPI form and read back. Unknown GUID, missing factory or a dead helper = routing unavailable row with that reason; `RoGetActivationFactory` is loaded from combase.dll at run time, never a `#[link(name = "combase")]` import — combase.lib is not on the CI linker's search path, LNK1181). All reading runs on one background worker with a generation (`refresh_async`, result as `WM_SOUND`: meters repaint, changed rows rebuild from state); the window never enumerates sessions |
 | `net.rs`, `wifi.rs`, `hotspot.rs`, `bt.rs` | adapters (per-adapter DNS change: automatic/preset/manual via SetInterfaceDnsSettings, UAC helper `--dns`, old NameServer backed up), WLAN API, mobile hotspot, Bluetooth and airplane mode |
 | `power.rs` | battery, power plan, drive space, battery-saver/hibernate state, fast-startup switch (UAC helper `--power`) |
 | `security.rs`, `wu.rs` | Security Center and Defender; Windows Update Agent and the pause-updates switch (UAC helper `--wu-pause`) |
+| `personal.rs` | one-click macOS / Windows style presets (ids 70/71, honest Mixed state), Dynamic Island full settings (72-75 on/quiet/shape/rest in `%APPDATA%\topbar-island*.txt`, 0 deletes the file; 100-114 position/size/material/colour/animation/expression/activity switches/priority/fullscreen/maximised/click as `island-*` keys in personal.txt), desktop widgets incl. the eight creative ones (80-87), per-widget customise (88-95: `widget-customize-target` picks one of the 20 cards, then its accent/shape/scale/opacity/position/lock/click-through), taskbar material per shell state, macOS surfaces: line-edits `%ProgramData%\WinRust\personal.txt` (preserving unknown keys) and `%APPDATA%\topbar-widgets.txt` (`desk.<name>` = on,locked,click,monitor,rx,ry,opacity,scale,shape,accent; old seven-field lines parse with defaults), writes verified by read-back, style broadcast so the topbar applies without restart |
 | `live.rs` | video wallpapers from the Wallpaper Engine Workshop (played by `plugins/rs-wallpaper`) |
 | `thumbs.rs` | the Personalization pictures (wallpaper preview, live-wallpaper frames): disk cache plus a helper copy of this exe (`--thumb`) that runs the shell thumbnail handler and GDI+ away from the window |
 | `ext.rs`, `menu.rs` | proxy, VPN, disk cleanup; the right-click menu extensions |
@@ -51,11 +52,11 @@ small bounded scanner in `live.rs`, never WinRT/COM in-process, and folder enume
 bounded with a shortened-list row when it cuts. Release builds abort on panic, so the
 background reads are kept panic-free rather than relying on `catch_unwind`.
 
-Sound paint and row building read only the worker's last state/snapshot; the meter timer
+Paint shares one GDI+ graphics per frame (keyed by DC + clip, dropped before the DC), a 500 ms theme snapshot and cached text widths/animation state: no file, COM or display enumeration in paint. Sound paint and row building read only the worker's last state/snapshot; the meter timer
 asks the worker (150 ms, coalesced, forced reads replace an older generation) and never
-enumerates on the window thread. The routing factory is asked as IInspectable inside the
-`--audio-route` helper only — asking GetIids through an IUnknown pointer was a call through
-a vtable slot that may not exist, and a fault there now costs the helper. Bluetooth reads
+enumerates on the window thread. The routing factory is asked for by its known IIDs inside the `--audio-route` helper only
+(IInspectable activation is refused on build 19041; GetIids is only ever called through an
+IInspectable pointer, never an IUnknown one), and a fault there costs the helper. Bluetooth reads
 are staged in the background (radio state first, no device enumeration without an adapter
 or with Bluetooth off, then classic + LE paired devices merged with kind/battery when the
 device reports them, connection states in parallel), cached a few seconds, with a

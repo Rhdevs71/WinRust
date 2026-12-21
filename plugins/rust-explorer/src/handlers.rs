@@ -21,7 +21,11 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, tab, 0 as _, inst, ptr::null());
             EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
         }
-        let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
+        // WS_CLIPCHILDREN: the list paints its whole client area (erase, themed
+        // column lines) and must never paint over a child window (its header, the
+        // rename box) — that wipe is what blanked the TeleDrive toolbar when the
+        // TeleDrive view still lived as this list's child.
+        let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT | WS_CLIPCHILDREN };
         let mut glist: HWND = ptr::null_mut();
         let mut pane2: HWND = ptr::null_mut(); // Fase 6 split view's second pane (hidden until toggled on)
         let mut ghiml: isize = 0;
@@ -65,7 +69,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             preview::attach(list);
             // the grouped icon view: a real list view (not LVS_OWNERDATA) because only that draws, folds and unfolds the
             // system's own groups; it is shown instead of `list` while the folder is grouped by date in the icon view
-            glist = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | LVS_ICON | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
+            glist = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_CLIPCHILDREN | LVS_ICON | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             put(glist, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
             // own image list with `GROUP_HEAD_PAD` blank pixels above each picture (see pad_group)
             let gl = ImageList_Create(thumb(), thumb() + ui::sc(GROUP_HEAD_PAD), ILC_COLOR32, 64, 64);
@@ -75,7 +79,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             if single_click() { put(glist, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
             preview::attach(glist);
             // the split view's second pane: same columns and image lists as the first
-            pane2 = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
+            pane2 = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_CLIPCHILDREN | LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             put(pane2, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
             put(pane2, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
             put(pane2, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);

@@ -142,8 +142,13 @@ fn autostart_entries() -> Vec<(String, &'static str, String, bool)> {
 /// Everything the shell should start at logon (Run commands and Startup folder entries), with the source each
 /// came from: Explorer marks the Run pass and the Startup folder pass separately, and the takeover below
 /// launches only the entries of a pass Explorer never ran.
-fn autostart_cmds() -> Vec<(&'static str, String)> {
-    let mut v: Vec<(&'static str, String)> = autostart_entries().into_iter().filter(|(_, _, _, on)| *on).map(|(_, src, c, _)| (src, c)).collect();
+fn autostart_cmds() -> Vec<(&'static str, String)> { autostart_cmds_from(autostart_entries()) }
+
+/// The enabled entries of one scan, filtered as the shell starts them. Split out so the boot watch scans the
+/// registry and Startup folders once and reuses the result for the verdict log, the wait set and the takeover,
+/// instead of rescanning at each of those moments (the last one delayed the takeover launches themselves).
+fn autostart_cmds_from(entries: Vec<(String, &'static str, String, bool)>) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = entries.into_iter().filter(|(_, _, _, on)| *on).map(|(_, src, c, _)| (src, c)).collect();
     // the same program in the 64- and 32-bit keys starts once
     let mut seen = std::collections::HashSet::new();
     v.retain(|(_, c)| seen.insert(c.to_lowercase()));
@@ -169,6 +174,18 @@ fn find_exe(name: &str) -> PathBuf {
 }
 
 fn bar_up() -> bool { unsafe { !FindWindowW(wide("topbar").as_ptr(), std::ptr::null()).is_null() } }
+
+/// The rust-explorer desktop window: class "Progman" (so Wallpaper Engine finds it), title "rs-desktop".
+fn desktop_up() -> bool { unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() } }
+
+/// When this process started: the zero of the `boot +Nms` timing lines, so a slow sign-in can be read stage by
+/// stage from log.txt (which wait held, and for how long) instead of guessed from epoch-second timestamps.
+fn boot_t0() -> Instant {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *T0.get_or_init(Instant::now)
+}
+
+fn log_boot(stage: &str) { log(&format!("boot +{}ms {stage}", boot_t0().elapsed().as_millis())); }
 
 /// Explorer is not the shell, so the dialogs it normally places (Windows' "How do you want to open this file?" chooser,
 /// Properties, ...) can be created at (0,0) or off the monitor and get clipped (#191). Pull a shown top-level window back
@@ -255,19 +272,29 @@ fn run_shell() {
     thread::spawn(set_wallpaper); // the first conversion takes a second or two; do not hold up autostart
     // the desktop first: with no explorer the screen stays black until it is up
     let desktop = dir().join("rust-explorer.exe");
-    // the rust-explorer desktop: class "Progman" (so Wallpaper Engine finds it), title "rs-desktop" (explorer's is "Program Manager")
-    let desktop_up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
     log(&format!("desktop exe {} exists={} up={}", desktop.display(), desktop.exists(), desktop_up()));
     if desktop.exists() && !desktop_up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
-    let list = autostart();
-    log(&format!("autostart: {} entries", list.len()));
-    list.iter().for_each(|c| launch(c));
-    thread::sleep(Duration::from_secs(4)); // topbar may already have been started by its own Run entry
-    set_wallpaper();
-    // no bar yet (its logon task is gone in user mode): start it and its hotkey helper from our folder, with our normal rights
-    if !bar_up() { log(&format!("topbar spawn -> {:?}", quiet(find_exe("topbar.exe")).spawn().map(|_| ()))); }
+    log_boot("shell: desktop spawned");
+    // the autostart launches run beside the bar wait below, not before it: starting a dozen programs one by one
+    // used to hold the bar (and the second wallpaper pass) behind every CreateProcess of the list
+    thread::spawn(|| {
+        let t = Instant::now();
+        let list = autostart();
+        log(&format!("autostart: {} entries", list.len()));
+        list.iter().for_each(|c| launch(c));
+        log_boot(&format!("shell: autostart launched in {}ms", t.elapsed().as_millis()));
+    });
     let hotkeys = find_exe("reshell.exe"); // lives in topbar's folder, not ours
     if hotkeys.exists() { log(&format!("reshell spawn -> {:?}", quiet(&hotkeys).spawn().map(|_| ()))); }
+    // topbar may already have been started by its logon task (elevated; ours would win the single-instance race
+    // with normal rights): give it up to 4 s, but stop waiting the moment its window is there — the old fixed
+    // sleep held the bar check, the wallpaper and the supervisor for the full 4 s even when the bar was up in 1
+    let t = Instant::now();
+    while !bar_up() && t.elapsed() < Duration::from_secs(4) { thread::sleep(Duration::from_millis(100)); }
+    log_boot(&format!("shell: bar {} after {}ms wait", if bar_up() { "up" } else { "not up" }, t.elapsed().as_millis()));
+    thread::spawn(set_wallpaper); // the settled second pass, off the boot path like the first
+    // no bar yet (its logon task is gone in user mode): start it from our folder, with our normal rights
+    if !bar_up() { log(&format!("topbar spawn -> {:?}", quiet(find_exe("topbar.exe")).spawn().map(|_| ()))); }
     // the supervisor runs on its own thread; this one owns the hotkeys (RegisterHotKey needs the thread's message loop)
     thread::spawn(supervise);
     hotkey_loop();
@@ -380,6 +407,13 @@ const AUTOSTART_GRACE: Duration = Duration::from_secs(90);
 /// How long Explorer must have started no new program before it may go. It starts the autostart one program at a time,
 /// about a second apart (up to 4 s between the Run keys and the Startup folder on a Windows 10 PC).
 const AUTOSTART_QUIET: Duration = Duration::from_secs(8);
+
+/// The quiet time that is enough once the pass is provably done (both markers written and every tracked program
+/// seen running, or no untracked entries and all of them running past Explorer's startup delay): Explorer starts
+/// programs about a second apart, so 3 s without a new child is a finished pass, not a gap in one. The 4 s gap
+/// `AUTOSTART_QUIET` guards against is between the Run keys and the Startup folder, which the folder marker (or
+/// having no untracked entries at all) already rules out.
+const AUTOSTART_QUIET_DONE: Duration = Duration::from_secs(3);
 
 /// True once Explorer has begun this session's Run keys and Startup folder. The overlay starts at logon (a scheduled task),
 /// before Explorer gets to them: ending Explorer earlier would lose the user's autostart apps. Explorer writes each marker
@@ -522,8 +556,14 @@ fn expected_autostart(list: &[String]) -> (Vec<String>, usize) {
 }
 
 /// Records every currently running process name (lowercase) so one-shot helpers and user-closed apps stay marked as started.
-fn record_running(seen: &mut std::collections::HashSet<String>, running: &[(u32, String)]) {
-    seen.extend(running.iter().map(|(_, n)| n.to_lowercase()));
+fn record_running<'a>(seen: &mut std::collections::HashSet<String>, expected: &[String], running: impl Iterator<Item = &'a str> + Clone) {
+    // only the expected names are ever looked up, so only those are stored: lowercasing every running process
+    // name on every 500 ms boot look was hundreds of allocations to answer a handful of questions
+    for e in expected {
+        if !seen.contains(e) && running.clone().any(|n| n.eq_ignore_ascii_case(e)) {
+            seen.insert(e.clone());
+        }
+    }
 }
 
 /// The expected exes that have not been seen running yet.
@@ -538,7 +578,18 @@ fn missing_autostart<'a>(expected: &'a [String], seen: &std::collections::HashSe
 /// enabled apps then only came up 90 s after sign-in, started by us): past the settle time a quiet Explorer has
 /// finished its pass or is not going to run it, and the caller starts whatever is still missing itself.
 /// In every case Explorer must have started nothing new for `quiet`: ending it in the middle of a pass loses the rest (#159).
-fn may_end_explorer(markers: bool, since_start: Duration, _all_running: bool, untracked: usize, quiet: Duration, progress: bool) -> bool {
+fn may_end_explorer(markers: bool, since_start: Duration, all_running: bool, untracked: usize, quiet: Duration, progress: bool) -> bool {
+    // every tracked program has been seen running: the pass is done, so the settle below must not run out in
+    // full anyway (it held the welcome screen to 30 s with untracked entries although everything was already up).
+    // With both markers the folder pass has begun too, and a short quiet proves it finished; without markers
+    // (newer builds) the same proof needs Explorer's startup delay behind us, and with untracked entries the
+    // longer quiet, since those run in the same pass but cannot be named in advance.
+    if all_running && ((markers && quiet >= AUTOSTART_QUIET_DONE)
+        || (untracked == 0 && since_start >= Duration::from_secs(10) && quiet >= AUTOSTART_QUIET_DONE)
+        || (untracked > 0 && since_start >= Duration::from_secs(15) && quiet >= AUTOSTART_QUIET))
+    {
+        return true;
+    }
     let settle = Duration::from_secs(if untracked > 0 { 30 } else { 15 });
     // No progress at all (no expected program seen, Explorer started no child) past Explorer's own startup
     // delay (~10 s): its pass is not coming, and waiting out the untracked settle only keeps the welcome
@@ -585,33 +636,50 @@ fn overlay() {
     let policy = DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1));
     let replace = policy.replace;
     log(&format!("overlay start (replace explorer: {replace}, native desktop: {})", !policy.custom_desktop));
+    log_boot("overlay: start");
     if !policy.custom_desktop && winrust_common::proc::shell_explorers().is_empty() {
         start_native_explorer();
     }
-    // Explorer kept as the shell: it must be up before the bar and our desktop (each waits for it too), or it never becomes the
-    // shell; and the watch below must not count the waiting bar as one that keeps dying
-    if !replace {
-        let t = Instant::now();
-        let ok = winrust_common::settings::wait_for_explorer(Duration::from_secs(45));
-        log(&format!("explorer shell {} after {} s", if ok { "up" } else { "not up" }, t.elapsed().as_secs()));
+    let desktop = dir().join("rust-explorer.exe");
+    if replace {
+        watch_stray_windows(); // Explorer is ended below: keep its dialogs on screen (#191)
+        // the boot watch starts now, beside the surface spawns below: its autostart scan and its first look at
+        // Explorer's children used to run only after the wallpaper join and the desktop spawn, so the quiet and
+        // settle clocks started that much later and a pass Explorer ran meanwhile was never observed. The gate
+        // still cannot end Explorer before both surfaces are up and stable, and the respawn counters keep their
+        // 3 s cadence inside the watch, so starting it early only overlaps work that was serial.
+        let watch_desktop = desktop.clone();
+        thread::spawn(move || overlay_watch(policy, watch_desktop, desktop_up));
     }
-    if replace { watch_stray_windows(); } // Explorer is ended below: keep its dialogs on screen (#191)
+    // everything that can start without Explorer being the shell starts at once, in parallel: the wallpaper BMP,
+    // the bar (it waits for Explorer itself before making any taskbar window) and the hotkey helper. The old
+    // order waited for Explorer first and only then spawned the bar, which then waited again on its own — two
+    // serial waits of up to 45 s each when Explorer was slow to become the shell.
     let wp = thread::spawn(|| winrust_common::wallpaper::bmp(false)); // the BMP the desktop window paints; the system wallpaper stays Explorer's
     if !bar_up() { log(&format!("topbar spawn -> {:?}", quiet(find_exe("topbar.exe")).spawn().map(|_| ()))); }
     // Win+I / Win+E / Win+D live in reshell: its Run entry may be missing (another account's HKCU), and without it Explorer's own Win+I
     // fails once the shell is gone. A second copy exits at once (one hook per session).
     let hk = find_exe("reshell.exe");
     if hk.exists() { log(&format!("reshell spawn -> {:?}", quiet(&hk).spawn().map(|_| ()))); }
+    log_boot("overlay: topbar/reshell spawned, wallpaper converting");
+    // Explorer kept as the shell: our desktop must wait for it, or Explorer never becomes the shell at all.
+    // (The bar spawned above waits for the same thing inside topbar before it creates its tray host.)
+    if !replace {
+        let t = Instant::now();
+        let ok = winrust_common::settings::wait_for_explorer(Duration::from_secs(45));
+        log(&format!("explorer shell {} after {} s", if ok { "up" } else { "not up" }, t.elapsed().as_secs()));
+        log_boot(&format!("overlay: explorer wait done (up: {ok}) in {}ms", t.elapsed().as_millis()));
+    }
+    let t = Instant::now();
     let _ = wp.join(); // the BMP conversion (only on a fresh install or a new wallpaper) finishes before the desktop paints it
-    let desktop = dir().join("rust-explorer.exe");
-    let up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
-    if policy.custom_desktop && desktop.exists() && !up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
+    log_boot(&format!("overlay: wallpaper ready (join waited {}ms)", t.elapsed().as_millis()));
+    if policy.custom_desktop && desktop.exists() && !desktop_up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
+    log_boot("overlay: desktop spawned");
     if replace {
-        // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E
-        thread::spawn(move || overlay_watch(policy, desktop, up));
+        // Explorer is being replaced: the watch thread above owns the takeover, this one owns Win+D / Win+E
         hotkey_loop();
     } else {
-        overlay_watch(policy, desktop, up);
+        overlay_watch(policy, desktop, desktop_up);
     }
 }
 
@@ -619,50 +687,101 @@ fn overlay() {
 /// (so the user is never left without a shell) if the bar will not stay up.
 fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool) {
     let replace = policy.replace;
-    let mut native_retry = Instant::now();
-    let (mut starts, mut misses, mut dmiss, mut stable, mut killed, mut runtime, mut bar_stable) = (0, 0, 0, 0, false, false, 0);
     let began = Instant::now();
-    // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
-    let (expected, untracked) = if replace { expected_autostart(&autostart()) } else { (vec![], 0) };
-    if replace {
-        for (name, source, _, on) in autostart_entries() {
-            log(&format!("autostart entry: {name} [{source}] {}", if on { "enabled" } else { "disabled in Settings/Task Manager" }));
+    let (mut starts, mut misses, mut dmiss, mut killed, mut runtime, mut bar_stable) = (0, 0, 0, false, false, 0);
+    // one scan of the Run keys and Startup folders for the verdict log, the wait set and the takeover alike
+    let (cmds, expected, untracked) = if replace {
+        let t = Instant::now();
+        let entries = autostart_entries();
+        for (name, source, _, on) in &entries {
+            log(&format!("autostart entry: {name} [{source}] {}", if *on { "enabled" } else { "disabled in Settings/Task Manager" }));
         }
+        let cmds = autostart_cmds_from(entries);
+        let list: Vec<String> = cmds.iter().map(|(_, c)| c.clone()).collect();
+        // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
+        let (expected, untracked) = expected_autostart(&list);
         log(&format!("autostart to wait for: {} exe(s) {:?}, {} other entr(ies)", expected.len(), expected, untracked));
-    }
+        log_boot(&format!("watch: autostart scan {}ms ({} enabled, {} tracked, {untracked} untracked)", t.elapsed().as_millis(), cmds.len(), expected.len()));
+        (cmds, expected, untracked)
+    } else {
+        (vec![], vec![], 0)
+    };
     // what the shell Explorer has started so far, and when it last started something (Startup folder shortcuts and Store
     // apps' startup tasks are its children too, even though we cannot name them in advance)
     let (mut kids, mut last, mut primed) = (vec![], began, false);
     let mut seen_procs = std::collections::HashSet::new();
+    let mut markers = (false, false); // cached once both are written: they stay for the session
+    let mut shell_pids: Vec<u32> = vec![]; // cached while alive: reading an explorer command line per look is the expensive part
+    let mut surfaces_since: Option<Instant> = None; // both our surfaces continuously up since…
+    let mut surfaces_logged = false;
+    let mut all_logged = false;
+    let mut native_retry = began;
+    let mut last_supervise = began; // the respawn counters below keep their old 3 s cadence, boot tick or not
+    let mut first = true;
     loop {
-        thread::sleep(Duration::from_secs(3));
-        if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
-            native_retry = Instant::now();
-            if winrust_common::proc::shell_explorers().is_empty() { start_native_explorer(); }
+        // while the takeover is still pending, look every 500 ms (one process snapshot per look): the old 3 s
+        // tick rounded every gate up to the next tick, and `stable >= 3` ticks made 9 s the floor however fast
+        // Explorer finished. Once Explorer is ended and the runtime is up (or 120 s pass with a surface never
+        // coming up, so the snapshot look does not run at boot rate forever), supervision is back to 3 s.
+        if !first {
+            thread::sleep(if replace && (!killed || !runtime) && began.elapsed() < Duration::from_secs(120) { Duration::from_millis(500) } else { Duration::from_secs(3) });
         }
+        first = false;
         if replace && !killed {
-            // both our surfaces must be on screen before the system's one goes away
-            stable = if bar_up() && up() { stable + 1 } else { 0 };
-            record_running(&mut seen_procs, &winrust_common::proc::list());
+            // both our surfaces must be on screen, continuously, before the system's one goes away
+            if bar_up() && up() {
+                surfaces_since.get_or_insert_with(Instant::now);
+                if !surfaces_logged {
+                    surfaces_logged = true;
+                    log_boot("watch: bar+desktop up");
+                }
+            } else {
+                surfaces_since = None;
+            }
+            let stable = surfaces_since.is_some_and(|s| s.elapsed() >= Duration::from_secs(2));
+            let family = winrust_common::proc::family();
+            record_running(&mut seen_procs, &expected, family.iter().map(|(_, _, n)| n.as_str()));
             let missing = missing_autostart(&expected, &seen_procs);
+            let all_running = !expected.is_empty() && missing.is_empty();
+            if all_running && !all_logged {
+                all_logged = true;
+                log_boot("watch: every tracked autostart program seen running");
+            }
+            shell_pids.retain(|p| family.iter().any(|(pid, _, n)| pid == p && n.eq_ignore_ascii_case("explorer.exe")));
+            if shell_pids.is_empty() {
+                shell_pids = winrust_common::proc::shell_explorers_in(&family);
+            }
             // the first look only primes the child list: children Explorer already had are not a start we saw
-            let now_kids = winrust_common::proc::children(&winrust_common::proc::shell_explorers());
+            let now_kids: Vec<u32> = family.iter().filter(|(_, parent, _)| shell_pids.contains(parent)).map(|(pid, _, _)| *pid).collect();
             if primed { last = last_start(&mut kids, now_kids, last, Instant::now()); } else { kids = now_kids; primed = true; }
+            if !(markers.0 && markers.1) {
+                let m = startup_markers();
+                if m != markers {
+                    markers = m;
+                    log_boot(&format!("watch: autostart markers run/folder {}/{}", markers.0, markers.1));
+                }
+            }
             let progress = missing.len() < expected.len() || last > began;
-            if stable >= 3 && may_end_explorer(startup_run(), began.elapsed(), missing.is_empty(), untracked, last.elapsed(), progress) {
-                let markers = startup_markers();
-                log(&format!("autostart done (markers run/folder: {}/{}, after {} s, last start {} s ago, progress: {}, not running: {:?})", markers.0, markers.1, began.elapsed().as_secs(), last.elapsed().as_secs(), progress, missing));
+            // never the Explorer a Settings page borrowed as the shell (a watch restarted by an update while
+            // Settings is open would otherwise end it under the page): that one goes when Settings closes
+            if stable && may_end_explorer(markers.0 && markers.1, began.elapsed(), all_running, untracked, last.elapsed(), progress) && !winrust_common::settings::explorer_lent() {
+                log(&format!("autostart done (markers run/folder: {}/{}, after {} s, last start {} s ago, progress: {}, all tracked running: {}, untracked: {}, not running: {:?})", markers.0, markers.1, began.elapsed().as_secs(), last.elapsed().as_secs(), progress, all_running, untracked, missing));
+                log_boot(&format!("watch: ending explorer (since watch {}ms, quiet {}ms)", began.elapsed().as_millis(), last.elapsed().as_millis()));
                 let ended = kill_shell_explorer();
                 killed = true;
+                log_boot(&format!("watch: explorer ended: {ended}"));
                 // Start ourselves every enabled entry of a pass Explorer never ran (its marker is absent) that
                 // was never seen running — untracked entries (shortcuts, scripts) included. Not gated on
                 // `ended`: when no shell Explorer is found to kill (already gone, or its command line is
                 // unreadable) the old gate launched nothing and the enabled apps simply never came up.
                 // A pass whose marker is present is left alone: Explorer ran it, and a later overlay start
                 // (after an update) must not reopen programs the user closed.
-                record_running(&mut seen_procs, &winrust_common::proc::list());
-                for (source, c) in autostart_cmds() {
-                    let (exe, _) = expected_autostart(std::slice::from_ref(&c));
+                let t = Instant::now();
+                let takeover_exes: Vec<String> = cmds.iter().flat_map(|(_, c)| expected_autostart(std::slice::from_ref(c)).0).collect();
+                record_running(&mut seen_procs, &takeover_exes, winrust_common::proc::list().iter().map(|(_, n)| n.as_str()));
+                let mut launched = 0;
+                for (source, c) in &cmds {
+                    let (exe, _) = expected_autostart(std::slice::from_ref(c));
                     let seen = !exe.is_empty() && missing_autostart(&exe, &seen_procs).is_empty();
                     if pass_ran(source, markers) {
                         log(&format!("autostart takeover: skip [{source}] {c} (Explorer ran this pass)"));
@@ -670,15 +789,26 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
                         log(&format!("autostart takeover: skip [{source}] {c} (already seen running)"));
                     } else {
                         log(&format!("autostart takeover: launch [{source}] {c} (pass never ran, explorer ended: {ended})"));
-                        launch(&c);
+                        launch(c);
+                        launched += 1;
                     }
                 }
+                log_boot(&format!("watch: takeover launched {launched} entr(ies) in {}ms", t.elapsed().as_millis()));
             }
         }
         // once Explorer's shell window is really gone (TerminateProcess is asynchronous), also when an earlier rs-shell ended it
         if replace && !runtime && unsafe { GetShellWindow().is_null() } {
             start_app_runtime();
             runtime = true;
+            log_boot("watch: ShellAppRuntime started");
+        }
+        if last_supervise.elapsed() < Duration::from_secs(3) {
+            continue;
+        }
+        last_supervise = Instant::now();
+        if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
+            native_retry = Instant::now();
+            if winrust_common::proc::shell_explorers().is_empty() { start_native_explorer(); }
         }
         // after we ended Explorer, a shell Explorer is back only because Settings needs it (common/src/settings.rs ends our
         // desktop for that and brings it back when Settings closes): a desktop raised under it leaves Store apps cloaked
@@ -738,6 +868,7 @@ fn bootstrap() -> bool {
 }
 
 fn main() {
+    boot_t0(); // zero of the boot timing lines, before anything else can wait
     let a: Vec<String> = std::env::args().skip(1).collect();
     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => { if !bootstrap() { run_shell(); } 0 }
@@ -803,6 +934,22 @@ mod tests {
         assert!(!may_end_explorer(false, s(15), false, 5, q, true)); // progress: a slow pass keeps its settle
     }
     #[test]
+    fn ends_explorer_once_every_tracked_program_is_up() {
+        let s = Duration::from_secs;
+        // both markers written and everything tracked running: a 3 s quiet proves the pass finished, the
+        // 8 s quiet and the 30 s untracked settle no longer run out in full
+        assert!(may_end_explorer(true, s(5), true, 2, s(3), true));
+        assert!(!may_end_explorer(true, s(5), true, 2, s(2), true)); // still starting things a second ago
+        assert!(!may_end_explorer(true, s(5), false, 2, s(3), true)); // something tracked is still missing
+        // no markers (newer builds), nothing untracked, all running past Explorer's startup delay
+        assert!(may_end_explorer(false, s(10), true, 0, s(3), true));
+        assert!(!may_end_explorer(false, s(9), true, 0, s(3), true)); // the pass may not have run yet
+        // untracked entries too: all tracked running cuts their settle from 30 s to 15 s, with the full quiet
+        assert!(may_end_explorer(false, s(15), true, 2, s(8), true));
+        assert!(!may_end_explorer(false, s(14), true, 2, s(8), true));
+        assert!(!may_end_explorer(false, s(15), true, 2, s(3), true));
+    }
+    #[test]
     fn takeover_only_for_passes_explorer_never_ran() {
         assert!(super::pass_ran("HKCU Run", (true, false)));
         assert!(!super::pass_ran("HKLM Run32", (false, true)));
@@ -833,11 +980,11 @@ mod tests {
         let (exes, untracked) = super::expected_autostart(&list);
         assert_eq!((exes.clone(), untracked), (vec!["steam.exe".to_string(), "y.exe".to_string()], 1));
         let mut seen = std::collections::HashSet::new();
-        super::record_running(&mut seen, &[(1, "STEAM.EXE".to_string()), (2, "explorer.exe".to_string())]);
+        super::record_running(&mut seen, &exes, ["STEAM.EXE", "explorer.exe"].into_iter());
         assert_eq!(super::missing_autostart(&exes, &seen), ["y.exe"]);
-        super::record_running(&mut seen, &[(3, "y.exe".to_string())]);
+        super::record_running(&mut seen, &exes, ["y.exe"].into_iter());
         // one-shot helper exited on the next tick: still counted as started so it is not re-launched
-        super::record_running(&mut seen, &[(2, "explorer.exe".to_string())]);
+        super::record_running(&mut seen, &exes, ["explorer.exe"].into_iter());
         assert!(super::missing_autostart(&exes, &seen).is_empty());
         // Squirrel: the app it starts, not Update.exe
         let sq = [r#"C:\Users\u\AppData\Local\Discord\Update.exe --processStart Discord.exe"#.to_string(), r#""C:\S\Update.exe" --processStart "slack.exe" --process-start-args "--startup""#.to_string()];

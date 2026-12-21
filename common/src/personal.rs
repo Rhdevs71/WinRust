@@ -2537,6 +2537,53 @@ pub fn frosted_glass(intensity_pct: u8, dark: bool, accent: Option<Rgb>) -> Fros
 
 // ---------------------------------------------------------------- configuration
 
+/// The taskbar material for one shell state, in the TranslucentTB sense.
+/// `Off` keeps the bar's own opacity setting; the others are applied by the
+/// topbar paint path (per-pixel alpha, plus DWM blur/acrylic where asked).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BarEffect {
+    #[default]
+    Off,
+    Transparent,
+    Blur,
+    Acrylic,
+    Tinted,
+}
+
+impl BarEffect {
+    pub const ALL: [BarEffect; 5] = [BarEffect::Off, BarEffect::Transparent, BarEffect::Blur, BarEffect::Acrylic, BarEffect::Tinted];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BarEffect::Off => "off",
+            BarEffect::Transparent => "transparent",
+            BarEffect::Blur => "blur",
+            BarEffect::Acrylic => "acrylic",
+            BarEffect::Tinted => "tinted",
+        }
+    }
+    pub fn parse(v: &str) -> Option<BarEffect> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Some(BarEffect::Off),
+            "transparent" | "clear" => Some(BarEffect::Transparent),
+            "blur" => Some(BarEffect::Blur),
+            "acrylic" => Some(BarEffect::Acrylic),
+            "tinted" | "tint" => Some(BarEffect::Tinted),
+            _ => None,
+        }
+    }
+}
+
+
+/// A countdown target day, `YYYY-MM-DD` and a real calendar date.
+pub fn parse_countdown_date(v: &str) -> Option<(i32, u32, u32)> {
+    let mut f = v.trim().split('-');
+    let (y, m, d) = (f.next()?.parse::<i32>().ok()?, f.next()?.parse::<u32>().ok()?, f.next()?.parse::<u32>().ok()?);
+    if f.next().is_some() || !(1970..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
 /// Every personalisation switch in one place. All features default to off / unset; the
 /// numeric defaults are only the values a feature uses once it is switched on.
 #[derive(Clone, PartialEq, Debug)]
@@ -2615,16 +2662,62 @@ pub struct PersonalConfig {
     // desktop glass widgets, one switch each; placement/lock/monitor live with the
     // card itself (topbar-widgets.txt), these switches only decide that it shows
     pub widget_clock: bool,
+    pub widget_analog_clock: bool,
     pub widget_calendar: bool,
     pub widget_weather: bool,
     pub widget_agenda: bool,
     pub widget_network: bool,
+    pub widget_system: bool,
+    pub widget_disk: bool,
+    pub widget_music: bool,
+    pub widget_countdown: bool,
+    pub widget_photo: bool,
+    pub widget_note: bool,
+    pub widget_sun_moon: bool,
+    pub widget_vinyl: bool,
+    pub widget_orbit: bool,
+    pub widget_polaroid: bool,
+    pub widget_plant: bool,
+    pub widget_aquarium: bool,
+    pub widget_rocket: bool,
+    pub widget_living_weather: bool,
+    /// Which desktop widget the customise controls currently target (a widget name
+    /// such as `clock` or `sun-moon`); never empty, `clock` when unset.
+    pub widget_customize_target: String,
+    // Dynamic Island look and behaviour; the numeric fields are small choice
+    // indices (ranges on each line), clamped on parse
+    pub island_position: u8, // 0..=2
+    pub island_size_pct: u8, // 80..=130
+    pub island_material: u8, // 0..=3
+    pub island_color: u8, // 0..=6
+    pub island_animation: u8, // 0..=2
+    pub island_expression: bool,
+    pub island_show_transfer: bool,
+    pub island_show_music: bool,
+    pub island_show_timer: bool,
+    pub island_show_notes: bool,
+    pub island_show_system: bool,
+    pub island_priority: u8, // 0..=3
+    pub island_fullscreen: u8, // 0..=1
+    pub island_maximized: u8, // 0..=2
+    pub island_click: u8, // 0..=2
+    /// Countdown card: its label and target day (`YYYY-MM-DD`, empty = not set).
+    pub countdown_label: String,
+    pub countdown_date: String,
     /// Place for the weather widget when the bar's own weather place is empty:
     /// a city name or "lat,lon". Empty fetches nothing.
     pub weather_place: String,
     // dock folder stacks: one dock cell per folder (first four), empty = Downloads
     pub macos_dock_stacks: bool,
     pub stack_folders: Vec<String>,
+    // taskbar material per shell state (all Off = the bar opacity setting rules)
+    pub bar_effect_desktop: BarEffect,
+    pub bar_effect_window: BarEffect,
+    pub bar_effect_start: BarEffect,
+    /// Background opacity while an effect is on, percent.
+    pub bar_effect_opacity_pct: u8,
+    /// How far the tinted effect pulls the bar colour toward the accent, percent.
+    pub bar_tint_pct: u8,
 }
 
 impl Default for PersonalConfig {
@@ -2697,13 +2790,51 @@ impl Default for PersonalConfig {
             hot_corner_bottom_left: HotCornerAction::Start,
             hot_corner_bottom_right: HotCornerAction::Desktop,
             widget_clock: false,
+            widget_analog_clock: false,
             widget_calendar: false,
             widget_weather: false,
             widget_agenda: false,
             widget_network: false,
+            widget_system: false,
+            widget_disk: false,
+            widget_music: false,
+            widget_countdown: false,
+            widget_photo: false,
+            widget_note: false,
+            widget_sun_moon: false,
+            widget_vinyl: false,
+            widget_orbit: false,
+            widget_polaroid: false,
+            widget_plant: false,
+            widget_aquarium: false,
+            widget_rocket: false,
+            widget_living_weather: false,
+            widget_customize_target: "clock".to_string(),
+            island_position: 0,
+            island_size_pct: 100,
+            island_material: 0,
+            island_color: 0,
+            island_animation: 0,
+            island_expression: false,
+            island_show_transfer: true,
+            island_show_music: true,
+            island_show_timer: true,
+            island_show_notes: true,
+            island_show_system: true,
+            island_priority: 0,
+            island_fullscreen: 0,
+            island_maximized: 0,
+            island_click: 0,
+            countdown_label: String::new(),
+            countdown_date: String::new(),
             weather_place: String::new(),
             macos_dock_stacks: false,
             stack_folders: Vec::new(),
+            bar_effect_desktop: BarEffect::Off,
+            bar_effect_window: BarEffect::Off,
+            bar_effect_start: BarEffect::Off,
+            bar_effect_opacity_pct: 55,
+            bar_tint_pct: 35,
         }
     }
 }
@@ -2748,10 +2879,30 @@ impl PersonalConfig {
             || self.macos_genie
             || self.macos_dock_stacks
             || self.widget_clock
+            || self.widget_analog_clock
             || self.widget_calendar
             || self.widget_weather
             || self.widget_agenda
             || self.widget_network
+            || self.widget_system
+            || self.widget_disk
+            || self.widget_music
+            || self.widget_countdown
+            || self.widget_photo
+            || self.widget_note
+            || self.widget_sun_moon
+            || self.widget_vinyl
+            || self.widget_orbit
+            || self.widget_polaroid
+            || self.widget_plant
+            || self.widget_aquarium
+            || self.widget_rocket
+            || self.widget_living_weather
+    }
+
+    /// Any desktop widget switched on here (the desk cards follow these).
+    pub fn any_widget(&self) -> bool {
+        self.widget_clock || self.widget_analog_clock || self.widget_calendar || self.widget_weather || self.widget_agenda || self.widget_network || self.widget_system || self.widget_disk || self.widget_music || self.widget_countdown || self.widget_photo || self.widget_note || self.widget_sun_moon || self.widget_vinyl || self.widget_orbit || self.widget_polaroid || self.widget_plant || self.widget_aquarium || self.widget_rocket || self.widget_living_weather
     }
 
     /// Serialise to the tolerant `key=value` text form. This is also the backup format:
@@ -2888,10 +3039,49 @@ impl PersonalConfig {
         kv("hot-corner-bottom-left", self.hot_corner_bottom_left.as_str().into());
         kv("hot-corner-bottom-right", self.hot_corner_bottom_right.as_str().into());
         kv("widget-clock", b(self.widget_clock).into());
+        kv("widget-analog-clock", b(self.widget_analog_clock).into());
         kv("widget-calendar", b(self.widget_calendar).into());
         kv("widget-weather", b(self.widget_weather).into());
         kv("widget-agenda", b(self.widget_agenda).into());
         kv("widget-network", b(self.widget_network).into());
+        kv("widget-system", b(self.widget_system).into());
+        kv("widget-disk", b(self.widget_disk).into());
+        kv("widget-music", b(self.widget_music).into());
+        kv("widget-countdown", b(self.widget_countdown).into());
+        kv("widget-photo", b(self.widget_photo).into());
+        kv("widget-note", b(self.widget_note).into());
+        kv("widget-sun-moon", b(self.widget_sun_moon).into());
+        kv("widget-vinyl", b(self.widget_vinyl).into());
+        kv("widget-orbit", b(self.widget_orbit).into());
+        kv("widget-polaroid", b(self.widget_polaroid).into());
+        kv("widget-plant", b(self.widget_plant).into());
+        kv("widget-aquarium", b(self.widget_aquarium).into());
+        kv("widget-rocket", b(self.widget_rocket).into());
+        kv("widget-living-weather", b(self.widget_living_weather).into());
+        // an empty target is not a state: write the default so the file round-trips
+        let target = self.widget_customize_target.trim();
+        kv("widget-customize-target", esc(if target.is_empty() { "clock" } else { target }));
+        kv("island-position", self.island_position.min(2).to_string());
+        kv("island-size-pct", self.island_size_pct.clamp(80, 130).to_string());
+        kv("island-material", self.island_material.min(3).to_string());
+        kv("island-color", self.island_color.min(6).to_string());
+        kv("island-animation", self.island_animation.min(2).to_string());
+        kv("island-expression", b(self.island_expression).into());
+        kv("island-show-transfer", b(self.island_show_transfer).into());
+        kv("island-show-music", b(self.island_show_music).into());
+        kv("island-show-timer", b(self.island_show_timer).into());
+        kv("island-show-notes", b(self.island_show_notes).into());
+        kv("island-show-system", b(self.island_show_system).into());
+        kv("island-priority", self.island_priority.min(3).to_string());
+        kv("island-fullscreen", self.island_fullscreen.min(1).to_string());
+        kv("island-maximized", self.island_maximized.min(2).to_string());
+        kv("island-click", self.island_click.min(2).to_string());
+        if !self.countdown_label.is_empty() {
+            kv("countdown-label", esc(&self.countdown_label));
+        }
+        if !self.countdown_date.is_empty() {
+            kv("countdown-date", self.countdown_date.clone());
+        }
         if !self.weather_place.is_empty() {
             kv("weather-place", esc(&self.weather_place));
         }
@@ -2899,6 +3089,11 @@ impl PersonalConfig {
         for folder in &self.stack_folders {
             kv("stack-folder", esc(folder));
         }
+        kv("bar-effect-desktop", self.bar_effect_desktop.as_str().into());
+        kv("bar-effect-window", self.bar_effect_window.as_str().into());
+        kv("bar-effect-start", self.bar_effect_start.as_str().into());
+        kv("bar-effect-opacity", self.bar_effect_opacity_pct.to_string());
+        kv("bar-tint", self.bar_tint_pct.to_string());
         out
     }
 
@@ -2918,6 +3113,14 @@ impl PersonalConfig {
             let flag = |slot: &mut bool| {
                 if let Some(v) = parse_bool(value) {
                     *slot = v;
+                }
+            };
+            // a choice index / percent: parse wide so an out-of-range hand edit
+            // clamps to the nearest end instead of failing, a broken value keeps
+            // whatever was there (the default, on a fresh file)
+            let choice = |slot: &mut u8, lo: i32, hi: i32| {
+                if let Ok(v) = value.parse::<i32>() {
+                    *slot = v.clamp(lo, hi) as u8;
                 }
             };
             match key.as_str() {
@@ -3138,16 +3341,81 @@ impl PersonalConfig {
                     }
                 }
                 "widget-clock" => flag(&mut cfg.widget_clock),
+                "widget-analog-clock" => flag(&mut cfg.widget_analog_clock),
                 "widget-calendar" => flag(&mut cfg.widget_calendar),
                 "widget-weather" => flag(&mut cfg.widget_weather),
                 "widget-agenda" => flag(&mut cfg.widget_agenda),
                 "widget-network" => flag(&mut cfg.widget_network),
+                "widget-system" => flag(&mut cfg.widget_system),
+                "widget-disk" => flag(&mut cfg.widget_disk),
+                "widget-music" => flag(&mut cfg.widget_music),
+                "widget-countdown" => flag(&mut cfg.widget_countdown),
+                "widget-photo" => flag(&mut cfg.widget_photo),
+                "widget-note" => flag(&mut cfg.widget_note),
+                "widget-sun-moon" => flag(&mut cfg.widget_sun_moon),
+                "widget-vinyl" => flag(&mut cfg.widget_vinyl),
+                "widget-orbit" => flag(&mut cfg.widget_orbit),
+                "widget-polaroid" => flag(&mut cfg.widget_polaroid),
+                "widget-plant" => flag(&mut cfg.widget_plant),
+                "widget-aquarium" => flag(&mut cfg.widget_aquarium),
+                "widget-rocket" => flag(&mut cfg.widget_rocket),
+                "widget-living-weather" => flag(&mut cfg.widget_living_weather),
+                "widget-customize-target" => {
+                    let target = unesc(value).trim().chars().take(48).collect::<String>();
+                    cfg.widget_customize_target = if target.is_empty() { "clock".to_string() } else { target };
+                }
+                "island-position" => choice(&mut cfg.island_position, 0, 2),
+                "island-size-pct" => choice(&mut cfg.island_size_pct, 80, 130),
+                "island-material" => choice(&mut cfg.island_material, 0, 3),
+                "island-color" => choice(&mut cfg.island_color, 0, 6),
+                "island-animation" => choice(&mut cfg.island_animation, 0, 2),
+                "island-expression" => flag(&mut cfg.island_expression),
+                "island-show-transfer" => flag(&mut cfg.island_show_transfer),
+                "island-show-music" => flag(&mut cfg.island_show_music),
+                "island-show-timer" => flag(&mut cfg.island_show_timer),
+                "island-show-notes" => flag(&mut cfg.island_show_notes),
+                "island-show-system" => flag(&mut cfg.island_show_system),
+                "island-priority" => choice(&mut cfg.island_priority, 0, 3),
+                "island-fullscreen" => choice(&mut cfg.island_fullscreen, 0, 1),
+                "island-maximized" => choice(&mut cfg.island_maximized, 0, 2),
+                "island-click" => choice(&mut cfg.island_click, 0, 2),
+                "countdown-label" => cfg.countdown_label = unesc(value).chars().take(80).collect(),
+                "countdown-date" => {
+                    if parse_countdown_date(value).is_some() {
+                        cfg.countdown_date = value.to_string();
+                    }
+                }
                 "weather-place" => cfg.weather_place = unesc(value).chars().take(80).collect(),
                 "macos-dock-stacks" => flag(&mut cfg.macos_dock_stacks),
                 "stack-folder" => {
                     let folder = unesc(value);
                     if !folder.trim().is_empty() && cfg.stack_folders.len() < 8 {
                         cfg.stack_folders.push(folder);
+                    }
+                }
+                "bar-effect-desktop" => {
+                    if let Some(v) = BarEffect::parse(value) {
+                        cfg.bar_effect_desktop = v;
+                    }
+                }
+                "bar-effect-window" => {
+                    if let Some(v) = BarEffect::parse(value) {
+                        cfg.bar_effect_window = v;
+                    }
+                }
+                "bar-effect-start" => {
+                    if let Some(v) = BarEffect::parse(value) {
+                        cfg.bar_effect_start = v;
+                    }
+                }
+                "bar-effect-opacity" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        cfg.bar_effect_opacity_pct = v.min(100);
+                    }
+                }
+                "bar-tint" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        cfg.bar_tint_pct = v.min(100);
                     }
                 }
                 _ => {}
@@ -3246,6 +3514,122 @@ fn rule_from_text(value: &str) -> Option<AutoRule> {
         _ => return None,
     };
     Some(AutoRule { trigger, action })
+}
+
+// ---------------------------------------------------------------- shell presets
+
+/// One-click shell presets: the whole macOS flavour as one package, or back
+/// to the plain Windows look. `Mixed` is the honest answer for everything in
+/// between — a preset row must never claim a package that is only half on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShellPreset {
+    MacOs,
+    Windows,
+    Mixed,
+}
+
+/// Every `macos-*` switch key, in the order the settings rows show them.
+const MACOS_KEYS: [&str; 10] = [
+    "macos-dock-magnification",
+    "macos-dock-stacks",
+    "macos-menu-bar",
+    "macos-frosted-glass",
+    "macos-mission-control",
+    "macos-launchpad",
+    "macos-spotlight",
+    "macos-stage-manager",
+    "macos-genie",
+    "macos-rounded-icons",
+];
+
+/// The glass desktop widgets that belong to the macOS package.
+const GLASS_WIDGET_KEYS: [&str; 5] = ["widget-clock", "widget-calendar", "widget-weather", "widget-system", "widget-music"];
+
+/// The whole macOS package as `personal.txt` pairs: every macOS surface on,
+/// hot corners with the macOS assignments, the glass taskbar material, and
+/// the glass widgets. The caller adds what is not in this file (the Oxid
+/// style, the bar at the bottom, the Dynamic Island, the desk cards).
+pub fn macos_preset_pairs() -> Vec<(&'static str, String)> {
+    let mut pairs: Vec<(&'static str, String)> = MACOS_KEYS.iter().map(|k| (*k, "1".to_string())).collect();
+    pairs.push(("hot-corners", "1".to_string()));
+    pairs.push(("hot-corner-top-left", HotCornerAction::MissionControl.as_str().to_string()));
+    pairs.push(("hot-corner-top-right", HotCornerAction::Spotlight.as_str().to_string()));
+    pairs.push(("hot-corner-bottom-left", HotCornerAction::Launchpad.as_str().to_string()));
+    pairs.push(("hot-corner-bottom-right", HotCornerAction::Desktop.as_str().to_string()));
+    pairs.push(("bar-effect-desktop", BarEffect::Acrylic.as_str().to_string()));
+    pairs.push(("bar-effect-window", BarEffect::Blur.as_str().to_string()));
+    pairs.push(("bar-effect-start", BarEffect::Acrylic.as_str().to_string()));
+    pairs.push(("bar-effect-opacity", "55".to_string()));
+    pairs.push(("bar-tint", "35".to_string()));
+    pairs.extend(GLASS_WIDGET_KEYS.iter().map(|k| (*k, "1".to_string())));
+    pairs
+}
+
+/// The plain Windows look as `personal.txt` pairs: every macOS surface and
+/// hot corner off, the taskbar material back to the bar's own setting, and
+/// the package widgets off. Corner assignments, opacity and tint stay as
+/// they are — they mean nothing while their switches are off, and keeping
+/// them makes switching back lossless.
+pub fn windows_preset_pairs() -> Vec<(&'static str, String)> {
+    let mut pairs: Vec<(&'static str, String)> = MACOS_KEYS.iter().map(|k| (*k, "0".to_string())).collect();
+    pairs.push(("hot-corners", "0".to_string()));
+    pairs.push(("bar-effect-desktop", BarEffect::Off.as_str().to_string()));
+    pairs.push(("bar-effect-window", BarEffect::Off.as_str().to_string()));
+    pairs.push(("bar-effect-start", BarEffect::Off.as_str().to_string()));
+    pairs.extend(GLASS_WIDGET_KEYS.iter().map(|k| (*k, "0".to_string())));
+    pairs
+}
+
+fn macos_surfaces(cfg: &PersonalConfig) -> [bool; 10] {
+    [
+        cfg.macos_dock_magnification,
+        cfg.macos_dock_stacks,
+        cfg.macos_menu_bar,
+        cfg.macos_frosted_glass,
+        cfg.macos_mission_control,
+        cfg.macos_launchpad,
+        cfg.macos_spotlight,
+        cfg.macos_stage_manager,
+        cfg.macos_genie,
+        cfg.macos_rounded_icons,
+    ]
+}
+
+fn glass_widgets(cfg: &PersonalConfig) -> [bool; 5] {
+    [cfg.widget_clock, cfg.widget_calendar, cfg.widget_weather, cfg.widget_system, cfg.widget_music]
+}
+
+/// Which preset the current state honestly is. `MacOs` needs the whole
+/// package in the config plus the Oxid style, the bar at the bottom and the
+/// Dynamic Island on; `Windows` needs every package surface, material and
+/// widget off, a non-macOS style and the island off (the bar's edge is the
+/// user's own choice there). Anything else is `Mixed`.
+pub fn classify_preset(cfg: &PersonalConfig, style_is_mac: bool, side_bottom: bool, island_on: bool) -> ShellPreset {
+    let mac_package = macos_surfaces(cfg).iter().all(|v| *v)
+        && cfg.hot_corners
+        && cfg.hot_corner_top_left == HotCornerAction::MissionControl
+        && cfg.hot_corner_top_right == HotCornerAction::Spotlight
+        && cfg.hot_corner_bottom_left == HotCornerAction::Launchpad
+        && cfg.hot_corner_bottom_right == HotCornerAction::Desktop
+        && cfg.bar_effect_desktop == BarEffect::Acrylic
+        && cfg.bar_effect_window == BarEffect::Blur
+        && cfg.bar_effect_start == BarEffect::Acrylic
+        && cfg.bar_effect_opacity_pct == 55
+        && cfg.bar_tint_pct == 35
+        && glass_widgets(cfg).iter().all(|v| *v);
+    if mac_package && style_is_mac && side_bottom && island_on {
+        return ShellPreset::MacOs;
+    }
+    let windows_package = macos_surfaces(cfg).iter().all(|v| !*v)
+        && !cfg.hot_corners
+        && cfg.bar_effect_desktop == BarEffect::Off
+        && cfg.bar_effect_window == BarEffect::Off
+        && cfg.bar_effect_start == BarEffect::Off
+        && glass_widgets(cfg).iter().all(|v| !*v);
+    if windows_package && !style_is_mac && !island_on {
+        return ShellPreset::Windows;
+    }
+    ShellPreset::Mixed
 }
 
 // ---------------------------------------------------------------- backup / restore
@@ -3953,11 +4337,64 @@ mod tests {
         cfg.widget_clock = true;
         cfg.widget_agenda = true;
         cfg.widget_network = true;
+        cfg.widget_sun_moon = true;
+        cfg.widget_vinyl = true;
+        cfg.widget_orbit = true;
+        cfg.widget_polaroid = true;
+        cfg.widget_plant = true;
+        cfg.widget_aquarium = true;
+        cfg.widget_rocket = true;
+        cfg.widget_living_weather = true;
+        cfg.widget_customize_target = "sun-moon".into();
+        cfg.island_position = 2;
+        cfg.island_size_pct = 130;
+        cfg.island_material = 3;
+        cfg.island_color = 6;
+        cfg.island_animation = 2;
+        cfg.island_expression = true;
+        cfg.island_show_transfer = false;
+        cfg.island_show_music = false;
+        cfg.island_show_timer = false;
+        cfg.island_show_notes = false;
+        cfg.island_show_system = false;
+        cfg.island_priority = 3;
+        cfg.island_fullscreen = 1;
+        cfg.island_maximized = 2;
+        cfg.island_click = 2;
         cfg.weather_place = "Jakarta".into();
         cfg.macos_dock_stacks = true;
         cfg.stack_folders = vec![r"C:\Users\x\Downloads".into(), r"D:\Kerja, penting".into()];
         let text = cfg.to_text();
         assert_eq!(PersonalConfig::from_text(&text), cfg, "roundtrip via:\n{text}");
+    }
+
+    #[test]
+    fn new_widgets_and_island_defaults_clamp_and_roundtrip() {
+        let cfg = PersonalConfig::default();
+        assert!(!cfg.any_widget());
+        assert_eq!(cfg.widget_customize_target, "clock");
+        assert_eq!((cfg.island_position, cfg.island_size_pct, cfg.island_material, cfg.island_color, cfg.island_animation), (0, 100, 0, 0, 0));
+        assert!(!cfg.island_expression);
+        assert!(cfg.island_show_transfer && cfg.island_show_music && cfg.island_show_timer && cfg.island_show_notes && cfg.island_show_system);
+        assert_eq!((cfg.island_priority, cfg.island_fullscreen, cfg.island_maximized, cfg.island_click), (0, 0, 0, 0));
+        // every new widget alone counts for any_widget
+        for key in ["widget-sun-moon", "widget-vinyl", "widget-orbit", "widget-polaroid", "widget-plant", "widget-aquarium", "widget-rocket", "widget-living-weather"] {
+            let on = PersonalConfig::from_text(&format!("{key}=1\n"));
+            assert!(on.any_widget(), "{key}");
+        }
+        // out-of-range numbers clamp to the nearest end, broken ones keep the default
+        let clamped = PersonalConfig::from_text(
+            "island-position=99\nisland-size-pct=999\nisland-material=-4\nisland-color=42\nisland-animation=3\nisland-priority=-1\nisland-fullscreen=7\nisland-maximized=9\nisland-click=-2\n",
+        );
+        assert_eq!((clamped.island_position, clamped.island_size_pct, clamped.island_material, clamped.island_color, clamped.island_animation), (2, 130, 0, 6, 2));
+        assert_eq!((clamped.island_priority, clamped.island_fullscreen, clamped.island_maximized, clamped.island_click), (0, 1, 2, 0));
+        let broken = PersonalConfig::from_text("island-position=atas\nisland-size-pct=\nwidget-customize-target=\nisland-show-music=maybe\n");
+        assert_eq!(broken, cfg);
+        // the low end of the size range clamps too, and a set target survives
+        let small = PersonalConfig::from_text("island-size-pct=10\nwidget-customize-target=living-weather\n");
+        assert_eq!(small.island_size_pct, 80);
+        assert_eq!(small.widget_customize_target, "living-weather");
+        assert_eq!(PersonalConfig::from_text(&small.to_text()), small);
     }
 
     #[test]
@@ -3994,5 +4431,92 @@ mod tests {
         }
         let on = PersonalConfig::from_text("widget-weather=1\nmacos-menu-bar=1\n");
         assert!(on.any_macos_surface() && on.widget_weather && on.macos_menu_bar);
+    }
+
+    fn preset_cfg(pairs: &[(&str, String)]) -> PersonalConfig {
+        let text = pairs.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>();
+        PersonalConfig::from_text(&text)
+    }
+
+    #[test]
+    fn macos_preset_is_the_whole_package() {
+        let pairs = macos_preset_pairs();
+        assert_eq!(pairs.len(), 25);
+        let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), pairs.len(), "no key twice");
+        let get = |k: &str| pairs.iter().find(|(pk, _)| *pk == k).map(|(_, v)| v.as_str());
+        for k in MACOS_KEYS {
+            assert_eq!(get(k), Some("1"), "{k}");
+        }
+        assert_eq!(get("hot-corners"), Some("1"));
+        assert_eq!(get("hot-corner-top-left"), Some("mission-control"));
+        assert_eq!(get("hot-corner-top-right"), Some("spotlight"));
+        assert_eq!(get("hot-corner-bottom-left"), Some("launchpad"));
+        assert_eq!(get("hot-corner-bottom-right"), Some("desktop"));
+        assert_eq!(get("bar-effect-desktop"), Some("acrylic"));
+        assert_eq!(get("bar-effect-window"), Some("blur"));
+        assert_eq!(get("bar-effect-start"), Some("acrylic"));
+        assert_eq!(get("bar-effect-opacity"), Some("55"));
+        assert_eq!(get("bar-tint"), Some("35"));
+        for k in GLASS_WIDGET_KEYS {
+            assert_eq!(get(k), Some("1"), "{k}");
+        }
+        let cfg = preset_cfg(&pairs);
+        assert_eq!(classify_preset(&cfg, true, true, true), ShellPreset::MacOs);
+        // each leg of the package matters: style, edge, island
+        assert_eq!(classify_preset(&cfg, false, true, true), ShellPreset::Mixed);
+        assert_eq!(classify_preset(&cfg, true, false, true), ShellPreset::Mixed);
+        assert_eq!(classify_preset(&cfg, true, true, false), ShellPreset::Mixed);
+        // and so does every part inside the config
+        let mut one_off = cfg.clone();
+        one_off.macos_genie = false;
+        assert_eq!(classify_preset(&one_off, true, true, true), ShellPreset::Mixed);
+        let mut corner = cfg.clone();
+        corner.hot_corner_bottom_right = HotCornerAction::Settings;
+        assert_eq!(classify_preset(&corner, true, true, true), ShellPreset::Mixed);
+        let mut material = cfg.clone();
+        material.bar_effect_opacity_pct = 70;
+        assert_eq!(classify_preset(&material, true, true, true), ShellPreset::Mixed);
+        let mut widget = cfg;
+        widget.widget_music = false;
+        assert_eq!(classify_preset(&widget, true, true, true), ShellPreset::Mixed);
+    }
+
+    #[test]
+    fn windows_preset_turns_the_package_off() {
+        let pairs = windows_preset_pairs();
+        assert_eq!(pairs.len(), 19);
+        let get = |k: &str| pairs.iter().find(|(pk, _)| *pk == k).map(|(_, v)| v.as_str());
+        for k in MACOS_KEYS {
+            assert_eq!(get(k), Some("0"), "{k}");
+        }
+        assert_eq!(get("hot-corners"), Some("0"));
+        assert_eq!(get("bar-effect-desktop"), Some("off"));
+        assert_eq!(get("bar-effect-window"), Some("off"));
+        assert_eq!(get("bar-effect-start"), Some("off"));
+        for k in GLASS_WIDGET_KEYS {
+            assert_eq!(get(k), Some("0"), "{k}");
+        }
+        // corner assignments and material numbers are left alone on purpose
+        assert_eq!(get("hot-corner-top-left"), None);
+        assert_eq!(get("bar-effect-opacity"), None);
+        assert_eq!(get("bar-tint"), None);
+        let cfg = preset_cfg(&pairs);
+        assert_eq!(classify_preset(&cfg, false, true, false), ShellPreset::Windows);
+        assert_eq!(classify_preset(&cfg, false, false, false), ShellPreset::Windows, "the bar edge is free");
+        assert_eq!(classify_preset(&cfg, true, true, false), ShellPreset::Mixed, "Oxid alone is not Windows");
+        assert_eq!(classify_preset(&cfg, false, true, true), ShellPreset::Mixed, "the island alone is not Windows");
+        let mut one_on = cfg.clone();
+        one_on.widget_clock = true;
+        assert_eq!(classify_preset(&one_on, false, true, false), ShellPreset::Mixed);
+        let mut material = cfg;
+        material.bar_effect_start = BarEffect::Acrylic;
+        assert_eq!(classify_preset(&material, false, true, false), ShellPreset::Mixed);
+        // a fresh install is honestly the Windows preset, half a package is not
+        assert_eq!(classify_preset(&PersonalConfig::default(), false, true, false), ShellPreset::Windows);
+        let half = PersonalConfig::from_text("macos-menu-bar=1\n");
+        assert_eq!(classify_preset(&half, false, true, false), ShellPreset::Mixed);
     }
 }

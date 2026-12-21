@@ -10,7 +10,7 @@ pub(super) const GALLERY_COLS: usize = 4;
 pub(super) const GALLERY_SLOTS: u8 = (ALL.len().div_ceil(GALLERY_COLS) * 2) as u8;
 pub(super) const SWATCHES: usize = 7;
 
-fn write_denied_note() {
+pub(super) fn write_denied_note() {
     note(t!("Этот параметр пока закрыт для записи: обновите и перезапустите панель задач WinRust.", "This setting cannot be written yet: update and restart the WinRust taskbar.", ja: "この設定はまだ書き込めません。WinRust タスクバーを更新して再起動してください。", pt: "Ainda não é possível gravar: atualize e reinicie a barra WinRust.", zh: "暂时无法写入：请更新并重启 WinRust 任务栏。", es: "Aún no se puede guardar: actualiza y reinicia la barra de WinRust.", de: "Noch nicht beschreibbar: WinRust-Taskleiste aktualisieren und neu starten.", fr: "Écriture impossible : mettez à jour et relancez la barre WinRust.", tr: "Henüz yazılamıyor: WinRust çubuğunu güncelleyip yeniden başlatın.", tw: "暫時無法寫入：請更新並重新啟動 WinRust 工作列。", ko: "아직 쓸 수 없습니다. WinRust 작업 표시줄을 업데이트하고 다시 시작하세요.").to_string());
 }
 
@@ -102,7 +102,10 @@ pub(super) fn choose(id: u8, i: usize) {
         13 => winrust_common::live_wallpaper::SLIDESHOW_INTERVALS.get(i).copied().map_or(Ok(()), set_slideshow_interval),
         _ => return,
     };
-    if res.is_err() {
+    // read back: a write Windows accepted but did not keep (write-only ACL,
+    // a racing topbar) must not flip the row as if it saved
+    let kept = res.is_ok() && (id == 12 || choices(id).1 == Some(i));
+    if !kept {
         write_denied_note();
     } else {
         refresh_snapshot();
@@ -119,7 +122,7 @@ pub(super) fn column(x: i32, left: i32, right: i32, n: usize) -> Option<usize> {
 pub(super) fn pick_style(x: i32, left: i32, right: i32, slot: u8) {
     let card = column(x, left, right, GALLERY_COLS).map(|c| slot as usize / 2 * GALLERY_COLS + c);
     if let Some(&s) = card.and_then(|i| ALL.get(i)) {
-        if st::try_set_style(s).is_err() {
+        if st::try_set_style(s).is_err() || st::style() != s {
             write_denied_note();
         } else {
             refresh_snapshot();
@@ -143,7 +146,7 @@ pub(super) unsafe fn pick_color(hwnd: HWND, x: i32, left: i32, right: i32) {
     cc.lpCustColors = own.as_mut_ptr();
     cc.Flags = CC_RGBINIT | CC_FULLOPEN;
     if unsafe { ChooseColorW(&mut cc) } != 0 {
-        if st::try_set_custom_color(i, Some(cc.rgbResult)).is_err() {
+        if st::try_set_custom_color(i, Some(cc.rgbResult)).is_err() || st::custom_colors().and_then(|c| c.get(i).copied()) != Some(cc.rgbResult) {
             write_denied_note();
         } else {
             refresh_snapshot();
@@ -152,7 +155,7 @@ pub(super) unsafe fn pick_color(hwnd: HWND, x: i32, left: i32, right: i32) {
 }
 
 pub(super) fn reset_colors() {
-    if st::try_reset_custom().is_err() {
+    if st::try_reset_custom().is_err() || st::custom_colors().is_some() || st::bar_opacity() != 100 {
         write_denied_note();
     } else {
         refresh_snapshot();
@@ -436,7 +439,8 @@ pub(super) fn pick_theme(x: i32, left: i32, right: i32, slot: u8) {
             None => return,
         }
     };
-    if res.is_err() {
+    let kept = res.is_ok() && if i == 0 { theme_file::active_id().is_none() } else { theme_file::active_id().is_some() };
+    if !kept {
         write_denied_note();
     } else {
         refresh_snapshot();
@@ -574,7 +578,10 @@ pub(super) fn import_theme(hwnd: HWND) -> bool {
 pub(super) fn set_slideshow_folder(folder: &str) {
     let mut sh = Slideshow::load();
     sh.folder = folder.into();
-    let _ = sh.save();
+    if sh.save().is_err() || Slideshow::load().folder != folder {
+        write_denied_note();
+        return;
+    }
     apply_slideshow_async(sh, true);
 }
 
@@ -599,7 +606,9 @@ fn apply_slideshow_async(sh: Slideshow, stop_live: bool) {
 pub(super) fn slideshow_off() {
     let mut sh = Slideshow::load();
     sh.folder.clear();
-    let _ = sh.save();
+    if sh.save().is_err() || Slideshow::load().active() {
+        write_denied_note();
+    }
 }
 
 fn set_slideshow_interval(secs: u32) -> std::io::Result<()> {

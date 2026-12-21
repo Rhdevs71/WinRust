@@ -328,10 +328,14 @@ pub(super) fn key_of(v: impl std::hash::Hash) -> u64 {
 }
 
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
-pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    // the tinted material pulls the background toward the accent before the
+    // alpha snapshot is taken, so the tint fades with the background instead
+    // of painting over it solid
+    let base = if tint_pct > 0 { mix(p.bg, p.accent, tint_pct as f32 / 100.0) } else { p.bg };
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -351,12 +355,12 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
         return dc;
     }
     // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
-    let lit = mix(pal().bg, pal().text, 0.045);
+    let lit = mix(base, pal().text, 0.045);
     if vert() {
-        fill(dc, cr, pal().bg, 0);
+        fill(dc, cr, base, 0);
     } else {
         for y in 0..h {
-            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
+            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, base, (y as f32 / sc(18) as f32).min(1.0)), 0);
         }
     }
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
@@ -483,6 +487,35 @@ pub(crate) fn bar_alpha() -> u8 {
     (255 * i18n::style::bar_opacity() as u32 / 100) as u8
 }
 
+/// The material in force for this paint: (background alpha, tint percent for
+/// the background layer). Off keeps the bar opacity setting; an effect's own
+/// opacity rules while it is on. The DWM blur/acrylic accent is applied here
+/// too, only when it actually changes.
+pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
+    use winrust_common::personal::BarEffect;
+    if style().glass() {
+        return (bar_alpha(), 0); // Liquid Glass draws its own material; effects do not fight it
+    }
+    let window_open = BTNS.with_borrow(|btns| btns.iter().any(|b| b.wins.iter().any(|&w| IsIconic(w) == 0)));
+    let (effect, opacity, tint) = crate::personal_ui::bar_effect(fly::is_open(fly::Kind::Start), window_open);
+    let (state, alpha, tint_pct) = match effect {
+        BarEffect::Off => (0, bar_alpha(), 0),
+        BarEffect::Transparent => (0, (255 * opacity as u32 / 100) as u8, 0),
+        BarEffect::Blur => (3, (255 * opacity as u32 / 100) as u8, 0),
+        BarEffect::Acrylic => (4, (255 * opacity as u32 / 100) as u8, 0),
+        BarEffect::Tinted => (0, (255 * opacity as u32 / 100) as u8, tint),
+    };
+    // the accent call only on a change: paint runs at the display's rate
+    thread_local! { static LAST: Cell<(isize, u32, u32, u8)> = const { Cell::new((0, u32::MAX, 0, 0)) } }
+    let tint_color = mix(pal().bg, pal().accent, 0.35);
+    let want = (hwnd as isize, state, tint_color, alpha);
+    if LAST.get() != want {
+        LAST.set(want);
+        i18n::style::set_bar_material(hwnd, state, tint_color, if state == 4 { 120 } else { 0 });
+    }
+    (alpha, tint_pct)
+}
+
 pub(super) unsafe fn paint(hwnd: HWND) {
     let _t = liquid::Span::new("bar-frame");
     let mut ps: PAINTSTRUCT = zeroed();
@@ -491,7 +524,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;
     BUSY.set(false);
-    let alpha = bar_alpha();
+    let (alpha, tint_pct) = bar_material(hwnd);
     let dc = CreateCompatibleDC(wdc);
     // glass: a DIB whose alpha the mask of solid shapes fills in before it is shown (mac.rs)
     let (bmp, bits) = if style().glass() { mac::dib(wdc, cr.right, h) } else { back_buffer(wdc, cr.right, h, alpha < 255) };
@@ -506,7 +539,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         Vec::new()
     } else {
         // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr, tint_pct), 0, 0, SRCCOPY);
         background(bits, cr.right, h)
     };
     let _pm = winrust_common::dwrite::premultiplied_scope(!style().glass() && alpha < 255);

@@ -159,13 +159,25 @@ impl ThemeFile {
 }
 
 /// The built-in themes, as .wrtheme data (id, file text) - adding one is adding data, not a new style.
-pub const BUILTINS: [(&str, &str); 6] = [
+pub const BUILTINS: [(&str, &str); 18] = [
     ("sakura", "name=Sakura\nauthor=WinRust\nbg=#FFF5F7\ntext=#4A2432\naccent=#E75480\nline=#F3D3DD\nradius=14\nopacity=92\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
     ("cyberpunk-neon", "name=Cyberpunk Neon\nauthor=WinRust\nbg=#0B0B1A\ntext=#E8F6FF\naccent=#FF2E88\nline=#2A2A4A\nradius=6\nopacity=88\nfont=Segoe UI\nfont-size=13\nbar-style=dock\nicons=glass\n"),
     ("kopi-susu", "name=Kopi Susu\nauthor=WinRust\nbg=#F3E9DC\ntext=#3E2A1E\naccent=#A9713F\nline=#DECFBB\nradius=12\nopacity=95\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
     ("hutan-lumut", "name=Hutan Lumut\nauthor=WinRust\nbg=#14231A\ntext=#E4F0E4\naccent=#7FB069\nline=#2C4634\nradius=10\nopacity=94\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=glass\n"),
     ("amber-terminal", "name=Amber Terminal\nauthor=WinRust\nbg=#120C02\ntext=#FFCC66\naccent=#FFA500\nline=#4A3405\nradius=0\nopacity=100\nfont=Consolas\nfont-size=13\nbar-style=terminal\nicons=bevel\n"),
     ("glass-terang", "name=Glass Terang\nauthor=WinRust\nbg=#EAF2F8\ntext=#1B2A3A\naccent=#2E9CCA\nline=#C9DCEA\nradius=16\nopacity=80\nfont=Segoe UI\nfont-size=13\nbar-style=oxid\nicons=glass\n"),
+    ("laut-dalam", "name=Laut Dalam\nauthor=WinRust\nbg=#0A1B2A\ntext=#E6F2F8\naccent=#2FA8C9\nline=#1D3A4D\nhover=#122A3D\nactive=#1A3A52\ndim=#8FB3C7\nradius=12\nopacity=92\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=glass\n"),
+    ("senja-ungu", "name=Senja Ungu\nauthor=WinRust\nbg=#1D1430\ntext=#F1EAFB\naccent=#9B7EDE\nline=#37275C\nhover=#2A1E47\nactive=#382A5E\ndim=#B3A4D6\nradius=14\nopacity=90\nfont=Segoe UI\nfont-size=13\nbar-style=dock\nicons=glass\n"),
+    ("mint-segar", "name=Mint Segar\nauthor=WinRust\nbg=#EAF7F0\ntext=#17352A\naccent=#1F9D74\nline=#C4E6D6\nhover=#DDF0E6\nactive=#CDE9DB\ndim=#5E7A6E\nradius=14\nopacity=94\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
+    ("pasir-hangat", "name=Pasir Hangat\nauthor=WinRust\nbg=#F7EFE3\ntext=#3B2E20\naccent=#C47B3A\nline=#E4D3B8\nhover=#F0E3CE\nactive=#E8D5B8\ndim=#8A7458\nradius=10\nopacity=96\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
+    ("grafit-biru", "name=Grafit Biru\nauthor=WinRust\nbg=#15181D\ntext=#E8ECF2\naccent=#4C8DFF\nline=#2B3038\nhover=#1E232B\nactive=#29303B\ndim=#98A2B3\nradius=8\nopacity=94\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
+    ("merah-bata", "name=Merah Bata\nauthor=WinRust\nbg=#2A1410\ntext=#FBEAE4\naccent=#E0653A\nline=#4D2A20\nhover=#3A1E16\nactive=#4A271C\ndim=#C79A8C\nradius=8\nopacity=94\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=bevel\n"),
+    ("lavender-kabut", "name=Lavender Kabut\nauthor=WinRust\nbg=#F0EDF8\ntext=#2E2A45\naccent=#7C6BD9\nline=#D8D2EE\nhover=#E4DEF4\nactive=#D9D1F0\ndim=#7A7396\nradius=16\nopacity=92\nfont=Segoe UI\nfont-size=13\nbar-style=oxid\nicons=glass\n"),
+    ("zamrud-malam", "name=Zamrud Malam\nauthor=WinRust\nbg=#0C1F1C\ntext=#E2F2EE\naccent=#2EC4A6\nline=#1E3D38\nhover=#132E2A\nactive=#1C403A\ndim=#8FB8AF\nradius=12\nopacity=92\nfont=Segoe UI\nfont-size=13\nbar-style=dock\nicons=glass\n"),
+    ("kuning-mentega", "name=Kuning Mentega\nauthor=WinRust\nbg=#FBF3D9\ntext=#3D3418\naccent=#D9A514\nline=#EBDCAC\nhover=#F5EAC4\nactive=#EFE0AE\ndim=#8A7C52\nradius=12\nopacity=96\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
+    ("rosewood", "name=Rosewood\nauthor=WinRust\nbg=#241318\ntext=#F7E8EC\naccent=#D96C85\nline=#452630\nhover=#331C23\nactive=#42242E\ndim=#C29AA6\nradius=10\nopacity=93\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=glass\n"),
+    ("es-arktik", "name=Es Arktik\nauthor=WinRust\nbg=#EDF4F8\ntext=#1C303E\naccent=#3E8FB0\nline=#CFE0EA\nhover=#DEEBF2\nactive=#D2E3EE\ndim=#68808F\nradius=16\nopacity=88\nfont=Segoe UI\nfont-size=13\nbar-style=oxid\nicons=glass\n"),
+    ("cokelat-kakao", "name=Cokelat Kakao\nauthor=WinRust\nbg=#201612\ntext=#F3E7DC\naccent=#C98B5E\nline=#40302A\nhover=#2E201A\nactive=#3D2C24\ndim=#B89C8A\nradius=10\nopacity=95\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=bevel\n"),
 ];
 
 pub fn builtin(id: &str) -> Option<ThemeFile> {
@@ -270,6 +282,9 @@ pub fn reload_active() {
 /// Switches every WinRust window to this theme: its bar style, opacity and icons come with it.
 pub fn apply(id: &str, t: &ThemeFile) -> io::Result<()> {
     style::write_file("theme.txt", id)?;
+    if active_id().as_deref() != Some(id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "theme.txt did not read back"));
+    }
     reload_active();
     crate::icons::try_set_variant(t.icon_variant)?;
     style::try_set_bar_opacity(t.opacity)?;
@@ -281,11 +296,17 @@ pub fn apply(id: &str, t: &ThemeFile) -> io::Result<()> {
 /// Back to the plain style (the theme files stay).
 pub fn clear_active() -> io::Result<()> {
     if let Some(f) = style::data_file("theme.txt") {
-        match std::fs::remove_file(f) {
+        match std::fs::remove_file(&f) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            // Settings holds write-only access to the shared files, not
+            // delete: an empty theme.txt is the same "no theme" to every
+            // reader (active_id filters empty), so write that instead.
+            Err(_) => style::write_file("theme.txt", "")?,
         }
+    }
+    if active_id().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "theme.txt did not clear"));
     }
     reload_active();
     style::broadcast();
@@ -405,10 +426,10 @@ mod tests {
 
     #[test]
     fn builtins_are_data_and_complete() {
-        assert_eq!(BUILTINS.len(), 6);
+        assert_eq!(BUILTINS.len(), 18);
         for (id, _) in BUILTINS {
             let t = builtin(id).unwrap();
-            assert!(!t.name.is_empty() && t.bg.is_some() && t.text.is_some() && t.accent.is_some(), "{id}");
+            assert!(!t.name.is_empty() && t.bg.is_some() && t.text.is_some() && t.accent.is_some() && t.line.is_some(), "{id}");
             assert!(t.light().is_some());
         }
         assert_eq!(builtin("SAKURA").unwrap().name, "Sakura");

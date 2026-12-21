@@ -50,6 +50,28 @@ pub(crate) fn opt(o: Opt) -> u32 {
     opt_vals()[o as usize].load(Relaxed)
 }
 
+/// The Dynamic Island options in file order: on, notch, rest, quiet. `rest` still honours the
+/// legacy slim / keep-open files when its own file is absent, exactly as at startup.
+fn island_opts_from(raw: [Option<u32>; 4], slim: Option<u32>, keep_open: Option<u32>) -> [u32; 4] {
+    [raw[0].unwrap_or(0), raw[1].unwrap_or(0), resolve_island_rest(raw[2], slim, keep_open), raw[3].unwrap_or(0)]
+}
+
+/// Re-reads the island's option files into the atomics: Settings (a preset, say) writes the
+/// files and broadcasts the style change, and the island follows without a bar restart.
+/// Returns whether anything actually changed.
+pub(crate) fn reload_island_opts() -> bool {
+    let want = island_opts_from(
+        [Opt::Island, Opt::IslandNotch, Opt::IslandRest, Opt::IslandQuiet].map(|o| read_opt_file(OPTS[o as usize].1)),
+        read_opt_file(OPTS[Opt::IslandSlim as usize].1),
+        read_opt_file(OPTS[Opt::IslandKeepOpen as usize].1),
+    );
+    let mut changed = false;
+    for (o, v) in [Opt::Island, Opt::IslandNotch, Opt::IslandRest, Opt::IslandQuiet].into_iter().zip(want) {
+        changed |= opt_vals()[o as usize].swap(v, Relaxed) != v;
+    }
+    changed
+}
+
 /// The air on each side of an app icon, in logical px, by the Spacing option: normal, tight, tighter, wide, very wide.
 /// The settings list shows them narrowest first.
 pub(crate) const SPACING_AIR: [i32; 5] = [8, 4, 6, 11, 14];
@@ -222,6 +244,15 @@ mod tests {
         let order = [1, 2, 0, 3, 4].map(width);
         assert!(order.windows(2).all(|p| p[0] < p[1]), "{order:?}");
         assert!(SPACING_AIR.iter().all(|&a| a > 0));
+    }
+
+    #[test]
+    fn island_reload_reads_every_file_and_keeps_the_legacy_rest_rule() {
+        assert_eq!(island_opts_from([Some(1), Some(1), Some(2), Some(1)], None, None), [1, 1, 2, 1]);
+        assert_eq!(island_opts_from([None, None, None, None], None, None), [0, 0, ISLAND_REST_LINE, 0]);
+        // a preset that only writes rest=0 by deleting the file still falls back to keep-open
+        assert_eq!(island_opts_from([Some(1), None, None, None], None, Some(1)), [1, 0, ISLAND_REST_PILL, 0]);
+        assert_eq!(island_opts_from([Some(1), None, Some(1), None], Some(1), Some(1)), [1, 0, 1, 0]);
     }
 
     #[test]

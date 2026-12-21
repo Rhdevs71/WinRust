@@ -165,7 +165,7 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
     if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
         return;
     }
-    layer(hwnd, i18n::style::bar_opacity() < 100);
+    layer(hwnd, i18n::style::bar_opacity() < 100 || crate::personal_ui::any_bar_effect());
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
@@ -783,6 +783,18 @@ unsafe fn widget_rows() -> Vec<Row> {
             DeskWidget::Photo => t!("Слайд-шоу фото", "Photo slideshow"),
             DeskWidget::Agenda => t!("Расписание", "Agenda", ja: "予定", pt: "Agenda", zh: "日程", cs: "Program", es: "Agenda", de: "Termine", fr: "Agenda", tr: "Ajanda", tw: "行程", ko: "일정"),
             DeskWidget::Network => t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", cs: "Síť", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크"),
+            DeskWidget::AnalogClock => t!("Аналоговые часы", "Analog clock", ja: "アナログ時計", pt: "Relógio analógico", zh: "模拟时钟", cs: "Analogové hodiny", es: "Reloj analógico", de: "Analoguhr", fr: "Horloge analogique", tr: "Analog saat", tw: "類比時鐘", ko: "아날로그 시계"),
+            DeskWidget::Disk => t!("Диск", "Disk", ja: "ディスク", pt: "Disco", zh: "磁盘", cs: "Disk", es: "Disco", de: "Datenträger", fr: "Disque", tr: "Disk", tw: "磁碟", ko: "디스크"),
+            DeskWidget::Music => t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악"),
+            DeskWidget::Countdown => t!("Обратный отсчёт", "Countdown", ja: "カウントダウン", pt: "Contagem regressiva", zh: "倒计时", cs: "Odpočet", es: "Cuenta atrás", de: "Countdown", fr: "Compte à rebours", tr: "Geri sayım", tw: "倒數計時", ko: "카운트다운"),
+            DeskWidget::SunMoon => t!("Солнце и луна", "Sun and moon", ja: "太陽と月", pt: "Sol e lua", zh: "太阳和月亮", cs: "Slunce a měsíc", es: "Sol y luna", de: "Sonne und Mond", fr: "Soleil et lune", tr: "Güneş ve ay", tw: "太陽和月亮", ko: "태양과 달"),
+            DeskWidget::Vinyl => t!("Винил", "Vinyl", ja: "レコード", pt: "Vinil", zh: "黑胶", cs: "Vinyl", es: "Vinilo", de: "Vinyl", fr: "Vinyle", tr: "Plak", tw: "黑膠", ko: "바이닐"),
+            DeskWidget::Orbit => t!("Орбита системы", "System orbit", ja: "システムの軌道", pt: "Órbita do sistema", zh: "系统轨道", cs: "Oběžná dráha systému", es: "Órbita del sistema", de: "Systemorbit", fr: "Orbite du système", tr: "Sistem yörüngesi", tw: "系統軌道", ko: "시스템 궤도"),
+            DeskWidget::Polaroid => t!("Полароид", "Polaroid", ja: "ポラロイド", pt: "Polaroid", zh: "拍立得", cs: "Polaroid", es: "Polaroid", de: "Polaroid", fr: "Polaroid", tr: "Polaroid", tw: "拍立得", ko: "폴라로이드"),
+            DeskWidget::Plant => t!("Растение", "Plant", ja: "植物", pt: "Planta", zh: "植物", cs: "Rostlina", es: "Planta", de: "Pflanze", fr: "Plante", tr: "Bitki", tw: "植物", ko: "식물"),
+            DeskWidget::Aquarium => t!("Аквариум", "Aquarium", ja: "水槽", pt: "Aquário", zh: "水族箱", cs: "Akvárium", es: "Acuario", de: "Aquarium", fr: "Aquarium", tr: "Akvaryum", tw: "水族箱", ko: "수족관"),
+            DeskWidget::Rocket => t!("Ракета", "Rocket", ja: "ロケット", pt: "Foguete", zh: "火箭", cs: "Raketa", es: "Cohete", de: "Rakete", fr: "Fusée", tr: "Roket", tw: "火箭", ko: "로켓"),
+            DeskWidget::LivingWeather => t!("Живая погода", "Living weather", ja: "生きている天気", pt: "Tempo vivo", zh: "生动天气", cs: "Živé počasí", es: "Tiempo vivo", de: "Lebendiges Wetter", fr: "Météo vivante", tr: "Canlı hava durumu", tw: "生動天氣", ko: "살아있는 날씨"),
         };
         v.push(toggle(label, c.desk(kind).on, move || {
             let mut c = crate::widgets::cfg();

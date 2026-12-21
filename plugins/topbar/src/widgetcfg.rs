@@ -52,9 +52,21 @@ pub(crate) enum DeskWidget {
     Photo,
     Agenda,
     Network,
+    AnalogClock,
+    Disk,
+    Music,
+    Countdown,
+    SunMoon,
+    Vinyl,
+    Orbit,
+    Polaroid,
+    Plant,
+    Aquarium,
+    Rocket,
+    LivingWeather,
 }
 
-pub(crate) const DESK_ALL: [DeskWidget; 8] = [
+pub(crate) const DESK_ALL: [DeskWidget; 20] = [
     DeskWidget::Clock,
     DeskWidget::Calendar,
     DeskWidget::Weather,
@@ -63,6 +75,18 @@ pub(crate) const DESK_ALL: [DeskWidget; 8] = [
     DeskWidget::Photo,
     DeskWidget::Agenda,
     DeskWidget::Network,
+    DeskWidget::AnalogClock,
+    DeskWidget::Disk,
+    DeskWidget::Music,
+    DeskWidget::Countdown,
+    DeskWidget::SunMoon,
+    DeskWidget::Vinyl,
+    DeskWidget::Orbit,
+    DeskWidget::Polaroid,
+    DeskWidget::Plant,
+    DeskWidget::Aquarium,
+    DeskWidget::Rocket,
+    DeskWidget::LivingWeather,
 ];
 
 impl DeskWidget {
@@ -76,6 +100,18 @@ impl DeskWidget {
             DeskWidget::Photo => "photo",
             DeskWidget::Agenda => "agenda",
             DeskWidget::Network => "network",
+            DeskWidget::AnalogClock => "analog-clock",
+            DeskWidget::Disk => "disk",
+            DeskWidget::Music => "music",
+            DeskWidget::Countdown => "countdown",
+            DeskWidget::SunMoon => "sun-moon",
+            DeskWidget::Vinyl => "vinyl",
+            DeskWidget::Orbit => "orbit",
+            DeskWidget::Polaroid => "polaroid",
+            DeskWidget::Plant => "plant",
+            DeskWidget::Aquarium => "aquarium",
+            DeskWidget::Rocket => "rocket",
+            DeskWidget::LivingWeather => "living-weather",
         }
     }
     /// Logical size of the card.
@@ -89,6 +125,18 @@ impl DeskWidget {
             DeskWidget::Photo => (300, 220),
             DeskWidget::Agenda => (280, 190),
             DeskWidget::Network => (260, 150),
+            DeskWidget::AnalogClock => (220, 220),
+            DeskWidget::Disk => (260, 150),
+            DeskWidget::Music => (300, 150),
+            DeskWidget::Countdown => (260, 150),
+            DeskWidget::SunMoon => (260, 170),
+            DeskWidget::Vinyl => (260, 260),
+            DeskWidget::Orbit => (260, 260),
+            DeskWidget::Polaroid => (240, 300),
+            DeskWidget::Plant => (220, 280),
+            DeskWidget::Aquarium => (300, 200),
+            DeskWidget::Rocket => (220, 300),
+            DeskWidget::LivingWeather => (300, 220),
         }
     }
 }
@@ -104,12 +152,24 @@ pub(crate) struct DeskState {
     pub rx: i32, // 0..=1000 across the monitor
     pub ry: i32,
     pub opacity: u8, // 30..=100, of the card; the text follows the theme palette
+    pub scale: u16,  // 70..=150, percent of the card's logical size
+    pub shape: u8,   // 0..=3, card shape choice
+    pub accent: u8,  // 0..=6, accent colour choice
 }
 
 impl DeskState {
     fn default_for(i: usize) -> DeskState {
-        // a quiet column down the right side, locked behind the icons until the user unlocks to move it
-        DeskState { on: false, locked: true, click_through: false, monitor: 0, rx: 1000, ry: (40 + i as i32 * 150).min(900), opacity: 92 }
+        // a quiet column down the right side, locked behind the icons until the user unlocks to move it;
+        // the later cards start down the left so a fresh set does not stack in one corner
+        // the first twelve keep their old places; the newer cards take the two
+        // middle columns instead of stacking past the bottom of the screen
+        let (rx, ry) = match i {
+            0..=7 => (1000, (40 + i as i32 * 150).min(900)),
+            8..=11 => (0, 40 + (i as i32 - 8) * 220),
+            12..=15 => (333, 40 + (i as i32 - 12) * 220),
+            _ => (666, 40 + (i as i32 - 16) * 220),
+        };
+        DeskState { on: false, locked: true, click_through: false, monitor: 0, rx, ry, opacity: 92, scale: 100, shape: 0, accent: 0 }
     }
 }
 
@@ -119,7 +179,7 @@ pub(crate) struct Cfg {
     /// the caller seeds it from the older per-widget option files.
     pub bar: Vec<BarWidget>,
     pub bar_chosen: bool,
-    pub desk: [DeskState; 8],
+    pub desk: [DeskState; 20],
     /// Manual weather place: a city name, or "lat,lon". Empty = no weather is fetched at all,
     /// unless `weather_auto` is on.
     pub weather_loc: String,
@@ -194,7 +254,7 @@ impl Cfg {
         for (i, w) in DESK_ALL.iter().enumerate() {
             let d = &self.desk[i];
             s += &format!(
-                "desk.{}={},{},{},{},{},{},{}\n",
+                "desk.{}={},{},{},{},{},{},{},{},{},{}\n",
                 w.name(),
                 d.on as u8,
                 d.locked as u8,
@@ -202,7 +262,10 @@ impl Cfg {
                 d.monitor,
                 d.rx,
                 d.ry,
-                d.opacity
+                d.opacity,
+                d.scale.clamp(70, 150),
+                d.shape.min(3),
+                d.accent.min(6)
             );
         }
         if !self.weather_loc.is_empty() {
@@ -236,7 +299,7 @@ impl Cfg {
     /// nothing and the network stays quiet.
     pub(crate) fn weather_wanted(&self) -> bool {
         (!self.weather_loc.trim().is_empty() || self.weather_auto)
-            && (self.bar.contains(&BarWidget::Weather) || self.desk(DeskWidget::Weather).on)
+            && (self.bar.contains(&BarWidget::Weather) || self.desk(DeskWidget::Weather).on || self.desk(DeskWidget::LivingWeather).on)
     }
 
     /// The place key a fetch is keyed by: the typed place wins, else "auto" when the user
@@ -348,6 +411,8 @@ fn parse_desk(v: &str, was: DeskState) -> DeskState {
     if n.len() < 7 {
         return was;
     }
+    // fields 8-10 (scale, shape, accent) came later: an old seven-field line
+    // keeps the defaults for them, a partial line fills what it has
     DeskState {
         on: n[0] != 0,
         locked: n[1] != 0,
@@ -356,6 +421,9 @@ fn parse_desk(v: &str, was: DeskState) -> DeskState {
         rx: n[4].clamp(0, 1000) as i32,
         ry: n[5].clamp(0, 1000) as i32,
         opacity: n[6].clamp(30, 100) as u8,
+        scale: n.get(7).map_or(was.scale, |&v| v.clamp(70, 150) as u16),
+        shape: n.get(8).map_or(was.shape, |&v| v.clamp(0, 3) as u8),
+        accent: n.get(9).map_or(was.accent, |&v| v.clamp(0, 6) as u8),
     }
 }
 
@@ -587,6 +655,11 @@ mod tests {
         c.desk_mut(DeskWidget::Clock).click_through = true;
         c.desk_mut(DeskWidget::Note).monitor = 1;
         c.desk_mut(DeskWidget::Note).opacity = 55;
+        c.desk_mut(DeskWidget::SunMoon).on = true;
+        c.desk_mut(DeskWidget::Vinyl).scale = 150;
+        c.desk_mut(DeskWidget::Orbit).shape = 3;
+        c.desk_mut(DeskWidget::Polaroid).accent = 6;
+        c.desk_mut(DeskWidget::LivingWeather).scale = 70;
         c.weather_loc = "Jakarta".into();
         c.weather_auto = true;
         c.photo_dir = r"C:\Pictures".into();
@@ -604,6 +677,43 @@ mod tests {
         // an explicitly empty bar stays empty: every pill off is a choice, not a missing file
         let empty = Cfg::parse("bar=\n");
         assert!(empty.bar_chosen && empty.bar.is_empty());
+    }
+
+    #[test]
+    fn desk_widgets_twenty_and_old_lines_still_parse() {
+        assert_eq!(DESK_ALL.len(), 20);
+        let names: Vec<&str> = DESK_ALL.iter().map(|w| w.name()).collect();
+        for name in ["sun-moon", "vinyl", "orbit", "polaroid", "plant", "aquarium", "rocket", "living-weather"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 20, "no name twice");
+        for w in DESK_ALL {
+            let (w_px, h_px) = w.size();
+            assert!(w_px >= 200 && h_px >= 100, "{} size {w_px}x{h_px}", w.name());
+            let d = *Cfg::default().desk(w);
+            assert_eq!((d.scale, d.shape, d.accent), (100, 0, 0), "{}", w.name());
+            assert!((0..=1000).contains(&d.rx) && (0..=1000).contains(&d.ry), "{} place", w.name());
+        }
+        // an old seven-field line: the new fields take their defaults
+        let old = Cfg::parse("desk.clock=1,0,1,2,500,250,80\ndesk.sun-moon=1,1,0,0,1000,40,92\n");
+        let clock = old.desk(DeskWidget::Clock);
+        assert!(clock.on && !clock.locked && clock.click_through && clock.monitor == 2 && clock.opacity == 80);
+        assert_eq!((clock.scale, clock.shape, clock.accent), (100, 0, 0));
+        assert!(old.desk(DeskWidget::SunMoon).on);
+        // a new ten-field line round-trips, out-of-range values clamp
+        let new = Cfg::parse("desk.vinyl=1,1,0,0,333,40,92,999,9,42\ndesk.plant=0,1,0,0,666,260,92,10,-1,-2\n");
+        let vinyl = new.desk(DeskWidget::Vinyl);
+        assert_eq!((vinyl.scale, vinyl.shape, vinyl.accent), (150, 3, 6));
+        let plant = new.desk(DeskWidget::Plant);
+        assert_eq!((plant.scale, plant.shape, plant.accent), (70, 0, 0));
+        assert_eq!(Cfg::parse(&new.serialize()), new);
+        // a partial line (only scale added) fills the rest with defaults
+        let partial = Cfg::parse("desk.orbit=1,1,0,0,333,260,92,120\n");
+        let orbit = partial.desk(DeskWidget::Orbit);
+        assert_eq!((orbit.scale, orbit.shape, orbit.accent), (120, 0, 0));
     }
 
     #[test]

@@ -532,14 +532,14 @@ unsafe fn paint(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    let alpha = bar_alpha();
+    let (alpha, tint_pct) = bar_material(hwnd);
     let dc = CreateCompatibleDC(wdc);
     let (bmp, bits) = back_buffer(wdc, cr.right, cr.bottom, alpha < 255);
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
-    fill(dc, cr, pal().bg, 0);
+    fill(dc, cr, if tint_pct > 0 { mix(pal().bg, pal().accent, tint_pct as f32 / 100.0) } else { pal().bg }, 0);
     let edge = if at_top() { cr.bottom - 1 } else { 0 };
     fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
     let bg = background(bits, cr.right, cr.bottom);

@@ -42,7 +42,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `notif.rs` | The notifications under the calendar (#126): Windows keeps them, UserNotificationListener reads and dismisses |
 | `options.rs` | the settings files and use counters. |
 | `paint.rs` | drawing the bar. |
-| `personal_ui.rs` | personalisation wiring (scheduled theme, mood profile, wallpaper accent, configurable hot corners, panic, macOS/widget switches): opt-in via `%ProgramData%\WinRust\personal.txt`, off writes nothing. |
+| `personal_ui.rs` | personalisation wiring (scheduled theme, mood profile, wallpaper accent, configurable hot corners, panic, macOS/widget switches, taskbar material per shell state): opt-in via `%ProgramData%\WinRust\personal.txt`, reloaded on the style broadcast and by mtime every 5 s. |
 | `macui.rs` | macOS surfaces from personal.txt (menu bar, Mission Control, Launchpad, Spotlight, Stage Manager strip, dock stacks, genie): windows exist only while switched on, hide over fullscreen. |
 | `pinmatch.rs` | Which pin a window belongs to: the rule that puts a window on a pinned button, kept apart from the Win32 code |
 | `pins.rs` | pinned apps: load, pin, unpin, drop a file on the bar. |
@@ -67,7 +67,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `touchpad.rs` | the precision touchpad's contacts through Raw Input, put together into frames for `gesture.rs`; acts on a recognized swipe. |
 | `tray.rs` | the tray host and its icons |
 | `tray_icon.rs` | The rule for a tray icon update (NIF_ICON), kept free of Windows types so it can be tested on any host. |
-| `desk.rs` | desktop widget cards (clock, calendar, weather, agenda, network, note, system, photos) behind the icons when locked; the five glass widgets also follow personal.txt switches. |
+| `desk.rs` | desktop widget cards (clock, calendar, weather, agenda, network, note, system, photos) behind the icons when locked; all twelve cards also follow personal.txt switches (analog/digital clock, calendar, weather, system, disk, network, music, agenda, photo, countdown, note). |
 | `weather.rs` | Open-Meteo over WinHTTP, half-hour cache, stale marking; automatic location opt-in (`weather-auto=1`, Windows Geolocator permission, typed place wins). |
 | `decl.rs` | third-party declarative widgets (`.wrwidget` text only, no command/network), master + per-widget allowance, off by default. |
 | `widgetcfg.rs` | widget choices/order/placement text file: pure, tested. |

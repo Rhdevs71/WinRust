@@ -48,6 +48,7 @@ thread_local! {
 /// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
 pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
 pub fn searching() -> bool { SEARCHING.with_borrow(|query| query.is_some()) }
+pub fn search_query() -> Option<String> { SEARCHING.with_borrow(|query| query.clone()) }
 
 thread_local! { static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// The address box is taking a search (Ctrl+F, the magnifier button): what is typed is a query, not a path.

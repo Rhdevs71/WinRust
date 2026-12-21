@@ -146,6 +146,53 @@ fn parse_entry(line: &str, at: usize) -> Result<Entry, MetaError> {
     Ok(entry)
 }
 
+/// Tolerant single-record parse for records already in a channel: Telegram clients may
+/// show the tab separators as spaces, and a record copied through another client can lose
+/// them entirely. Fields are taken from both ends, so a name with spaces still parses.
+/// Only used to read existing records back; new records use the clean format in `drive`.
+pub fn parse_tolerant(text: &str) -> Option<Entry> {
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 8 || f[0] != "entry" {
+            continue;
+        }
+        let n = f.len();
+        let name = unescape(&f[2..n - 5].join(" "))?;
+        if !valid_name(&name) {
+            return None;
+        }
+        let mut chunks = Vec::new();
+        if f[n - 1] != "-" {
+            for part in f[n - 1].split(',') {
+                let (id, len) = part.split_once(':')?;
+                let chunk = ChunkRef { message_id: id.parse().ok()?, len: len.parse().ok()? };
+                if chunk.message_id <= 0 || chunk.message_id > i64::from(i32::MAX) || chunk.len == 0 {
+                    return None;
+                }
+                chunks.push(chunk);
+            }
+        }
+        let entry = Entry {
+            id: f[1].parse().ok()?,
+            name,
+            size: f[n - 5].parse().ok()?,
+            sha256: hash::unhex(f[n - 4])?,
+            modified: f[n - 3].parse().ok()?,
+            trashed: match f[n - 2] {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            },
+            chunks,
+        };
+        if entry.id == 0 || entry.id > (1 << 62) || !entry.complete() {
+            return None;
+        }
+        return Some(entry);
+    }
+    None
+}
+
 /// Parse a drive index. Strict on purpose: a corrupt index must fail loudly here, not turn into
 /// silently missing files later. Unknown future versions are refused, not guessed at.
 pub fn parse(text: &str) -> Result<Vec<Entry>, MetaError> {

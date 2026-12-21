@@ -32,7 +32,7 @@ const MAX_SIDE: i32 = 4096;
 const MAX_PIXELS: i64 = 4_194_304; // a big preview at a high display scale, and no more
 const QUEUE_MAX: usize = 96; // pictures waiting or being made; paint asks again as they land
 
-fn valid_box(w: i32, h: i32) -> bool {
+pub(super) fn valid_box(w: i32, h: i32) -> bool {
     w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && w as i64 * h as i64 <= MAX_PIXELS
 }
 
@@ -54,13 +54,20 @@ pub(super) fn request(key: Key) {
     if !fresh {
         return;
     }
-    let sent = QUEUE.lock().ok().and_then(|mut q| {
+    let sent = QUEUE.lock().ok().map(|mut q| {
         if q.is_none() {
+            // Builder, not spawn: a thread the system refuses must cost a
+            // placeholder, never the process (release panics abort)
             let (tx, rx) = mpsc::channel::<Key>();
-            std::thread::spawn(move || worker(rx));
-            *q = Some(tx);
+            if std::thread::Builder::new().name("thumb-queue".into()).spawn(move || worker(rx)).is_ok() {
+                *q = Some(tx);
+            }
         }
-        q.as_ref().map(|tx| tx.send(key.clone()).is_ok())
+        let ok = q.as_ref().is_some_and(|tx| tx.send(key.clone()).is_ok());
+        if !ok {
+            *q = None; // a dead worker is started again by the next request
+        }
+        ok
     });
     if sent != Some(true) {
         forget(&key);
@@ -74,8 +81,9 @@ pub(super) fn warm() {
     if let Ok(mut q) = QUEUE.lock() {
         if q.is_none() {
             let (tx, rx) = mpsc::channel::<Key>();
-            std::thread::spawn(move || worker(rx));
-            *q = Some(tx);
+            if std::thread::Builder::new().name("thumb-queue".into()).spawn(move || worker(rx)).is_ok() {
+                *q = Some(tx);
+            }
         }
     }
 }
@@ -90,8 +98,12 @@ fn forget(key: &Key) {
 
 /// Hands a finished picture to the window (WM_THUMB). False when the window is gone.
 fn post(done: Done) -> bool {
+    let hwnd = MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return false; // PostMessageW(NULL) would post to this thread, not the window
+    }
     let b = Box::into_raw(Box::new(done));
-    if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_THUMB, 0, b as isize) } == 0 {
+    if unsafe { PostMessageW(hwnd, WM_THUMB, 0, b as isize) } == 0 {
         drop(unsafe { Box::from_raw(b) });
         false
     } else {
@@ -103,7 +115,9 @@ fn worker(rx: mpsc::Receiver<Key>) {
     prune();
     let mut helper = Helper::default();
     while let Ok(key) = rx.recv() {
-        // one bad file must not take the queue with it
+        // one bad file must not take the queue with it; release builds abort
+        // on panic, so make() itself is kept panic-free and this only helps
+        // in dev builds
         let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&mut helper, &key))).unwrap_or(None);
         let posted = post(Done { key: key.clone(), pixels });
         forget(&key);
@@ -165,7 +179,11 @@ fn hash(bytes: &[u8], seed: u64) -> u64 {
 
 /// A cache file: "WRTH", the box, then the pixels. Anything else is not ours.
 fn read_cache(file: &Path, w: i32, h: i32) -> Option<Vec<u8>> {
-    let data = std::fs::read(file).ok()?;
+    // bounded: the cache folder is user-writable, and a giant planted file
+    // must not be read whole before its header is even checked
+    let want = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut data = Vec::with_capacity(12 + want);
+    std::fs::File::open(file).ok()?.take((12 + want + 1) as u64).read_to_end(&mut data).ok()?;
     parse_cache(&data, w, h)
 }
 
@@ -204,9 +222,12 @@ fn fail_fresh(file: &Path) -> bool {
 /// Keeps the disk cache from growing for good: the newest files stay.
 fn prune() {
     let Some(dir) = cache_dir() else { return };
+    // bounded scan: a cache folder stuffed with files is pruned over a few
+    // opens instead of being collected whole into memory at once
     let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
+        .take(8192)
         .flatten()
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
@@ -250,10 +271,16 @@ impl Helper {
     /// The pixels of `path` in the box, or None: no picture, a timeout, or the
     /// helper died on this file (it is stopped and the next file starts a new one).
     fn ask(&mut self, path: &Path, w: i32, h: i32) -> Option<Vec<u8>> {
-        let mut payload = Vec::with_capacity(8 + path.as_os_str().len());
+        // the path as UTF-16: a lossy UTF-8 copy would ask the helper for a
+        // different file than the one paint meant
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let mut payload = Vec::with_capacity(8 + wide.len() * 2);
         payload.extend_from_slice(&w.to_le_bytes());
         payload.extend_from_slice(&h.to_le_bytes());
-        payload.extend_from_slice(path.to_string_lossy().as_bytes());
+        for unit in wide {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
         // a helper that died on the file before this one must not fail this file
         // with it: a dead pipe is tried once more on a fresh helper, a timeout
         // (this file hangs the handler) is not
@@ -293,17 +320,26 @@ impl Helper {
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .spawn();
         let Ok(mut child) = child else { return false };
-        let Some(mut out) = child.stdout.take() else { return false };
+        let Some(mut out) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
         let (tx, rx) = mpsc::channel();
         // the reader owns the pipe: the worker waits with a timeout on the channel,
         // so a helper that never answers cannot hold the queue
-        std::thread::spawn(move || loop {
+        let reader = std::thread::Builder::new().name("thumb-reader".into()).spawn(move || loop {
             let frame = read_frame(&mut out, MAX_PIXELS as usize * 4 + 1);
             let last = frame.is_none();
             if tx.send(frame).is_err() || last {
                 return;
             }
         });
+        if reader.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
         self.answers = Some(rx);
         self.child = Some(child);
         true
@@ -331,15 +367,17 @@ fn parse_answer(frame: &[u8], w: i32, h: i32) -> Option<Vec<u8>> {
 /// stdin and answers each with the pixels or a failure byte. The shell thumbnail
 /// handler and GDI+ run here, in this process, and nowhere near the window.
 pub(super) fn run_helper() {
-    unsafe {
+    let gdiplus = unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
         input.GdiplusVersion = 1;
-        windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut());
-    }
+        // no GDI+ call is allowed before a successful startup: when it fails,
+        // pictures answer "none" and only shell video frames are tried
+        windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()) == 0
+    };
     let (mut inp, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
     while let Some(frame) = read_frame(&mut inp, 64 * 1024) {
-        let answer = decode(&frame).map_or_else(|| vec![1], |mut pixels| {
+        let answer = decode(&frame, gdiplus).map_or_else(|| vec![1], |mut pixels| {
             let mut framed = vec![0];
             framed.append(&mut pixels);
             framed
@@ -352,7 +390,7 @@ pub(super) fn run_helper() {
 
 /// One request frame to pixels: a video through the shell's own frame for it, a
 /// picture through GDI+, both cropped to fill the box over the desktop colour.
-fn decode(frame: &[u8]) -> Option<Vec<u8>> {
+fn decode(frame: &[u8], gdiplus: bool) -> Option<Vec<u8>> {
     if frame.len() < 9 {
         return None;
     }
@@ -361,10 +399,21 @@ fn decode(frame: &[u8]) -> Option<Vec<u8>> {
     if !valid_box(w, h) {
         return None;
     }
-    let path = PathBuf::from(String::from_utf8_lossy(&frame[8..]).into_owned());
+    if frame.len() & 1 == 1 {
+        return None;
+    }
+    use std::os::windows::ffi::OsStringExt;
+    let wide: Vec<u16> = frame[8..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&wide));
     unsafe {
         let screen = GetDC(null_mut());
         let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            if !screen.is_null() {
+                ReleaseDC(null_mut(), screen);
+            }
+            return None;
+        }
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = w;
@@ -380,8 +429,19 @@ fn decode(frame: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let old = SelectObject(mem, bmp);
+        if old.is_null() || old as isize == -1 {
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+            return None;
+        }
         FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, GetSysColorBrush(COLOR_DESKTOP));
-        let drawn = if live::is_video(&path) { shell_frame(mem, &path, w, h) } else { picture_frame(mem, &path, w, h) };
+        let drawn = if live::is_video(&path) {
+            shell_frame(mem, &path, w, h)
+        } else if gdiplus {
+            picture_frame(mem, &path, w, h)
+        } else {
+            false
+        };
         let pixels = drawn.then(|| {
             let mut pixels = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
             for alpha in pixels.iter_mut().skip(3).step_by(4) {
@@ -411,8 +471,13 @@ unsafe fn shell_frame(mem: HDC, path: &Path, w: i32, h: i32) -> bool {
             return false;
         }
         let src = CreateCompatibleDC(mem);
+        if src.is_null() {
+            DeleteObject(frame as _);
+            return false;
+        }
         let was = SelectObject(src, frame as _);
         let (x, y, cw, ch) = winrust_common::live_wallpaper::fill_crop(info.bmWidth, info.bmHeight, w, h);
+        let (cw, ch) = (cw.clamp(1, info.bmWidth - x), ch.clamp(1, info.bmHeight - y));
         SetStretchBltMode(mem, HALFTONE);
         let ok = StretchBlt(mem, 0, 0, w, h, src, x, y, cw, ch, SRCCOPY) != 0;
         SelectObject(src, was);
@@ -434,8 +499,12 @@ unsafe fn picture_frame(mem: HDC, path: &Path, w: i32, h: i32) -> bool {
         GdipGetImageWidth(img, &mut iw);
         GdipGetImageHeight(img, &mut ih);
         let mut ok = false;
-        if iw > 0 && ih > 0 && GdipCreateFromHDC(mem, &mut g) == Ok {
+        // a decompression bomb is refused by its header size, before GDI+
+        // is asked to draw (and so decode) all of it
+        let sane = iw > 0 && ih > 0 && iw <= 32768 && ih <= 32768 && (iw as u64) * (ih as u64) <= 67_108_864;
+        if sane && GdipCreateFromHDC(mem, &mut g) == Ok {
             let (x, y, cw, ch) = winrust_common::live_wallpaper::fill_crop(iw as i32, ih as i32, w, h);
+            let (cw, ch) = (cw.clamp(1, iw as i32 - x), ch.clamp(1, ih as i32 - y));
             GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
             ok = GdipDrawImageRectRectI(g, img, 0, 0, w, h, x, y, cw, ch, UnitPixel, null(), 0, null_mut()) == Ok;
             GdipDeleteGraphics(g);

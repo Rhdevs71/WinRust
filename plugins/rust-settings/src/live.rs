@@ -33,7 +33,16 @@ pub struct Video {
     pub title: String,
     pub path: String,
     pub preview: Option<PathBuf>,
+    pub fav: bool,
 }
+
+/// Bounds for folder enumeration: a Workshop library or gallery with more
+/// than this is shown up to the bound and said so, instead of building
+/// unbounded rows from somebody else's folders.
+const MAX_VIDEOS: usize = 1000;
+const MAX_SCAN: usize = 4000;
+const MAX_PROJECT: u64 = 256 * 1024; // a project.json is a few hundred bytes
+const MAX_TITLE: usize = 200; // chars; paint never shapes a longer title
 
 /// The `"path"  "D:\\SteamLibrary"` lines of libraryfolders.vdf.
 fn libraries(vdf: &str) -> Vec<String> {
@@ -43,19 +52,127 @@ fn libraries(vdf: &str) -> Vec<String> {
         .collect()
 }
 
+/// One JSON string starting at `at` (the opening quote): its text and the
+/// index just past the closing quote. None when it never closes.
+fn json_string(text: &[char], at: usize) -> Option<(String, usize)> {
+    if text.get(at) != Some(&'"') {
+        return None;
+    }
+    let (mut out, mut i, mut chars) = (String::new(), at + 1, 0usize);
+    while let Some(&c) = text.get(i) {
+        i += 1;
+        match c {
+            '"' => return Some((out, i)),
+            '\\' => {
+                let e = *text.get(i)?;
+                i += 1;
+                match e {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex = |text: &[char], at: usize| -> Option<u32> {
+                            let digits: String = text.get(at..at + 4)?.iter().collect();
+                            u32::from_str_radix(&digits, 16).ok()
+                        };
+                        let mut unit = hex(text, i)?;
+                        i += 4;
+                        // a surrogate pair is one character
+                        if (0xD800..0xDC00).contains(&unit) && text.get(i) == Some(&'\\') && text.get(i + 1) == Some(&'u') {
+                            if let Some(low) = hex(text, i + 2).filter(|l| (0xDC00..0xE000).contains(l)) {
+                                unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                                i += 6;
+                            }
+                        }
+                        out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                    }
+                    _ => return None,
+                }
+            }
+            c => out.push(c),
+        }
+        chars += 1;
+        if chars > 4096 {
+            return None; // no field this page reads is longer
+        }
+    }
+    None
+}
+
+/// The top-level string fields of a project.json (`type`, `file`, `preview`,
+/// `title`). A small scanner instead of WinRT's JsonObject: Workshop folders
+/// are somebody else's data, and a malformed or deeply nested file must cost
+/// one skipped wallpaper, not a crash inside a COM parser in this process.
+/// Nested objects (general.properties) never shadow the top level.
+fn project_fields(text: &str) -> std::collections::HashMap<String, String> {
+    let text: Vec<char> = text.trim_start_matches('\u{feff}').chars().take(300_000).collect();
+    let (mut fields, mut depth, mut i) = (std::collections::HashMap::new(), 0i32, 0usize);
+    while i < text.len() {
+        match text[i] {
+            '{' | '[' => {
+                depth += 1;
+                i += 1;
+            }
+            '}' | ']' => {
+                depth -= 1;
+                i += 1;
+            }
+            '"' => {
+                let Some((word, after)) = json_string(&text, i) else { break };
+                i = after;
+                if depth != 1 {
+                    continue;
+                }
+                // a top-level key is followed by ':' and, for the fields
+                // read here, a string value
+                let mut j = i;
+                while text.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                if text.get(j) != Some(&':') {
+                    continue;
+                }
+                j += 1;
+                while text.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                if let Some((value, after)) = json_string(&text, j) {
+                    fields.entry(word).or_insert(value);
+                    i = after;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    fields
+}
+
 /// A Workshop folder that holds a video wallpaper (scenes and web pages need Wallpaper Engine itself).
 fn video(dir: &Path) -> Option<Video> {
-    use windows::{Data::Json::JsonObject, core::HSTRING};
-    let text = std::fs::read_to_string(dir.join("project.json")).ok()?;
-    let json = JsonObject::Parse(&HSTRING::from(text.trim_start_matches('\u{feff}'))).ok()?;
-    let get = |k: &str| json.GetNamedString(&HSTRING::from(k)).ok().map(|s| s.to_string());
+    let file = dir.join("project.json");
+    if std::fs::metadata(&file).map_or(true, |m| !m.is_file() || m.len() > MAX_PROJECT) {
+        return None;
+    }
+    let fields = project_fields(&std::fs::read_to_string(&file).ok()?);
+    let get = |k: &str| fields.get(k).cloned();
     if !get("type")?.eq_ignore_ascii_case("video") {
         return None;
     }
     // a file name only: the folder is Workshop content, somebody else's data
-    let inside = |k: &str| get(k).filter(|n| Path::new(n).file_name().is_some_and(|f| f == n.as_str())).map(|n| dir.join(n)).filter(|p| p.is_file());
+    let inside = |k: &str| {
+        get(k)
+            .filter(|n| !n.is_empty() && !n.contains(['/', '\\', ':']) && Path::new(n).file_name().is_some_and(|f| f == n.as_str()))
+            .map(|n| dir.join(n))
+            .filter(|p| p.is_file())
+    };
     let path = inside("file")?;
-    Some(Video { title: get("title").unwrap_or_default(), path: path.to_string_lossy().into_owned(), preview: inside("preview") })
+    let title: String = get("title").unwrap_or_default().chars().take(MAX_TITLE).collect();
+    Some(Video { title, path: path.to_string_lossy().into_owned(), preview: inside("preview"), fav: false })
 }
 
 pub fn is_video(p: &Path) -> bool {
@@ -65,39 +182,73 @@ pub fn is_video(p: &Path) -> bool {
 fn own_dir() -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok()?;
-        let dir = p.to_string().ok().map(PathBuf::from);
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        // this runs on background threads that may have no apartment yet;
+        // balance the initialization this call makes, and only that one
+        let init = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        let dir = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+            let dir = p.to_string().ok().map(PathBuf::from);
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+            dir
+        });
+        if init.is_ok() {
+            windows::Win32::System::Com::CoUninitialize();
+        }
         Some(dir?.join("WinRust Wallpapers"))
     }
 }
 
 /// The videos in the user's own folder, named after their files.
 fn own(dir: &Path) -> Vec<Video> {
-    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && is_video(p));
-    let mut v: Vec<Video> = files.map(|p| Video { title: p.file_stem().unwrap_or_default().to_string_lossy().into_owned(), path: p.to_string_lossy().into_owned(), preview: Some(p) }).collect();
+    let files = std::fs::read_dir(dir).into_iter().flatten().take(MAX_SCAN).flatten().map(|e| e.path()).filter(|p| p.is_file() && is_video(p));
+    let mut v: Vec<Video> = files
+        .take(MAX_VIDEOS)
+        .map(|p| Video {
+            title: p.file_stem().unwrap_or_default().to_string_lossy().chars().take(MAX_TITLE).collect(),
+            path: p.to_string_lossy().into_owned(),
+            preview: Some(p),
+            fav: false,
+        })
+        .collect();
     v.sort_by_key(|v| v.title.to_lowercase());
     v
 }
 
 /// Copies `src` into `dir` (the original may be moved or deleted later). A file already there is reused when it is the
 /// same, else the copy gets a number.
+/// True when both files hold the same bytes, compared in chunks: a
+/// wallpaper video can be gigabytes and must never be read whole.
+fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+    loop {
+        let (na, nb) = (fa.read(&mut ba)?, fb.read(&mut bb)?);
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
 fn keep(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let (stem, ext) = (src.file_stem().unwrap_or_default().to_string_lossy(), src.extension().unwrap_or_default().to_string_lossy());
-    let mut n = 1;
-    loop {
+    for n in 1..=1000 {
         let dst = dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") });
         if !dst.exists() {
-            // shortcut: copied on the UI thread; wallpaper videos are tens of MB, a progress window when someone adds GBs
             std::fs::copy(src, &dst).inspect_err(|_| { let _ = std::fs::remove_file(&dst); })?;
             return Ok(dst);
         }
-        if std::fs::read(&dst)? == std::fs::read(src)? {
+        if same_file(&dst, src)? {
             return Ok(dst);
         }
-        n += 1;
     }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "wallpaper name taken"))
 }
 
 /// Keeps a copy of the user's video and plays it.
@@ -115,23 +266,50 @@ pub fn add(src: &Path) -> Result<(), String> {
     if kind_of(&path) == Kind::Image { ensure_player(&live); Ok(()) } else { play(Some(&path)) }
 }
 
-fn videos() -> Vec<Video> {
+/// The videos to list, and whether more exist than the bound shows.
+fn videos() -> (Vec<Video>, bool) {
     let mut all = own_dir().map(|d| own(&d)).unwrap_or_default();
-    all.extend(workshop());
-    all
+    let (workshop, cut) = workshop();
+    all.extend(workshop);
+    let cut = cut || all.len() > MAX_VIDEOS;
+    all.truncate(MAX_VIDEOS);
+    (all, cut)
 }
 
-fn workshop() -> Vec<Video> {
-    let Some(steam) = sys::string_long(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") else { return vec![] };
+fn workshop() -> (Vec<Video>, bool) {
+    let Some(steam) = sys::string_long(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") else { return (vec![], false) };
     let steam = steam.replace('/', r"\");
-    let mut libs = libraries(&std::fs::read_to_string(format!(r"{steam}\steamapps\libraryfolders.vdf")).unwrap_or_default());
+    // bounded: libraryfolders.vdf is another program's file
+    let vdf = std::fs::File::open(format!(r"{steam}\steamapps\libraryfolders.vdf"))
+        .and_then(|f| {
+            use std::io::Read;
+            let mut text = String::new();
+            f.take(1024 * 1024).read_to_string(&mut text).map(|_| text)
+        })
+        .unwrap_or_default();
+    let mut libs = libraries(&vdf);
+    libs.truncate(64);
     libs.push(steam);
     libs.iter_mut().for_each(|l| *l = l.to_lowercase());
     libs.sort();
     libs.dedup();
-    let mut v: Vec<Video> = libs.iter().flat_map(|l| std::fs::read_dir(format!(r"{l}\steamapps\workshop\content\{APP_ID}")).into_iter().flatten().flatten()).filter_map(|e| video(&e.path())).collect();
+    let mut scanned = 0usize;
+    let mut v: Vec<Video> = Vec::new();
+    'libs: for l in &libs {
+        let Ok(entries) = std::fs::read_dir(format!(r"{l}\steamapps\workshop\content\{APP_ID}")) else { continue };
+        for entry in entries.flatten() {
+            scanned += 1;
+            if scanned > MAX_SCAN || v.len() >= MAX_VIDEOS {
+                break 'libs;
+            }
+            if let Some(video) = video(&entry.path()) {
+                v.push(video);
+            }
+        }
+    }
+    let cut = scanned > MAX_SCAN || v.len() >= MAX_VIDEOS;
     v.sort_by_key(|v| v.title.to_lowercase());
-    v
+    (v, cut)
 }
 
 /// The key of the display the rows act on; None = all of them.
@@ -139,8 +317,14 @@ fn screen() -> Option<String> {
     displays().into_iter().nth(SCREEN.get().checked_sub(1)?).map(|d| d.key)
 }
 
-pub fn chosen(live: &Live, path: &str) -> bool {
-    screen().map_or(live.video == path, |m| live.video_for(&m) == Some(path))
+/// The display key the rows act on, read once for a whole page instead of
+/// once per video row.
+pub(super) fn screen_key() -> Option<String> {
+    screen()
+}
+
+pub fn chosen_on(live: &Live, path: &str, screen: Option<&str>) -> bool {
+    screen.map_or(live.video == path, |m| live.video_for(m) == Some(path))
 }
 
 /// The still picture standing for the video that plays, for the preview box. None = no video.
@@ -269,25 +453,25 @@ fn screen_text() -> String {
         n => n.to_string(),
     }
 }
-fn volume_text() -> String { format!("{}%", Live::load().volume) }
-fn speed_text() -> String { format!("{}%", Live::load().speed) }
-fn fit_text() -> String {
-    if Live::load().fit {
+fn volume_text(live: &Live) -> String { format!("{}%", live.volume) }
+fn speed_text(live: &Live) -> String { format!("{}%", live.speed) }
+fn fit_text(live: &Live) -> String {
+    if live.fit {
         t!("Целиком", "Fit", ja: "全体を表示", pt: "Ajustar", zh: "适应", es: "Ajustar", de: "Anpassen", fr: "Ajuster", tr: "Sığdır", tw: "符合", ko: "맞춤").into()
     } else {
         t!("Заполнение", "Fill", ja: "画面に合わせる", pt: "Preencher", zh: "填充", es: "Rellenar", de: "Ausfüllen", fr: "Remplir", tr: "Doldur", tw: "填滿", ko: "채우기").into()
     }
 }
-fn pause_on() -> Option<bool> { Some(Live::load().pause) }
-fn playlist_on() -> Option<bool> { Some(Live::load().playlist) }
-fn shuffle_on() -> Option<bool> { Some(Live::load().shuffle) }
-fn fav_only_on() -> Option<bool> { Some(Live::load().fav_only) }
-fn parallax_on() -> Option<bool> { Some(Live::load().parallax) }
-fn clock_on() -> Option<bool> { Some(Live::load().clock) }
-fn audio_on() -> Option<bool> { Some(Live::load().audio_react) }
-fn interval_text() -> String { format!("{} min", Live::load().interval_min) }
-fn particles_text() -> String {
-    match Live::load().particles {
+fn pause_on(live: &Live) -> Option<bool> { Some(live.pause) }
+fn playlist_on(live: &Live) -> Option<bool> { Some(live.playlist) }
+fn shuffle_on(live: &Live) -> Option<bool> { Some(live.shuffle) }
+fn fav_only_on(live: &Live) -> Option<bool> { Some(live.fav_only) }
+fn parallax_on(live: &Live) -> Option<bool> { Some(live.parallax) }
+fn clock_on(live: &Live) -> Option<bool> { Some(live.clock) }
+fn audio_on(live: &Live) -> Option<bool> { Some(live.audio_react) }
+fn interval_text(live: &Live) -> String { format!("{} min", live.interval_min) }
+fn particles_text(live: &Live) -> String {
+    match live.particles {
         1 => t!("Снег", "Snow").into(),
         2 => t!("Звёзды", "Stars").into(),
         3 => t!("Листья", "Leaves").into(),
@@ -300,8 +484,13 @@ fn particles_text() -> String {
 /// on this machine. None when the player has not run yet.
 fn perf_text() -> Option<String> {
     let file = winrust_common::live_wallpaper::file()?.with_file_name("wallpaper-perf.txt");
-    let text = std::fs::read_to_string(file).ok()?;
-    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::to_string);
+    let text = {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(file).ok()?.take(4096).read_to_string(&mut text).ok()?;
+        text
+    };
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.chars().take(24).collect::<String>());
     let cpu = get("cpu_pct_one_core")?;
     let gpu = get("gpu_pct")?;
     let paint = get("paint_avg_us")?;
@@ -315,8 +504,11 @@ pub(super) fn rows() -> Vec<Row> {
         Row::Header(t!("Живые обои", "Live wallpapers", ja: "ライブ壁紙", pt: "Planos de fundo animados", zh: "动态壁纸", es: "Fondos animados", de: "Live-Hintergründe", fr: "Fonds animés", tr: "Canlı duvar kâğıtları", tw: "動態桌布", ko: "라이브 배경 화면").into()),
         Row::Item(t!("Добавить видео…", "Add a video…", ja: "動画を追加…", pt: "Adicionar vídeo…", zh: "添加视频…", es: "Añadir un vídeo…", de: "Video hinzufügen …", fr: "Ajouter une vidéo…", tr: "Video ekle…", tw: "新增影片…", ko: "동영상 추가…").into(), String::new(), Cmd::AddVideo),
     ];
-    let videos = videos();
-    if videos.is_empty() && Live::load().gallery.is_empty() {
+    // the page's state is read once: every value below comes from this copy,
+    // not from a fresh read of the player's file per row
+    let live = Live::load();
+    let (videos, cut) = videos();
+    if videos.is_empty() && live.gallery.is_empty() {
         rows.push(Row::Info(t!("Видео", "Videos", ja: "動画", pt: "Vídeos", zh: "视频", es: "Vídeos", de: "Videos", fr: "Vidéos", tr: "Videolar", tw: "影片", ko: "동영상").into(), t!("пока нет", "none yet", ja: "まだありません", pt: "nenhum ainda", zh: "暂无", es: "todavía ninguno", de: "noch keine", fr: "aucune pour l’instant", tr: "henüz yok", tw: "尚無", ko: "아직 없음").into()));
         return rows;
     }
@@ -324,42 +516,62 @@ pub(super) fn rows() -> Vec<Row> {
         rows.push(Row::Cycle(t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이").into(), screen_text(), Op::LiveScreen));
     }
     rows.extend([
-        Row::Cycle(t!("Громкость", "Volume", ja: "音量", pt: "Volume", zh: "音量", es: "Volumen", de: "Lautstärke", tr: "Ses düzeyi", tw: "音量", ko: "볼륨").into(), volume_text(), Op::LiveVolume),
-        Row::Cycle(t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度", ko: "속도").into(), speed_text(), Op::LiveSpeed),
-        Row::Cycle(t!("Размещение", "Placement", ja: "表示方法", pt: "Ajuste", zh: "契合度", es: "Ajuste", de: "Anpassung", fr: "Ajustement", tr: "Yerleşim", tw: "顯示方式", ko: "맞춤 방식").into(), fit_text(), Op::LiveFit),
-        Row::Switch(t!("Пауза в играх и на весь экран", "Pause in games and fullscreen", ja: "ゲームと全画面表示中は一時停止", pt: "Pausar em jogos e tela cheia", zh: "游戏和全屏时暂停", es: "Pausar en juegos y pantalla completa", de: "Bei Spielen und Vollbild anhalten", fr: "Pause en jeu et en plein écran", tr: "Oyunlarda ve tam ekranda duraklat", tw: "遊戲與全螢幕時暫停", ko: "게임 및 전체 화면에서 일시 중지").into(), pause_on(), Op::LivePause),
-        Row::Switch(t!("Плейлист из галереи", "Gallery playlist").into(), playlist_on(), Op::LivePlaylist),
-        Row::Cycle(t!("Смена каждые", "Change every").into(), interval_text(), Op::LiveInterval),
-        Row::Switch(t!("В случайном порядке", "Shuffle").into(), shuffle_on(), Op::LiveShuffle),
-        Row::Switch(t!("Только избранное", "Favourites only").into(), fav_only_on(), Op::LiveFavOnly),
+        Row::Cycle(t!("Громкость", "Volume", ja: "音量", pt: "Volume", zh: "音量", es: "Volumen", de: "Lautstärke", tr: "Ses düzeyi", tw: "音量", ko: "볼륨").into(), volume_text(&live), Op::LiveVolume),
+        Row::Cycle(t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度", ko: "속도").into(), speed_text(&live), Op::LiveSpeed),
+        Row::Cycle(t!("Размещение", "Placement", ja: "表示方法", pt: "Ajuste", zh: "契合度", es: "Ajuste", de: "Anpassung", fr: "Ajustement", tr: "Yerleşim", tw: "顯示方式", ko: "맞춤 방식").into(), fit_text(&live), Op::LiveFit),
+        Row::Switch(t!("Пауза в играх и на весь экран", "Pause in games and fullscreen", ja: "ゲームと全画面表示中は一時停止", pt: "Pausar em jogos e tela cheia", zh: "游戏和全屏时暂停", es: "Pausar en juegos y pantalla completa", de: "Bei Spielen und Vollbild anhalten", fr: "Pause en jeu et en plein écran", tr: "Oyunlarda ve tam ekranda duraklat", tw: "遊戲與全螢幕時暫停", ko: "게임 및 전체 화면에서 일시 중지").into(), pause_on(&live), Op::LivePause),
+        Row::Switch(t!("Плейлист из галереи", "Gallery playlist").into(), playlist_on(&live), Op::LivePlaylist),
+        Row::Cycle(t!("Смена каждые", "Change every").into(), interval_text(&live), Op::LiveInterval),
+        Row::Switch(t!("В случайном порядке", "Shuffle").into(), shuffle_on(&live), Op::LiveShuffle),
+        Row::Switch(t!("Только избранное", "Favourites only").into(), fav_only_on(&live), Op::LiveFavOnly),
         Row::Item(t!("Избранное: текущие обои", "Favourite the playing wallpaper").into(), String::new(), Cmd::LiveFavCurrent),
         Row::Item(t!("Убрать текущие из галереи", "Remove the playing one from the gallery").into(), String::new(), Cmd::LiveRemoveCurrent),
         Row::Item(t!("Текущие — в очередь этого экрана", "Add the playing one to this display's queue").into(), String::new(), Cmd::LiveQueueCurrent),
-        Row::Cycle(t!("Частицы поверх обоев", "Particles over the wallpaper").into(), particles_text(), Op::LiveParticles),
-        Row::Switch(t!("Параллакс от мыши", "Mouse parallax").into(), parallax_on(), Op::LiveParallax),
-        Row::Switch(t!("Часы и дата", "Clock and date").into(), clock_on(), Op::LiveClock),
-        Row::Switch(t!("Реакция на звук (визуализатор)", "React to sound (visualizer)").into(), audio_on(), Op::LiveAudio),
+        Row::Cycle(t!("Частицы поверх обоев", "Particles over the wallpaper").into(), particles_text(&live), Op::LiveParticles),
+        Row::Switch(t!("Параллакс от мыши", "Mouse parallax").into(), parallax_on(&live), Op::LiveParallax),
+        Row::Switch(t!("Часы и дата", "Clock and date").into(), clock_on(&live), Op::LiveClock),
+        Row::Switch(t!("Реакция на звук (визуализатор)", "React to sound (visualizer)").into(), audio_on(&live), Op::LiveAudio),
         Row::Info(t!("Звук", "Sound").into(), t!("слушается только вывод, ничего не записывается и не отправляется", "only playback is listened to; nothing is recorded or sent").into()),
         Row::Info(t!("Измеренная нагрузка плеера", "Measured player load", ja: "プレーヤーの実測負荷", pt: "Carga medida do reprodutor", zh: "播放器实测负载", cs: "Naměřená zátěž přehrávače", es: "Carga medida del reproductor", de: "Gemessene Player-Last", fr: "Charge mesurée du lecteur", tr: "Ölçülen oynatıcı yükü", tw: "播放器實測負載", ko: "측정된 플레이어 부하").into(), perf_text().unwrap_or_else(|| t!("плеер ещё не запускался", "the player has not run yet", ja: "プレーヤーはまだ実行されていません", pt: "o reprodutor ainda não rodou", zh: "播放器尚未运行", cs: "přehrávač ještě neběžel", es: "el reproductor aún no se ejecutó", de: "der Player lief noch nicht", fr: "le lecteur n’a pas encore tourné", tr: "oynatıcı henüz çalışmadı", tw: "播放器尚未執行", ko: "플레이어가 아직 실행되지 않음").into())),
         Row::Item(t!("Выключить живые обои", "Turn live wallpaper off", ja: "ライブ壁紙をオフにする", pt: "Desativar plano de fundo animado", zh: "关闭动态壁纸", es: "Desactivar el fondo animado", de: "Live-Hintergrund ausschalten", fr: "Désactiver le fond animé", tr: "Canlı duvar kâğıdını kapat", tw: "關閉動態桌布", ko: "라이브 배경 화면 끄기").into(), String::new(), Cmd::LiveOff),
     ]);
-    let live = Live::load();
-    let known: Vec<String> = videos.iter().map(|v| v.path.to_lowercase()).collect();
-    rows.extend(videos.into_iter().map(|v| {
-        let fav = live.gallery.iter().any(|i| i.fav && i.path.eq_ignore_ascii_case(&v.path));
-        Row::Item(if fav { format!("★ {}", v.title) } else { v.title.clone() }, String::new(), Cmd::Video(v))
+    let known: std::collections::HashSet<String> = videos.iter().map(|v| v.path.to_lowercase()).collect();
+    let favs: std::collections::HashSet<String> = live.gallery.iter().filter(|i| i.fav).map(|i| i.path.to_lowercase()).collect();
+    rows.extend(videos.into_iter().map(|mut v| {
+        v.fav = favs.contains(&v.path.to_lowercase());
+        Row::Item(v.title.clone(), String::new(), Cmd::Video(v))
     }));
     // gallery entries the folders do not list (GIFs and pictures added by hand)
-    rows.extend(live.gallery.iter().filter(|i| !known.contains(&i.path.to_lowercase())).map(|i| {
-        let title = Path::new(&i.path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let gallery: Vec<_> = live.gallery.iter().filter(|i| !known.contains(&i.path.to_lowercase())).take(MAX_VIDEOS).collect();
+    let cut = cut || live.gallery.len() > MAX_VIDEOS;
+    rows.extend(gallery.into_iter().map(|i| {
+        let title: String = Path::new(&i.path).file_stem().unwrap_or_default().to_string_lossy().chars().take(MAX_TITLE).collect();
         let kind = match kind_of(&i.path) { Kind::Gif => "GIF", Kind::Image => "picture", _ => "video" };
-        Row::Item(if i.fav { format!("★ {title}") } else { title }, kind.into(), Cmd::Video(Video { title: String::new(), path: i.path.clone(), preview: Some(i.path.clone().into()) }))
+        Row::Item(title, kind.into(), Cmd::Video(Video { title: String::new(), path: i.path.clone(), preview: Some(i.path.clone().into()), fav: i.fav }))
     }));
+    if cut {
+        rows.push(Row::Info(
+            t!("Список обрезан", "List shortened", ja: "リストを短縮しました", pt: "Lista encurtada", zh: "列表已缩短", cs: "Seznam zkrácen", es: "Lista acortada", de: "Liste gekürzt", fr: "Liste raccourcie", tr: "Liste kısaltıldı", tw: "清單已縮短", ko: "목록이 줄었습니다").into(),
+            tf!("показаны первые {}", "showing the first {}", ja: "最初の {} 件を表示", pt: "mostrando os primeiros {}", zh: "显示前 {} 个", cs: "zobrazeno prvních {}", es: "se muestran los primeros {}", de: "die ersten {} werden gezeigt", fr: "affichage des {} premiers", tr: "ilk {} gösteriliyor", tw: "顯示前 {} 個", ko: "처음 {}개 표시", MAX_VIDEOS),
+        ));
+    }
     rows
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn project_fields_read_only_the_top_level() {
+        let text = r#"{"general":{"properties":{"type":"color","file":"nested.mp4"}},"type":"video","file":"a \"quoted\" \\ b.mp4","title":"Rain \u2603 \ud83d\ude00"}"#;
+        let fields = super::project_fields(text);
+        assert_eq!(fields.get("type").map(String::as_str), Some("video"));
+        assert_eq!(fields.get("file").map(String::as_str), Some(r#"a "quoted" \ b.mp4"#));
+        assert_eq!(fields.get("title").map(String::as_str), Some("Rain \u{2603} \u{1f600}"));
+        // malformed and deeply nested input ends the scan, never the process
+        assert!(super::project_fields("{\"type\":").is_empty());
+        assert!(super::project_fields(&"[".repeat(100_000)).is_empty());
+    }
+
     #[test]
     fn steam_libraries_are_read() {
         let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Games\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n}\n";

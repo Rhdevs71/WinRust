@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// Repaints one pane only: the sidebar (true) or the content (false).
+/// A hover or a drag in one pane must not redraw the other's icons and rows.
+unsafe fn invalidate_pane(hwnd: HWND, rc: RECT, sidebar: bool) {
+    unsafe {
+        let side = nav::side_width(rc.right, APP.with_borrow(|a| a.dpi));
+        let r = if sidebar { RECT { left: 0, top: 0, right: side, bottom: rc.bottom } } else { RECT { left: side, top: 0, right: rc.right, bottom: rc.bottom } };
+        InvalidateRect(hwnd, &r, 0);
+    }
+}
+
 pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
         let mut rc: RECT = std::mem::zeroed();
@@ -27,19 +37,19 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
                 track(rc.right, a.dpi)
             });
             audio::set_volume(src, slider_value(x, l, r));
-            InvalidateRect(hwnd, null(), 0);
+            invalidate_pane(hwnd, rc, false);
         }
         if APP.with_borrow(|a| a.arr.is_some()) {
             APP.with_borrow_mut(|a| {
                 let Some(bx) = arr_box(a, rc.right) else { return };
                 let (px, py) = arr_map(&a.layout, bx).desk(x, y);
-                if let Some(d) = a.arr.as_mut() {
+                let m = a.arr.as_ref().and_then(|d| a.layout.get(d.idx).copied());
+                if let (Some(d), Some(m)) = (a.arr.as_mut(), m) {
                     d.cur = (px - d.grab.0, py - d.grab.1);
-                    let m = a.layout[d.idx];
                     d.moved |= (d.cur.0 - m.x).abs() + (d.cur.1 - m.y).abs() > 60;
                 }
             });
-            InvalidateRect(hwnd, null(), 0);
+            invalidate_pane(hwnd, rc, false);
         }
         let mut te = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
         TrackMouseEvent(&mut te);
@@ -52,7 +62,7 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
         });
         if over.is_some() {
             if over == Some(true) {
-                InvalidateRect(hwnd, null(), 0);
+                invalidate_pane(hwnd, rc, false);
             }
             return 0; // rows under an open list do not light up
         }
@@ -65,21 +75,23 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
             } else if a.page == SECURITY_PAGE && security::is_home() {
                 security::card_at(rc.right, a.dpi, a.scroll, x, y)
             } else {
-                a.pages.get(a.page).and_then(|pg| row_at_scrolled(a, y).filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_) | Row::Styles(_) | Row::Themes(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(_))))
+                a.pages.get(a.page).and_then(|pg| row_at_scrolled(a, y).filter(|&i| !matches!(pg.rows.get(i), Some( Row::Info(..) | Row::Header(_) | Row::Arrange(_) | Row::Styles(_) | Row::Themes(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(_)))))
             };
             if found.is_some() {
                 a.focus = None; // the pointer takes over from the arrow keys
             }
             let b = home::back_rect(rc.right, a.dpi);
             let back = !searching && a.page == SECURITY_PAGE && !security::is_home() && PtInRect(&b, POINT { x, y }) != 0;
-            let changed = std::mem::replace(&mut a.hover, now) != now
-                || std::mem::replace(&mut a.side_hover, side) != side
-                || std::mem::replace(&mut a.search_hover, found) != found;
-            (changed, back)
+            let content = std::mem::replace(&mut a.hover, now) != now || std::mem::replace(&mut a.search_hover, found) != found;
+            let sidebar = std::mem::replace(&mut a.side_hover, side) != side;
+            ((content, sidebar), back)
         });
         let back = home::FX.with_borrow_mut(|f| std::mem::replace(&mut f.back_hover, on_back) != on_back);
-        if changed || back {
-            InvalidateRect(hwnd, null(), 0);
+        if changed.0 || back {
+            invalidate_pane(hwnd, rc, false);
+        }
+        if changed.1 {
+            invalidate_pane(hwnd, rc, true);
         }
         0
 }

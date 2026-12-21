@@ -253,6 +253,19 @@ pub(super) unsafe fn submit_prompt(hwnd: HWND) {
                     refresh_page(hwnd);
                 }
             }
+            Some(Prompt::Dns(guid, adapter)) => match net::parse_dns_list(&s) {
+                Some(servers) => {
+                    close_prompt(hwnd);
+                    net::apply_dns_async(guid, adapter, servers);
+                }
+                None => {
+                    APP.with_borrow_mut(|a| {
+                        a.msg = Some(t!("Адреса DNS: от 1 до 4, через запятую", "DNS addresses: 1 to 4, comma separated", ja: "DNS アドレス：1～4 個、カンマ区切り", pt: "Endereços DNS: de 1 a 4, separados por vírgula", zh: "DNS 地址：1 到 4 个，用逗号分隔", cs: "Adresy DNS: 1 až 4, oddělené čárkou", es: "Direcciones DNS: de 1 a 4, separadas por comas", de: "DNS-Adressen: 1 bis 4, durch Kommas getrennt", fr: "Adresses DNS : 1 à 4, séparées par des virgules", tr: "DNS adresleri: 1-4 tane, virgülle ayrılmış", tw: "DNS 位址：1 到 4 個，以逗號分隔", ko: "DNS 주소: 1~4개, 쉼표로 구분").into());
+                        a.prompt = Some(Prompt::Dns(guid, adapter));
+                    });
+                    SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+                }
+            },
             Some(Prompt::HotName) => {
                 close_prompt(hwnd);
                 hotspot::configure(Some(s.trim().to_string()), None, ping);

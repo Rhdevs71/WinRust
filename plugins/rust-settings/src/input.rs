@@ -119,7 +119,12 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             }
         }
         Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause | Op::LivePlaylist | Op::LiveInterval | Op::LiveShuffle | Op::LiveFavOnly | Op::LiveParticles | Op::LiveParallax | Op::LiveClock | Op::LiveAudio => live::change(op),
-        Op::GameMode | Op::GameOverlay | Op::GameCapture | Op::ClipHistory | Op::AnimFx | Op::StickyKeys | Op::FilterKeys | Op::Contrast | Op::GameBgRecord | Op::ClipCloud | Op::ClipCloudAuto | Op::Privacy(_) | Op::MouseSwap => extra::toggle(op),
+        Op::GameMode | Op::GameOverlay | Op::GameCapture | Op::ClipHistory | Op::AnimFx | Op::StickyKeys | Op::FilterKeys | Op::Contrast | Op::GameBgRecord | Op::ClipCloud | Op::ClipCloudAuto | Op::Privacy(_) | Op::MouseSwap | Op::ColorFilter | Op::MonoAudio | Op::Touchpad(_) => extra::toggle(op),
+        Op::FastStartup => {
+            if let Some(on) = power::fast_startup() {
+                power::set_fast_startup_async(!on);
+            }
+        }
         Op::FwDomain | Op::FwPrivate | Op::FwPublic | Op::SmartScreen | Op::Pua | Op::EdgeSmartScreen | Op::EdgePua | Op::Cfa | Op::MemoryIntegrity => security::toggle(op),
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
@@ -207,16 +212,23 @@ pub(super) fn load_pers_async() {
     });
     thumbs::warm();
     let Some(generation) = job else { return };
+    crashnote::note("personalization", "reading");
     PERS_GEN.store(generation, std::sync::atomic::Ordering::Relaxed);
     // the choices the rows are built for, made on this thread
     let (screen, wp_screen) = (live::screen_index(), look::wp_screen_index());
-    std::thread::spawn(move || {
+    // Builder, not spawn: a refused thread must not abort the process
+    // (release panics do) or leave the page marked loading for good
+    let spawned = std::thread::Builder::new().name("personalization".into()).spawn(move || {
         live::set_screen_index(screen);
         look::set_wp_screen_index(wp_screen);
         look::forget_caches();
         let post = |stage: rows::PersStage| {
+            let hwnd = MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+            if hwnd.is_null() {
+                return false; // PostMessageW(NULL) would post to this thread
+            }
             let b = Box::into_raw(Box::new(stage));
-            if unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_PERS, 0, b as isize) } == 0 {
+            if unsafe { PostMessageW(hwnd, WM_PERS, 0, b as isize) } == 0 {
                 drop(unsafe { Box::from_raw(b) });
                 false
             } else {
@@ -233,6 +245,7 @@ pub(super) fn load_pers_async() {
                 rows: rows::personalization_skeleton(),
                 shown: (None, None),
                 chosen: Some(std::collections::HashSet::new()),
+                look: None,
             })
         };
         let first = stage(rows::personalization_stage1);
@@ -245,6 +258,12 @@ pub(super) fn load_pers_async() {
         }
         post(stage(rows::personalization_stage2));
     });
+    if spawned.is_err() {
+        APP.with_borrow_mut(|a| {
+            a.pers_loading = false;
+            a.pers_pending = false;
+        });
+    }
 }
 
 /// Reads the rows of the page on screen again (not while a list is open or something is being dragged). The rows are read
@@ -293,6 +312,7 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
 /// field itself stays; opening a page clears its text and results.
 pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
     unsafe {
+        crashnote::note(PAGE_KEYS.get(i).and_then(|k| k.first()).copied().unwrap_or("page"), "open");
         close_prompt(hwnd);
         let filter = GetDlgItem(hwnd, APPS_FILTER);
         if !filter.is_null() {
@@ -332,7 +352,10 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
                 hotspot::refresh(ping);
             }
             BT_PAGE => bt::refresh(ping),
-            1 => { SetTimer(hwnd, 5, 150, None); } // volume-mixer meters (stops itself off the page)
+            1 => {
+                audio::refresh_async(true); // the worker reads; rows land as WM_SOUND
+                SetTimer(hwnd, METER_TIMER, 150, None); // volume-mixer meters (stops itself off the page)
+            }
             2 => {
                 if ext::TEMP_BYTES.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
                     ext::measure_temp(ping);
@@ -486,6 +509,12 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     security::remove_exclusion(path);
                 }
             }
+            Cmd::AdvancedStartup => {
+                // a restart: only the second click on the same row does it
+                if once_more(label) && !extra::advanced_startup() {
+                    say(t!("Windows не приняла перезагрузку в параметры восстановления", "Windows did not accept the restart into the recovery options", ja: "Windows が回復オプションへの再起動を受け付けませんでした", pt: "O Windows não aceitou reiniciar nas opções de recuperação", zh: "Windows 未接受重启到恢复选项", es: "Windows no aceptó el reinicio en las opciones de recuperación", de: "Windows hat den Neustart in die Wiederherstellungsoptionen nicht angenommen", fr: "Windows n’a pas accepté le redémarrage dans les options de récupération", tr: "Windows kurtarma seçeneklerine yeniden başlatmayı kabul etmedi", tw: "Windows 未接受重新啟動至復原選項", cs: "Windows nepřijal restart do možností obnovení", ko: "Windows가 복구 옵션으로의 다시 시작을 수락하지 않았습니다").into());
+                }
+            }
             // never removes: a second click used to unpair the headset someone was trying to connect (#768)
             Cmd::BtDevice(id) => {
                 if bt::state().paired.iter().any(|d| d.id == id && d.connected) {
@@ -565,12 +594,21 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     }
                     Cmd::AddVideo => {
                         if let Some(file) = sys::pick_file(hwnd, live::FILTER) {
-                            match live::add(std::path::Path::new(&file)) {
-                                Ok(()) => {
-                                    APP.with_borrow_mut(|a| a.pages = pages()); // the list has a new row
-                                    refresh_page(hwnd);
+                            // copying the video can be gigabytes: it happens
+                            // off the window thread, and the result is said
+                            // in the bottom bar when it lands
+                            say(t!("Добавляем видео…", "Adding the video…", ja: "動画を追加しています…", pt: "Adicionando o vídeo…", zh: "正在添加视频…", cs: "Přidáváme video…", es: "Añadiendo el vídeo…", de: "Video wird hinzugefügt …", fr: "Ajout de la vidéo…", tr: "Video ekleniyor…", tw: "正在新增影片…", ko: "동영상을 추가하는 중…").into());
+                            let screen = live::screen_index();
+                            let spawned = std::thread::Builder::new().name("add-video".into()).spawn(move || {
+                                live::set_screen_index(screen);
+                                match live::add(std::path::Path::new(&file)) {
+                                    Ok(()) => note(t!("Видео добавлено", "Video added", ja: "動画を追加しました", pt: "Vídeo adicionado", zh: "视频已添加", cs: "Video přidáno", es: "Vídeo añadido", de: "Video hinzugefügt", fr: "Vidéo ajoutée", tr: "Video eklendi", tw: "影片已新增", ko: "동영상이 추가되었습니다").into()),
+                                    Err(e) => note(e),
                                 }
-                                Err(e) => say(e),
+                                ping(); // the page reads again and shows the new row
+                            });
+                            if spawned.is_err() {
+                                say(t!("Не удалось добавить видео", "Could not add the video", ja: "動画を追加できませんでした", pt: "Não foi possível adicionar o vídeo", zh: "无法添加视频", cs: "Video se nepodařilo přidat", es: "No se pudo añadir el vídeo", de: "Video konnte nicht hinzugefügt werden", fr: "Impossible d’ajouter la vidéo", tr: "Video eklenemedi", tw: "無法新增影片", ko: "동영상을 추가하지 못했습니다").into());
                             }
                         }
                     }
@@ -641,6 +679,10 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         ping();
                     }
                     Cmd::PickUpdate(id) => wu::pick(&id),
+                    Cmd::PauseUpdates(days) => {
+                        wu::set_pause(days, ping);
+                        ping();
+                    }
                     Cmd::OpenSettings(uri) => winrust_common::settings::open_windows(uri),
                     Cmd::ClearClip => {
                         winrust_common::clipboard::request_clear();
@@ -651,7 +693,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             say(tf!("Не удалось запустить {}", "Could not start {}", ja: "{} を起動できませんでした", pt: "Não foi possível iniciar {}", zh: "无法启动 {}", cs: "{} se nepodařilo spustit", es: "No se pudo iniciar {}", de: "{} konnte nicht gestartet werden", fr: "Impossible de démarrer {}", tr: "{} başlatılamadı", tw: "無法啟動 {}", ko: "{}을(를) 시작할 수 없습니다", exe));
                         }
                     }
-                    Cmd::Uninstall(..) | Cmd::BtDevice(_) | Cmd::Restore(_) | Cmd::RemoveExclusion(_) => {}
+                    Cmd::Uninstall(..) | Cmd::BtDevice(_) | Cmd::Restore(_) | Cmd::RemoveExclusion(_) | Cmd::AdvancedStartup => {}
                 }
             }
         }

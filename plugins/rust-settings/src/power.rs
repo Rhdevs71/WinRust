@@ -159,6 +159,100 @@ pub fn set_timeout(t: Timeout, i: usize) {
     }
 }
 
+/// Battery saver right now (SYSTEM_STATUS_FLAG_SAVER_ON); None on a machine with no battery.
+pub fn battery_saver_on() -> Option<bool> {
+    let mut s: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut s) } == 0 || s.BatteryFlag == 128 || s.BatteryFlag == 255 {
+        return None;
+    }
+    Some(s.SystemStatusFlag & 1 != 0)
+}
+
+/// What the machine can do about hibernation, as one honest line: supported or not, and whether
+/// the hibernation file is there (without it neither hibernate nor fast startup can work).
+pub fn hibernate_text() -> String {
+    let mut caps: SYSTEM_POWER_CAPABILITIES = unsafe { std::mem::zeroed() };
+    if !unsafe { GetPwrCapabilities(&mut caps) } {
+        return "?".into();
+    }
+    if !caps.SystemS4 {
+        return t!("не поддерживается", "not supported", ja: "未対応", pt: "não suportado", zh: "不支持", cs: "nepodporováno", es: "no compatible", de: "nicht unterstützt", fr: "non pris en charge", tr: "desteklenmiyor", tw: "不支援", ko: "지원되지 않음").into();
+    }
+    if caps.HiberFilePresent {
+        t!("доступна, файл гибернации на месте", "available, hibernation file present", ja: "利用可能、休止状態ファイルあり", pt: "disponível, arquivo de hibernação presente", zh: "可用，休眠文件存在", cs: "dostupná, soubor hibernace existuje", es: "disponible, archivo de hibernación presente", de: "verfügbar, Ruhezustandsdatei vorhanden", fr: "disponible, fichier de veille présent", tr: "kullanılabilir, hazırda bekletme dosyası var", tw: "可用，休眠檔案存在", ko: "사용 가능, 최대 절전 파일 있음").into()
+    } else {
+        t!("поддерживается, но файл гибернации отсутствует", "supported, but the hibernation file is missing", ja: "対応していますが休止状態ファイルがありません", pt: "suportado, mas o arquivo de hibernação falta", zh: "支持，但休眠文件缺失", cs: "podporováno, ale soubor hibernace chybí", es: "compatible, pero falta el archivo de hibernación", de: "unterstützt, aber die Ruhezustandsdatei fehlt", fr: "pris en charge, mais le fichier de veille est absent", tr: "destekleniyor ama hazırda bekletme dosyası yok", tw: "支援，但休眠檔案缺失", ko: "지원되지만 최대 절전 파일이 없음").into()
+    }
+}
+
+const FAST_BOOT_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power";
+
+/// Fast startup (HiberbootEnabled): None when the value is absent (hibernation off or never
+/// configured — the switch then has nothing real to flip, so it is drawn disabled).
+pub fn fast_startup() -> Option<bool> {
+    crate::sys::dword(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, FAST_BOOT_KEY, "HiberbootEnabled").map(|v| v != 0)
+}
+
+fn write_fast_startup(on: bool) -> bool {
+    crate::sys::set_hklm_dword(FAST_BOOT_KEY, "HiberbootEnabled", u32::from(on)) && fast_startup() == Some(on)
+}
+
+/// Runs this exe elevated for the fast-startup switch. None = UAC refused, Some = helper result.
+fn run_elevated(on: bool) -> Option<bool> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError},
+        System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+        UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+    };
+    let me = std::env::current_exe().ok()?;
+    let args = ["--power", "fastboot", if on { "1" } else { "0" }].iter().map(|a| crate::security::quote_win_arg(a)).collect::<Vec<_>>().join(" ");
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, exe, params) = (wide("runas"), wide(&me.to_string_lossy()), wide(&args));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    (info.lpVerb, info.lpFile, info.lpParameters) = (verb.as_ptr(), exe.as_ptr(), params.as_ptr());
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 {
+            return (GetLastError() != ERROR_CANCELLED).then_some(false);
+        }
+        if info.hProcess.is_null() {
+            return Some(false);
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        Some(code == 0)
+    }
+}
+
+/// Flips fast startup in the background: old value to the backup first, UAC when this window
+/// has no administrator rights, and the result reported only after a re-read confirms it.
+pub fn set_fast_startup_async(on: bool) {
+    crate::backup::record_old_full(&format!(r"HKLM\{FAST_BOOT_KEY}"), "HiberbootEnabled");
+    std::thread::spawn(move || {
+        let done = if crate::security::is_admin() { Some(write_fast_startup(on)) } else { run_elevated(on) };
+        crate::note(match done {
+            None => t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消", cs: "Zrušeno", es: "Cancelado", de: "Abgebrochen", fr: "Annulé", tr: "İptal edildi", tw: "已取消", ko: "취소됨").into(),
+            Some(true) if on => t!("Быстрый запуск включён", "Fast startup on", ja: "高速スタートアップを有効にしました", pt: "Inicialização rápida ligada", zh: "快速启动已开启", cs: "Rychlé spuštění zapnuto", es: "Inicio rápido activado", de: "Schnellstart ein", fr: "Démarrage rapide activé", tr: "Hızlı başlatma açık", tw: "快速啟動已開啟", ko: "빠른 시작 켜짐").into(),
+            Some(true) => t!("Быстрый запуск выключен", "Fast startup off", ja: "高速スタートアップを無効にしました", pt: "Inicialização rápida desligada", zh: "快速启动已关闭", cs: "Rychlé spuštění vypnuto", es: "Inicio rápido desactivado", de: "Schnellstart aus", fr: "Démarrage rapide désactivé", tr: "Hızlı başlatma kapalı", tw: "快速啟動已關閉", ko: "빠른 시작 꺼짐").into(),
+            Some(false) => t!("Не удалось изменить быстрый запуск", "Could not change fast startup", ja: "高速スタートアップを変更できませんでした", pt: "Não foi possível mudar a inicialização rápida", zh: "无法更改快速启动", cs: "Rychlé spuštění se nepodařilo změnit", es: "No se pudo cambiar el inicio rápido", de: "Schnellstart konnte nicht geändert werden", fr: "Impossible de changer le démarrage rapide", tr: "Hızlı başlatma değiştirilemedi", tw: "無法變更快速啟動", ko: "빠른 시작을 바꾸지 못했습니다").into(),
+        });
+    });
+}
+
+/// Entry point for the elevated helper: `rust-settings.exe --power fastboot <0|1>`.
+/// Exit code: 0 ok, 1 failed, 2 invalid arguments.
+pub fn run_cli(args: &[String]) -> i32 {
+    match args {
+        [what, on] if what == "fastboot" && matches!(on.as_str(), "0" | "1") => {
+            if write_fast_startup(on == "1") { 0 } else { 1 }
+        }
+        _ => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -100,7 +100,16 @@ pub(super) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
             island::wake(); // back on top of the newly active app at once
             shelf::update(); // the dot under the app in front
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
-            true
+            // a foreground switch between windows the bar already shows changes no button: repaint the active
+            // mark only, instead of a full EnumWindows + button rebuild 30 ms after every switch (the lag felt
+            // when hopping between apps). An unknown window still refreshes; minimize/restore/title events
+            // of their own cover the rest.
+            if known() {
+                repaint_if_changed(bar, false);
+                false
+            } else {
+                true
+            }
         }
         0x8001 => known(),                                                   // destroyed: it can no longer be asked anything, but it may be one of ours
         0x800C => (uncombine() && known()) || (!known() && top()),            // title set: update labels or add a newly titled window

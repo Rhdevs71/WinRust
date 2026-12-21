@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
-use winrust_common::live_wallpaper::{self, Display, Live, displays, fill_crop};
+use winrust_common::live_wallpaper::{self, Display, Live, Perf, displays, fill_crop};
 
 /// The video's size is known: the crop can be set.
 const WM_LOADED: u32 = WM_APP + 1;
@@ -199,8 +199,8 @@ fn modified() -> Option<SystemTime> {
 }
 
 /// Makes the windows match the settings and the displays. true = something was made or removed.
-fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> bool {
-    let want: Vec<(Display, String)> = displays().into_iter().filter_map(|d| live.video_for(&d.key).map(|v| (d.clone(), v.to_string()))).collect();
+fn sync(surfaces: &mut Vec<Surface>, live: &Live, displays: &[Display]) -> bool {
+    let want: Vec<(Display, String)> = displays.iter().cloned().filter_map(|d| live.video_for(&d.key).map(|v| (d.clone(), v.to_string()))).collect();
     let before = surfaces.len();
     surfaces.retain(|s| unsafe { IsWindow(s.hwnd) != 0 } && want.iter().any(|(d, v)| *d == s.display && *v == s.video));
     let mut changed = surfaces.len() != before;
@@ -232,7 +232,7 @@ fn apply_all(surfaces: &[Surface], live: &Live) {
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
-use winrust_common::live_wallpaper::{Kind, Particle, audio_bars, clock_lines, kind_of, next_pick, seed_particles, should_pause, step_particles};
+use winrust_common::live_wallpaper::{Kind, Particle, audio_bars, clock_lines, dirty_union, kind_of, next_pick, overlay_dirty, seed_particles, should_pause, step_particles};
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
@@ -285,14 +285,14 @@ fn watch_events() {
 type Rotation = Vec<(String, usize, Instant)>;
 
 /// The settings with the playlist's current pick written in as each display's video.
-fn effective(live: &Live, rotation: &mut Rotation) -> Live {
+fn effective(live: &Live, rotation: &mut Rotation, displays: &[Display]) -> Live {
     let mut out = live.clone();
     if !live.playlist {
         rotation.clear();
         return out;
     }
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
-    for d in displays() {
+    for d in displays {
         let queue = live.queue_for(&d.key);
         if queue.is_empty() {
             continue;
@@ -323,7 +323,6 @@ fn effective(live: &Live, rotation: &mut Rotation) -> Live {
 struct Overlay {
     hwnd: HWND,
     display: Display,
-    particles: Vec<Particle>,
 }
 
 thread_local! {
@@ -331,55 +330,109 @@ thread_local! {
     static OVERLAY_T: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 
+thread_local! {
+    /// Per-overlay back buffers (hwnd, mem DC, bitmap, w, h): created once per size, not per
+    /// paint — a full-screen bitmap allocation at 15 fps was the overlay's biggest cost.
+    static BACKBUFFERS: std::cell::RefCell<Vec<(HWND, HDC, HBITMAP, i32, i32)>> = const { std::cell::RefCell::new(vec![]) };
+    /// The clock fonts, made once (they were created and deleted on every paint).
+    static CLOCK_FONTS: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+    /// The previous frame's dirty rectangle per overlay, so trails are repainted too.
+    static PREV_DIRTY: std::cell::RefCell<Vec<(HWND, Option<(i32, i32, i32, i32)>)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Paints only `ps.rcPaint` (the dirty union the tick invalidated) into the cached back
+/// buffer and blits just that rectangle: a clock-only overlay touches its corner, particles
+/// touch their bounds, never the whole screen. Brushes are made once per paint, not per
+/// particle (90 create/delete pairs a frame before), and the paint is timed into PERF.
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe {
         if msg != WM_PAINT {
             return DefWindowProcW(hwnd, msg, w, l);
         }
+        let started = Instant::now();
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
         let mut rect: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rect);
         let (wpx, hpx) = (rect.right, rect.bottom);
-        // double buffer: one BitBlt, no flicker over the video
-        let mem = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, wpx.max(1), hpx.max(1));
-        let old_bmp = SelectObject(mem, bmp as _);
+        let dirty = ps.rcPaint;
+        let mem = BACKBUFFERS.with(|cell| {
+            let mut v = cell.borrow_mut();
+            if let Some(e) = v.iter().find(|(h, ..)| std::ptr::eq(*h, hwnd)) {
+                if e.3 == wpx && e.4 == hpx {
+                    return e.1;
+                }
+            }
+            v.retain(|(h, dc2, bmp, ..)| {
+                if std::ptr::eq(*h, hwnd) {
+                    DeleteObject(*bmp as _);
+                    DeleteDC(*dc2);
+                    false
+                } else {
+                    true
+                }
+            });
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, wpx.max(1), hpx.max(1));
+            SelectObject(mem, bmp as _);
+            v.push((hwnd, mem, bmp, wpx, hpx));
+            mem
+        });
         let key = CreateSolidBrush(0x00FF00FF); // magenta colour key = transparent
-        FillRect(mem, &rect, key);
+        FillRect(mem, &dirty, key);
         DeleteObject(key as _);
         OVERLAY_LIVE.with(|cell| {
             let live = cell.borrow();
-            let t = OVERLAY_T.get();
             if live.particles > 0 {
-                if let Some(ps2) = OVERLAY_PARTICLES.with(|p| p.borrow().iter().find(|(h, _)| std::ptr::eq(*h, hwnd)).map(|(_, v)| v.clone())) {
-                    let (mut ox, mut oy) = (0.0f32, 0.0f32);
-                    if live.parallax {
-                        let (mut cur, mut wr) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
-                        GetCursorPos(&mut cur);
-                        GetWindowRect(hwnd, &mut wr); // screen coords: a second display does not start at 0
-                        ox = (((cur.x - wr.left) as f32 / wpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 24.0;
-                        oy = (((cur.y - wr.top) as f32 / hpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 16.0;
-                    }
-                    for p in &ps2 {
-                        let (x, y, s) = ((p.x + ox) as i32, (p.y + oy) as i32, p.size as i32);
-                        let (brush, pen) = match live.particles {
-                            3 => (CreateSolidBrush(0x0032A852), CreatePen(PS_SOLID, 1, 0x0032A852)),
-                            2 => {
-                                let a = ((p.phase.sin() * 0.5 + 0.5) * 200.0 + 55.0) as u32;
-                                (CreateSolidBrush(a << 16 | a << 8 | a), CreatePen(PS_SOLID, 1, a << 16 | a << 8 | a))
-                            }
-                            _ => (CreateSolidBrush(0x00FFFFFF), CreatePen(PS_SOLID, 1, 0x00FFFFFF)),
+                OVERLAY_PARTICLES.with(|p| {
+                    let p = p.borrow();
+                    if let Some((_, ps2)) = p.iter().find(|(h, _)| std::ptr::eq(*h, hwnd)) {
+                        let (mut ox, mut oy) = (0.0f32, 0.0f32);
+                        if live.parallax {
+                            let (mut cur, mut wr) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+                            GetCursorPos(&mut cur);
+                            GetWindowRect(hwnd, &mut wr); // screen coords: a second display does not start at 0
+                            ox = (((cur.x - wr.left) as f32 / wpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 24.0;
+                            oy = (((cur.y - wr.top) as f32 / hpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 16.0;
+                        }
+                        // one brush/pen per colour in use: snow and leaves are one colour, stars
+                        // quantize to 8 greys (the twinkle reads the same, 90 GDI objects do not)
+                        let fixed = match live.particles {
+                            3 => 0x0032A852,
+                            _ => 0x00FFFFFF,
                         };
-                        let (ob, op) = (SelectObject(mem, brush as _), SelectObject(mem, pen as _));
-                        Ellipse(mem, x - s, y - s, x + s, y + s);
-                        SelectObject(mem, ob);
-                        SelectObject(mem, op);
-                        DeleteObject(brush as _);
-                        DeleteObject(pen as _);
+                        let mut brushes: Vec<(u32, HBRUSH, HPEN)> = vec![];
+                        let mut brush_for = |c: u32| {
+                            if let Some((_, b, pen)) = brushes.iter().find(|(k, ..)| *k == c) {
+                                return (*b, *pen);
+                            }
+                            let pair = (CreateSolidBrush(c), CreatePen(PS_SOLID, 1, c));
+                            brushes.push((c, pair.0, pair.1));
+                            pair
+                        };
+                        for part in ps2 {
+                            let (x, y, s) = ((part.x + ox) as i32, (part.y + oy) as i32, part.size as i32);
+                            if x + s < dirty.left || x - s > dirty.right || y + s < dirty.top || y - s > dirty.bottom {
+                                continue;
+                            }
+                            let c = if live.particles == 2 {
+                                let a = (((part.phase.sin() * 0.5 + 0.5) * 7.0) as u32) * 28 + 55;
+                                a << 16 | a << 8 | a
+                            } else {
+                                fixed
+                            };
+                            let (brush, pen) = brush_for(c);
+                            let (ob, op) = (SelectObject(mem, brush as _), SelectObject(mem, pen as _));
+                            Ellipse(mem, x - s, y - s, x + s, y + s);
+                            SelectObject(mem, ob);
+                            SelectObject(mem, op);
+                        }
+                        for (_, b, pen) in brushes {
+                            DeleteObject(b as _);
+                            DeleteObject(pen as _);
+                        }
                     }
-                    let _ = t;
-                }
+                });
             }
             if live.audio_react {
                 if let Ok(bars) = BARS.lock() {
@@ -399,8 +452,16 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
                 GetLocalTime(&mut st);
                 let (time, date) = clock_lines(st.wHour as u32, st.wMinute as u32, st.wDay as u32, st.wMonth as u32, st.wYear as u32);
                 SetBkMode(mem, TRANSPARENT as i32);
-                for (text, size, y) in [(&time, 72, hpx - 150), (&date, 32, hpx - 70)] {
-                    let font = CreateFontW(size, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
+                let (big, small) = CLOCK_FONTS.with(|c| {
+                    let (mut a, mut b) = c.get();
+                    if a == 0 {
+                        a = CreateFontW(72, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr()) as isize;
+                        b = CreateFontW(32, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr()) as isize;
+                        c.set((a, b));
+                    }
+                    (a, b)
+                });
+                for (text, font, size, y) in [(&time, big, 72, hpx - 150), (&date, small, 32, hpx - 70)] {
                     let old = SelectObject(mem, font as _);
                     let wide_text = wide(text);
                     let mut tr = RECT { left: 0, top: y, right: wpx - 40, bottom: y + size + 10 };
@@ -413,33 +474,43 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
                     SetTextColor(mem, 0x00FFFFFF);
                     DrawTextW(mem, wide_text.as_ptr(), -1, &mut tr, DT_RIGHT | DT_SINGLELINE);
                     SelectObject(mem, old);
-                    DeleteObject(font as _);
                 }
             }
         });
-        BitBlt(dc, 0, 0, wpx, hpx, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old_bmp);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
+        BitBlt(dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, mem, dirty.left, dirty.top, SRCCOPY);
         EndPaint(hwnd, &ps);
+        if let Ok(mut perf) = PERF.lock() {
+            perf.note_paint(started.elapsed().as_micros() as u64);
+        }
         0
     }
 }
+
+static PERF: Mutex<Perf> = Mutex::new(Perf { ticks: 0, paused_ticks: 0, frames: 0, paint_us: 0, paint_max_us: 0, surfaces: 0, overlay: false });
 
 thread_local! {
     static OVERLAY_PARTICLES: std::cell::RefCell<Vec<(HWND, Vec<Particle>)>> = const { std::cell::RefCell::new(vec![]) };
 }
 
 /// Makes overlay windows match the displays while any layer is on. ~15 fps tick, only then.
-fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live) {
+fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live, displays: &[Display]) {
     if !live.overlay_on() {
         for o in overlays.drain(..) {
             unsafe { DestroyWindow(o.hwnd) };
         }
         OVERLAY_PARTICLES.with(|p| p.borrow_mut().clear());
+        PREV_DIRTY.with(|p| p.borrow_mut().clear());
+        BACKBUFFERS.with(|p| {
+            for (_, dc, bmp, ..) in p.borrow_mut().drain(..) {
+                unsafe {
+                    DeleteObject(bmp as _);
+                    DeleteDC(dc);
+                }
+            }
+        });
         return;
     }
-    let want = displays();
+    let want: Vec<Display> = displays.to_vec();
     overlays.retain(|o| {
         let keep = unsafe { IsWindow(o.hwnd) != 0 } && want.contains(&o.display);
         if !keep {
@@ -461,18 +532,33 @@ fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live) {
                     let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, class.as_ptr(), null(), WS_CHILD | WS_VISIBLE, at.x, at.y, r - l, b - t, host, null_mut(), GetModuleHandleW(null()), null());
                     if !hwnd.is_null() {
                         SetLayeredWindowAttributes(hwnd, 0x00FF00FF, 0, LWA_COLORKEY);
+                        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         let seed = (l as u64) << 32 | (t as u32 as u64) | 1;
-                        overlays.push(Overlay { hwnd, particles: seed_particles((r - l) as f32, (b - t) as f32, seed), display: d });
+                        OVERLAY_PARTICLES.with(|p| p.borrow_mut().push((hwnd, seed_particles((r - l) as f32, (b - t) as f32, seed))));
+                        overlays.push(Overlay { hwnd, display: d });
                     }
                 }
             }
         }
     }
     OVERLAY_LIVE.with(|c| *c.borrow_mut() = live.clone());
-    OVERLAY_PARTICLES.with(|p| *p.borrow_mut() = overlays.iter().map(|o| (o.hwnd, o.particles.clone())).collect());
-    for o in overlays.iter() {
-        unsafe { SetWindowPos(o.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
-    }
+    // particles live in OVERLAY_PARTICLES and are stepped there: no clone of every particle
+    // on every housekeeping tick, and no SetWindowPos(HWND_TOP) churn twice a second
+    let live_hwnds: Vec<HWND> = overlays.iter().map(|o| o.hwnd).collect();
+    OVERLAY_PARTICLES.with(|p| p.borrow_mut().retain(|(h, _)| live_hwnds.iter().any(|x| std::ptr::eq(*x, *h))));
+    PREV_DIRTY.with(|p| p.borrow_mut().retain(|(h, _)| live_hwnds.iter().any(|x| std::ptr::eq(*x, *h))));
+    BACKBUFFERS.with(|p| {
+        p.borrow_mut().retain(|(h, dc, bmp, ..)| {
+            let keep = live_hwnds.iter().any(|x| std::ptr::eq(*x, *h));
+            if !keep {
+                unsafe {
+                    DeleteObject(*bmp as _);
+                    DeleteDC(*dc);
+                }
+            }
+            keep
+        })
+    });
 }
 
 /// WASAPI loopback of the default playback device. Off unless the user turned it on; samples never leave the process.
@@ -533,6 +619,85 @@ fn audio_thread() {
     }
 }
 
+/// This process's CPU time (kernel + user, ms) and working set (KB): GetProcessTimes and
+/// GetProcessMemoryInfo, the documented counters Task Manager shows.
+fn process_cost() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    unsafe {
+        let (mut c, mut e, mut k, mut u) = (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
+        let cpu_ms = if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) != 0 {
+            let n = |f: &windows_sys::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
+            n(&k) + n(&u)
+        } else {
+            0
+        };
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ws_kb = if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 { (pmc.WorkingSetSize / 1024) as u64 } else { 0 };
+        (cpu_ms, ws_kb)
+    }
+}
+
+/// This process's GPU share: the PDH "GPU Engine" counter Task Manager reads, filtered to
+/// our own pid and summed per engine (the busiest engine wins). -1 when unavailable.
+fn own_gpu_pct() -> i32 {
+    use windows_sys::Win32::System::Performance::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    static QUERY: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    let &Some((query, counter)) = QUERY.get_or_init(|| unsafe {
+        let (mut q, mut c) = (null_mut(), null_mut());
+        let path = wide(r"\GPU Engine(*)\Utilization Percentage");
+        (PdhOpenQueryW(null(), 0, &mut q) == 0 && PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut c) == 0).then_some((q as usize, c as usize))
+    }) else {
+        return -1;
+    };
+    unsafe {
+        if PdhCollectQueryData(query as _) != 0 {
+            return -1;
+        }
+        let (mut size, mut count) = (0u32, 0u32);
+        if PdhGetFormattedCounterArrayW(counter as _, PDH_FMT_DOUBLE, &mut size, &mut count, null_mut()) != PDH_MORE_DATA || size == 0 {
+            return -1;
+        }
+        let mut buf = vec![0u64; size as usize / 8 + 8];
+        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+        if PdhGetFormattedCounterArrayW(counter as _, PDH_FMT_DOUBLE, &mut size, &mut count, items) != 0 {
+            return -1;
+        }
+        let mine = format!("pid_{}_", GetCurrentProcessId());
+        let mut engines: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        for i in 0..count as usize {
+            let it = &*items.add(i);
+            if it.szName.is_null() || it.FmtValue.CStatus != 0 {
+                continue;
+            }
+            let n = (0..).take_while(|&k| *it.szName.add(k) != 0).count();
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, n));
+            if let Some(rest) = name.strip_prefix(&mine) {
+                *engines.entry(rest.to_string()).or_insert(0.0) += it.FmtValue.Anonymous.doubleValue;
+            }
+        }
+        engines.into_values().fold(0.0, f64::max).clamp(0.0, 100.0).round() as i32
+    }
+}
+
+/// Writes wallpaper-perf.txt beside the settings: the measured cost on this machine, so the
+/// settings page (and the owner) reads numbers, not claims. `since` is the previous sample
+/// (instant, cpu_ms) for the interval CPU share.
+fn write_perf(since: &mut Option<(Instant, u64)>) {
+    let (cpu_ms, ws_kb) = process_cost();
+    let now = Instant::now();
+    let cpu_pct = match *since {
+        Some((at, was)) if now > at => (cpu_ms.saturating_sub(was) as f64) * 100.0 / now.duration_since(at).as_millis().max(1) as f64,
+        _ => 0.0,
+    };
+    *since = Some((now, cpu_ms));
+    if let (Ok(perf), Some(file)) = (PERF.lock(), live_wallpaper::file()) {
+        let _ = std::fs::write(file.with_file_name("wallpaper-perf.txt"), perf.text(cpu_ms, cpu_pct, own_gpu_pct(), ws_kb));
+    }
+}
+
 fn main() -> windows_core::Result<()> {
     unsafe {
         let name = wide(r"Local\WinRustWallpaper");
@@ -553,6 +718,7 @@ fn main() -> windows_core::Result<()> {
         let mut rotation: Rotation = vec![];
         let mut audio: Option<std::thread::JoinHandle<()>> = None;
         let mut last_minute = u64::MAX;
+        let mut perf_since: Option<(Instant, u64)> = None;
         let (mut live, mut stamp) = (Live::load(), modified());
         SetTimer(null_mut(), 0, 500, None);
         SetTimer(null_mut(), 1, 66, None); // overlay layers only; idle when they are off
@@ -580,20 +746,37 @@ fn main() -> windows_core::Result<()> {
                             let _ = h.join();
                         }
                     }
-                    let now_live = effective(&live, &mut rotation);
-                    if sync(&mut surfaces, &now_live) || edited {
+                    // one EnumDisplayMonitors per tick, shared by rotation, surfaces and overlays
+                    // (it ran three times before, twice a second)
+                    let displays = displays();
+                    let now_live = effective(&live, &mut rotation, &displays);
+                    if sync(&mut surfaces, &now_live, &displays) || edited {
                         apply_all(&surfaces, &now_live);
                     }
-                    sync_overlays(&mut overlays, &live);
-                    let front = covering();
-                    let game = winrust_common::eco::game_on();
+                    sync_overlays(&mut overlays, &live, &displays);
                     let (locked, off) = (LOCKED.load(Ordering::Relaxed), DISPLAY_OFF.load(Ordering::Relaxed));
+                    // locked or display off: everything pauses on the event alone, so the
+                    // EnumWindows covering scan and the game check are skipped entirely
+                    let (front, game) = if locked || off { (vec![], false) } else { (covering(), winrust_common::eco::game_on()) };
+                    let mut all_paused = !surfaces.is_empty();
                     for s in &surfaces {
-                        s.pause(should_pause(live.pause, game || front.iter().any(|&w| covers(w, s.display.rect)), locked, off));
+                        let pause = should_pause(live.pause, game || front.iter().any(|&w| covers(w, s.display.rect)), locked, off);
+                        all_paused &= pause;
+                        s.pause(pause);
                     }
                     OVERLAY_HIDDEN.store(locked || off || (live.pause && !overlays.is_empty() && overlays.iter().all(|o| front.iter().any(|&w| covers(w, o.display.rect)))), Ordering::Relaxed);
+                    if let Ok(mut perf) = PERF.lock() {
+                        perf.ticks += 1;
+                        perf.paused_ticks += u64::from(all_paused);
+                        perf.surfaces = surfaces.len();
+                        perf.overlay = live.overlay_on();
+                        if perf.ticks % 20 == 0 {
+                            drop(perf);
+                            write_perf(&mut perf_since); // every ~10 s: measured CPU/GPU/paint
+                        }
+                    }
                 }
-                WM_LOADED if m.hwnd.is_null() => apply_all(&surfaces, &effective(&live, &mut rotation)),
+                WM_LOADED if m.hwnd.is_null() => apply_all(&surfaces, &effective(&live, &mut rotation, &displays())),
                 WM_TIMER if m.hwnd.is_null() && m.wParam == 1 => {
                     // overlay tick: skipped entirely while locked/off/covered, so a hidden desktop costs nothing
                     // clock alone needs one repaint a minute, not fifteen a second
@@ -606,14 +789,37 @@ fn main() -> windows_core::Result<()> {
                     if live.overlay_on() && due && !OVERLAY_HIDDEN.load(Ordering::Relaxed) {
                         OVERLAY_T.set(OVERLAY_T.get() + 0.066);
                         let t = OVERLAY_T.get();
-                        for o in overlays.iter_mut() {
+                        for o in overlays.iter() {
                             let (l, tp, r, b) = o.display.rect;
-                            if live.particles > 0 {
-                                step_particles(&mut o.particles, live.particles, (r - l) as f32, (b - tp) as f32, 0.066, t);
+                            let (wpx, hpx) = (r - l, b - tp);
+                            // step in place in the map the painter reads: no particle clone a frame
+                            let dirty = OVERLAY_PARTICLES.with(|p| {
+                                let mut p = p.borrow_mut();
+                                let ps = p.iter_mut().find(|(h, _)| std::ptr::eq(*h, o.hwnd)).map(|(_, v)| v);
+                                match ps {
+                                    Some(ps) if live.particles > 0 => {
+                                        step_particles(ps, live.particles, wpx as f32, hpx as f32, 0.066, t);
+                                        overlay_dirty(ps, live.audio_react, live.clock, wpx, hpx)
+                                    }
+                                    _ => overlay_dirty(&[], live.audio_react, live.clock, wpx, hpx),
+                                }
+                            });
+                            // repaint this frame's bounds plus the last frame's (trails), nothing else
+                            let prev = PREV_DIRTY.with(|p| {
+                                let mut p = p.borrow_mut();
+                                match p.iter_mut().find(|(h, _)| std::ptr::eq(*h, o.hwnd)) {
+                                    Some(e) => std::mem::replace(&mut e.1, dirty),
+                                    None => {
+                                        p.push((o.hwnd, dirty));
+                                        None
+                                    }
+                                }
+                            });
+                            if let Some((x0, y0, x1, y1)) = dirty_union(prev, dirty) {
+                                let rc = RECT { left: x0, top: y0, right: x1, bottom: y1 };
+                                InvalidateRect(o.hwnd, &rc, 0);
                             }
-                            InvalidateRect(o.hwnd, null(), 0);
                         }
-                        OVERLAY_PARTICLES.with(|p| *p.borrow_mut() = overlays.iter().map(|o| (o.hwnd, o.particles.clone())).collect());
                     }
                 }
                 _ => {

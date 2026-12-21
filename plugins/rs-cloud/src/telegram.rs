@@ -548,7 +548,7 @@ impl Helper {
         let (_client, _channel, index) = self.index(refresh).await?;
         let mut fields = vec!["auth=signed-in".into(), format!("orphans={}", self.lock().orphans)];
         for e in index.listing(trashed) {
-            fields.push(format!("entry\t{}\t{}\t{}\t{}\t{}", e.id, e.name, e.size, e.modified, u8::from(e.trashed)));
+            fields.push(format!("entry\t{}\t{}\t{}\t{}\t{}\t{}", e.id, e.name, e.size, e.modified, u8::from(e.trashed), e.chunks.len()));
         }
         Ok(Response::Ok(fields))
     }
@@ -650,14 +650,18 @@ fn drive_fail(e: DriveError) -> Fail {
 }
 
 impl Helper {
-    async fn start_upload(&self, path: &str) -> Outcome {
+    async fn start_upload(&self, path: &str, wanted_name: &str) -> Outcome {
         let (client, channel, index) = self.index(false).await?;
         let path = PathBuf::from(path);
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| drive::safe_download_name(n).is_some())
-            .ok_or_else(|| Fail::new("bad-name", "that file name cannot be stored in the drive"))?;
+        // Auto backup names the file after its folder path; a plain upload keeps its own
+        // name. Either way the stored name must be one a download can write back safely.
+        let name = if wanted_name.is_empty() {
+            path.file_name().map(|n| n.to_string_lossy().to_string())
+        } else {
+            Some(wanted_name.to_string())
+        }
+        .filter(|n| drive::safe_download_name(n).is_some())
+        .ok_or_else(|| Fail::new("bad-name", "that file name cannot be stored in the drive"))?;
         let meta = tokio::fs::metadata(&path).await.map_err(|e| io_fail("cannot read the file", &e))?;
         if !meta.is_file() {
             return Err(Fail::new("bad-name", "only files can be uploaded, not folders"));
@@ -963,7 +967,7 @@ impl Helper {
             }
             Request::SignOut => self.sign_out().await,
             Request::List { trashed, refresh } => self.list(trashed, refresh).await,
-            Request::Upload { path } => self.start_upload(&path).await,
+            Request::Upload { path, name } => self.start_upload(&path, &name).await,
             Request::Download { entry, dest_dir } => self.start_download(entry, &dest_dir).await,
             Request::Trash { entry } => self.set_trashed(entry, true).await,
             Request::Restore { entry } => self.set_trashed(entry, false).await,

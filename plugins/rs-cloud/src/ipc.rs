@@ -12,10 +12,10 @@
 //!
 //! Requests:  `hello\t<protocol>` | `status` | `auth-begin\t<phone>` | `auth-code\t<code>` |
 //!            `auth-password\t<password>` | `auth-cancel` | `sign-out` | `list\t<0|1 trash>\t<0|1 refresh>` |
-//!            `upload\t<path>` | `download\t<entry>\t<dest-dir>` | `trash|restore|purge\t<entry>` |
+//!            `upload\t<path>[\t<name>]` | `download\t<entry>\t<dest-dir>` | `trash|restore|purge\t<entry>` |
 //!            `jobs` | `job-pause|job-resume|job-cancel\t<job>` | `quit`
 //! Responses: `ok\t<field>...`    | `err\t<code>\t<message>`
-//! List/jobs replies carry one field per row: `entry\t<id>\t<name>\t<size>\t<modified>\t<trash>`
+//! List/jobs replies carry one field per row: `entry\t<id>\t<name>\t<size>\t<modified>\t<trash>\t<chunks>`
 //! and `job\t<id>\t<kind>\t<state>\t<done>\t<total>\t<name>\t<error>` (fields are escaped as a
 //! whole, so tabs inside names survive).
 
@@ -35,7 +35,9 @@ pub enum Request {
     /// List drive entries; `trashed` selects the trash instead of the live listing,
     /// `refresh` rescans the channel instead of answering from the helper's cache.
     List { trashed: bool, refresh: bool },
-    Upload { path: String },
+    /// Upload one local file. `name` is the name it gets in the drive (auto backup keeps
+    /// the folder path in it); empty means the file's own name.
+    Upload { path: String, name: String },
     Download { entry: u64, dest_dir: String },
     Trash { entry: u64 },
     Restore { entry: u64 },
@@ -75,7 +77,7 @@ pub fn encode_request(req: &Request) -> String {
         Request::AuthCancel => "auth-cancel".into(),
         Request::SignOut => "sign-out".into(),
         Request::List { trashed, refresh } => format!("list\t{}\t{}", u8::from(*trashed), u8::from(*refresh)),
-        Request::Upload { path } => format!("upload\t{}", escape(path)),
+        Request::Upload { path, name } => format!("upload\t{}\t{}", escape(path), escape(name)),
         Request::Download { entry, dest_dir } => format!("download\t{entry}\t{}", escape(dest_dir)),
         Request::Trash { entry } => format!("trash\t{entry}"),
         Request::Restore { entry } => format!("restore\t{entry}"),
@@ -108,7 +110,8 @@ pub fn decode_request(line: &str) -> Result<Request, Response> {
             ("0" | "1", "0" | "1") => Ok(Request::List { trashed: *t == "1", refresh: *r == "1" }),
             _ => Err(bad()),
         },
-        ["upload", path] => Ok(Request::Upload { path: text(path)? }),
+        ["upload", path] => Ok(Request::Upload { path: text(path)?, name: String::new() }),
+        ["upload", path, name] => Ok(Request::Upload { path: text(path)?, name: text(name)? }),
         ["download", entry, dest] => Ok(Request::Download { entry: id(entry)?, dest_dir: text(dest)? }),
         ["trash", entry] => Ok(Request::Trash { entry: id(entry)? }),
         ["restore", entry] => Ok(Request::Restore { entry: id(entry)? }),
@@ -173,7 +176,7 @@ mod tests {
             Request::SignOut,
             Request::List { trashed: false, refresh: true },
             Request::List { trashed: true, refresh: false },
-            Request::Upload { path: r"C:\Users\a b\файл.bin".into() },
+            Request::Upload { path: r"C:\Users\a b\файл.bin".into(), name: "Documents › файл.bin".into() },
             Request::Download { entry: 7, dest_dir: r"D:\out".into() },
             Request::Trash { entry: 7 },
             Request::Restore { entry: 7 },
@@ -188,6 +191,7 @@ mod tests {
             assert_eq!(decode_request(&encode_request(&req)).unwrap(), req);
         }
         assert_eq!(decode_request("status\r\n").unwrap(), Request::Status);
+        assert_eq!(decode_request("upload\tC:\\\\a.bin").unwrap(), Request::Upload { path: r"C:\a.bin".into(), name: String::new() });
     }
 
     #[test]

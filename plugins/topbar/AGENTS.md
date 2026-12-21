@@ -25,6 +25,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `fly/calendar.rs` | the month grid and reminders. |
 | `fly/draw.rs` | drawing the flyouts. |
 | `fly/menus.rs` | context menus and the output device list. |
+| `fly/mixer.rs` | the volume mixer flyout (right click on the speaker): outputs + one slider/mute/meter per app, read in the background. |
 | `fly/radio.rs` | Wi-Fi networks, the radio and brightness. |
 | `fly/start.rs` | Start: the app list, groups, search scoring and pins. |
 | `fly/start_pins_ui.rs` | Start pinned-page layout, drag-and-drop, open group overlay, and inline group rename. |

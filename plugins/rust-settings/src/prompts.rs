@@ -17,8 +17,8 @@ pub(super) unsafe fn open_app_search(hwnd: HWND) {
     unsafe {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        let (dpi, font) = APP.with_borrow(|a| (a.dpi, a.fonts[0]));
-        let (_, e) = search_rect(rc.right, dpi);
+        let (dpi, font, home) = APP.with_borrow(|a| (a.dpi, a.fonts[0], a.home));
+        let (_, e) = if home { nav::search_rect(rc.right, dpi) } else { search_rect(rc.right, dpi) };
         let style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32;
         let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, e.left, e.top, e.right - e.left, e.bottom - e.top, hwnd, APP_SEARCH as HMENU, GetModuleHandleW(null()), null());
         if ed.is_null() { return; }
@@ -37,7 +37,11 @@ pub(super) unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp
         if msg == WM_KEYDOWN && GetDlgCtrlID(h) == APP_SEARCH {
             match wp as u16 {
                 VK_ESCAPE if GetWindowTextLengthW(h) > 0 => { SetWindowTextW(h, wide("").as_ptr()); return 0; }
+                // on the home views Enter opens the focused tile / first search result;
+                // on the Apps page it just leaves the field
+                VK_RETURN if APP.with_borrow(|a| a.home) => { PostMessageW(GetParent(h), msg, wp, lp); return 0; }
                 VK_RETURN => { SetFocus(GetParent(h)); return 0; }
+                VK_LEFT | VK_RIGHT if GetWindowTextLengthW(h) == 0 && APP.with_borrow(|a| a.home) => { PostMessageW(GetParent(h), msg, wp, lp); return 0; }
                 VK_ESCAPE | VK_UP | VK_DOWN => { PostMessageW(GetParent(h), msg, wp, lp); return 0; }
                 VK_F | VK_A if GetKeyState(VK_CONTROL as i32) < 0 => { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
                 _ => {}

@@ -26,6 +26,24 @@ pub fn battery(on_ac: u8, flag: u8, percent: u8) -> String {
     format!("{percent}%, {src}")
 }
 
+/// The battery as the dashboard reads it; None when Windows will not say.
+pub fn status() -> Option<winrust_common::settings_nav::BatteryStatus> {
+    let mut s: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut s) } == 0 {
+        return None;
+    }
+    Some(status_of(s.BatteryFlag, s.BatteryLifePercent))
+}
+
+fn status_of(flag: u8, percent: u8) -> winrust_common::settings_nav::BatteryStatus {
+    let present = flag != 128 && flag != 255; // no battery / unknown
+    winrust_common::settings_nav::BatteryStatus {
+        present,
+        percent: (present && percent <= 100).then_some(percent),
+        charging: flag & 8 != 0, // BATTERY_FLAG_CHARGING
+    }
+}
+
 pub fn battery_text() -> String {
     let mut s: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
     if unsafe { GetSystemPowerStatus(&mut s) } == 0 {
@@ -174,6 +192,15 @@ mod tests {
         assert_eq!(battery(1, 128, 255), "Нет батареи");
         assert_eq!(battery(0, 0, 73), "73%, от батареи");
         assert_eq!(battery(1, 8, 100), "100%, от сети");
+    }
+
+    #[test]
+    fn battery_status_reads_presence_level_and_charging() {
+        let none = status_of(128, 255);
+        assert!(!none.present && none.percent.is_none() && !none.charging);
+        let charging = status_of(8, 73);
+        assert!(charging.present && charging.percent == Some(73) && charging.charging);
+        assert!(status_of(0, 255).percent.is_none()); // level unknown, battery there
     }
 
     #[test]

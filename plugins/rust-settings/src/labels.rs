@@ -30,6 +30,19 @@ pub(super) fn gb(bytes: u64) -> String {
 
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 pub(super) fn page_for(arg: &str) -> usize {
+    // Nine-category catalog first: slugs, keywords and ms-settings: routes of
+    // the new sub-pages resolve to their legacy parent page here.
+    if let Some(page) = winrust_common::settings_nav::resolve_route(arg) {
+        let info = winrust_common::settings_nav::page_info(page);
+        if let Some(i) = info.legacy_index {
+            return i;
+        }
+        if let Some(parent) = info.parent {
+            if let Some(i) = winrust_common::settings_nav::page_info(parent).legacy_index {
+                return i;
+            }
+        }
+    }
     let a = arg.to_ascii_lowercase();
     // the longest matching word wins: "startupapps" contains "apps" but is its own page
     PAGE_KEYS.iter().enumerate().filter_map(|(i, ks)| ks.iter().filter(|k| a.contains(**k)).map(|k| (k.len(), i)).max()).max().map_or(0, |(_, i)| i)

@@ -173,6 +173,12 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
             (a.pick, a.armed, a.focus) = (None, None, None);
             (a.page, a.scroll, a.hover, a.home) = (i, 0, None, false);
             a.app_query.clear();
+            a.nav_query.clear();
+            if let Some(id) = winrust_common::settings_nav::legacy_page(i) {
+                a.cat = Some(id.category()); // Back from the page lands on its category
+                a.history.record_open(id);
+                nav::save_history(&a.history);
+            }
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
             }
@@ -201,11 +207,34 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
     }
 }
 
-/// Grows tile `i` into its page.
-pub(super) unsafe fn open_tile(hwnd: HWND, i: usize) {
+/// Grows the page into view from the tile that was clicked (its centre).
+pub(super) unsafe fn open_tile_at(hwnd: HWND, i: usize, at: Option<(i32, i32)>) {
     unsafe {
         goto(hwnd, i);
-        home::FX.with_borrow_mut(|f| f.enter(Some((i, true))));
+        home::FX.with_borrow_mut(|f| f.enter(Some((i, true, at))));
+    }
+}
+
+/// A tile of the home / category / search view was chosen.
+pub(super) unsafe fn activate_tile(hwnd: HWND, idx: usize) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let chosen = APP.with_borrow(|a| {
+            let tile = a.nav_tiles.get(idx)?;
+            let rect = nav::layout(&a.nav_tiles, rc.right, a.dpi).0.get(idx).copied()?;
+            let p = |v: i32| v * a.dpi / 96;
+            let cy = match tile.kind {
+                nav::TileKind::Page | nav::TileKind::Category => rect.top + p(48),
+                _ => (rect.top + rect.bottom) / 2,
+            };
+            Some((tile.kind, tile.category, tile.legacy, ((rect.left + rect.right) / 2, cy - a.scroll * a.dpi / 96)))
+        });
+        match chosen {
+            Some((nav::TileKind::Category, Some(cat), _, _)) => enter_category(hwnd, cat),
+            Some((_, _, Some(page), at)) => open_tile_at(hwnd, page, Some(at)),
+            _ => {}
+        }
     }
 }
 
@@ -220,18 +249,111 @@ pub(super) unsafe fn release_tile(hwnd: HWND, lp: LPARAM) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         if tile_under(rc.right, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32) == Some(i) {
-            open_tile(hwnd, i);
+            activate_tile(hwnd, i);
         }
         InvalidateRect(hwnd, null(), 0);
     }
 }
 
 pub(super) fn tile_under(cw: i32, x: i32, y: i32) -> Option<usize> {
-    APP.with_borrow(|a| if a.home { home::tile_at(a.pages.len(), cw, a.dpi, a.scroll, x, y) } else { None })
+    APP.with_borrow(|a| if a.home { nav::tile_at(a, cw, x, y) } else { None })
 }
 
-/// The page shrinks back into its tile (or returns from a Security sub-page to the card grid).
-pub(super) unsafe fn go_home(hwnd: HWND) {
+/// The search edit of the home views, created when it is not there yet.
+unsafe fn ensure_nav_search(hwnd: HWND) {
+    unsafe {
+        if GetDlgItem(hwnd, APP_SEARCH).is_null() {
+            open_app_search(hwnd);
+        }
+    }
+}
+
+unsafe fn clear_nav_search(hwnd: HWND) {
+    unsafe {
+        let search = GetDlgItem(hwnd, APP_SEARCH);
+        if !search.is_null() && GetWindowTextLengthW(search) > 0 {
+            SetWindowTextW(search, wide("").as_ptr()); // EN_CHANGE rebuilds the view
+        }
+    }
+}
+
+/// One category's page tiles, from the home tiles or a search.
+pub(super) unsafe fn enter_category(hwnd: HWND, cat: nav::Category) {
+    unsafe {
+        APP.with_borrow_mut(|a| {
+            (a.home, a.cat, a.scroll, a.hover, a.focus) = (true, Some(cat), 0, None, None);
+            a.nav_query.clear();
+            nav::rebuild(a);
+        });
+        clear_nav_search(hwnd);
+        ensure_nav_search(hwnd);
+        home::FX.with_borrow_mut(|f| f.enter(None));
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+/// The dashboard home: fresh readings, favorites/recents, the categories.
+pub(super) unsafe fn enter_home(hwnd: HWND) {
+    unsafe {
+        APP.with_borrow_mut(|a| {
+            (a.home, a.cat, a.scroll, a.hover, a.focus) = (true, None, 0, None, None);
+            a.nav_query.clear();
+            nav::rebuild(a);
+        });
+        clear_nav_search(hwnd);
+        ensure_nav_search(hwnd);
+        refresh_dashboard(hwnd);
+        home::FX.with_borrow_mut(|f| f.enter(None));
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+/// Reads the dashboard values again (outside paint) and rebuilds the home
+/// tiles when they are what is on screen.
+pub(super) unsafe fn refresh_dashboard(hwnd: HWND) {
+    unsafe {
+        let dash = nav::read_dashboard(); // WLAN / registry / cache reads: not under the borrow
+        APP.with_borrow_mut(|a| {
+            a.dash = Some(dash);
+            if a.home && a.cat.is_none() && a.nav_query.trim().is_empty() {
+                nav::rebuild(a);
+            }
+        });
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+/// The star of a page tile, or a right click on a page / chip tile.
+pub(super) unsafe fn toggle_favorite(hwnd: HWND, idx: usize) {
+    unsafe {
+        APP.with_borrow_mut(|a| {
+            if let Some(id) = a.nav_tiles.get(idx).and_then(|t| t.page) {
+                a.history.toggle_favorite(id);
+                nav::save_history(&a.history);
+                nav::rebuild(a);
+            }
+        });
+        clamp_scroll(hwnd, 0);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+pub(super) unsafe fn nav_right_click(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        if let Some(idx) = tile_under(rc.right, x, y) {
+            let page_tile = APP.with_borrow(|a| a.nav_tiles.get(idx).is_some_and(|t| matches!(t.kind, nav::TileKind::Page | nav::TileKind::Chip)));
+            if page_tile {
+                toggle_favorite(hwnd, idx);
+            }
+        }
+    }
+}
+
+/// Back one level: a Security sub-page to its cards, a page to its category
+/// (the cube glues back into its tile there), a category to the home.
+pub(super) unsafe fn go_back(hwnd: HWND) {
     unsafe {
         if APP.with_borrow(|a| !a.home && a.page == SECURITY_PAGE) && !security::is_home() {
             security::close_view();
@@ -240,19 +362,31 @@ pub(super) unsafe fn go_home(hwnd: HWND) {
             InvalidateRect(hwnd, null(), 0);
             return;
         }
-        close_prompt(hwnd);
-        let search = GetDlgItem(hwnd, APP_SEARCH);
-        if !search.is_null() {
-            SetFocus(hwnd);
-            DestroyWindow(search);
+        if APP.with_borrow(|a| a.home) {
+            if APP.with_borrow(|a| a.cat.is_some()) {
+                enter_home(hwnd);
+            }
+            return;
         }
-        let from = APP.with_borrow_mut(|a| {
+        close_prompt(hwnd);
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let (from, at) = APP.with_borrow_mut(|a| {
             (a.pick, a.armed) = (None, None);
             (a.scroll, a.hover, a.home) = (0, None, true);
             a.app_query.clear();
-            a.page
+            a.nav_query.clear();
+            if let Some(id) = winrust_common::settings_nav::legacy_page(a.page) {
+                a.cat = Some(id.category());
+            }
+            nav::rebuild(a);
+            let at = nav::layout(&a.nav_tiles, rc.right, a.dpi).0.iter().zip(&a.nav_tiles)
+                .find(|(_, t)| t.kind == nav::TileKind::Page && t.legacy == Some(a.page))
+                .map(|(r, _)| ((r.left + r.right) / 2, r.top + 48 * a.dpi / 96));
+            (a.page, at)
         });
-        home::FX.with_borrow_mut(|f| f.enter(Some((from, false))));
+        ensure_nav_search(hwnd);
+        home::FX.with_borrow_mut(|f| f.enter(at.map(|at| (from, false, Some(at)))));
         InvalidateRect(hwnd, null(), 0);
     }
 }
@@ -469,7 +603,7 @@ pub(super) unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
         GetClientRect(hwnd, &mut rc);
         APP.with_borrow_mut(|a| {
             let max = if a.home {
-                home::home_max_scroll(a.pages.len(), rc.right, rc.bottom, a.dpi.max(1))
+                nav::max_scroll(&a.nav_tiles, rc.right, rc.bottom, a.dpi.max(1))
             } else if a.page == SECURITY_PAGE && security::is_home() {
                 security::home_max_scroll(rc.right, rc.bottom, a.dpi.max(1))
             } else {

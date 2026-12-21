@@ -17,16 +17,16 @@ shell, no strings run as commands.
 | `labels.rs`, `prompts.rs` | current values as text; text prompt and Wi-Fi dialogs |
 | `sys.rs` | registry reads and writes |
 | `display.rs` | resolution, refresh rate, orientation, scale, HDR, night light |
-| `audio.rs` | volume, mute, device lists, the custom volume mixer (per-app slider/mute/meter on every output device, per-app output choice via the GUID-validated undocumented AudioPolicyConfig factory; unknown GUID = routing unavailable, never called) |
-| `net.rs`, `wifi.rs`, `hotspot.rs`, `bt.rs` | adapters, WLAN API, mobile hotspot, Bluetooth and airplane mode |
-| `power.rs` | battery, power plan, drive space |
-| `security.rs`, `wu.rs` | Security Center and Defender; Windows Update Agent |
+| `audio.rs` | volume, mute, device lists, the custom volume mixer (per-app slider/mute/meter on every output device, mix format, per-app output choice via the GUID-validated undocumented AudioPolicyConfig factory, called only in a `--audio-route` helper copy killed on a 3 s timeout; unknown GUID or a dead helper = routing unavailable row). All reading runs on one background worker with a generation (`refresh_async`, result as `WM_SOUND`: meters repaint, changed rows rebuild from state); the window never enumerates sessions |
+| `net.rs`, `wifi.rs`, `hotspot.rs`, `bt.rs` | adapters (per-adapter DNS change: automatic/preset/manual via SetInterfaceDnsSettings, UAC helper `--dns`, old NameServer backed up), WLAN API, mobile hotspot, Bluetooth and airplane mode |
+| `power.rs` | battery, power plan, drive space, battery-saver/hibernate state, fast-startup switch (UAC helper `--power`) |
+| `security.rs`, `wu.rs` | Security Center and Defender; Windows Update Agent and the pause-updates switch (UAC helper `--wu-pause`) |
 | `live.rs` | video wallpapers from the Wallpaper Engine Workshop (played by `plugins/rs-wallpaper`) |
 | `thumbs.rs` | the Personalization pictures (wallpaper preview, live-wallpaper frames): disk cache plus a helper copy of this exe (`--thumb`) that runs the shell thumbnail handler and GDI+ away from the window |
 | `ext.rs`, `menu.rs` | proxy, VPN, disk cleanup; the right-click menu extensions |
 | `startup.rs` | startup apps: Run keys and Startup folders, the StartupApproved on/off word |
-| `extra.rs` | Notifications (real QUNS state), Accounts (local users), Time & language (NTP/auto-zone read), Accessibility (high-contrast switch), Gaming, Clipboard (cloud-sync switches), privacy ConsentStore switches, mouse/printer rows |
-| `backup.rs` | old HKCU values before a change (`%APPDATA%\WinRust\settings-backup.txt`), restored by the uninstaller |
+| `extra.rs` | Notifications (real QUNS state), Accounts (token session detail: type/groups/admin state, local users with groups and last sign-in), Time & language (NTP/auto-zone read), Accessibility (high contrast, colour filters, mono audio, live captions), Gaming, Clipboard (cloud-sync switches), privacy ConsentStore switches (master + per-app camera/microphone/location for apps with a recorded choice), mouse/touchpad/printer rows, multitasking rows (snap/Alt+Tab/desktops), activation state (WMI, background) and Recovery (advanced startup via InitiateShutdownW boot-options after a second click; reset stays in Windows' page) |
+| `backup.rs` | old values before a change (`%APPDATA%\WinRust\settings-backup.txt`), restored by the uninstaller (allowlist in `common::journal::settings_restorable`, incl. the DNS/fast-startup/pause HKLM values) |
 
 Row values are read when a page is built (`dynamic()`), never in paint: a hover/scroll animation
 repaints at the display's rate, and the old paint-time reads (QueryDisplayConfig, COM endpoint
@@ -42,6 +42,31 @@ then everything but the live wallpapers, then the whole page; the rows on screen
 stage lands). Its pictures are never decoded in paint either: paint looks in the memory cache
 and draws a placeholder on a miss, `thumbs.rs` answers from the disk cache or the `--thumb`
 helper (one file at a time, 8 s timeout, a hang or crash marks the file failed for a week and
-the next file gets a fresh helper).
+the next file gets a fresh helper). Paint's other look data (theme gallery, colour circles,
+editor preview, current style) is a snapshot the background stage builds and posts with
+its rows (`look::build_snapshot`/`install_snapshot`; `refresh_snapshot` only after this
+window itself changes the look); paint only looks it up, with a plain placeholder card
+before the first stage. Workshop `project.json` files are read by a
+small bounded scanner in `live.rs`, never WinRT/COM in-process, and folder enumeration is
+bounded with a shortened-list row when it cuts. Release builds abort on panic, so the
+background reads are kept panic-free rather than relying on `catch_unwind`.
+
+Sound paint and row building read only the worker's last state/snapshot; the meter timer
+asks the worker (150 ms, coalesced, forced reads replace an older generation) and never
+enumerates on the window thread. The routing factory is asked as IInspectable inside the
+`--audio-route` helper only — asking GetIids through an IUnknown pointer was a call through
+a vtable slot that may not exist, and a fault there now costs the helper. Bluetooth reads
+are staged in the background (radio state first, no device enumeration without an adapter
+or with Bluetooth off, then classic + LE paired devices merged with kind/battery when the
+device reports them, connection states in parallel), cached a few seconds, with a
+generation so a hung read is taken over instead of wedging the page; the 4 s timer does not
+re-read Bluetooth at all without an adapter or with the radio off. The printer list on
+that page is likewise background + cached (EnumPrinters can stall on an offline print
+server). Scroll and hover repaint only the pane/region asked for (`rcPaint`); the scroll
+fast path (band blit) is not cancelled by sidebar hover, and content hover is suppressed
+while the wheel is fresh so it cannot cancel it either; the periodic refresh waits out a
+recent wheel. Paint frames are measured (avg/worst/fast-scroll) into
+`%APPDATA%\WinRust\settings-paint.txt`, and `crashnote.rs` keeps the last page/stage in
+`settings-last.txt` beside it. Paint never blocks on DwmFlush.
 
 A page that has no own implementation opens Windows' Settings page (`common::settings`), which works only while Explorer is the shell.

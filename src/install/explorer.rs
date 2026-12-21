@@ -8,6 +8,7 @@ use windows_sys::Win32::System::Registry::{
 mod dword_snapshot;
 mod service_control;
 mod service_state;
+mod shell_value;
 use dword_snapshot::{Dword, backup_and_set, restore};
 use service_control::{change_start, current_state, ensure_state, is_stopped};
 use service_state::{ServiceState, restore_start_and_state};
@@ -458,7 +459,21 @@ pub(crate) fn rx_install() -> Result<(), String> {
     r
 }
 
+/// `rs-shell --enable` made rs-shell this user's Winlogon shell (HKCU). The exe is about to be deleted,
+/// so that value must go with it or the next sign-in has no shell; deleting it falls back to the HKLM
+/// explorer.exe. Another shell the user chose is not ours to touch. Before every early return below:
+/// even a half-removed install can still hold the value.
+fn clear_our_winlogon_shell() {
+    const WL: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    if winrust_common::reg::get_text(WL, "Shell").is_some_and(|s| shell_value::shell_is_rs_shell(&s))
+        && !winrust_common::reg::delete_value(WL, "Shell")
+    {
+        soft("Winlogon Shell", Err(t!("не удалось убрать rs-shell из Winlogon Shell: следующий вход останется без оболочки", "could not remove rs-shell from Winlogon Shell: the next sign-in would have no shell").into()));
+    }
+}
+
 pub(crate) fn rx_uninstall() -> Result<(), String> {
+    clear_our_winlogon_shell();
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
     if !has_snapshot && trim_read(RX_SETUP_PENDING)? == Some(1) {
         // The installer writes the shell associations only after it captures the baseline.
@@ -489,14 +504,15 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     winrust_common::settings::ensure_explorer_shell();
     // Hand back the shell even on a failed import. Keep the executable and every export for retry.
     folder_restore?;
-    let _ = fs::remove_file(rx_lnk());
+    soft(&rx_lnk().display().to_string(), retry(|| fs::remove_file(rx_lnk())));
     // Complete the shell hand-off even if a service failed to return to its saved state.
     service_restore?;
-    let _ = fs::remove_file(start_lnk("Rust Explorer"));
+    soft(&start_lnk("Rust Explorer").display().to_string(), retry(|| fs::remove_file(start_lnk("Rust Explorer"))));
     let remove_snapshot = run("reg", &["delete", RX_STATE, "/f"]);
     if has_snapshot {
         remove_snapshot?;
     }
-    let _ = fs::remove_dir_all(rx_dir());
+    // a just-killed exe can stay locked for a moment: retry, and say so instead of leaving the folder silently
+    soft(&rx_dir().display().to_string(), retry(|| fs::remove_dir_all(rx_dir())));
     Ok(())
 }

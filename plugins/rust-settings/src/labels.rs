@@ -135,7 +135,7 @@ pub(super) fn listed(op: Op) -> bool {
 /// `listed` without asking the system: paint uses this (the topology row only opens its list
 /// with a second display, but paint must not run QueryDisplayConfig to draw a chevron).
 pub(super) fn listed_static(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::Look(_) | Op::Topology)
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Topology)
         || extra::listed(op)
 }
 
@@ -170,6 +170,15 @@ pub(super) fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
         Op::OutDev | Op::InDev => {
             let d = audio::devices(matches!(op, Op::InDev));
             (d.iter().map(|d| d.name.clone()).collect(), d.iter().position(|d| d.default))
+        }
+        Op::AppOut(pid) => {
+            // Default first (clears the per-app route), then every active output device
+            let d = audio::devices(false);
+            let cur = audio::app_output(pid);
+            let at = cur.as_ref().and_then(|id| d.iter().position(|x| &x.id == id)).map(|i| i + 1).unwrap_or(0);
+            let mut names = vec![t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string()];
+            names.extend(d.iter().map(|x| x.name.clone()));
+            (names, Some(at))
         }
         Op::Night => (night_labels(), ext::NIGHT_STEPS.iter().position(|&k| k == ext::night_kelvin())),
         Op::Plan => power::plans(),
@@ -251,6 +260,12 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         (Op::OutDev | Op::InDev, _) => {
             if let Some(d) = audio::devices(matches!(op, Op::InDev)).get(i) {
                 audio::set_default(&d.id);
+            }
+        }
+        (Op::AppOut(pid), _) => {
+            let id = if i == 0 { String::new() } else { audio::devices(false).get(i - 1).map(|d| d.id.clone()).unwrap_or_default() };
+            if (i == 0 || !id.is_empty()) && !audio::set_app_output(pid, &id) {
+                note(t!("Windows не принял вывод для этого приложения. Оно должно сейчас воспроизводить звук.", "Windows did not accept an output for this app. It has to be playing sound right now.", ja: "Windows がこのアプリの出力を受け付けませんでした。今音を再生している必要があります。", pt: "O Windows não aceitou uma saída para este app. Ele precisa estar tocando som agora.", zh: "Windows 未接受此应用的输出。它现在必须正在播放声音。", es: "Windows no aceptó una salida para esta app. Tiene que estar reproduciendo sonido ahora.", de: "Windows hat keine Ausgabe für diese App angenommen. Sie muss gerade Ton wiedergeben.", fr: "Windows n'a pas accepté de sortie pour cette app. Elle doit jouer du son maintenant.", tr: "Windows bu uygulama için çıkışı kabul etmedi. Şu anda ses çalıyor olmalı.", tw: "Windows 未接受此應用程式的輸出。它現在必須正在播放聲音。").to_string());
             }
         }
         (Op::Night, _) => ext::set_night(ext::NIGHT_STEPS.get(i).copied().unwrap_or(0)),

@@ -121,6 +121,8 @@ enum Op {
     Hz,
     Mute,
     MicMute,
+    AppMute(u32, u64), // one app's mute in the volume mixer (pid, output-device hash)
+    AppOut(u32), // one app's output device in the volume mixer (pid), picked from a list
     Orient,
     Scale,
     Hdr,
@@ -603,6 +605,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some((ssid, ..)) = APP.with_borrow_mut(|a| a.connecting.take()) {
                     APP.with_borrow_mut(|a| a.msg = Some(tf!("«{}» не ответила за 30 с", "\"{}\" did not answer in 30 s", ja: "「{}」が 30 秒以内に応答しませんでした", pt: "\"{}\" não respondeu em 30 s", zh: "“{}”在 30 s 内未响应", es: "«{}» no respondió en 30 s", de: "„{}“ hat nicht innerhalb von 30 s geantwortet", fr: "« {} » n’a pas répondu en 30 s", tr: "\"{}\" 30 saniyede yanıt vermedi", tw: "「{}」在 30 秒內未回應", ssid)));
                     InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_TIMER if wp == 5 => {
+                // the volume-mixer meters: repaint only while the Sound page is open, then stop (no cost when closed)
+                if APP.with_borrow(|a| a.page == 1 && !a.home) && IsIconic(hwnd) == 0 {
+                    InvalidateRect(hwnd, null(), 0);
+                    SetTimer(hwnd, 5, 150, None);
+                } else {
+                    KillTimer(hwnd, 5);
                 }
                 0
             }

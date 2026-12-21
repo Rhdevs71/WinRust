@@ -636,6 +636,15 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                             shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
                             shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
                         }
+                        if let audio::Src::App(pid, dev) = *src {
+                            // the level meter: how loud this app is right now on its own output path
+                            let peak = audio::peak(pid, dev);
+                            let my = cy + p(13);
+                            shape(mem, RECT { left: l, top: my, right: rt, bottom: my + p(3) }, t.off, rd(p(3)));
+                            if peak > 0.01 {
+                                shape(mem, RECT { left: l, top: my, right: l + ((rt - l) as f32 * peak) as i32, bottom: my + p(3) }, t.accent, rd(p(3)));
+                            }
+                        }
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
                         text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
                     }

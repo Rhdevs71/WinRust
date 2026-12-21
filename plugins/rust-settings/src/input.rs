@@ -77,6 +77,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
     match op {
         Op::Mute => audio::set_mute(false, !audio::muted(false).unwrap_or(false)),
         Op::MicMute => audio::set_mute(true, !audio::muted(true).unwrap_or(false)),
+        Op::AppMute(pid, dev) => audio::set_app_mute(pid, dev, !audio::app_muted(pid, dev).unwrap_or(false)),
         Op::Primary => drop(display::make_primary()),
         Op::BarHere => {
             // the topbar reads the list once a second
@@ -222,6 +223,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
                 hotspot::refresh(ping);
             }
             BT_PAGE => bt::refresh(ping),
+            1 => { SetTimer(hwnd, 5, 150, None); } // volume-mixer meters (stops itself off the page)
             2 => {
                 if ext::TEMP_BYTES.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
                     ext::measure_temp(ping);

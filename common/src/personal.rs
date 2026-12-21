@@ -2537,6 +2537,53 @@ pub fn frosted_glass(intensity_pct: u8, dark: bool, accent: Option<Rgb>) -> Fros
 
 // ---------------------------------------------------------------- configuration
 
+/// The taskbar material for one shell state, in the TranslucentTB sense.
+/// `Off` keeps the bar's own opacity setting; the others are applied by the
+/// topbar paint path (per-pixel alpha, plus DWM blur/acrylic where asked).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BarEffect {
+    #[default]
+    Off,
+    Transparent,
+    Blur,
+    Acrylic,
+    Tinted,
+}
+
+impl BarEffect {
+    pub const ALL: [BarEffect; 5] = [BarEffect::Off, BarEffect::Transparent, BarEffect::Blur, BarEffect::Acrylic, BarEffect::Tinted];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BarEffect::Off => "off",
+            BarEffect::Transparent => "transparent",
+            BarEffect::Blur => "blur",
+            BarEffect::Acrylic => "acrylic",
+            BarEffect::Tinted => "tinted",
+        }
+    }
+    pub fn parse(v: &str) -> Option<BarEffect> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Some(BarEffect::Off),
+            "transparent" | "clear" => Some(BarEffect::Transparent),
+            "blur" => Some(BarEffect::Blur),
+            "acrylic" => Some(BarEffect::Acrylic),
+            "tinted" | "tint" => Some(BarEffect::Tinted),
+            _ => None,
+        }
+    }
+}
+
+
+/// A countdown target day, `YYYY-MM-DD` and a real calendar date.
+pub fn parse_countdown_date(v: &str) -> Option<(i32, u32, u32)> {
+    let mut f = v.trim().split('-');
+    let (y, m, d) = (f.next()?.parse::<i32>().ok()?, f.next()?.parse::<u32>().ok()?, f.next()?.parse::<u32>().ok()?);
+    if f.next().is_some() || !(1970..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
 /// Every personalisation switch in one place. All features default to off / unset; the
 /// numeric defaults are only the values a feature uses once it is switched on.
 #[derive(Clone, PartialEq, Debug)]
@@ -2615,16 +2662,34 @@ pub struct PersonalConfig {
     // desktop glass widgets, one switch each; placement/lock/monitor live with the
     // card itself (topbar-widgets.txt), these switches only decide that it shows
     pub widget_clock: bool,
+    pub widget_analog_clock: bool,
     pub widget_calendar: bool,
     pub widget_weather: bool,
     pub widget_agenda: bool,
     pub widget_network: bool,
+    pub widget_system: bool,
+    pub widget_disk: bool,
+    pub widget_music: bool,
+    pub widget_countdown: bool,
+    pub widget_photo: bool,
+    pub widget_note: bool,
+    /// Countdown card: its label and target day (`YYYY-MM-DD`, empty = not set).
+    pub countdown_label: String,
+    pub countdown_date: String,
     /// Place for the weather widget when the bar's own weather place is empty:
     /// a city name or "lat,lon". Empty fetches nothing.
     pub weather_place: String,
     // dock folder stacks: one dock cell per folder (first four), empty = Downloads
     pub macos_dock_stacks: bool,
     pub stack_folders: Vec<String>,
+    // taskbar material per shell state (all Off = the bar opacity setting rules)
+    pub bar_effect_desktop: BarEffect,
+    pub bar_effect_window: BarEffect,
+    pub bar_effect_start: BarEffect,
+    /// Background opacity while an effect is on, percent.
+    pub bar_effect_opacity_pct: u8,
+    /// How far the tinted effect pulls the bar colour toward the accent, percent.
+    pub bar_tint_pct: u8,
 }
 
 impl Default for PersonalConfig {
@@ -2697,13 +2762,27 @@ impl Default for PersonalConfig {
             hot_corner_bottom_left: HotCornerAction::Start,
             hot_corner_bottom_right: HotCornerAction::Desktop,
             widget_clock: false,
+            widget_analog_clock: false,
             widget_calendar: false,
             widget_weather: false,
             widget_agenda: false,
             widget_network: false,
+            widget_system: false,
+            widget_disk: false,
+            widget_music: false,
+            widget_countdown: false,
+            widget_photo: false,
+            widget_note: false,
+            countdown_label: String::new(),
+            countdown_date: String::new(),
             weather_place: String::new(),
             macos_dock_stacks: false,
             stack_folders: Vec::new(),
+            bar_effect_desktop: BarEffect::Off,
+            bar_effect_window: BarEffect::Off,
+            bar_effect_start: BarEffect::Off,
+            bar_effect_opacity_pct: 55,
+            bar_tint_pct: 35,
         }
     }
 }
@@ -2748,10 +2827,22 @@ impl PersonalConfig {
             || self.macos_genie
             || self.macos_dock_stacks
             || self.widget_clock
+            || self.widget_analog_clock
             || self.widget_calendar
             || self.widget_weather
             || self.widget_agenda
             || self.widget_network
+            || self.widget_system
+            || self.widget_disk
+            || self.widget_music
+            || self.widget_countdown
+            || self.widget_photo
+            || self.widget_note
+    }
+
+    /// Any desktop widget switched on here (the desk cards follow these).
+    pub fn any_widget(&self) -> bool {
+        self.widget_clock || self.widget_analog_clock || self.widget_calendar || self.widget_weather || self.widget_agenda || self.widget_network || self.widget_system || self.widget_disk || self.widget_music || self.widget_countdown || self.widget_photo || self.widget_note
     }
 
     /// Serialise to the tolerant `key=value` text form. This is also the backup format:
@@ -2888,10 +2979,23 @@ impl PersonalConfig {
         kv("hot-corner-bottom-left", self.hot_corner_bottom_left.as_str().into());
         kv("hot-corner-bottom-right", self.hot_corner_bottom_right.as_str().into());
         kv("widget-clock", b(self.widget_clock).into());
+        kv("widget-analog-clock", b(self.widget_analog_clock).into());
         kv("widget-calendar", b(self.widget_calendar).into());
         kv("widget-weather", b(self.widget_weather).into());
         kv("widget-agenda", b(self.widget_agenda).into());
         kv("widget-network", b(self.widget_network).into());
+        kv("widget-system", b(self.widget_system).into());
+        kv("widget-disk", b(self.widget_disk).into());
+        kv("widget-music", b(self.widget_music).into());
+        kv("widget-countdown", b(self.widget_countdown).into());
+        kv("widget-photo", b(self.widget_photo).into());
+        kv("widget-note", b(self.widget_note).into());
+        if !self.countdown_label.is_empty() {
+            kv("countdown-label", esc(&self.countdown_label));
+        }
+        if !self.countdown_date.is_empty() {
+            kv("countdown-date", self.countdown_date.clone());
+        }
         if !self.weather_place.is_empty() {
             kv("weather-place", esc(&self.weather_place));
         }
@@ -2899,6 +3003,11 @@ impl PersonalConfig {
         for folder in &self.stack_folders {
             kv("stack-folder", esc(folder));
         }
+        kv("bar-effect-desktop", self.bar_effect_desktop.as_str().into());
+        kv("bar-effect-window", self.bar_effect_window.as_str().into());
+        kv("bar-effect-start", self.bar_effect_start.as_str().into());
+        kv("bar-effect-opacity", self.bar_effect_opacity_pct.to_string());
+        kv("bar-tint", self.bar_tint_pct.to_string());
         out
     }
 
@@ -3138,16 +3247,54 @@ impl PersonalConfig {
                     }
                 }
                 "widget-clock" => flag(&mut cfg.widget_clock),
+                "widget-analog-clock" => flag(&mut cfg.widget_analog_clock),
                 "widget-calendar" => flag(&mut cfg.widget_calendar),
                 "widget-weather" => flag(&mut cfg.widget_weather),
                 "widget-agenda" => flag(&mut cfg.widget_agenda),
                 "widget-network" => flag(&mut cfg.widget_network),
+                "widget-system" => flag(&mut cfg.widget_system),
+                "widget-disk" => flag(&mut cfg.widget_disk),
+                "widget-music" => flag(&mut cfg.widget_music),
+                "widget-countdown" => flag(&mut cfg.widget_countdown),
+                "widget-photo" => flag(&mut cfg.widget_photo),
+                "widget-note" => flag(&mut cfg.widget_note),
+                "countdown-label" => cfg.countdown_label = unesc(value).chars().take(80).collect(),
+                "countdown-date" => {
+                    if parse_countdown_date(value).is_some() {
+                        cfg.countdown_date = value.to_string();
+                    }
+                }
                 "weather-place" => cfg.weather_place = unesc(value).chars().take(80).collect(),
                 "macos-dock-stacks" => flag(&mut cfg.macos_dock_stacks),
                 "stack-folder" => {
                     let folder = unesc(value);
                     if !folder.trim().is_empty() && cfg.stack_folders.len() < 8 {
                         cfg.stack_folders.push(folder);
+                    }
+                }
+                "bar-effect-desktop" => {
+                    if let Some(v) = BarEffect::parse(value) {
+                        cfg.bar_effect_desktop = v;
+                    }
+                }
+                "bar-effect-window" => {
+                    if let Some(v) = BarEffect::parse(value) {
+                        cfg.bar_effect_window = v;
+                    }
+                }
+                "bar-effect-start" => {
+                    if let Some(v) = BarEffect::parse(value) {
+                        cfg.bar_effect_start = v;
+                    }
+                }
+                "bar-effect-opacity" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        cfg.bar_effect_opacity_pct = v.min(100);
+                    }
+                }
+                "bar-tint" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        cfg.bar_tint_pct = v.min(100);
                     }
                 }
                 _ => {}

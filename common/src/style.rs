@@ -36,7 +36,7 @@ pub const SHARED_FILES: &[&str] = &[
     "style.txt", "colors.txt", "side.txt", "autohide.txt", "bar-size.txt", "icon-size.txt",
     "bar-opacity.txt", "align-left.txt", "start-left.txt", "floating.txt", "themes.txt",
     "lang.txt", "glass.txt", "dock-apps.txt", "oxid-welcome.txt", "icons.txt",
-    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "theme.txt", "radius.txt",
+    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "theme.txt", "radius.txt", "personal.txt",
 ];
 
 /// Folders under %ProgramData%\WinRust that non-elevated settings apps may write into (themes, custom icons).
@@ -71,9 +71,23 @@ pub(crate) fn read_file(name: &str) -> Option<String> {
 }
 
 fn write_file_in(dir: Option<&Path>, name: &str, text: &str) -> io::Result<()> {
+    use std::io::Write;
     let dir = dir.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ProgramData"))?;
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(name), text)
+    // in place, never rename: users hold write-only access to these files
+    // (topbar/src/shared.rs), so a rename would need delete rights they do
+    // not have. Sync + read back instead, so a short or refused write is an
+    // error the caller can show, not a setting that silently reverts.
+    let path = dir.join(name);
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    match std::fs::read_to_string(&path) {
+        Ok(back) if back == text => Ok(()),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "shared setting did not read back")),
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn write_file(name: &str, text: &str) -> io::Result<()> {
@@ -1180,6 +1194,28 @@ pub unsafe fn set_glass(hwnd: windows_sys::Win32::Foundation::HWND, tint: u32, a
     unsafe { f(hwnd, &mut d) };
 }
 
+/// The taskbar material behind `hwnd`: 0 = none, 3 = blur, 4 = acrylic
+/// (the accent states TranslucentTB uses), with an ABGR tint. Same
+/// undocumented call as `set_glass`; does nothing where it is missing.
+///
+/// # Safety
+/// `hwnd` must be a valid, live window handle for the duration of this call.
+pub unsafe fn set_bar_material(hwnd: windows_sys::Win32::Foundation::HWND, state: u32, tint: u32, alpha: u8) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    #[repr(C)]
+    struct Accent { state: u32, flags: u32, color: u32, anim: u32 }
+    #[repr(C)]
+    struct Data { attr: u32, data: *mut Accent, size: usize }
+    type Swca = unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND, *mut Data) -> i32;
+    let u: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+    let Some(f) = (unsafe { GetProcAddress(GetModuleHandleW(u.as_ptr()), c"SetWindowCompositionAttribute".as_ptr() as *const u8) }) else { return };
+    let f: Swca = unsafe { std::mem::transmute(f) };
+    let (r, g, b) = (tint & 255, (tint >> 8) & 255, (tint >> 16) & 255);
+    let mut a = Accent { state, flags: if state == 0 { 0 } else { 2 }, color: (alpha as u32) << 24 | b << 16 | g << 8 | r, anim: 0 };
+    let mut d = Data { attr: 19 /* WCA_ACCENT_POLICY */, data: &mut a, size: std::mem::size_of::<Accent>() };
+    unsafe { f(hwnd, &mut d) };
+}
+
 /// The icon font: Segoe Fluent Icons (Windows 11, same code points) or Segoe MDL2 Assets.
 pub fn icon_face() -> &'static str {
     static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
@@ -1342,7 +1378,7 @@ mod tests {
         for &name in SHARED_FILES {
             assert!(seen.insert(name), "duplicate shared file {name}");
         }
-        for required in ["icons.txt", "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "theme.txt", "radius.txt", "style.txt", "colors.txt"] {
+        for required in ["icons.txt", "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "theme.txt", "radius.txt", "personal.txt", "style.txt", "colors.txt"] {
             assert!(seen.contains(required), "missing shared file {required}");
         }
         assert!(ICON_SIZES.iter().all(|&v| valid_icon_size(v) == Some(v)));

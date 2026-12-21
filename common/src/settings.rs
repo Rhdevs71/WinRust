@@ -237,12 +237,21 @@ pub fn wait_for_explorer(max: Duration) -> bool {
         return false;
     }
     let t = std::time::Instant::now();
+    // the ready check is two FindWindow calls, so it can look every 100 ms and hand the desktop over as soon as
+    // Explorer is the shell; the "is an explorer.exe even coming" snapshot is the expensive look and stays at 1/s
+    let mut last_pids = None;
     while !explorer_ready() {
         let e = t.elapsed();
-        if e >= max || (e >= Duration::from_secs(10) && proc::pids("explorer.exe").is_empty()) {
+        if e >= max {
             return false;
         }
-        sleep(Duration::from_millis(250));
+        if e >= Duration::from_secs(10) && last_pids.is_none_or(|p: std::time::Instant| p.elapsed() >= Duration::from_secs(1)) {
+            last_pids = Some(std::time::Instant::now());
+            if proc::pids("explorer.exe").is_empty() {
+                return false;
+            }
+        }
+        sleep(Duration::from_millis(100));
     }
     true
 }

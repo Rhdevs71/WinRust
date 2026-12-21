@@ -26,15 +26,53 @@ thread_local! {
     static SEEN: RefCell<String> = const { RefCell::new(String::new()) }; // the cfg the cards were built from
 }
 
+/// The personalisation switch for a card (personal.txt, written by Settings), if it has one.
+/// Note/System/Photo stay bar-settings only; the five macOS glass widgets have both switches
+/// and either one shows the card. Placement, lock, monitor and opacity always come from the
+/// card's own saved state, so dragging/locking works the same whichever switch turned it on.
+fn personal_on(kind: DeskWidget) -> bool {
+    let cfg = crate::personal_ui::cfg();
+    match kind {
+        DeskWidget::Clock => cfg.widget_clock,
+        DeskWidget::Calendar => cfg.widget_calendar,
+        DeskWidget::Weather => cfg.widget_weather,
+        DeskWidget::Agenda => cfg.widget_agenda,
+        DeskWidget::Network => cfg.widget_network,
+        DeskWidget::Note | DeskWidget::System | DeskWidget::Photo => false,
+    }
+}
+
+/// Frosted-glass look for the cards: on with the frosted switch, or while any personal
+/// widget switch is on (those widgets are the glass ones by definition).
+fn glass_on() -> bool {
+    let cfg = crate::personal_ui::cfg();
+    cfg.macos_frosted_glass || cfg.widget_clock || cfg.widget_calendar || cfg.widget_weather || cfg.widget_agenda || cfg.widget_network
+}
+
+fn seen_key(c: &Cfg) -> String {
+    let cfg = crate::personal_ui::cfg();
+    format!(
+        "{}|{}{}{}{}{}|{}|{}",
+        c.serialize(),
+        cfg.widget_clock as u8,
+        cfg.widget_calendar as u8,
+        cfg.widget_weather as u8,
+        cfg.widget_agenda as u8,
+        cfg.widget_network as u8,
+        cfg.macos_frosted_glass as u8,
+        cfg.frost_intensity_pct
+    )
+}
+
 /// Builds, removes and re-places the cards to match the choices. Called at start and after every
 /// settings change; `sync_if_changed` covers hand edits of the file.
 pub(crate) unsafe fn sync() {
     let c = crate::widgets::cfg();
-    SEEN.with_borrow_mut(|s| *s = c.serialize());
+    SEEN.with_borrow_mut(|s| *s = seen_key(&c));
     for kind in DESK_ALL {
         let st = *c.desk(kind);
         let at = CARDS.with_borrow(|v| v.iter().position(|k| k.kind == kind));
-        match (st.on, at) {
+        match (st.on || personal_on(kind), at) {
             (true, None) => create(kind, &c),
             (false, Some(i)) => {
                 let card = CARDS.with_borrow_mut(|v| v.remove(i));
@@ -50,7 +88,7 @@ pub(crate) unsafe fn sync() {
 /// comparison is one small string; nothing is rebuilt while it stands.
 pub(crate) unsafe fn sync_if_changed() {
     let c = crate::widgets::cfg();
-    if SEEN.with_borrow(|s| *s != c.serialize()) {
+    if SEEN.with_borrow(|s| *s != seen_key(&c)) {
         sync();
     }
 }
@@ -103,7 +141,8 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
     let every = match kind {
         DeskWidget::Clock => 1000,
         DeskWidget::System => 2000,
-        DeskWidget::Calendar | DeskWidget::Weather => 60_000,
+        DeskWidget::Calendar | DeskWidget::Weather | DeskWidget::Agenda => 60_000,
+        DeskWidget::Network => 2000,
         DeskWidget::Photo => 30_000,
         DeskWidget::Note => 0,
     };
@@ -139,7 +178,12 @@ unsafe fn apply(kind: DeskWidget, st: &DeskState) {
     if want != ex {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
     }
-    SetLayeredWindowAttributes(hwnd, 0, (st.opacity as u32 * 255 / 100) as u8, LWA_ALPHA);
+    let alpha = if glass_on() {
+        winrust_common::personal::frosted_glass(crate::personal_ui::cfg().frost_intensity_pct, !style().light(), None).alpha
+    } else {
+        (st.opacity as u32 * 255 / 100) as u8
+    };
+    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
     if kind == DeskWidget::Note {
         if let Some(edit) = CARDS.with_borrow(|v| v.iter().find(|k| k.kind == kind).map(|k| k.edit)) {
             if !edit.is_null() {
@@ -263,17 +307,96 @@ fn content(kind: DeskWidget, c: &Cfg) -> String {
         DeskWidget::Clock => format!("{:02}:{:02}\n{:02}.{:02}.{}", t.wHour, t.wMinute, t.wDay, t.wMonth, t.wYear),
         DeskWidget::Calendar => format!("{}-{}-{}", t.wYear, t.wMonth, t.wDay),
         DeskWidget::Weather => {
-            if let Some(key) = c.weather_key() { crate::weather::ensure_fresh(&key); }
+            if let Some(key) = weather_key(c) { crate::weather::ensure_fresh(&key); }
             match crate::weather::current() {
                 Some((w, stale)) => format!("{:.0}°{}|{}|{}", w.temp, crate::widgetcfg::weather_label(w.code), w.place, stale),
-                None if c.weather_key().is_none() => "no-place".into(),
+                None if weather_key(c).is_none() => "no-place".into(),
                 None => "waiting".into(),
             }
         }
+        DeskWidget::Agenda => agenda_lines().join("\n"),
+        DeskWidget::Network => network_text(),
         DeskWidget::Note => note_text(),
         DeskWidget::System => system_text(),
         DeskWidget::Photo => String::new(), // the picture itself is the content; its timer advances it
     }
+}
+
+/// The weather place: the bar's own choice wins, then the personalisation place
+/// (Settings writes it to personal.txt). Neither set = nothing is fetched.
+fn weather_key(c: &Cfg) -> Option<String> {
+    c.weather_key().or_else(|| {
+        let place = crate::personal_ui::cfg().weather_place;
+        (!place.trim().is_empty()).then(|| place.trim().to_string())
+    })
+}
+
+/// Today's and tomorrow's reminders still ahead, from the calendar's own reminder list
+/// (the only agenda source the bar has). Empty stays empty: the card says so.
+fn agenda_lines() -> Vec<String> {
+    let now = crate::rem::now();
+    let today = (now.0, now.1, now.2);
+    let mut out: Vec<String> = crate::rem::on_day(today)
+        .into_iter()
+        .filter(|r| (r.at.3, r.at.4) >= (now.3, now.4))
+        .map(|r| format!("{:02}:{:02}  {}", r.at.3, r.at.4, r.text))
+        .collect();
+    if out.len() < 4 {
+        // tomorrow, via the civil-date arithmetic in the model (no locale involved)
+        let days = winrust_common::personal::days_from_civil(now.0, now.1 as u32, now.2 as u32) + 1;
+        let (mut y, mut m, mut d) = (now.0, now.1 as u32, now.2 as u32);
+        // walk at most a month boundary: one day forward from a real date
+        let dim = winrust_common::personal::days_in_month(y, m);
+        if d < dim {
+            d += 1;
+        } else if m < 12 {
+            m += 1;
+            d = 1;
+        } else {
+            y += 1;
+            m = 1;
+            d = 1;
+        }
+        debug_assert_eq!(winrust_common::personal::days_from_civil(y, m, d), days);
+        for r in crate::rem::on_day((y, m as i32, d as i32)) {
+            if out.len() >= 4 {
+                break;
+            }
+            out.push(format!("{:02}:{:02}  {}", r.at.3, r.at.4, r.text));
+        }
+    }
+    out.truncate(4);
+    out
+}
+
+/// Network card: the connection in use and the machine's total throughput. There is no
+/// per-app byte counter Windows hands out without tracing, so the card shows the total
+/// and says so instead of inventing a per-app split.
+fn network_text() -> String {
+    use std::sync::Mutex;
+    // (last counters, when, last rates): paint and the timer both ask, and a fresh
+    // baseline on every ask would always read zero, so rates are recomputed at most
+    // once a second and shared between the two callers
+    static WAS: Mutex<Option<(u64, u64, std::time::Instant, u64, u64)>> = Mutex::new(None);
+    let (rx, tx) = crate::widgets::net_octets();
+    let now = std::time::Instant::now();
+    let (down, up) = {
+        let mut slot = WAS.lock().unwrap();
+        match *slot {
+            Some((_, _, at, d, u)) if now.duration_since(at).as_secs_f64() < 1.0 => (d, u),
+            Some((r0, t0, at, _, _)) => {
+                let secs = now.duration_since(at).as_secs_f64().max(0.001);
+                let rates = ((rx.saturating_sub(r0) as f64 / secs) as u64, (tx.saturating_sub(t0) as f64 / secs) as u64);
+                *slot = Some((rx, tx, now, rates.0, rates.1));
+                rates
+            }
+            None => {
+                *slot = Some((rx, tx, now, 0, 0));
+                (0, 0)
+            }
+        }
+    };
+    format!("{:?}|{}|{}", crate::net(), crate::widgets::rate(down), crate::widgets::rate(up))
 }
 
 /// CPU/RAM/network for the system card. Its own last readings, so it never disturbs the bar
@@ -405,12 +528,12 @@ unsafe fn menu(hwnd: HWND, kind: DeskWidget) {
     let item = |id: usize, label: &str, on: bool| {
         AppendMenuW(m, MF_STRING | if on { MF_CHECKED } else { 0 }, id, wide(label).as_ptr());
     };
-    item(1, t!("Закрепить (за значками)", "Lock (behind the icons)"), st.locked);
-    item(2, t!("Пропускать клики", "Click through"), st.click_through);
-    item(3, t!("Прозрачнее", "More transparent"), false);
-    item(4, t!("Плотнее", "Less transparent"), false);
+    item(1, t!("Закрепить (за значками)", "Lock (behind the icons)", ja: "固定（アイコンの後ろ）", pt: "Bloquear (atrás dos ícones)", zh: "锁定（图标后面）", cs: "Zamknout (za ikonami)", es: "Bloquear (detrás de los iconos)", de: "Sperren (hinter den Symbolen)", fr: "Verrouiller (derrière les icônes)", tr: "Kilitle (simgelerin arkasında)", tw: "鎖定（圖示後面）", ko: "잠금(아이콘 뒤)"), st.locked);
+    item(2, t!("Пропускать клики", "Click through", ja: "クリックを透過", pt: "Cliques atravessam", zh: "点击穿透", cs: "Kliknutí procházejí", es: "Los clics atraviesan", de: "Klicks durchlassen", fr: "Les clics traversent", tr: "Tıklamalar geçer", tw: "點擊穿透", ko: "클릭 통과"), st.click_through);
+    item(3, t!("Прозрачнее", "More transparent", ja: "もっと透明に", pt: "Mais transparente", zh: "更透明", cs: "Průhlednější", es: "Más transparente", de: "Transparenter", fr: "Plus transparent", tr: "Daha saydam", tw: "更透明", ko: "더 투명하게"), false);
+    item(4, t!("Плотнее", "Less transparent", ja: "もっと不透明に", pt: "Menos transparente", zh: "更不透明", cs: "Méně průhledné", es: "Menos transparente", de: "Weniger transparent", fr: "Moins transparent", tr: "Daha az saydam", tw: "更不透明", ko: "덜 투명하게"), false);
     AppendMenuW(m, MF_SEPARATOR, 0, null());
-    item(5, t!("Скрыть виджет", "Hide this widget"), false);
+    item(5, t!("Скрыть виджет", "Hide this widget", ja: "ウィジェットを隠す", pt: "Ocultar widget", zh: "隐藏小组件", cs: "Skrýt widget", es: "Ocultar widget", de: "Widget ausblenden", fr: "Masquer le widget", tr: "Widget'ı gizle", tw: "隱藏小工具", ko: "위젯 숨기기"), false);
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
@@ -426,7 +549,10 @@ unsafe fn menu(hwnd: HWND, kind: DeskWidget) {
         2 => st.click_through = !st.click_through,
         3 => st.opacity = st.opacity.saturating_sub(10).max(30),
         4 => st.opacity = (st.opacity + 10).min(100),
-        5 => st.on = false,
+        5 => {
+            st.on = false;
+            crate::personal_ui::hide_widget(kind); // the personal switch too, else it stays
+        }
         _ => return,
     }
     crate::widgets::save_cfg(&c);
@@ -487,17 +613,32 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let p = pal();
-    // the card follows the theme: its surface is the palette's, lifted a little toward hover
-    fill(dc, cr, mix(p.bg, p.hover, 0.55), sc(18));
+    // the card follows the theme: its surface is the palette's, lifted a little toward hover.
+    // A glass widget takes the frosted tint instead and a rounder corner; the layered
+    // window's alpha (apply) is what lets the wallpaper through.
+    let glass = glass_on();
+    let surface = if glass {
+        let frost = winrust_common::personal::frosted_glass(crate::personal_ui::cfg().frost_intensity_pct, !style().light(), Some(winrust_common::personal::Rgb::from_colorref(p.accent)));
+        mix(frost.tint.to_colorref(), p.hover, 0.25)
+    } else {
+        mix(p.bg, p.hover, 0.55)
+    };
+    fill(dc, cr, surface, if glass { sc(26) } else { sc(18) });
+    if glass {
+        // a hairline rim, the way a glass card catches the light
+        fill(dc, RECT { left: cr.left + sc(10), right: cr.right - sc(10), top: cr.top + sc(1), bottom: cr.top + sc(2) }, mix(surface, p.text, 0.35), sc(2));
+    }
     fill(dc, RECT { left: cr.left + sc(14), right: cr.left + sc(38), top: cr.top + sc(12), bottom: cr.top + sc(16) }, p.accent, sc(4));
     let inner = RECT { left: cr.left + sc(14), right: cr.right - sc(14), top: cr.top + sc(20), bottom: cr.bottom - sc(10) };
     let title = match kind {
-        DeskWidget::Clock => t!("Часы", "Clock"),
-        DeskWidget::Calendar => t!("Календарь", "Calendar"),
-        DeskWidget::Weather => t!("Погода", "Weather"),
-        DeskWidget::Note => t!("Заметка", "Note"),
-        DeskWidget::System => t!("Система", "System"),
-        DeskWidget::Photo => t!("Фото", "Photos"),
+        DeskWidget::Clock => t!("Часы", "Clock", ja: "時計", pt: "Relógio", zh: "时钟", cs: "Hodiny", es: "Reloj", de: "Uhr", fr: "Horloge", tr: "Saat", tw: "時鐘", ko: "시계"),
+        DeskWidget::Calendar => t!("Календарь", "Calendar", ja: "カレンダー", pt: "Calendário", zh: "日历", cs: "Kalendář", es: "Calendario", de: "Kalender", fr: "Calendrier", tr: "Takvim", tw: "行事曆", ko: "달력"),
+        DeskWidget::Weather => t!("Погода", "Weather", ja: "天気", pt: "Tempo", zh: "天气", cs: "Počasí", es: "Tiempo", de: "Wetter", fr: "Météo", tr: "Hava durumu", tw: "天氣", ko: "날씨"),
+        DeskWidget::Note => t!("Заметка", "Note", ja: "メモ", pt: "Nota", zh: "便签", cs: "Poznámka", es: "Nota", de: "Notiz", fr: "Note", tr: "Not", tw: "便條", ko: "메모"),
+        DeskWidget::System => t!("Система", "System", ja: "システム", pt: "Sistema", zh: "系统", cs: "Systém", es: "Sistema", de: "System", fr: "Système", tr: "Sistem", tw: "系統", ko: "시스템"),
+        DeskWidget::Photo => t!("Фото", "Photos", ja: "写真", pt: "Fotos", zh: "照片", cs: "Fotky", es: "Fotos", de: "Fotos", fr: "Photos", tr: "Fotoğraflar", tw: "照片", ko: "사진"),
+        DeskWidget::Agenda => t!("Расписание", "Agenda", ja: "予定", pt: "Agenda", zh: "日程", cs: "Program", es: "Agenda", de: "Termine", fr: "Agenda", tr: "Ajanda", tw: "行程", ko: "일정"),
+        DeskWidget::Network => t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", cs: "Síť", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크"),
     };
     line(dc, title, RECT { top: cr.top + sc(18), bottom: cr.top + sc(40), ..inner }, p.dim, 12, 600, DT_LEFT);
     let body = RECT { top: cr.top + sc(42), ..inner };
@@ -547,10 +688,10 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
                     line(dc, &sub, RECT { top: body.top + sc(52), bottom: body.top + sc(76), ..body }, p.dim, 13, 400, DT_LEFT);
                 }
                 None => {
-                    let msg = if c.weather_key().is_none() {
-                        t!("Укажите город в настройках панели", "Set a city in the bar settings")
+                    let msg = if weather_key(&c).is_none() {
+                        t!("Укажите город в настройках", "Set a city in Settings", ja: "設定で都市を指定", pt: "Defina uma cidade nas Configurações", zh: "在设置中选择城市", cs: "Nastavte město v Nastavení", es: "Elige una ciudad en Configuración", de: "Stadt in den Einstellungen wählen", fr: "Choisissez une ville dans les Paramètres", tr: "Ayarlarda şehir seçin", tw: "在設定中選擇城市", ko: "설정에서 도시 선택")
                     } else {
-                        t!("Загрузка…", "Loading…")
+                        t!("Загрузка…", "Loading…", ja: "読み込み中…", pt: "Carregando…", zh: "加载中…", cs: "Načítání…", es: "Cargando…", de: "Laden…", fr: "Chargement…", tr: "Yükleniyor…", tw: "載入中…", ko: "불러오는 중…")
                     };
                     line(dc, msg, RECT { bottom: body.top + sc(40), ..body }, p.dim, 13, 400, DT_LEFT);
                 }
@@ -572,6 +713,34 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
                 let top = body.top + i as i32 * sc(32);
                 line(dc, row, RECT { top, bottom: top + sc(32), ..body }, p.text, 19, 600, DT_LEFT);
             }
+        }
+        DeskWidget::Agenda => {
+            let lines = agenda_lines();
+            if lines.is_empty() {
+                line(dc, t!("Ничего не запланировано", "Nothing scheduled", ja: "予定はありません", pt: "Nada agendado", zh: "没有安排", cs: "Nic naplánováno", es: "Nada programado", de: "Nichts geplant", fr: "Rien de prévu", tr: "Planlanmış bir şey yok", tw: "沒有安排", ko: "예정된 일정 없음"), RECT { bottom: body.top + sc(32), ..body }, p.dim, 14, 400, DT_LEFT);
+                line(dc, t!("Напоминания из календаря появятся здесь", "Calendar reminders show up here", ja: "カレンダーのリマインダーがここに表示されます", pt: "Lembretes do calendário aparecem aqui", zh: "日历提醒会显示在这里", cs: "Připomínky z kalendáře se zobrazí zde", es: "Los recordatorios del calendario aparecen aquí", de: "Kalendererinnerungen erscheinen hier", fr: "Les rappels du calendrier apparaissent ici", tr: "Takvim hatırlatıcıları burada görünür", tw: "行事曆提醒會顯示在這裡", ko: "달력 알림이 여기에 표시됩니다"), RECT { top: body.top + sc(32), bottom: body.top + sc(60), ..body }, p.dim, 12, 400, DT_LEFT);
+            } else {
+                for (i, row) in lines.iter().enumerate() {
+                    let top = body.top + i as i32 * sc(34);
+                    fill(dc, RECT { left: body.left, right: body.left + sc(4), top: top + sc(6), bottom: top + sc(24) }, p.accent, sc(4));
+                    line(dc, row, RECT { left: body.left + sc(12), top, bottom: top + sc(32), ..body }, p.text, 14, 500, DT_LEFT);
+                }
+            }
+        }
+        DeskWidget::Network => {
+            let head = match crate::net() {
+                crate::Link::Wifi(q) => tf!("Wi-Fi · сигнал {q}%", "Wi-Fi · signal {q}%", ja: "Wi-Fi · 信号 {q}%", pt: "Wi-Fi · sinal {q}%", zh: "Wi-Fi · 信号 {q}%", cs: "Wi-Fi · signál {q} %", es: "Wi-Fi · señal {q}%", de: "Wi-Fi · Signal {q} %", fr: "Wi-Fi · signal {q} %", tr: "Wi-Fi · sinyal %{q}", tw: "Wi-Fi · 訊號 {q}%", ko: "Wi-Fi · 신호 {q}%"),
+                crate::Link::NoInternet(q) => tf!("Wi-Fi · сигнал {q}%, интернета нет", "Wi-Fi · signal {q}%, no internet", ja: "Wi-Fi · 信号 {q}%、インターネットなし", pt: "Wi-Fi · sinal {q}%, sem internet", zh: "Wi-Fi · 信号 {q}%，无网络", cs: "Wi-Fi · signál {q} %, bez internetu", es: "Wi-Fi · señal {q}%, sin internet", de: "Wi-Fi · Signal {q} %, kein Internet", fr: "Wi-Fi · signal {q} %, pas d'internet", tr: "Wi-Fi · sinyal %{q}, internet yok", tw: "Wi-Fi · 訊號 {q}%，無網路", ko: "Wi-Fi · 신호 {q}%, 인터넷 없음"),
+                crate::Link::Cable => t!("Интернет по кабелю", "Internet over a cable", ja: "有線接続", pt: "Internet por cabo", zh: "有线网络", cs: "Internet přes kabel", es: "Internet por cable", de: "Internet über Kabel", fr: "Internet par câble", tr: "Kablolu internet", tw: "有線網路", ko: "유선 인터넷").into(),
+                crate::Link::Offline => t!("Нет подключения", "Not connected", ja: "未接続", pt: "Sem conexão", zh: "未连接", cs: "Bez připojení", es: "Sin conexión", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線", ko: "연결 안 됨").into(),
+            };
+            line(dc, &head, RECT { bottom: body.top + sc(30), ..body }, p.text, 15, 600, DT_LEFT);
+            let rates = network_text();
+            let mut parts = rates.split('|');
+            let _ = parts.next();
+            let (down, up) = (parts.next().unwrap_or("0"), parts.next().unwrap_or("0"));
+            line(dc, &format!("\u{2193} {down}   \u{2191} {up}"), RECT { top: body.top + sc(34), bottom: body.top + sc(66), ..body }, p.text, 19, 600, DT_LEFT);
+            line(dc, t!("Всего по компьютеру", "Whole computer total", ja: "パソコン全体の合計", pt: "Total do computador", zh: "整机总计", cs: "Celkem za počítač", es: "Total del equipo", de: "Gesamt für den Computer", fr: "Total de l'ordinateur", tr: "Bilgisayar toplamı", tw: "整機總計", ko: "컴퓨터 전체 합계"), RECT { top: body.top + sc(66), bottom: body.top + sc(90), ..body }, p.dim, 12, 400, DT_LEFT);
         }
         DeskWidget::Photo => paint_photo(dc, body),
     }

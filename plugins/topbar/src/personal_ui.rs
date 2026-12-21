@@ -4,12 +4,15 @@
 //! nothing and only re-checks the file's mtime on its 30 s timer.
 use super::*;
 use std::time::SystemTime;
-use winrust_common::personal::{self, Corner, MoodProfile, PersonalConfig, Rgb};
+use winrust_common::personal::{self, Corner, HotCornerAction, MoodProfile, PersonalConfig, Rgb};
 
 pub(super) const TICK_TIMER: usize = 47; // 41..46 are the dock width, previews, glass, edge, host and resume timers
 pub(super) const CORNER_TIMER: usize = 48; // only runs while hot corners or the panic button are on
 
 static PANIC_ON: AtomicBool = AtomicBool::new(false); // read by the keyboard hook (run.rs), which must not touch files
+/// macOS overlay chords live only while their switch is on (hook thread: atomic only).
+/// Bit 0 Mission Control, 1 Launchpad, 2 Spotlight.
+pub(super) static MAC_KEYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 struct State {
     cfg: PersonalConfig,
@@ -50,16 +53,71 @@ fn reload() {
         st.wallpaper_seen = None;
         st.corner = None;
         PANIC_ON.store(st.cfg.panic_button, Relaxed);
+        MAC_KEYS.store(
+            (st.cfg.macos_mission_control as u8) | (st.cfg.macos_launchpad as u8) << 1 | (st.cfg.macos_spotlight as u8) << 2,
+            Relaxed,
+        );
     });
 }
 
-fn cfg() -> PersonalConfig {
+pub(super) fn cfg() -> PersonalConfig {
     STATE.with_borrow(|st| st.cfg.clone())
 }
 
 /// The panic shortcut is live only while the user switched it on (hook thread: atomic only).
 pub(super) fn panic_on() -> bool {
     PANIC_ON.load(Relaxed)
+}
+
+/// Folder stacks for mac.rs: the configured folders that exist (first four), or
+/// Downloads when none are configured. Empty while stacks are switched off.
+pub(super) fn stack_folders() -> Vec<PathBuf> {
+    let cfg = cfg();
+    if !cfg.macos_dock_stacks {
+        return Vec::new();
+    }
+    let mut folders: Vec<PathBuf> = cfg.stack_folders.iter().map(PathBuf::from).filter(|f| f.is_dir()).take(4).collect();
+    if folders.is_empty() {
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let downloads = PathBuf::from(home).join("Downloads");
+            if downloads.is_dir() {
+                folders.push(downloads);
+            }
+        }
+    }
+    folders
+}
+
+/// A desktop widget's own Hide menu: clears its personal switch in personal.txt
+/// (round-tripped through the model, so every other choice in the file survives).
+pub(super) fn hide_widget(kind: crate::widgetcfg::DeskWidget) {
+    use crate::widgetcfg::DeskWidget;
+    reload();
+    let mut cfg = cfg();
+    let slot = match kind {
+        DeskWidget::Clock => &mut cfg.widget_clock,
+        DeskWidget::Calendar => &mut cfg.widget_calendar,
+        DeskWidget::Weather => &mut cfg.widget_weather,
+        DeskWidget::Agenda => &mut cfg.widget_agenda,
+        DeskWidget::Network => &mut cfg.widget_network,
+        DeskWidget::Note | DeskWidget::System | DeskWidget::Photo => return,
+    };
+    if !*slot {
+        return;
+    }
+    *slot = false;
+    if let Some(path) = i18n::style::data_file("personal.txt") {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&path, cfg.to_text()).is_ok() {
+            STATE.with_borrow_mut(|st| {
+                st.cfg = cfg;
+                st.mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            });
+            unsafe { desk::sync() };
+        }
+    }
 }
 
 /// Dock magnification for mac.rs: (max scale, radius px), None while switched off.
@@ -170,10 +228,10 @@ unsafe fn wallpaper_accent() {
 /// Starts the personalisation timers and applies whatever is switched on right away.
 pub(super) unsafe fn init(hwnd: HWND) {
     tick(hwnd);
-    SetTimer(hwnd, TICK_TIMER, 30_000, None);
+    SetTimer(hwnd, TICK_TIMER, 5_000, None); // one mtime check: a Settings toggle lands within seconds
 }
 
-/// Every 30 s: reload the config if it changed, then put the switched-on choices on screen.
+/// Every 5 s: reload the config if it changed, then put the switched-on choices on screen.
 /// Each feature writes only when its phase/profile/wallpaper actually changed.
 pub(super) unsafe fn tick(hwnd: HWND) {
     reload();
@@ -206,6 +264,10 @@ pub(super) unsafe fn tick(hwnd: HWND) {
         KillTimer(hwnd, CORNER_TIMER);
         STATE.with_borrow_mut(|st| st.corner = None);
     }
+    // macOS surfaces + glass widgets follow the same config; each builds its window
+    // only while switched on and destroys it when switched off (macui::sync, desk::sync)
+    macui::sync(&cfg);
+    desk::sync_if_changed();
 }
 
 /// The 200 ms corner watch, running only while hot corners or the panic button are on.
@@ -220,8 +282,17 @@ pub(super) unsafe fn corner_tick(hwnd: HWND) {
     }
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    let screen = personal::Rect::new(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let at = personal::hot_corner_at(pt.x, pt.y, screen, cfg.hot_corner_margin.max(1));
+    // the monitor the pointer is on: every monitor has its own four corners
+    let mon = crate::appmenu::monitors()
+        .into_iter()
+        .find(|m| pt.x >= m[0] && pt.x < m[2] && pt.y >= m[1] && pt.y < m[3])
+        .unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]);
+    let screen = personal::Rect::new(mon[0], mon[1], mon[2] - mon[0], mon[3] - mon[1]);
+    let at = if FULLSCREEN.load(Relaxed) {
+        None // a film/game owns the corners; nothing fires over it
+    } else {
+        personal::hot_corner_at(pt.x, pt.y, screen, cfg.hot_corner_margin.max(1))
+    };
     let now = now_ms();
     let fire = STATE.with_borrow_mut(|st| match (at, st.corner) {
         (None, _) => {
@@ -241,16 +312,29 @@ pub(super) unsafe fn corner_tick(hwnd: HWND) {
             None
         }
     });
-    // the bottom-right corner is the panic/desktop toggle: the panic button alone arms it,
-    // the other three corners belong to hot corners proper
-    match fire {
-        Some(Corner::TopLeft) if cfg.hot_corners => winrust_common::desktop::toggle(),
-        Some(Corner::TopRight) if cfg.hot_corners => match winrust_settings().map(|exe| i18n::launch::program(&exe.to_string_lossy())) {
-            Some(true) => {}
-            _ => bar_settings(),
-        },
-        Some(Corner::BottomLeft) if cfg.hot_corners => fly::toggle(fly::Kind::Start),
-        Some(Corner::BottomRight) => winrust_common::desktop::toggle(),
-        _ => {}
+    // each corner does what Settings assigned to it; a macOS action also needs its own
+    // switch, and the panic button alone still arms the bottom-right desktop toggle
+    if let Some(corner) = fire {
+        let action = if cfg.hot_corners {
+            cfg.hot_corner_action(corner)
+        } else if corner == Corner::BottomRight && cfg.panic_button {
+            HotCornerAction::Desktop
+        } else {
+            HotCornerAction::Off
+        };
+        match action {
+            HotCornerAction::Off => {}
+            HotCornerAction::Desktop => winrust_common::desktop::toggle(),
+            HotCornerAction::Settings => match winrust_settings().map(|exe| i18n::launch::program(&exe.to_string_lossy())) {
+                Some(true) => {}
+                _ => bar_settings(),
+            },
+            HotCornerAction::Start => fly::toggle(fly::Kind::Start),
+            HotCornerAction::MissionControl if cfg.macos_mission_control => macui::toggle_mission(),
+            HotCornerAction::Launchpad if cfg.macos_launchpad => macui::toggle_launchpad(),
+            HotCornerAction::Spotlight if cfg.macos_spotlight => macui::toggle_spotlight(),
+            HotCornerAction::StageManager if cfg.macos_stage_manager => macui::toggle_stage(),
+            _ => {}
+        }
     }
 }

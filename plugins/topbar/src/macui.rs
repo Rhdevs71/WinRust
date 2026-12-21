@@ -1,0 +1,1323 @@
+//! macOS surfaces (personal.txt, every one off by default): the thin menu bar, Mission
+//! Control's window grid, Launchpad's app pages, Spotlight search, the Stage Manager
+//! strip, dock folder stacks and the genie minimise. A surface builds its window only
+//! while switched on and destroys it when switched off, so off costs nothing. Passive
+//! surfaces (menu bar, stage strip, genie) never take focus; the overlays the user
+//! explicitly opened (Mission Control, Launchpad, Spotlight, a stack) take it for the
+//! keyboard and hand it back on close. Everything hides over a fullscreen app.
+//! Icons are drawn shapes or the apps' own icons; no emoji anywhere.
+use super::*;
+use winrust_common::personal::PersonalConfig;
+
+pub(super) const MAC_KEY: u32 = WM_APP + 60; // posted by the keyboard hook: wp 0 mission, 1 launchpad, 2 spotlight
+const CLASS: &str = "WinRustMacUi";
+const MENU_H: i32 = 28;
+const STAGE_W: i32 = 152;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Menu,
+    Mission,
+    Launchpad,
+    Spotlight,
+    Stage,
+    Stack,
+    Genie,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAct {
+    App,
+    Mission,
+    Launchpad,
+    Spotlight,
+    Stage,
+    Quick,
+    Clock,
+}
+
+enum Spot {
+    App(String, Vec<u16>, bool),
+    Window(HWND, String),
+}
+
+struct Genie {
+    from: RECT,
+    to: (f32, f32),
+    t0: u64,
+    icon: HICON,
+    title: String,
+}
+
+#[derive(Default)]
+struct Ui {
+    menu: HWND,
+    stage: HWND,
+    overlay: HWND,
+    kind: Option<Kind>, // the open overlay's kind
+    prev_fg: HWND,
+    // Mission Control / Stage Manager cards
+    wins: Vec<HWND>,
+    win_icons: Vec<HICON>, // copies, owned here, destroyed with the overlay
+    file_icons: Vec<HICON>, // stack item icons, same ownership
+    rects: Vec<RECT>,
+    ids: Vec<Option<thumbs::Thumbnail>>,
+    hover: Option<usize>,
+    sel: usize,
+    // Launchpad / Spotlight
+    apps: Vec<(String, Vec<u16>, bool)>,
+    query: String,
+    page: usize,
+    results: Vec<Spot>,
+    // a dock stack
+    stack_folder: PathBuf,
+    files: Vec<(String, PathBuf)>,
+    // Stage Manager groups: (app name, its windows)
+    groups: Vec<(String, Vec<HWND>)>,
+    group_rects: Vec<RECT>,
+    group_ids: Vec<Option<thumbs::Thumbnail>>,
+    stage_sig: String,
+    stage_forced: bool,
+    // menu bar hit rects from the last paint
+    menu_rects: Vec<(RECT, MenuAct)>,
+    genie_hwnd: HWND,
+    genie: Option<Genie>,
+}
+
+thread_local! {
+    static UI: RefCell<Ui> = RefCell::new(Ui::default());
+}
+
+fn cfg() -> PersonalConfig {
+    personal_ui::cfg()
+}
+
+unsafe fn monitor_at_cursor() -> [i32; 4] {
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    crate::appmenu::monitors()
+        .into_iter()
+        .find(|m| pt.x >= m[0] && pt.x < m[2] && pt.y >= m[1] && pt.y < m[3])
+        .unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)])
+}
+
+unsafe fn make(kind: Kind, x: i32, y: i32, w: i32, h: i32, activate: bool) -> HWND {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Relaxed) {
+        let class = wide(CLASS);
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        });
+    }
+    let mut ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    if !activate {
+        ex |= WS_EX_NOACTIVATE;
+    }
+    if kind == Kind::Genie {
+        ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    }
+    let hwnd = CreateWindowExW(ex, wide(CLASS).as_ptr(), wide("WinRust").as_ptr(), WS_POPUP, x, y, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+    if !hwnd.is_null() {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, kind as isize);
+        i18n::style::set_glass(hwnd, 0, None);
+    }
+    hwnd
+}
+
+fn kind_of(hwnd: HWND) -> Option<Kind> {
+    match unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } {
+        0 => Some(Kind::Menu),
+        1 => Some(Kind::Mission),
+        2 => Some(Kind::Launchpad),
+        3 => Some(Kind::Spotlight),
+        4 => Some(Kind::Stage),
+        5 => Some(Kind::Stack),
+        6 => Some(Kind::Genie),
+        _ => None,
+    }
+}
+
+/// Follows personal.txt: builds/destroys the passive surfaces, closes an overlay whose
+/// switch went off. Called from the personalisation tick; a no-op while all is off.
+pub(super) unsafe fn sync(cfg: &PersonalConfig) {
+    let fs = FULLSCREEN.load(Relaxed);
+    // menu bar: primary monitor, thin strip at the top; never over a top bar of our own
+    let want_menu = cfg.macos_menu_bar && !fs && !at_top() && !vert();
+    UI.with_borrow_mut(|ui| {
+        if want_menu && !ui.menu.is_null() {
+            SetWindowPos(ui.menu, HWND_TOPMOST, 0, 0, GetSystemMetrics(SM_CXSCREEN), sc(MENU_H), SWP_NOACTIVATE);
+        }
+        if want_menu && ui.menu.is_null() {
+            let w = GetSystemMetrics(SM_CXSCREEN);
+            ui.menu = make(Kind::Menu, 0, 0, w, sc(MENU_H), false);
+            if !ui.menu.is_null() {
+                SetTimer(ui.menu, 1, 1000, None);
+                ShowWindow(ui.menu, SW_SHOWNOACTIVATE);
+            }
+        } else if !want_menu && !ui.menu.is_null() {
+            DestroyWindow(ui.menu);
+            ui.menu = null_mut();
+            ui.menu_rects.clear();
+        }
+        // stage strip: created while on, shown only at the left edge (its timer decides)
+        if cfg.macos_stage_manager && !fs && !ui.stage.is_null() {
+            let top = if want_menu { sc(MENU_H) } else { 0 };
+            SetWindowPos(ui.stage, HWND_TOPMOST, 0, top, sc(STAGE_W), GetSystemMetrics(SM_CYSCREEN) - top, SWP_NOACTIVATE);
+        }
+        if cfg.macos_stage_manager && !fs && ui.stage.is_null() {
+            let top = if want_menu { sc(MENU_H) } else { 0 };
+            ui.stage = make(Kind::Stage, 0, top, sc(STAGE_W), GetSystemMetrics(SM_CYSCREEN) - top, false);
+            if !ui.stage.is_null() {
+                SetTimer(ui.stage, 1, 200, None);
+            }
+            ui.stage_sig.clear();
+        } else if (!cfg.macos_stage_manager || fs) && !ui.stage.is_null() {
+            thumbs::unregister(ui.stage, &mut ui.group_ids);
+            DestroyWindow(ui.stage);
+            ui.stage = null_mut();
+            ui.groups.clear();
+            ui.group_rects.clear();
+            ui.stage_sig.clear();
+            ui.stage_forced = false;
+        }
+        if !cfg.macos_genie && !ui.genie_hwnd.is_null() {
+            destroy_genie(ui);
+        }
+    });
+    // an overlay whose switch went off closes like Esc
+    let open = UI.with_borrow(|ui| ui.kind);
+    let still_on = match open {
+        Some(Kind::Mission) => cfg.macos_mission_control,
+        Some(Kind::Launchpad) => cfg.macos_launchpad,
+        Some(Kind::Spotlight) => cfg.macos_spotlight,
+        Some(Kind::Stack) => cfg.macos_dock_stacks,
+        _ => true,
+    };
+    if !still_on {
+        close_overlay(true);
+    }
+}
+
+/// A fullscreen app took the screen: every surface leaves it at once.
+pub(super) unsafe fn fullscreen() {
+    UI.with_borrow_mut(|ui| {
+        if !ui.menu.is_null() {
+            DestroyWindow(ui.menu);
+            ui.menu = null_mut();
+        }
+        if !ui.stage.is_null() {
+            thumbs::unregister(ui.stage, &mut ui.group_ids);
+            DestroyWindow(ui.stage);
+            ui.stage = null_mut();
+            ui.stage_sig.clear();
+        }
+        destroy_genie(ui);
+    });
+    close_overlay(true);
+}
+
+unsafe fn destroy_genie(ui: &mut Ui) {
+    if !ui.genie_hwnd.is_null() {
+        DestroyWindow(ui.genie_hwnd);
+        ui.genie_hwnd = null_mut();
+    }
+    if let Some(g) = ui.genie.take() {
+        if !g.icon.is_null() {
+            DestroyIcon(g.icon);
+        }
+    }
+}
+
+pub(super) unsafe fn key_action(wp: usize) {
+    match wp {
+        0 => toggle_mission(),
+        1 => toggle_launchpad(),
+        _ => toggle_spotlight(),
+    }
+}
+
+fn overlay_open(kind: Kind) -> bool {
+    UI.with_borrow(|ui| ui.kind == Some(kind) && !ui.overlay.is_null())
+}
+
+/// Closes the open overlay. `cancel` hands focus back to the window that had it.
+unsafe fn close_overlay(cancel: bool) {
+    let (hwnd, prev) = UI.with_borrow_mut(|ui| {
+        if !ui.overlay.is_null() {
+            thumbs::unregister(ui.overlay, &mut ui.ids);
+        }
+        let out = (ui.overlay, ui.prev_fg);
+        ui.overlay = null_mut();
+        ui.kind = None;
+        ui.wins.clear();
+        for ic in ui.win_icons.drain(..).chain(ui.file_icons.drain(..)) {
+            if !ic.is_null() {
+                DestroyIcon(ic);
+            }
+        }
+        ui.rects.clear();
+        ui.hover = None;
+        ui.query.clear();
+        ui.results.clear();
+        ui.files.clear();
+        out
+    });
+    if !hwnd.is_null() {
+        DestroyWindow(hwnd);
+    }
+    if cancel && !prev.is_null() && IsWindow(prev) != 0 && IsWindowVisible(prev) != 0 {
+        force_fg(prev);
+    }
+}
+
+/// Opens an overlay window of `kind` on the cursor's monitor (or a given rect),
+/// remembering the foreground window to hand focus back to.
+unsafe fn open_overlay(kind: Kind, rect: [i32; 4]) -> HWND {
+    close_overlay(false);
+    let prev = GetForegroundWindow();
+    let hwnd = make(kind, rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1], true);
+    if hwnd.is_null() {
+        return hwnd;
+    }
+    UI.with_borrow_mut(|ui| {
+        ui.overlay = hwnd;
+        ui.kind = Some(kind);
+        ui.prev_fg = prev;
+        ui.hover = None;
+        ui.sel = 0;
+        ui.page = 0;
+        ui.query.clear();
+    });
+    ShowWindow(hwnd, SW_SHOW);
+    force_fg(hwnd);
+    SetFocus(hwnd);
+    hwnd
+}
+
+// ---------- paint helpers ----------
+
+unsafe fn font(px: i32, weight: i32) -> HFONT {
+    CreateFontW(-sc(px), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr())
+}
+
+unsafe fn line(dc: HDC, s: &str, r: RECT, c: u32, px: i32, weight: i32, flags: u32) {
+    let f = font(px, weight);
+    let old = SelectObject(dc, f);
+    winrust_common::dwrite::draw_text(dc, s, r, c, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, old);
+    DeleteObject(f);
+}
+
+/// A frosted card: theme surface lifted toward hover, with a hairline rim.
+unsafe fn glass_card(dc: HDC, r: RECT, rad: i32) {
+    let p = pal();
+    fill(dc, r, mix(p.bg, p.hover, 0.65), rad);
+    fill(dc, RECT { left: r.left + sc(8), right: r.right - sc(8), top: r.top + 1, bottom: r.top + 2 }, mix(p.bg, p.text, 0.30), sc(2));
+}
+
+/// Dimmed backdrop for the full-screen overlays.
+unsafe fn backdrop(dc: HDC, cr: RECT) {
+    let p = pal();
+    fill(dc, cr, mix(p.bg, rgb(0, 0, 0), if style().light() { 0.18 } else { 0.45 }), 0);
+}
+
+/// Placeholder tile for an app whose icon has not landed yet: a rounded tile in the
+/// accent with the app's first letter. A drawn shape, never an emoji.
+unsafe fn placeholder(dc: HDC, cx: i32, cy: i32, s: i32, name: &str) {
+    let p = pal();
+    let r = RECT { left: cx - s / 2, top: cy - s / 2, right: cx + s / 2, bottom: cy + s / 2 };
+    fill(dc, r, mix(p.accent, p.bg, 0.25), sc(14));
+    let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    line(dc, &letter, r, on_accent(), 26, 600, DT_CENTER);
+}
+
+fn contains(r: RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn search_text() -> &'static str {
+    t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", cs: "Hledat", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색")
+}
+
+fn no_results_text() -> &'static str {
+    t!("Ничего не найдено", "No results", ja: "結果なし", pt: "Sem resultados", zh: "无结果", cs: "Žádné výsledky", es: "Sin resultados", de: "Keine Ergebnisse", fr: "Aucun résultat", tr: "Sonuç yok", tw: "無結果", ko: "결과 없음")
+}
+
+// ---------- menu bar ----------
+
+/// Left items of the menu bar: the active app, then the switched-on surfaces.
+/// Only real actions are shown; a surface that is off is not a dead label.
+unsafe fn menu_items() -> Vec<(String, MenuAct)> {
+    let cfg = cfg();
+    let fg = GetForegroundWindow();
+    let app = if fg.is_null() {
+        "WinRust".to_string()
+    } else {
+        let name = mac::real_name(&exe_of(fg), fg, "");
+        if name.is_empty() { win_title(fg) } else { name }
+    };
+    let mut items = vec![(app, MenuAct::App)];
+    if cfg.macos_mission_control {
+        items.push(("Mission Control".into(), MenuAct::Mission));
+    }
+    if cfg.macos_launchpad {
+        items.push(("Launchpad".into(), MenuAct::Launchpad));
+    }
+    if cfg.macos_spotlight {
+        items.push(("Spotlight".into(), MenuAct::Spotlight));
+    }
+    if cfg.macos_stage_manager {
+        items.push(("Stage Manager".into(), MenuAct::Stage));
+    }
+    items
+}
+
+unsafe fn paint_menu(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let p = pal();
+    fill(dc, cr, mix(p.bg, p.hover, 0.45), 0);
+    fill(dc, RECT { left: 0, right: cr.right, top: cr.bottom - 1, bottom: cr.bottom }, mix(p.bg, p.text, 0.22), 0);
+    let mut rects: Vec<(RECT, MenuAct)> = Vec::new();
+    let mut x = sc(14);
+    for (label, act) in menu_items() {
+        let bold = act == MenuAct::App;
+        let f = font(13, if bold { 700 } else { 400 });
+        let (tw, _) = text_size(dc, f, &label);
+        DeleteObject(f);
+        let r = RECT { left: x - sc(6), top: sc(2), right: x + tw + sc(6), bottom: cr.bottom - sc(2) };
+        if !rects.is_empty() && r.right > cr.right - sc(320) {
+            break; // the status side keeps its room; extra items simply do not show
+        }
+        line(dc, &label, RECT { left: x, right: x + tw, top: 0, bottom: cr.bottom }, p.text, 13, if bold { 700 } else { 400 }, DT_LEFT);
+        rects.push((r, act));
+        x += tw + sc(22);
+    }
+    // right side: connection, volume, battery, clock — the bar's own readings
+    let clock = mac::clock_line();
+    let f = font(13, 500);
+    let (cw, _) = text_size(dc, f, &clock);
+    DeleteObject(f);
+    let clock_r = RECT { left: cr.right - sc(14) - cw - sc(6), top: sc(2), right: cr.right - sc(8), bottom: cr.bottom - sc(2) };
+    line(dc, &clock, RECT { left: clock_r.left + sc(6), right: clock_r.right, top: 0, bottom: cr.bottom }, p.text, 13, 500, DT_LEFT);
+    rects.push((clock_r, MenuAct::Clock));
+    let mut rx = clock_r.left - sc(10);
+    let (pct, _ac) = BAT.get();
+    if pct >= 0 {
+        let label = format!("{pct}%");
+        let f = font(12, 400);
+        let (tw, _) = text_size(dc, f, &label);
+        DeleteObject(f);
+        line(dc, &label, RECT { left: rx - tw, right: rx, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
+        rx -= tw + sc(14);
+    }
+    let (vol, muted) = VOL.get();
+    if vol >= 0 {
+        let label = if muted { "0%".to_string() } else { format!("{vol}%") };
+        let f = font(12, 400);
+        let (tw, _) = text_size(dc, f, &label);
+        DeleteObject(f);
+        line(dc, &label, RECT { left: rx - tw, right: rx, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
+        rx -= tw + sc(6);
+    }
+    // the connection symbol, drawn by the same code as the bar's
+    let [_, _, f_glyph, _] = bar_fonts();
+    net_icon(dc, rx - sc(10), cr.bottom / 2, sc(14), f_glyph);
+    rects.push((RECT { left: rx - sc(120), top: sc(2), right: clock_r.left, bottom: cr.bottom - sc(2) }, MenuAct::Quick));
+    UI.with_borrow_mut(|ui| ui.menu_rects = rects);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn menu_click(x: i32, y: i32) {
+    let act = UI.with_borrow(|ui| ui.menu_rects.iter().find(|(r, _)| contains(*r, x, y)).map(|(_, a)| *a));
+    match act {
+        Some(MenuAct::App) => {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() {
+                bring(fg);
+            }
+        }
+        Some(MenuAct::Mission) => toggle_mission(),
+        Some(MenuAct::Launchpad) => toggle_launchpad(),
+        Some(MenuAct::Spotlight) => toggle_spotlight(),
+        Some(MenuAct::Stage) => toggle_stage(),
+        Some(MenuAct::Quick) => fly::toggle(fly::Kind::Quick),
+        Some(MenuAct::Clock) => fly::toggle(fly::Kind::Cal),
+        None => {}
+    }
+}
+
+// ---------- Stage Manager ----------
+
+pub(super) unsafe fn toggle_stage() {
+    if !cfg().macos_stage_manager || FULLSCREEN.load(Relaxed) {
+        return;
+    }
+    sync(&cfg());
+    UI.with_borrow_mut(|ui| {
+        ui.stage_forced = !ui.stage_forced;
+        if ui.stage_forced && !ui.stage.is_null() {
+            stage_refresh(ui);
+            ShowWindow(ui.stage, SW_SHOWNOACTIVATE);
+            InvalidateRect(ui.stage, null(), 0);
+        }
+    });
+}
+
+/// Groups from the bar's own buttons (already grouped by app): every app but the one
+/// in front, first eight. The strip never moves or resizes the user's windows; it is
+/// a switcher, clicking a group brings that app's windows forward.
+unsafe fn stage_groups() -> Vec<(String, Vec<HWND>)> {
+    let fg = GetForegroundWindow();
+    let mut out: Vec<(String, Vec<HWND>)> = Vec::new();
+    BTNS.with_borrow(|btns| {
+        for (i, b) in btns.iter().enumerate().skip(1) {
+            if b.wins.is_empty() || b.wins.contains(&fg) || out.len() >= 8 {
+                continue;
+            }
+            let name = mac::label(i as i32);
+            out.push((if name.is_empty() { win_title(b.wins[0]) } else { name }, b.wins.clone()));
+        }
+    });
+    out
+}
+
+unsafe fn stage_refresh(ui: &mut Ui) {
+    if ui.stage.is_null() {
+        return;
+    }
+    // signature from window handles only: names (version-info reads) are resolved
+    // once per actual change, not on every 200 ms watch tick
+    let fg = GetForegroundWindow();
+    let sig = BTNS.with_borrow(|btns| {
+        btns.iter()
+            .skip(1)
+            .filter(|b| !b.wins.is_empty() && !b.wins.contains(&fg))
+            .take(8)
+            .map(|b| b.wins.iter().map(|w| (*w as usize).to_string()).collect::<Vec<_>>().join(","))
+            .collect::<Vec<_>>()
+            .join("|")
+    });
+    if sig == ui.stage_sig {
+        return;
+    }
+    let groups = stage_groups();
+    ui.stage_sig = sig;
+    thumbs::unregister(ui.stage, &mut ui.group_ids);
+    let mut cr: RECT = zeroed();
+    GetClientRect(ui.stage, &mut cr);
+    let card_h = sc(104);
+    ui.group_rects = (0..groups.len())
+        .map(|i| RECT { left: sc(10), top: sc(10) + i as i32 * (card_h + sc(10)), right: cr.right - sc(10), bottom: sc(10) + i as i32 * (card_h + sc(10)) + card_h })
+        .filter(|r| r.bottom <= cr.bottom - sc(6))
+        .collect();
+    let wins: Vec<HWND> = groups.iter().take(ui.group_rects.len()).map(|(_, w)| w[0]).collect();
+    ui.group_ids = thumbs::register(ui.stage, &wins, &ui.group_rects);
+    ui.groups = groups;
+    InvalidateRect(ui.stage, null(), 0);
+}
+
+/// The strip's 200 ms watch, only while Stage Manager is on: show at the left edge or
+/// while forced, hide when the pointer leaves, refresh when the front app changes.
+unsafe fn stage_tick(hwnd: HWND) {
+    if FULLSCREEN.load(Relaxed) {
+        ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    let mut wr: RECT = zeroed();
+    GetWindowRect(hwnd, &mut wr);
+    let over = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+    UI.with_borrow_mut(|ui| {
+        if over || pt.x <= sc(4) || ui.stage_forced {
+            stage_refresh(ui);
+            if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        } else if IsWindowVisible(hwnd) != 0 {
+            ui.stage_forced = false;
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    });
+}
+
+unsafe fn paint_stage(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let p = pal();
+    fill(dc, cr, mix(p.bg, p.hover, 0.40), 0);
+    UI.with_borrow(|ui| {
+        for (i, (name, wins)) in ui.groups.iter().enumerate() {
+            let Some(r) = ui.group_rects.get(i) else { break };
+            glass_card(dc, *r, sc(14));
+            let ic = icon_of(wins[0]);
+            if !ic.is_null() {
+                DrawIconEx(dc, r.left + sc(8), r.top + sc(6), ic, sc(18), sc(18), 0, null_mut(), DI_NORMAL);
+            }
+            line(dc, name, RECT { left: r.left + sc(32), top: r.top + sc(4), right: r.right - sc(8), bottom: r.top + sc(28) }, p.text, 12, 600, DT_LEFT);
+            if wins.len() > 1 {
+                line(dc, &format!("+{}", wins.len() - 1), RECT { left: r.right - sc(34), top: r.bottom - sc(24), right: r.right - sc(8), bottom: r.bottom - sc(4) }, p.dim, 11, 600, DT_RIGHT);
+            }
+        }
+        if ui.groups.is_empty() {
+            line(dc, no_results_text(), RECT { left: sc(12), top: sc(12), right: cr.right - sc(12), bottom: sc(40) }, p.dim, 12, 400, DT_LEFT);
+        }
+    });
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn stage_click(x: i32, y: i32) {
+    let wins = UI.with_borrow(|ui| {
+        ui.group_rects
+            .iter()
+            .position(|r| contains(*r, x, y))
+            .and_then(|i| ui.groups.get(i).map(|(_, w)| w.clone()))
+    });
+    if let Some(wins) = wins {
+        for w in wins.iter().rev() {
+            bring(*w);
+        }
+        UI.with_borrow_mut(|ui| {
+            ui.stage_forced = false;
+            ui.stage_sig.clear();
+        });
+    }
+}
+
+// ---------- Mission Control ----------
+
+pub(super) unsafe fn toggle_mission() {
+    if overlay_open(Kind::Mission) {
+        close_overlay(true);
+        return;
+    }
+    if !cfg().macos_mission_control || FULLSCREEN.load(Relaxed) {
+        return;
+    }
+    let mon = monitor_at_cursor();
+    let hwnd = open_overlay(Kind::Mission, mon);
+    if hwnd.is_null() {
+        return;
+    }
+    let mut wins: Vec<HWND> = Vec::new();
+    EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM);
+    wins.retain(|&w| w != hwnd);
+    let area = winrust_common::personal::Rect::new(sc(48), sc(64), mon[2] - mon[0] - sc(96), mon[3] - mon[1] - sc(128));
+    let rects: Vec<RECT> = winrust_common::personal::mission_control_grid(wins.len(), area, sc(18))
+        .into_iter()
+        .map(|r| RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h })
+        .collect();
+    let ids = thumbs::register(hwnd, &wins, &rects);
+    let win_icons: Vec<HICON> = wins
+        .iter()
+        .map(|&w| {
+            let ic = icon_of(w);
+            if ic.is_null() { null_mut() } else { CopyIcon(ic) }
+        })
+        .collect();
+    UI.with_borrow_mut(|ui| {
+        ui.wins = wins;
+        ui.win_icons = win_icons;
+        ui.rects = rects;
+        ui.ids = ids;
+    });
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn paint_mission(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    backdrop(dc, cr);
+    let p = pal();
+    line(dc, "Mission Control", RECT { left: sc(48), top: sc(14), right: cr.right - sc(48), bottom: sc(52) }, p.text, 22, 700, DT_LEFT);
+    UI.with_borrow(|ui| {
+        if ui.wins.is_empty() {
+            line(dc, no_results_text(), RECT { left: sc(48), top: sc(80), right: cr.right - sc(48), bottom: sc(116) }, p.dim, 15, 400, DT_LEFT);
+        }
+        for (i, (&w, r)) in ui.wins.iter().zip(&ui.rects).enumerate() {
+            let on = ui.hover == Some(i) || ui.sel == i;
+            if on {
+                fill(dc, RECT { left: r.left - sc(3), top: r.top - sc(3), right: r.right + sc(3), bottom: r.bottom + sc(3) }, p.accent, sc(16));
+            }
+            glass_card(dc, *r, sc(14));
+            let ic = ui.win_icons.get(i).copied().unwrap_or(null_mut());
+            if !ic.is_null() {
+                DrawIconEx(dc, r.left + sc(10), r.top + sc(7), ic, sc(18), sc(18), 0, null_mut(), DI_NORMAL);
+            }
+            line(dc, &win_title(w), RECT { left: r.left + sc(34), top: r.top + sc(4), right: r.right - sc(10), bottom: r.top + sc(30) }, p.text, 13, 600, DT_LEFT);
+        }
+    });
+    EndPaint(hwnd, &ps);
+}
+
+// ---------- Launchpad ----------
+
+const LP_COLS: usize = 7;
+const LP_ROWS: usize = 5;
+
+pub(super) unsafe fn toggle_launchpad() {
+    if overlay_open(Kind::Launchpad) {
+        close_overlay(true);
+        return;
+    }
+    if !cfg().macos_launchpad || FULLSCREEN.load(Relaxed) {
+        return;
+    }
+    let mon = monitor_at_cursor();
+    let hwnd = open_overlay(Kind::Launchpad, mon);
+    if hwnd.is_null() {
+        return;
+    }
+    UI.with_borrow_mut(|ui| ui.apps = fly::ranked_apps("", 700));
+    SetTimer(hwnd, 1, 600, None); // icons land in the background; repaint as they arrive
+    InvalidateRect(hwnd, null(), 0);
+}
+
+fn lp_cell(cr: RECT, index_in_page: usize) -> RECT {
+    let (col, row) = winrust_common::personal::launchpad_cell(index_in_page, LP_COLS);
+    let (gw, gh) = (cr.right - sc(160), cr.bottom - sc(220));
+    let (cw, ch) = (gw / LP_COLS as i32, gh / LP_ROWS as i32);
+    RECT {
+        left: sc(80) + col as i32 * cw,
+        top: sc(110) + row as i32 * ch,
+        right: sc(80) + (col as i32 + 1) * cw,
+        bottom: sc(110) + (row as i32 + 1) * ch,
+    }
+}
+
+unsafe fn paint_launchpad(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    backdrop(dc, cr);
+    let p = pal();
+    UI.with_borrow(|ui| {
+        // search field, centred like the Mac's
+        let field = RECT { left: cr.right / 2 - sc(170), top: sc(34), right: cr.right / 2 + sc(170), bottom: sc(74) };
+        glass_card(dc, field, sc(20));
+        mac::magnifier_pub(dc, field.left + sc(24), (field.top + field.bottom) / 2, sc(15), p.dim);
+        let shown = if ui.query.is_empty() { search_text().to_string() } else { format!("{}|", ui.query) };
+        line(dc, &shown, RECT { left: field.left + sc(44), top: field.top, right: field.right - sc(14), bottom: field.bottom }, if ui.query.is_empty() { p.dim } else { p.text }, 15, 400, DT_LEFT);
+        let per_page = LP_COLS * LP_ROWS;
+        let pages = winrust_common::personal::launchpad_pages(ui.apps.len(), per_page);
+        let page = ui.page.min(pages.saturating_sub(1));
+        for (slot, i) in winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page).into_iter().enumerate() {
+            let (name, path, _) = &ui.apps[i];
+            let r = lp_cell(cr, slot);
+            if ui.hover == Some(i) || ui.sel == i {
+                fill(dc, RECT { left: r.left + sc(6), top: r.top + sc(4), right: r.right - sc(6), bottom: r.bottom - sc(4) }, mix(p.bg, p.text, 0.14), sc(18));
+            }
+            let (cx, cy) = ((r.left + r.right) / 2, r.top + (r.bottom - r.top) / 2 - sc(16));
+            let ic = fly::app_icon(path, sc(72));
+            if ic.is_null() {
+                placeholder(dc, cx, cy, sc(64), name);
+            } else {
+                mac::draw_icon(dc, ic, (cx - sc(32)) as f32, (cy - sc(32)) as f32, sc(64) as f32, 0.0);
+            }
+            line(dc, name, RECT { left: r.left + sc(4), top: cy + sc(38), right: r.right - sc(4), bottom: cy + sc(62) }, p.text, 13, 500, DT_CENTER);
+        }
+        if ui.apps.is_empty() {
+            line(dc, no_results_text(), RECT { left: sc(80), top: sc(140), right: cr.right - sc(80), bottom: sc(180) }, p.dim, 15, 400, DT_CENTER);
+        }
+        // icons land in the background; once the page is fully dressed, stop repainting
+        let dressed = winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page)
+            .into_iter()
+            .all(|i| !fly::app_icon(&ui.apps[i].1, sc(72)).is_null());
+        if dressed && !ui.apps.is_empty() {
+            KillTimer(hwnd, 1);
+        }
+        // page dots
+        if pages > 1 {
+            let total = pages as i32 * sc(18);
+            for i in 0..pages {
+                let cx = cr.right / 2 - total / 2 + i as i32 * sc(18) + sc(9);
+                let cy = cr.bottom - sc(42);
+                let d = if i == page { sc(9) } else { sc(7) };
+                fill(dc, RECT { left: cx - d / 2, top: cy - d / 2, right: cx + d / 2, bottom: cy + d / 2 }, if i == page { p.text } else { p.dim }, d);
+            }
+        }
+    });
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn launchpad_pick(index: usize) {
+    let app = UI.with_borrow(|ui| ui.apps.get(index).cloned());
+    if let Some((name, path, store)) = app {
+        close_overlay(false);
+        fly::launch_ranked(&name, &path, store);
+    }
+}
+
+// ---------- Spotlight ----------
+
+pub(super) unsafe fn toggle_spotlight() {
+    if overlay_open(Kind::Spotlight) {
+        close_overlay(true);
+        return;
+    }
+    if !cfg().macos_spotlight || FULLSCREEN.load(Relaxed) {
+        return;
+    }
+    let mon = monitor_at_cursor();
+    let w = sc(640).min(mon[2] - mon[0] - sc(32));
+    let x = mon[0] + (mon[2] - mon[0] - w) / 2;
+    let h = sc(76 + 9 * 44 + 12).min(mon[3] - mon[1] - sc(32));
+    let y = (mon[1] + (mon[3] - mon[1]) / 5).min(mon[3] - h - sc(16)).max(mon[1] + sc(8));
+    let hwnd = open_overlay(Kind::Spotlight, [x, y, x + w, y + h]);
+    if hwnd.is_null() {
+        return;
+    }
+    SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, sc(24), sc(24)), 1);
+    spotlight_rebuild();
+    SetTimer(hwnd, 1, 600, None);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// Results: apps by Start's own ranking, then open windows whose title matches.
+/// An empty query shows the catalogue head and the front windows, like the Mac's
+/// recent items — from real data, never invented.
+unsafe fn spotlight_rebuild() {
+    let query = UI.with_borrow(|ui| ui.query.clone());
+    let mut results: Vec<Spot> = fly::ranked_apps(&query, 6).into_iter().map(|(n, p, s)| Spot::App(n, p, s)).collect();
+    let mut wins: Vec<HWND> = Vec::new();
+    EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM);
+    let overlay = UI.with_borrow(|ui| ui.overlay);
+    let mut scored: Vec<(i32, HWND, String)> = wins
+        .into_iter()
+        .filter(|&w| w != overlay)
+        .filter_map(|w| {
+            let title = win_title(w);
+            if query.trim().is_empty() {
+                Some((0, w, title))
+            } else {
+                winrust_common::personal::fuzzy_score(&query, &title).map(|s| (s, w, title))
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    results.extend(scored.into_iter().take(3).map(|(_, w, t)| Spot::Window(w, t)));
+    UI.with_borrow_mut(|ui| {
+        ui.results = results;
+        ui.sel = 0;
+        ui.hover = None;
+    });
+}
+
+unsafe fn paint_spotlight(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let p = pal();
+    glass_card(dc, cr, sc(24));
+    UI.with_borrow(|ui| {
+        mac::magnifier_pub(dc, sc(34), sc(34), sc(20), p.dim);
+        let shown = if ui.query.is_empty() { search_text().to_string() } else { format!("{}|", ui.query) };
+        line(dc, &shown, RECT { left: sc(58), top: sc(8), right: cr.right - sc(20), bottom: sc(60) }, if ui.query.is_empty() { p.dim } else { p.text }, 21, 400, DT_LEFT);
+        fill(dc, RECT { left: sc(18), right: cr.right - sc(18), top: sc(66), bottom: sc(67) }, mix(p.bg, p.text, 0.20), 0);
+        if ui.results.is_empty() {
+            line(dc, no_results_text(), RECT { left: sc(24), top: sc(84), right: cr.right - sc(24), bottom: sc(120) }, p.dim, 14, 400, DT_LEFT);
+        }
+        for (i, item) in ui.results.iter().enumerate() {
+            let r = RECT { left: sc(10), top: sc(76) + i as i32 * sc(44), right: cr.right - sc(10), bottom: sc(76) + (i as i32 + 1) * sc(44) };
+            if ui.sel == i || ui.hover == Some(i) {
+                fill(dc, r, mix(p.accent, p.bg, 0.55), sc(12));
+            }
+            let (name, sub) = match item {
+                Spot::App(name, path, _) => {
+                    let ic = fly::app_icon(path, sc(40));
+                    if ic.is_null() {
+                        placeholder(dc, r.left + sc(28), (r.top + r.bottom) / 2, sc(30), name);
+                    } else {
+                        mac::draw_icon(dc, ic, (r.left + sc(12)) as f32, (r.top + sc(6)) as f32, sc(32) as f32, 0.0);
+                    }
+                    (name.clone(), t!("Приложение", "Application", ja: "アプリケーション", pt: "Aplicativo", zh: "应用程序", cs: "Aplikace", es: "Aplicación", de: "Programm", fr: "Application", tr: "Uygulama", tw: "應用程式", ko: "응용 프로그램"))
+                }
+                Spot::Window(w, title) => {
+                    let ic = icon_of(*w);
+                    if !ic.is_null() {
+                        DrawIconEx(dc, r.left + sc(12), r.top + sc(6), ic, sc(32), sc(32), 0, null_mut(), DI_NORMAL);
+                    }
+                    (title.clone(), t!("Окно", "Window", ja: "ウィンドウ", pt: "Janela", zh: "窗口", cs: "Okno", es: "Ventana", de: "Fenster", fr: "Fenêtre", tr: "Pencere", tw: "視窗", ko: "창"))
+                }
+            };
+            line(dc, &name, RECT { left: r.left + sc(56), top: r.top + sc(3), right: r.right - sc(120), bottom: r.top + sc(26) }, p.text, 14, 500, DT_LEFT);
+            line(dc, sub, RECT { left: r.right - sc(116), top: r.top + sc(10), right: r.right - sc(14), bottom: r.bottom - sc(6) }, p.dim, 11, 400, DT_RIGHT);
+        }
+    });
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn spotlight_pick(index: usize) {
+    enum Pick {
+        App(String, Vec<u16>, bool),
+        Window(HWND),
+    }
+    let pick = UI.with_borrow(|ui| match ui.results.get(index) {
+        Some(Spot::App(n, p, s)) => Some(Pick::App(n.clone(), p.clone(), *s)),
+        Some(Spot::Window(w, _)) => Some(Pick::Window(*w)),
+        None => None,
+    });
+    match pick {
+        Some(Pick::App(name, path, store)) => {
+            close_overlay(false);
+            fly::launch_ranked(&name, &path, store);
+        }
+        Some(Pick::Window(w)) => {
+            close_overlay(false);
+            bring(w);
+        }
+        None => {}
+    }
+}
+
+// ---------- dock stacks ----------
+
+pub(super) unsafe fn toggle_stack(_index: usize, folder: PathBuf, cx: i32) {
+    if overlay_open(Kind::Stack) {
+        let same = UI.with_borrow(|ui| ui.stack_folder == folder);
+        close_overlay(true);
+        if same {
+            return;
+        }
+    }
+    if FULLSCREEN.load(Relaxed) {
+        return;
+    }
+    let mut files: Vec<(String, PathBuf, std::time::SystemTime)> = std::fs::read_dir(&folder)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| {
+                    let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                    (e.file_name().to_string_lossy().into_owned(), e.path(), modified)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by(|a, b| b.2.cmp(&a.2)); // newest first, like a Mac stack
+    files.truncate(48);
+    let files: Vec<(String, PathBuf)> = files.into_iter().map(|(n, p, _)| (n, p)).collect();
+    let cols = 6i32;
+    let rows = ((files.len() as i32 + cols - 1) / cols).clamp(1, 8);
+    let (w, h) = (cols * sc(104) + sc(24), rows * sc(108) + sc(76));
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let x = (cx - w / 2).clamp(sc(8), (sw - w - sc(8)).max(sc(8)));
+    let y = (bar_top() - mac::grow_px() - h - sc(14)).max(sc(8));
+    let hwnd = open_overlay(Kind::Stack, [x, y, x + w, y + h]);
+    if hwnd.is_null() {
+        return;
+    }
+    SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, sc(24), sc(24)), 1);
+    let file_icons: Vec<HICON> = files
+        .iter()
+        .map(|(_, path)| if path.is_dir() { null_mut() } else { item_icon(&path.to_string_lossy(), sc(48)) })
+        .collect();
+    UI.with_borrow_mut(|ui| {
+        ui.stack_folder = folder;
+        ui.files = files;
+        ui.file_icons = file_icons;
+    });
+    InvalidateRect(hwnd, null(), 0);
+}
+
+fn stack_cell(index: usize) -> RECT {
+    let (col, row) = ((index % 6) as i32, (index / 6) as i32);
+    RECT {
+        left: sc(12) + col * sc(104),
+        top: sc(52) + row * sc(108),
+        right: sc(12) + (col + 1) * sc(104),
+        bottom: sc(52) + (row + 1) * sc(108),
+    }
+}
+
+unsafe fn paint_stack(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let p = pal();
+    glass_card(dc, cr, sc(24));
+    UI.with_borrow(|ui| {
+        let title = ui
+            .stack_folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ui.stack_folder.to_string_lossy().into_owned());
+        mac::folder_mark(dc, sc(30) as f32, sc(26) as f32, sc(22) as f32, rgb(96, 165, 250));
+        line(dc, &title, RECT { left: sc(52), top: sc(8), right: cr.right - sc(150), bottom: sc(44) }, p.text, 15, 700, DT_LEFT);
+        line(
+            dc,
+            t!("Открыть папку", "Open folder", ja: "フォルダーを開く", pt: "Abrir pasta", zh: "打开文件夹", cs: "Otevřít složku", es: "Abrir carpeta", de: "Ordner öffnen", fr: "Ouvrir le dossier", tr: "Klasörü aç", tw: "開啟資料夾", ko: "폴더 열기"),
+            RECT { left: cr.right - sc(146), top: sc(8), right: cr.right - sc(16), bottom: sc(44) },
+            p.accent,
+            13,
+            600,
+            DT_RIGHT,
+        );
+        if ui.files.is_empty() {
+            line(
+                dc,
+                t!("Папка пуста", "This folder is empty", ja: "フォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", cs: "Složka je prázdná", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾為空", ko: "폴더가 비어 있습니다"),
+                RECT { left: sc(20), top: sc(64), right: cr.right - sc(20), bottom: sc(100) },
+                p.dim,
+                14,
+                400,
+                DT_LEFT,
+            );
+        }
+        for (i, (name, path)) in ui.files.iter().enumerate() {
+            let r = stack_cell(i);
+            if ui.hover == Some(i) || ui.sel == i {
+                fill(dc, RECT { left: r.left + sc(4), top: r.top + sc(2), right: r.right - sc(4), bottom: r.bottom - sc(2) }, mix(p.bg, p.text, 0.14), sc(14));
+            }
+            let cx = (r.left + r.right) / 2;
+            if path.is_dir() {
+                mac::folder_mark(dc, cx as f32, (r.top + sc(34)) as f32, sc(44) as f32, rgb(96, 165, 250));
+            } else {
+                let ic = ui.file_icons.get(i).copied().unwrap_or(null_mut());
+                if ic.is_null() {
+                    placeholder(dc, cx, r.top + sc(34), sc(44), name);
+                } else {
+                    mac::draw_icon(dc, ic, (cx - sc(24)) as f32, (r.top + sc(10)) as f32, sc(48) as f32, 0.0);
+                }
+            }
+            line(dc, name, RECT { left: r.left + sc(4), top: r.top + sc(64), right: r.right - sc(4), bottom: r.top + sc(88) }, p.text, 11, 400, DT_CENTER);
+        }
+    });
+    EndPaint(hwnd, &ps);
+}
+
+// ---------- genie ----------
+
+/// The genie minimise: a glass card with the window's icon and title shrinks into its
+/// dock button over ~360 ms. Cosmetic only — the caller minimises the real window
+/// right after, focus is never taken, and the card is click-through.
+pub(super) unsafe fn genie(w: HWND) {
+    if !cfg().macos_genie || FULLSCREEN.load(Relaxed) || !mac_dock() || IsIconic(w) != 0 {
+        return;
+    }
+    let mut from: RECT = zeroed();
+    if GetWindowRect(w, &mut from) == 0 {
+        return;
+    }
+    let l = bar_layout(BAR.load(Relaxed) as HWND);
+    let index = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)));
+    let cx = match index {
+        Some(i) => bar_x_w().0 + l.btn_pos(i as i32) + l.btn_width(i as i32) / 2,
+        None => bar_x_w().0 + bar_x_w().1 / 2,
+    };
+    let icon = icon_of(w);
+    let icon = if icon.is_null() { null_mut() } else { CopyIcon(icon) };
+    UI.with_borrow_mut(|ui| {
+        destroy_genie(ui);
+        ui.genie = Some(Genie { from, to: (cx as f32, bar_top() as f32), t0: now_ms(), icon, title: win_title(w) });
+        ui.genie_hwnd = make(Kind::Genie, from.left, from.top, from.right - from.left, from.bottom - from.top, false);
+        if !ui.genie_hwnd.is_null() {
+            SetLayeredWindowAttributes(ui.genie_hwnd, 0, 215, LWA_ALPHA);
+            SetTimer(ui.genie_hwnd, 1, 16, None);
+            ShowWindow(ui.genie_hwnd, SW_SHOWNOACTIVATE);
+        }
+    });
+}
+
+unsafe fn genie_tick(hwnd: HWND) {
+    let done = UI.with_borrow_mut(|ui| {
+        let Some(g) = &ui.genie else { return true };
+        let t = now_ms().saturating_sub(g.t0) as f32 / 360.0;
+        if t >= 1.0 {
+            return true;
+        }
+        let frame = winrust_common::personal::genie_frame(
+            winrust_common::personal::Rect::new(g.from.left, g.from.top, g.from.right - g.from.left, g.from.bottom - g.from.top),
+            g.to,
+            t,
+        );
+        let w = frame.top_width.max(sc(24) as f32) as i32;
+        let h = frame.height.max(sc(18) as f32) as i32;
+        SetWindowPos(hwnd, HWND_TOPMOST, frame.x as i32 - w / 2, frame.y as i32, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        SetLayeredWindowAttributes(hwnd, 0, (215.0 * frame.alpha) as u8, LWA_ALPHA);
+        InvalidateRect(hwnd, null(), 0);
+        false
+    });
+    if done {
+        UI.with_borrow_mut(|ui| destroy_genie(ui));
+    }
+}
+
+unsafe fn paint_genie(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let p = pal();
+    glass_card(dc, cr, sc(14));
+    UI.with_borrow(|ui| {
+        if let Some(g) = &ui.genie {
+            if !g.icon.is_null() {
+                let s = sc(36).min(cr.bottom - sc(8)).max(sc(12));
+                DrawIconEx(dc, sc(12), (cr.bottom - s) / 2, g.icon, s, s, 0, null_mut(), DI_NORMAL);
+            }
+            line(dc, &g.title, RECT { left: sc(56), top: 0, right: cr.right - sc(12), bottom: cr.bottom }, p.text, 13, 600, DT_LEFT);
+        }
+    });
+    EndPaint(hwnd, &ps);
+}
+
+// ---------- window procedure ----------
+
+unsafe fn overlay_hover(kind: Kind, hwnd: HWND, x: i32, y: i32) -> Option<usize> {
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    UI.with_borrow(|ui| match kind {
+        Kind::Mission => ui.rects.iter().position(|r| contains(*r, x, y)),
+        Kind::Launchpad => {
+            let per_page = LP_COLS * LP_ROWS;
+            let page = ui.page.min(winrust_common::personal::launchpad_pages(ui.apps.len(), per_page).saturating_sub(1));
+            winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page)
+                .into_iter()
+                .enumerate()
+                .find(|(slot, _)| contains(lp_cell(cr, *slot), x, y))
+                .map(|(_, i)| i)
+        }
+        Kind::Spotlight => (0..ui.results.len()).find(|&i| {
+            contains(RECT { left: sc(10), top: sc(76) + i as i32 * sc(44), right: cr.right - sc(10), bottom: sc(76) + (i as i32 + 1) * sc(44) }, x, y)
+        }),
+        Kind::Stack => (0..ui.files.len()).find(|&i| contains(stack_cell(i), x, y)),
+        _ => None,
+    })
+}
+
+unsafe fn overlay_pick(kind: Kind, index: usize) {
+    match kind {
+        Kind::Mission => {
+            let w = UI.with_borrow(|ui| ui.wins.get(index).copied());
+            if let Some(w) = w {
+                close_overlay(false);
+                bring(w);
+            }
+        }
+        Kind::Launchpad => launchpad_pick(index),
+        Kind::Spotlight => spotlight_pick(index),
+        Kind::Stack => {
+            let path = UI.with_borrow(|ui| ui.files.get(index).map(|(_, p)| p.clone()));
+            if let Some(path) = path {
+                close_overlay(false);
+                open(&wide(&path.to_string_lossy()));
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn overlay_key(kind: Kind, hwnd: HWND, vk: u16) {
+    let count = UI.with_borrow(|ui| match kind {
+        Kind::Mission => ui.wins.len(),
+        Kind::Launchpad => ui.apps.len(),
+        Kind::Spotlight => ui.results.len(),
+        Kind::Stack => ui.files.len(),
+        _ => 0,
+    });
+    match vk {
+        VK_ESCAPE => close_overlay(true),
+        VK_RETURN => {
+            let sel = UI.with_borrow(|ui| ui.hover.unwrap_or(ui.sel));
+            if count > 0 {
+                overlay_pick(kind, sel.min(count - 1));
+            }
+        }
+        VK_BACK if matches!(kind, Kind::Launchpad | Kind::Spotlight) => {
+            UI.with_borrow_mut(|ui| {
+                ui.query.pop();
+            });
+            query_changed(kind, hwnd);
+        }
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+            let step = match (kind, vk) {
+                (Kind::Launchpad, VK_LEFT) => -1,
+                (Kind::Launchpad, VK_RIGHT) => 1,
+                (Kind::Launchpad, VK_UP) => -(LP_COLS as i32),
+                (Kind::Launchpad, VK_DOWN) => LP_COLS as i32,
+                (Kind::Stack, VK_LEFT) => -1,
+                (Kind::Stack, VK_RIGHT) => 1,
+                (Kind::Stack, VK_UP) => -6,
+                (Kind::Stack, VK_DOWN) => 6,
+                (_, VK_LEFT) | (_, VK_UP) => -1,
+                _ => 1,
+            };
+            UI.with_borrow_mut(|ui| {
+                if count > 0 {
+                    ui.sel = (ui.sel as i32 + step).clamp(0, count as i32 - 1) as usize;
+                    ui.hover = None;
+                    if kind == Kind::Launchpad {
+                        ui.page = ui.sel / (LP_COLS * LP_ROWS);
+                    }
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
+        }
+        VK_PRIOR | VK_NEXT if kind == Kind::Launchpad => {
+            UI.with_borrow_mut(|ui| {
+                let pages = winrust_common::personal::launchpad_pages(ui.apps.len(), LP_COLS * LP_ROWS);
+                ui.page = if vk == VK_PRIOR { ui.page.saturating_sub(1) } else { (ui.page + 1).min(pages.saturating_sub(1)) };
+                ui.sel = ui.page * LP_COLS * LP_ROWS;
+                ui.hover = None;
+            });
+            InvalidateRect(hwnd, null(), 0);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn query_changed(kind: Kind, hwnd: HWND) {
+    match kind {
+        Kind::Launchpad => {
+            let query = UI.with_borrow(|ui| ui.query.clone());
+            UI.with_borrow_mut(|ui| {
+                ui.apps = fly::ranked_apps(&query, 700);
+                ui.page = 0;
+                ui.sel = 0;
+                ui.hover = None;
+            });
+        }
+        Kind::Spotlight => spotlight_rebuild(),
+        _ => {}
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(kind) = kind_of(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+    match msg {
+        WM_PAINT => {
+            match kind {
+                Kind::Menu => paint_menu(hwnd),
+                Kind::Mission => paint_mission(hwnd),
+                Kind::Launchpad => paint_launchpad(hwnd),
+                Kind::Spotlight => paint_spotlight(hwnd),
+                Kind::Stage => paint_stage(hwnd),
+                Kind::Stack => paint_stack(hwnd),
+                Kind::Genie => paint_genie(hwnd),
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_MOUSEACTIVATE if matches!(kind, Kind::Menu | Kind::Stage | Kind::Genie) => 3, // MA_NOACTIVATE
+        WM_TIMER => {
+            match kind {
+                Kind::Menu => { InvalidateRect(hwnd, null(), 0); }
+                Kind::Stage => stage_tick(hwnd),
+                Kind::Genie => genie_tick(hwnd),
+                Kind::Launchpad | Kind::Spotlight => { InvalidateRect(hwnd, null(), 0); } // icons landing
+                _ => {}
+            }
+            0
+        }
+        WM_MOUSEMOVE if matches!(kind, Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack) => {
+            let hit = overlay_hover(kind, hwnd, x, y);
+            let changed = UI.with_borrow_mut(|ui| std::mem::replace(&mut ui.hover, hit) != hit);
+            if changed {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            match kind {
+                Kind::Menu => menu_click(x, y),
+                Kind::Stage => stage_click(x, y),
+                Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack => {
+                    // the stack's "Open folder" corner
+                    if kind == Kind::Stack && y < sc(48) && x > {
+                        let mut cr: RECT = zeroed();
+                        GetClientRect(hwnd, &mut cr);
+                        cr.right - sc(150)
+                    } {
+                        let folder = UI.with_borrow(|ui| ui.stack_folder.clone());
+                        close_overlay(false);
+                        open(&wide(&folder.to_string_lossy()));
+                        return 0;
+                    }
+                    match overlay_hover(kind, hwnd, x, y) {
+                        Some(i) => overlay_pick(kind, i),
+                        None if matches!(kind, Kind::Mission | Kind::Launchpad) => close_overlay(true),
+                        None => {}
+                    }
+                }
+                Kind::Genie => {}
+            }
+            0
+        }
+        WM_RBUTTONUP if matches!(kind, Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack) => {
+            close_overlay(true);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (wp >> 16) as i16;
+            match kind {
+                Kind::Launchpad => {
+                    UI.with_borrow_mut(|ui| {
+                        let pages = winrust_common::personal::launchpad_pages(ui.apps.len(), LP_COLS * LP_ROWS);
+                        ui.page = if delta > 0 { ui.page.saturating_sub(1) } else { (ui.page + 1).min(pages.saturating_sub(1)) };
+                        ui.hover = None;
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                Kind::Spotlight => {
+                    UI.with_borrow_mut(|ui| {
+                        if !ui.results.is_empty() {
+                            let step = if delta > 0 { -1 } else { 1 };
+                            ui.sel = (ui.sel as i32 + step).clamp(0, ui.results.len() as i32 - 1) as usize;
+                        }
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if matches!(kind, Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack) => {
+            overlay_key(kind, hwnd, wp as u16);
+            0
+        }
+        WM_CHAR if matches!(kind, Kind::Launchpad | Kind::Spotlight) => {
+            if let Some(c) = char::from_u32(wp as u32) {
+                if !c.is_control() {
+                    UI.with_borrow_mut(|ui| {
+                        if ui.query.chars().count() < 80 {
+                            ui.query.push(c);
+                        }
+                    });
+                    query_changed(kind, hwnd);
+                }
+            }
+            0
+        }
+        WM_KILLFOCUS if matches!(kind, Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack) => {
+            // clicked away: close like Esc, without fighting for focus back
+            let open = UI.with_borrow(|ui| ui.overlay == hwnd);
+            if open {
+                close_overlay(false);
+            }
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, 1);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

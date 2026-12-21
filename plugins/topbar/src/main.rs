@@ -34,6 +34,7 @@ mod alt_order; // Alt+Tab order: normal windows before always-on-top overlays
 mod slider; // the sliders' arithmetic, kept pure so it can be tested without Windows
 mod file_manager;
 mod mac; // the macOS style's dock
+mod macui; // macOS surfaces: menu bar, Mission Control, Launchpad, Spotlight, Stage Manager, stacks, genie
 mod personal_ui; // personalisation wiring (scheduled theme, mood, wallpaper accent, hot corners, panic): opt-in via personal.txt
 mod liquid; // its Liquid Glass, drawn by rust-glass
 mod fade; // the glass going over from one look to the next, pure
@@ -190,7 +191,8 @@ const POW_S: i32 = -16; // Shut down button
 const POW_H: i32 = -19; // Hibernate button, next to them where the PC can hibernate
 const CPU_METER: i32 = -18;
 const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
-const BELL: i32 = -30; // the macOS style's notification bell, left of the clock (clear of WinRust's own ids, which grow downwards)
+const BELL: i32 = -30;
+const STACK: i32 = -31; // dock folder stacks: STACK, STACK-1, ... one per folder (mac.rs) // the macOS style's notification bell, left of the clock (clear of WinRust's own ids, which grow downwards)
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
 const SYS_LANG: i32 = 42; // the language label's slot
@@ -456,6 +458,7 @@ struct Layout {
     clock: (i32, i32),
     btn_x: Vec<i32>,
     btn_w: Vec<i32>,
+    stacks: (i32, i32), // dock folder stacks: left edge and width (0 = none)
     edge: bool, // the row starts at the bar's start end: the first button sits next to the screen edge
 }
 
@@ -666,6 +669,17 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         }
         0 if left => fly::toggle_click(fly::Kind::Start),
         0 => start_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), 0)),
+        h if (STACK - 3..=STACK).contains(&h) => {
+            let i = (STACK - h) as usize;
+            if let Some((folder, _)) = mac::stacks().into_iter().nth(i) {
+                if left {
+                    let l = bar_layout(BAR.load(Relaxed) as HWND);
+                    macui::toggle_stack(i, folder, bar_x_w().0 + l.stacks.0 + i as i32 * mac::cell() + mac::cell() / 2);
+                } else if !mid {
+                    open(&wide(&folder.to_string_lossy())); // right click: the folder itself
+                }
+            }
+        }
         1.. => {
             if mid && opt(Opt::MidNew) != 0 {
                 if let Some(button) = button_key(h) {
@@ -712,6 +726,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
                         note_minimize(fg);
+                        macui::genie(fg); // cosmetic shrink to the dock, if switched on
                         ShowWindow(fg, SW_MINIMIZE);
                     } else {
                         bring(w);
@@ -786,6 +801,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         TRASH => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
         BELL => mac::bell_x(l) + mac::bell_w() / 2,
+        h if (STACK - 3..=STACK).contains(&h) => l.stacks.0 + (STACK - h) * mac::cell() + mac::cell() / 2,
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
@@ -840,6 +856,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     // another program (Settings) changed the look: the bar moves, resizes and repaints at once
     if msg == i18n::style::msg() && BAR.load(Relaxed) == hwnd as isize {
         i18n::style::reload();
+        personal_ui::tick(hwnd); // Settings may have written personal.txt with the look
         reload_icons();
         relook(true);
         second::invalidate();
@@ -982,6 +999,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WIN_START => fly::toggle(fly::Kind::Start),
+        msg if msg == macui::MAC_KEY => macui::key_action(wp),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_ARROW => win_arrow(wp, lp == 1),

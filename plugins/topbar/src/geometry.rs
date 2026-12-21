@@ -118,7 +118,9 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
 
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.
 pub(super) unsafe fn bar_y() -> i32 {
-    if at_top() { -bar_off() } else { bar_top() + bar_off() }
+    // a magnified dock grows upward from its resting top edge
+    let grow = if mac_dock() && !vert() && !at_top() { mac::grow_px() } else { 0 };
+    if at_top() { -bar_off() } else { bar_top() - grow + bar_off() }
 }
 
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.

@@ -500,8 +500,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let bg = if style().glass() {
         let _b = liquid::Span::new("  bar-base");
         // the glass is made for where the bar stands, also while it slides in or out
-        liquid::home(mac_dock().then(|| (bar_x_w().0, bar_top())));
-        liquid::base(hwnd, bits, cr.right, h, mac::radius(h), liquid::Mat::Bar, true);
+        liquid::home(mac_dock().then(|| (bar_x_w().0, bar_top() - mac::grow_px())));
+        liquid::base(hwnd, bits, cr.right, h, mac::radius(if mac_dock() { mac::bar_height() } else { h }), liquid::Mat::Bar, true);
         liquid::home(None);
         Vec::new()
     } else {

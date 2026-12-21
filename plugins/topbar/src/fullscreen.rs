@@ -302,7 +302,9 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     if FULLSCREEN.swap(fs, Relaxed) != fs {
         island::wake(); // hides over a fullscreen app, comes back after it
         if fs {
-            mac::corner_hide(); // at once: the screen's corner is the film's (its "leave full screen" is often there)
+            mac::corner_hide();
+            mac::grow_reset();
+            macui::fullscreen(); // menu bar, stage strip and overlays leave the screen too // at once: the screen's corner is the film's (its "leave full screen" is often there)
             fly::close_now();
             hide_tip(hwnd);
             thumbs::hide_preview();

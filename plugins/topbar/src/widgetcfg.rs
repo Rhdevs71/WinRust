@@ -50,15 +50,19 @@ pub(crate) enum DeskWidget {
     Note,
     System,
     Photo,
+    Agenda,
+    Network,
 }
 
-pub(crate) const DESK_ALL: [DeskWidget; 6] = [
+pub(crate) const DESK_ALL: [DeskWidget; 8] = [
     DeskWidget::Clock,
     DeskWidget::Calendar,
     DeskWidget::Weather,
     DeskWidget::Note,
     DeskWidget::System,
     DeskWidget::Photo,
+    DeskWidget::Agenda,
+    DeskWidget::Network,
 ];
 
 impl DeskWidget {
@@ -70,6 +74,8 @@ impl DeskWidget {
             DeskWidget::Note => "note",
             DeskWidget::System => "system",
             DeskWidget::Photo => "photo",
+            DeskWidget::Agenda => "agenda",
+            DeskWidget::Network => "network",
         }
     }
     /// Logical size of the card.
@@ -81,6 +87,8 @@ impl DeskWidget {
             DeskWidget::Note => (260, 190),
             DeskWidget::System => (260, 150),
             DeskWidget::Photo => (300, 220),
+            DeskWidget::Agenda => (280, 190),
+            DeskWidget::Network => (260, 150),
         }
     }
 }
@@ -111,7 +119,7 @@ pub(crate) struct Cfg {
     /// the caller seeds it from the older per-widget option files.
     pub bar: Vec<BarWidget>,
     pub bar_chosen: bool,
-    pub desk: [DeskState; 6],
+    pub desk: [DeskState; 8],
     /// Manual weather place: a city name, or "lat,lon". Empty = no weather is fetched at all,
     /// unless `weather_auto` is on.
     pub weather_loc: String,

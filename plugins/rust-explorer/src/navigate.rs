@@ -57,8 +57,8 @@ fn run_address_cmd(h: HWND, raw: &str, dir: &Path) -> bool {
 /// can wait), virtual/portable/archive folders load directly, bare commands like `cmd` or `code .` run in the current
 /// folder, and everything else loads right away.
 pub(super) fn open_path(h: HWND, p: PathBuf) {
-    if p.as_os_str() == ui::CLOUD {
-        unsafe { crate::cloud::open(h) }; // typed or restored as an address: the panel, never a folder listing
+    if crate::cloud::is_cloud(&p) || p.to_string_lossy().eq_ignore_ascii_case("teledrive") {
+        load(h, PathBuf::from(ui::CLOUD)); // a drive location: the tab loads, the TeleDrive view covers the list
     } else if let Some(server) = unc_server(&p) {
         let hw = h as usize; // HWND is not Send
         std::thread::spawn(move || {
@@ -171,181 +171,13 @@ pub(super) fn icon_arrived(path: &Path) {
     ICON_PENDING.with_borrow_mut(|s| { s.remove(path); });
 }
 
-// ---------- Fase 6: the user's own icons in the listing ----------
-// Priority: a user PNG in %ProgramData%\WinRust\icons\<name>.png, then the drawn variant
-// inside a WinRust program's exe, then the shell's icon. Decoding never blocks paint: a
-// worker makes a size x size bitmap and posts WM_CUSTOM_ICON; until it lands the shell
-// icon shows. The cache key carries the PNG's mtime, so replacing the file invalidates it.
-
-thread_local! {
-    /// cache key -> (source stamp, HBITMAP); a null bitmap remembers a failed decode for that stamp.
-    static CUSTOM_BMP: RefCell<std::collections::HashMap<String, (Option<std::time::SystemTime>, isize)>> = RefCell::new(std::collections::HashMap::new());
-    static CUSTOM_PENDING: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
-    /// cache key -> index in the thumbnail image list (cleared whenever that list is emptied).
-    static CUSTOM_THUMB_IDX: RefCell<std::collections::HashMap<String, i32>> = RefCell::new(std::collections::HashMap::new());
-}
-
-enum CustomSrc {
-    Png(PathBuf),
-    Variant(PathBuf, u16), // a WinRust exe and the variant resource id inside it
-}
-
-type CustomJob = (isize, String, Option<std::time::SystemTime>, i32, CustomSrc);
-static CUSTOM_TX: std::sync::OnceLock<std::sync::mpsc::Sender<CustomJob>> = std::sync::OnceLock::new();
-
-fn custom_key_of(path: &Path, size: i32, variant: bool) -> String {
-    format!("{}:{}:{size}", if variant { "v" } else { "u" }, winrust_common::icons::custom_key(path))
-}
-
-/// The custom bitmap for `path` at `size`, when one exists and has been decoded. None means
-/// "paint the shell icon for now" (no custom icon, or the worker has not landed yet).
-pub(super) fn custom_bitmap(list: HWND, path: &Path, is_dir: bool, size: i32) -> Option<isize> {
-    if size <= 0 || desk() {
-        return None;
-    }
-    let user = winrust_common::icons::custom_icon_for_stamped(path);
-    let variant_id = if user.is_none() && !is_dir && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-        path.file_stem().and_then(|s| fase6::variant_resource_id(&s.to_string_lossy()))
-    } else {
-        None
-    };
-    let source = fase6::icon_source(user.is_some(), variant_id.is_some());
-    let (key, stamp, src) = match source {
-        fase6::IconSource::UserCustom => {
-            let (png, stamp) = user.unwrap();
-            (custom_key_of(path, size, false), stamp, CustomSrc::Png(png))
-        }
-        fase6::IconSource::Variant => (custom_key_of(path, size, true), None, CustomSrc::Variant(path.to_path_buf(), variant_id.unwrap())),
-        fase6::IconSource::App => return None,
-    };
-    if let Some(bmp) = CUSTOM_BMP.with_borrow(|m| m.get(&key).filter(|(s, _)| *s == stamp).map(|(_, b)| *b)) {
-        return (bmp != 0).then_some(bmp);
-    }
-    if CUSTOM_PENDING.with_borrow_mut(|s| s.insert(key.clone())) {
-        let root = unsafe { GetAncestor(list, GA_ROOT) } as isize;
-        let tx = CUSTOM_TX.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<CustomJob>();
-            let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-            for _ in 0..2 {
-                let rx = rx.clone();
-                std::thread::spawn(move || loop {
-                    let next = rx.lock().map(|r| r.recv());
-                    let Ok(Ok((root, key, stamp, size, src))) = next else { break };
-                    let bmp = decode_custom(&src, size);
-                    let b = Box::new((key, stamp, bmp));
-                    if unsafe { PostMessageW(root as HWND, WM_CUSTOM_ICON, Box::into_raw(b) as usize, 0) } == 0 {
-                        break;
-                    }
-                });
-            }
-            tx
-        });
-        let _ = tx.send((root, key, stamp, size, src));
-    }
-    None
-}
-
-/// A decoded custom bitmap landed: cache it (freeing the one it replaces) for the next paint.
-pub(super) fn custom_icon_arrived(key: String, stamp: Option<std::time::SystemTime>, bmp: isize) {
-    CUSTOM_PENDING.with_borrow_mut(|s| { s.remove(&key); });
-    let old = CUSTOM_BMP.with_borrow_mut(|m| m.insert(key, (stamp, bmp)));
-    if let Some((_, old_bmp)) = old {
-        if old_bmp != 0 && old_bmp != bmp {
-            unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(old_bmp as _) };
-        }
-    }
-}
-
-/// The thumbnail image lists were emptied: their custom-icon indexes are gone with them.
-pub(super) fn forget_custom_thumb_idx() {
-    CUSTOM_THUMB_IDX.with_borrow_mut(|m| m.clear());
-}
-
-/// The custom icon as an index in the thumbnail list `himl` (added once per key), for the
-/// thumbnail/grouped views. `grouped` pads it into the taller grouped cell.
-pub(super) fn custom_thumb_index(list: HWND, himl: isize, path: &Path, is_dir: bool, grouped: bool) -> Option<i32> {
-    let bmp = custom_bitmap(list, path, is_dir, thumb())?;
-    let key = format!("{}:{}", if grouped { "g" } else { "t" }, path.to_string_lossy().to_lowercase());
-    if let Some(i) = CUSTOM_THUMB_IDX.with_borrow(|m| m.get(&key).copied()) {
-        return Some(i);
-    }
-    let idx = unsafe {
-        if grouped {
-            let gb = sh::pad_group(bmp as _);
-            let i = if gb.is_null() { -1 } else { ImageList_Add(himl as _, gb as _, ptr::null_mut()) };
-            if !gb.is_null() { windows_sys::Win32::Graphics::Gdi::DeleteObject(gb as _); }
-            i
-        } else {
-            ImageList_Add(himl as _, bmp as _, ptr::null_mut())
-        }
-    };
-    (idx >= 0).then(|| {
-        CUSTOM_THUMB_IDX.with_borrow_mut(|m| { m.insert(key, idx); });
-        idx
-    })
-}
-
-/// Draws a custom bitmap (32-bit, premultiplied alpha from the icon/PNG) at x,y.
-pub(super) unsafe fn draw_custom_bitmap(dc: windows_sys::Win32::Graphics::Gdi::HDC, bmp: isize, x: i32, y: i32, size: i32, alpha: u8) {
-    use windows_sys::Win32::Graphics::Gdi::*;
-    unsafe {
-        let m = CreateCompatibleDC(dc);
-        let old = SelectObject(m, bmp as _);
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-        AlphaBlend(dc, x, y, size, size, m, 0, 0, size, size, blend);
-        SelectObject(m, old);
-        DeleteDC(m);
-    }
-}
-
-/// Worker side: the source as a size x size 32-bit bitmap (0 = could not decode).
-fn decode_custom(src: &CustomSrc, size: i32) -> isize {
-    use windows_sys::Win32::{Graphics::Gdi::*, System::LibraryLoader::{LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW}, UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW}};
-    unsafe {
-        let icon = match src {
-            CustomSrc::Png(png) => winrust_common::icons::custom_hicon(png),
-            CustomSrc::Variant(exe, id) => {
-                let module = LoadLibraryExW(w(&exe.to_string_lossy()).as_ptr(), ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-                if module.is_null() {
-                    return 0;
-                }
-                let res = winrust_common::icons::resource(*id);
-                let icon = LoadImageW(module, res as usize as *const u16, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
-                windows_sys::Win32::Foundation::FreeLibrary(module);
-                icon
-            }
-        };
-        if icon.is_null() {
-            return 0;
-        }
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
-        let mut bits = ptr::null_mut();
-        let dst = CreateDIBSection(ptr::null_mut(), &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-        if dst.is_null() {
-            DestroyIcon(icon);
-            return 0;
-        }
-        let dc = CreateCompatibleDC(ptr::null_mut());
-        let old = SelectObject(dc, dst);
-        DrawIconEx(dc, 0, 0, icon, size, size, 0, ptr::null_mut(), DI_NORMAL);
-        SelectObject(dc, old);
-        DeleteDC(dc);
-        DestroyIcon(icon);
-        dst as isize
-    }
-}
-
 /// The icon to paint for a row right now, without waiting on the disk (#1005): plain types resolve at once from
 /// the extension cache; a file with its own icon paints the generic one first and the real one is fetched on a
 /// worker, stored on the row and repainted when it lands (WM_ICON). The placeholder is never stored on the row.
 pub(super) fn paint_icon(list: HWND, dir: &Path, i: usize, name: &str, is_dir: bool) -> (i32, bool) {
     let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if needs_own_icon(&ext, is_dir) {
-        // only the active pane queues own-icons: an inactive split pane would re-queue forever
-        if ST.with(|c| c.try_borrow().is_ok_and(|st| st.dir == dir)) {
-            queue_own_icon(list, dir, i, name, is_dir);
-        }
+        queue_own_icon(list, dir, i, name, is_dir);
         return (generic_icon(&ext, is_dir), false);
     }
     let icon = icon_of(&dir.join(name), is_dir);
@@ -426,7 +258,15 @@ pub(super) fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
 pub(super) fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC") }
 
 pub(super) fn address_text(path: &Path) -> String {
-    if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
+    if crate::cloud::is_trash(path) {
+        format!("TeleDrive \\ {}", t!("Корзина", "Trash", ja: "ゴミ箱", pt: "Lixeira", zh: "回收站", cs: "Koš", es: "Papelera", de: "Papierkorb", fr: "Corbeille", tr: "Çöp kutusu", tw: "回收筒", ko: "휴지통"))
+    } else if crate::cloud::is_cloud(path) {
+        "TeleDrive".into()
+    } else if this_pc(path) {
+        pc_label().into()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
 }
 
 pub(super) fn window_target() -> (PathBuf, Option<String>) {
@@ -434,6 +274,8 @@ pub(super) fn window_target() -> (PathBuf, Option<String>) {
 }
 
 pub(super) fn up_target(path: &Path) -> Option<PathBuf> {
+    if crate::cloud::is_trash(path) { return Some(PathBuf::from(ui::CLOUD)); }
+    if crate::cloud::is_cloud(path) { return Some(THIS_PC.into()); }
     if unc_server(path).is_some() { return Some(THIS_PC.into()); } // \\server: up to This PC
     if let Some(server) = unc_root_server(path) { return Some(PathBuf::from(format!(r"\\{server}"))); } // \\server\share: up to the server's shares
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
@@ -447,6 +289,7 @@ pub(super) fn drive_at(i: isize) -> Option<PathBuf> {
 }
 
 pub(super) fn label(dir: &PathBuf) -> String {
+    if crate::cloud::is_cloud(dir) { return "TeleDrive".into(); }
     if this_pc(dir) { return pc_label().into(); }
     dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }

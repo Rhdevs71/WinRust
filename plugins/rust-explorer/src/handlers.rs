@@ -23,7 +23,6 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         }
         let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
         let mut glist: HWND = ptr::null_mut();
-        let mut pane2: HWND = ptr::null_mut(); // Fase 6 split view's second pane (hidden until toggled on)
         let mut ghiml: isize = 0;
         let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
         put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
@@ -44,8 +43,6 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             CreateWindowExW(0, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             watch_desktop(h as isize);
             SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
-            SetTimer(h, 13, 30_000, None); // Fase 6: folder slideshow host (light, holds on fullscreen/display-off)
-            register_display_power(h);
         } else {
             SetTimer(h, 11, 1500, None); // refresh_if_changed
             THUMB_PX.store(ui::sc(saved_thumb_size()), Relaxed);
@@ -74,25 +71,12 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             ui::style_browser_list(glist, edit);
             if single_click() { put(glist, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
             preview::attach(glist);
-            // the split view's second pane: same columns and image lists as the first
-            pane2 = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
-            put(pane2, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-            put(pane2, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
-            put(pane2, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-            col(pane2, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::sc(360));
-            col(pane2, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"), ui::sc(160));
-            col(pane2, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"), ui::sc(140));
-            col(pane2, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::sc(96));
-            ui::style_browser_list(pane2, edit);
-            if single_click() { put(pane2, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
-            preview::attach(pane2);
         }
         ST.with_borrow_mut(|st| { st.list = list; st.main_list = list; st.glist = glist; st.ghiml = ghiml; st.tab = tab; st.edit = edit; st.tabs = vec![PathBuf::new()]; });
         if !desk() { ui::place_edit(tab); }
         clipcue::listen(h); // cut / copied files wait with a cue (#681)
         let _ = sh::register_drop(list as _, h as isize);
         if !glist.is_null() { let _ = sh::register_drop(glist as _, h as isize); }
-        if !pane2.is_null() { let _ = sh::register_drop(pane2 as _, h as isize); }
         if !desk() { let _ = sh::register_drop(ui::nav_window() as _, h as isize); } // drops onto the left pane's folders
         if !desk() { let _ = sh::register_tab_drop(tab as _, h as isize); } // files dropped onto a tab go to its folder
         if desk() && icons_hidden() { ShowWindow(list, SW_HIDE); }
@@ -101,7 +85,6 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         if desk() { let _ = sh::register_drop(h as _, h as isize); }
         let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { window_target() };
         load(h, start);
-        if !desk() { split::init(h, list, pane2, glist); } // restores a saved split layout
         // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
         if let Some(name) = pick { PostMessageW(h, WM_SELECT, Box::into_raw(Box::new(name)) as usize, 0); }
         if desk() {
@@ -126,13 +109,13 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             5 => nav(h, false),
             6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
             7 => { clear_shares(); ui::nav_refresh(); reload(h) }
-            8 => toggle_view(h),
-            9 => search_focus(),
+            8 if !crate::cloud::is_cloud(&cur_dir()) => toggle_view(h),
+            9 if !crate::cloud::is_cloud(&cur_dir()) => search_focus(),
             10..=14 => {
                 let (list, dir, paths) = selected();
                 match wp {
                     10 | 11 if !paths.is_empty() => match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, wp == 10 && !in_zip()); } Err(e) => warn(h, &e) },
-                    12 if !this_pc(&dir) => { paste(h, &dir); reload(h); }
+                    12 if !this_pc(&dir) && !crate::cloud::is_cloud(&dir) => { paste(h, &dir); reload(h); }
                     13 if !this_pc(&dir) && !in_zip() => {
                         let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                         if i >= 0 { SetFocus(list); put(list, LVM_EDITLABELW, i as usize, 0); }
@@ -149,10 +132,10 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     unsafe { PostMessageW(hw as HWND, ui::WM_UI, 7, 0) };
                 });
             }
-            20 if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::CLOUD) => crate::cloud::open(h),
+            20 if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::CLOUD) => load(h, PathBuf::from(ui::CLOUD)),
             20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { open_path(h, p); } } } // a folder in the left pane
-            23 => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
-            24 => new_menu(h, ui::new_menu_anchor()), // the New button's drop-down
+            23 if !crate::cloud::is_cloud(&cur_dir()) => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
+            24 if !crate::cloud::is_cloud(&cur_dir()) => new_menu(h, ui::new_menu_anchor()), // the New button's drop-down
             21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
             _ => {}
         }
@@ -210,21 +193,6 @@ pub(super) unsafe fn show_renamed((i, name): (usize, String)) {
 
 pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
         let nm = &*(lp as *const NMHDR);
-        // Fase 6 split view: the inactive pane paints from its snapshot; a click on it makes
-        // it the active pane first, then the click is handled against its rows.
-        if !desk() && split::is_inactive(nm.hwndFrom) {
-            match nm.code {
-                LVN_GETDISPINFOW => {
-                    split::inactive_dispinfo(nm.hwndFrom, lp);
-                    return 0;
-                }
-                NM_CUSTOMDRAW => return 0, // default drawing from the snapshot dispinfo
-                NM_CLICK | NM_DBLCLK | NM_RCLICK | LVN_ITEMACTIVATE | LVN_COLUMNCLICK | LVN_BEGINDRAG => {
-                    split::activate_if_inactive(h, nm.hwndFrom);
-                }
-                _ => {}
-            }
-        }
         let list = ST.with_borrow(|st| st.list);
         match nm.code {
             NM_CUSTOMDRAW if nm.hwndFrom == list && !desk() => return ui::list_draw(lp), // the rows are painted by hand
@@ -260,7 +228,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 // a request that arrives while ST is borrowed is skipped; icon extraction runs outside the borrow (#722)
                 let need_icon = ST.with(|c| {
                     let Ok(mut st) = c.try_borrow_mut() else { return None };
-                    let State { dir, rows, labels, thumbs, himl, ghiml, grouped_icons, .. } = &mut *st;
+                    let State { dir, rows, labels, thumbs, himl, grouped_icons, .. } = &mut *st;
                     let drives = this_pc(dir) && !ui::searching();
                     let i = usize::try_from(it.iItem).ok()?;
                     let n = rows.len();
@@ -282,16 +250,6 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     // the thumbnail view's own drawing dims a cut file's picture (LVIS_CUT); the details rows are painted by hand (ui.rs)
                     if it.mask & LVIF_STATE != 0 && it.stateMask & LVIS_CUT != 0 && !drives && clipcue::state(&dir.join(&r.name)) == clipcue::CUT { it.state |= LVIS_CUT; }
                     if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
-                        // Fase 6: a custom/variant icon wins for folders and programs (a photo's own thumbnail still wins for photos)
-                        let ext = Path::new(&r.name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                        if r.dir || matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr") {
-                            let (path, is_dir, grouped) = (dir.join(&r.name), r.dir, *grouped_icons);
-                            let himl = if grouped { *ghiml } else { *himl };
-                            if let Some(idx) = custom_thumb_index(list, himl, &path, is_dir, grouped) {
-                                it.iImage = idx;
-                                return None;
-                            }
-                        }
                         if r.thumb == -2 {
                             r.thumb = -1;
                             if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
@@ -564,10 +522,6 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
     if sc::is_modifier_vk(vk) {
         return false;
     }
-    if vk == 0x1B && search_running() {
-        cancel_search(); // the hits already shown stay; the walk stops
-        return true;
-    }
     if vk == 0x1B && jobs::busy() {
         jobs::cancel();
         return true;
@@ -620,26 +574,6 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
             _ => return false,
         }
         return true;
-    }
-    if !desk() && mods == 0 && vk == 0x75 {
-        split::switch_pane(h); // F6: the other pane becomes active
-        return true;
-    }
-    if !desk() && mods == (sc::MOD_CONTROL | sc::MOD_SHIFT) {
-        match vk {
-            0x44 => { split::toggle(h); return true; } // Ctrl+Shift+D: split view on/off
-            0xDB => { split::nudge_ratio(h, -50); return true; } // Ctrl+Shift+[ / ]: the divider
-            0xDD => { split::nudge_ratio(h, 50); return true; }
-            0x52 if !paths.is_empty() && !in_zip() => { batch::open(h, &dir, &paths); return true; } // Ctrl+Shift+R: batch rename
-            _ => {}
-        }
-    }
-    if !desk() && mods == (sc::MOD_CONTROL | sc::MOD_ALT) {
-        match vk {
-            0x43 if split::is_on() => { split::to_other_pane(h, false); return true; } // Ctrl+Alt+C: copy to the other pane
-            0x4D if split::is_on() => { split::to_other_pane(h, true); return true; } // Ctrl+Alt+M: move to the other pane
-            _ => {}
-        }
     }
     if mods == sc::MOD_SHIFT && vk == 0x2E && !paths.is_empty() && !in_zip() {
         // permanent delete: ask first (like Explorer), then background, multi-threaded, so a huge folder never freezes the UI

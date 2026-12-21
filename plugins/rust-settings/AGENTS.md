@@ -47,7 +47,10 @@ the next file gets a fresh helper). Paint's other look data (theme gallery, colo
 editor preview, current style) is a snapshot the background stage builds and posts with
 its rows (`look::build_snapshot`/`install_snapshot`; `refresh_snapshot` only after this
 window itself changes the look); paint only looks it up, with a plain placeholder card
-before the first stage. Workshop `project.json` files are read by a
+before the first stage. IDesktopWallpaper is never touched in this process either:
+monitor ids, picture mode and per-display pictures go through a `--wallpaper` helper
+copy (3 s timeout, cached ids, a changed answer re-reads the page), because the shell
+object faulting in-process killed the window on every Personalization open (run107). Workshop `project.json` files are read by a
 small bounded scanner in `live.rs`, never WinRT/COM in-process, and folder enumeration is
 bounded with a shortened-list row when it cuts. Release builds abort on panic, so the
 background reads are kept panic-free rather than relying on `catch_unwind`.

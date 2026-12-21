@@ -60,6 +60,7 @@ use windows_sys::Win32::{
 type Rgb = (u8, u8, u8);
 // Colours of the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 use winrust_common::content;
+use winrust_common::control::{self, Hit, HitKind};
 use winrust_common::style::{pal, style, ui_face};
 fn cr(c: u32) -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
@@ -197,6 +198,65 @@ fn labels(path: &str) -> (String, String) {
     } else {
         (file.to_string(), dir.to_string())
     }
+}
+
+/// What an instant row is in the global ranking: a Windows Settings page or a Control Panel applet
+/// is a setting, everything else quick (calculator, kill, a mod command, a known tool) a command.
+fn quick_kind(act: &str) -> HitKind {
+    match act.strip_prefix("run:") {
+        Some(cmd) if cmd.to_lowercase().starts_with("ms-settings:") || cmd.to_lowercase().ends_with(".cpl") => HitKind::Setting,
+        _ => HitKind::Command,
+    }
+}
+
+/// One settings hit as an instant row. The existing `run:` action carries it: a quoted
+/// rust-settings.exe (where the installer puts it, as topbar and `settings::open` look for it)
+/// plus the page slug, which rust-settings resolves through `settings_nav::resolve_route`
+/// (a sub-page opens on its legacy parent page). No new action format.
+fn setting_row(exe: &std::path::Path, hit: &winrust_common::settings_nav::SearchHit) -> String {
+    let info = hit.page.info();
+    quick::row(&hit.label, &format!("{} \u{00B7} {}", info.category.label(), hit.page.label()), info.category.glyph(), &format!("run:\"{}\" {}", exe.display(), info.slug))
+}
+
+/// Settings pages matching `q` (at most five), as instant rows, with their pages so a quick
+/// `ms-settings:` row for a page already shown is not shown twice. Empty when rust-settings is
+/// not installed (the row could only fail) and under three characters, like the known-command
+/// and mod rows of `quick::answers`: one letter must not push apps and files off the card.
+fn settings_rows(q: &str) -> (Vec<String>, Vec<winrust_common::settings_nav::PageId>) {
+    if q.trim().chars().count() < 3 {
+        return (vec![], vec![]);
+    }
+    let Some(exe) = std::env::var_os("ProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"rust-settings\rust-settings.exe")).filter(|p| p.is_file()) else {
+        return (vec![], vec![]);
+    };
+    let hits = winrust_common::settings_nav::search(q, 5);
+    (hits.iter().map(|h| setting_row(&exe, h)).collect(), hits.iter().map(|h| h.page).collect())
+}
+
+/// The one ranked list under the pins: every source's rows as `Hit`s (the row itself is the key,
+/// so dedup collapses repeats and the winning key is the row to show, byte for byte), ordered by
+/// `control::merge_search` instead of source by source. Title and subtitle are the shown ones
+/// (`labels`, which reads `quick::split` for instant rows); the query rides at the end of the
+/// scoring subtitle as a floor, because each source already matched its rows its own way (a
+/// calculator expression, the `kill ` prefix, a mod's own search, a setting keyword, an app's
+/// initials or its words in the other order) and merge_search must rank those, not filter them
+/// out again for not containing the query in the shown text. The calculator and kill rows are
+/// the typed command itself, so their scoring title starts with it and an exact file name still
+/// beats them, a mere prefix does not.
+fn ranked(q: &str, rows: Vec<(String, HitKind, u32)>) -> Vec<String> {
+    let hits: Vec<Hit> = rows
+        .into_iter()
+        .map(|(row, kind, uses)| {
+            let (title, subtitle) = labels(&row);
+            let title = match quick::split(&row) {
+                Some((t, .., act)) if act.starts_with("kill:") || (act.starts_with("copy:") && t.starts_with("= ")) => format!("{q} {t}"),
+                _ => title,
+            };
+            Hit { kind, title, subtitle: format!("{subtitle} {q}"), key: row, last_used: 0, uses }
+        })
+        .collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    control::merge_search(q, &hits, now, 0).into_iter().map(|s| s.hit.key).collect()
 }
 
 /// (title, subtitle) for a Run mode row.
@@ -368,17 +428,44 @@ unsafe fn refresh(h: HWND) {
         let pins = winrust_common::search::pins();
         let n = found.iter().take_while(|p| winrust_common::search::is_pinned(&pins, p)).count();
         let mut res: Vec<String> = found.drain(..n).collect();
-        // apps next, Start Menu shortcuts and Apps folder entries ranked together: Store apps (the new Outlook, Settings,
-        // Calculator) have no file whose name is the app's, so only the Apps folder finds them. Among equally good
-        // matches the ones launched more often (here or from Start) lead. A pinned one leads them all.
+        // Under the pins one ranked list (see `ranked`): apps (Start Menu shortcuts and Apps folder entries
+        // together: Store apps like the new Outlook, Settings, Calculator have no file whose name is the app's,
+        // so only the Apps folder finds them; launched-more-often counts as their uses), instant rows, settings
+        // pages, script-mod rows and the files left in `found`. A pinned app leads them all, with the pins.
         let catalog = winrust_common::apps::catalog(); // read before the counts are held: the first read takes a second
-        let apps = winrust_common::usage::with(|used| winrust_common::apps::app_rows_by(&mut found, &catalog, &q, |n| used.get(n).copied().unwrap_or(0)));
-        let (pinned_apps, apps): (Vec<String>, Vec<String>) = apps.into_iter().partition(|p| winrust_common::search::is_pinned(&pins, p));
-        res.extend(pinned_apps);
-        res.extend(apps);
-        res.extend(quick::answers(&q, &mods, winrust_common::proc::list));
-        res.extend(mods_rt::search_rows(&q, &scripts));
-        res.extend(found);
+        let apps = winrust_common::usage::with(|used| {
+            let rows = winrust_common::apps::app_rows_by(&mut found, &catalog, &q, |n| used.get(n).copied().unwrap_or(0));
+            rows.into_iter()
+                .map(|p| {
+                    let uses = winrust_common::apps::usage_name(&p, winrust_common::apps::name_of).and_then(|n| used.get(&n).copied()).unwrap_or(0);
+                    (p, uses)
+                })
+                .collect::<Vec<_>>()
+        });
+        let (pinned_apps, apps): (Vec<_>, Vec<_>) = apps.into_iter().partition(|(p, _)| winrust_common::search::is_pinned(&pins, p));
+        res.extend(pinned_apps.into_iter().map(|(p, _)| p));
+        let (setting_rows, setting_pages) = settings_rows(&q);
+        // a settings page already shown as a rust-settings row is not shown again as its Windows Settings row
+        let quick_rows: Vec<String> = quick::answers(&q, &mods, winrust_common::proc::list)
+            .into_iter()
+            .filter(|r| {
+                !quick::split(r).is_some_and(|(.., act)| {
+                    act.strip_prefix("run:")
+                        .filter(|cmd| cmd.to_lowercase().starts_with("ms-settings:"))
+                        .and_then(winrust_common::settings_nav::resolve_route)
+                        .is_some_and(|page| setting_pages.contains(&page))
+                })
+            })
+            .collect();
+        let mut rows: Vec<(String, HitKind, u32)> = apps.into_iter().map(|(p, uses)| (p, HitKind::App, uses)).collect();
+        rows.extend(quick_rows.into_iter().map(|r| {
+            let kind = quick::split(&r).map_or(HitKind::Command, |(.., act)| quick_kind(act));
+            (r, kind, 0)
+        }));
+        rows.extend(setting_rows.into_iter().map(|r| (r, HitKind::Setting, 0)));
+        rows.extend(mods_rt::search_rows(&q, &scripts).into_iter().map(|r| (r, HitKind::Command, 0)));
+        rows.extend(found.into_iter().map(|p| (p, HitKind::File, 0)));
+        res.extend(ranked(&q, rows));
         if QUERY_SEQ.load(SeqCst) == seq {
             *ANSWER.lock().unwrap() = Some((seq, res));
             unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
@@ -2481,6 +2568,42 @@ mod tests {
         assert!(purge_working_hint(NONE, Action::SearchWinS.default()).contains("Win+S"));
         let off = purge_working_hint(NONE, NONE);
         assert!(!off.contains("Alt+Space") && !off.contains("Win+S") && !off.contains("none"), "{off}");
+    }
+
+    #[test]
+    fn ranked_orders_sources_together_and_keeps_source_matched_rows() {
+        let app = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Notes.lnk".to_string();
+        let file = r"D:\docs\notes.txt".to_string();
+        let setting = quick::row("Notes", "System \u{00B7} Notes", "\u{E713}", "run:ms-settings:notes");
+        let command = quick::row("Notes command", "Mod", "\u{EA86}", "run:notes");
+        let out = ranked(
+            "notes",
+            vec![(file.clone(), HitKind::File, 0), (command.clone(), HitKind::Command, 0), (setting.clone(), HitKind::Setting, 0), (app.clone(), HitKind::App, 0), (file.clone(), HitKind::File, 0)],
+        );
+        assert_eq!(out, vec![app, setting, command, file], "exact app, exact setting, prefix command, prefix file; the repeated file dedups");
+        // a calculator expression and a mod's own search row contain no query in the shown text: ranked, not filtered out
+        let calc = quick::row("= 4", "Calculator", "\u{E8EF}", "copy:4");
+        let named = r"D:\docs\2+2 notes.txt".to_string();
+        assert_eq!(ranked("2+2", vec![(named.clone(), HitKind::File, 0), (calc.clone(), HitKind::Command, 0)]), vec![calc, named]);
+        let weather = quick::row("Sunny, 30C", "Mod Weather", "\u{EA86}", "sopen:https://example.com");
+        assert_eq!(ranked("weather", vec![(weather.clone(), HitKind::Command, 0)]), vec![weather]);
+        // uses lift an app among near equals
+        let a = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Code Alpha.lnk".to_string();
+        let b = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Code Beta.lnk".to_string();
+        assert_eq!(ranked("code", vec![(a.clone(), HitKind::App, 0), (b.clone(), HitKind::App, 50)]), vec![b, a]);
+    }
+
+    #[test]
+    fn quick_rows_classify_settings_and_commands() {
+        assert_eq!(quick_kind("run:ms-settings:display"), HitKind::Setting);
+        assert_eq!(quick_kind("run:desk.cpl"), HitKind::Setting);
+        assert_eq!(quick_kind("run:regedit"), HitKind::Command);
+        assert_eq!(quick_kind("copy:4"), HitKind::Command);
+        assert!(settings_rows("di").0.is_empty(), "under three characters no settings rows");
+        let hit = winrust_common::settings_nav::search("display", 5).into_iter().next().unwrap();
+        let row = setting_row(std::path::Path::new(r"C:\Program Files\rust-settings\rust-settings.exe"), &hit);
+        assert_eq!(quick::split(&row).map(|x| x.3), Some(r#"run:"C:\Program Files\rust-settings\rust-settings.exe" display"#));
+        assert_eq!(command_parts(quick::split(&row).unwrap().3.strip_prefix("run:").unwrap()), (r"C:\Program Files\rust-settings\rust-settings.exe".to_string(), "display".to_string()));
     }
 
     #[test]

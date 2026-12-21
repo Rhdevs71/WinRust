@@ -193,6 +193,11 @@ pub fn user_themes_in(dir: &Path) -> Vec<(String, ThemeFile)> {
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wrtheme")))
         .filter_map(|p| {
             let stem = p.file_stem()?.to_string_lossy().into_owned();
+            // a theme is a few hundred bytes; a giant file in the folder must
+            // not be read whole on every Personalization open (import cap)
+            if std::fs::metadata(&p).map_or(true, |m| m.len() > 64 * 1024) {
+                return None;
+            }
             let mut t = ThemeFile::parse(&std::fs::read_to_string(&p).ok()?);
             if t.name.is_empty() { t.name = stem.clone(); }
             Some((stem, t))
@@ -435,6 +440,8 @@ mod tests {
         let big = dir.join("big.wrtheme");
         std::fs::write(&big, vec![b'x'; 64 * 1024 + 1]).unwrap();
         assert!(import_file(&big).is_err());
+        // and listing the folder skips it instead of reading it whole
+        assert!(user_themes_in(&dir).iter().all(|(stem, _)| stem != "big"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

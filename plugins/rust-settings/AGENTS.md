@@ -29,6 +29,10 @@ shell, no strings run as commands.
 Row values are read when a page is built (`dynamic()`), never in paint: a hover/scroll animation
 repaints at the display's rate, and the old paint-time reads (QueryDisplayConfig, COM endpoint
 activation, registry, the live-wallpaper file) were the lag. `pages()` is titles only; the 4 s
-timer re-reads only the pages that change by themselves.
+timer re-reads only the pages that change by themselves. The Apps list and its icons are
+read/extracted on a background thread (`load_apps_async`, result as `WM_APPS`, loading row
+meanwhile); paint never extracts an icon, and an uninstall click starts its uninstaller in
+the background and reports through `note()` — no full page re-read for the click. Menu and
+startup switches flip their row in place instead of re-enumerating the registry.
 
 A page that has no own implementation opens Windows' Settings page (`common::settings`), which works only while Explorer is the shell.

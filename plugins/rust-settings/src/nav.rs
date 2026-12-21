@@ -150,10 +150,32 @@ pub(super) fn side_layout(items: &[SideItem], cw: i32, dpi: i32) -> Vec<RECT> {
         .collect()
 }
 
+/// The bottom of the last sidebar line (device px), without building the
+/// whole layout: paint and the wheel handler ask on every frame and step.
+fn side_end(items: &[SideItem], dpi: i32) -> i32 {
+    let p = |v: i32| v * dpi / 96;
+    p(SIDE_TOP) + items.iter().map(|item| p(match item { SideItem::Group(_) => SIDE_HEAD, SideItem::Page { .. } => SIDE_ROW })).sum::<i32>()
+}
+
 /// The most the sidebar can be scrolled in a client area `ch` px high (logical px).
 pub(super) fn side_max_scroll(items: &[SideItem], cw: i32, ch: i32, dpi: i32) -> i32 {
-    let end = side_layout(items, cw, dpi).last().map_or(0, |r| r.bottom);
+    let _ = cw;
+    let end = if items.is_empty() { 0 } else { side_end(items, dpi) };
     ((end + 16 * dpi / 96 - ch) * 96 / dpi.max(1)).max(0)
+}
+
+/// The rectangle of sidebar line `i`, not scrolled (device px).
+pub(super) fn side_rect(items: &[SideItem], cw: i32, dpi: i32, i: usize) -> Option<RECT> {
+    let p = |v: i32| v * dpi / 96;
+    let mut y = p(SIDE_TOP);
+    for (j, item) in items.iter().enumerate() {
+        let h = p(match item { SideItem::Group(_) => SIDE_HEAD, SideItem::Page { .. } => SIDE_ROW });
+        if j == i {
+            return Some(RECT { left: p(8), top: y, right: side_width(cw, dpi) - p(8), bottom: y + h });
+        }
+        y += h;
+    }
+    None
 }
 
 /// The sidebar line under the pointer, if it is a page line.
@@ -162,16 +184,22 @@ pub(super) fn side_at(a: &App, cw: i32, x: i32, y: i32) -> Option<usize> {
         return None;
     }
     let y = y + a.side_scroll * a.dpi / 96;
-    side_layout(&a.side_items, cw, a.dpi)
-        .iter()
-        .position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-        .filter(|&i| matches!(a.side_items[i], SideItem::Page { .. }))
+    let p = |v: i32| v * a.dpi / 96;
+    let (mut top, right) = (p(SIDE_TOP), side_width(cw, a.dpi) - p(8));
+    for (i, item) in a.side_items.iter().enumerate() {
+        let h = p(match item { SideItem::Group(_) => SIDE_HEAD, SideItem::Page { .. } => SIDE_ROW });
+        if x >= p(8) && x < right && y >= top && y < top + h {
+            return matches!(item, SideItem::Page { .. }).then_some(i);
+        }
+        top += h;
+    }
+    None
 }
 
 /// The star zone at the right end of a sidebar page line.
 pub(super) fn side_star_at(a: &App, cw: i32, x: i32, y: i32) -> Option<usize> {
     let i = side_at(a, cw, x, y)?;
-    let r = side_layout(&a.side_items, cw, a.dpi)[i];
+    let r = side_rect(&a.side_items, cw, a.dpi, i)?;
     (x >= r.right - 32 * a.dpi / 96).then_some(i)
 }
 

@@ -1556,6 +1556,60 @@ pub enum Corner {
     BottomRight,
 }
 
+/// What a hot corner does when the pointer rests in it. `Off` leaves that corner alone;
+/// the macOS actions only fire while their own switch is also on, so a corner can be
+/// assigned before the feature itself is enabled and stays harmless until then.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HotCornerAction {
+    #[default]
+    Off,
+    Desktop,
+    Settings,
+    Start,
+    MissionControl,
+    Launchpad,
+    Spotlight,
+    StageManager,
+}
+
+impl HotCornerAction {
+    pub const ALL: [HotCornerAction; 8] = [
+        HotCornerAction::Off,
+        HotCornerAction::Desktop,
+        HotCornerAction::Settings,
+        HotCornerAction::Start,
+        HotCornerAction::MissionControl,
+        HotCornerAction::Launchpad,
+        HotCornerAction::Spotlight,
+        HotCornerAction::StageManager,
+    ];
+    pub fn parse(v: &str) -> Option<HotCornerAction> {
+        Some(match v.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => HotCornerAction::Off,
+            "desktop" => HotCornerAction::Desktop,
+            "settings" => HotCornerAction::Settings,
+            "start" => HotCornerAction::Start,
+            "mission-control" | "mission" => HotCornerAction::MissionControl,
+            "launchpad" => HotCornerAction::Launchpad,
+            "spotlight" => HotCornerAction::Spotlight,
+            "stage-manager" | "stage" => HotCornerAction::StageManager,
+            _ => return None,
+        })
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotCornerAction::Off => "off",
+            HotCornerAction::Desktop => "desktop",
+            HotCornerAction::Settings => "settings",
+            HotCornerAction::Start => "start",
+            HotCornerAction::MissionControl => "mission-control",
+            HotCornerAction::Launchpad => "launchpad",
+            HotCornerAction::Spotlight => "spotlight",
+            HotCornerAction::StageManager => "stage-manager",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Edge {
     Left,
@@ -2553,6 +2607,24 @@ pub struct PersonalConfig {
     pub icon_roundness_pct: u8,
     pub macos_frosted_glass: bool,
     pub frost_intensity_pct: u8,
+    // per-corner hot corner actions (defaults keep the original four corners)
+    pub hot_corner_top_left: HotCornerAction,
+    pub hot_corner_top_right: HotCornerAction,
+    pub hot_corner_bottom_left: HotCornerAction,
+    pub hot_corner_bottom_right: HotCornerAction,
+    // desktop glass widgets, one switch each; placement/lock/monitor live with the
+    // card itself (topbar-widgets.txt), these switches only decide that it shows
+    pub widget_clock: bool,
+    pub widget_calendar: bool,
+    pub widget_weather: bool,
+    pub widget_agenda: bool,
+    pub widget_network: bool,
+    /// Place for the weather widget when the bar's own weather place is empty:
+    /// a city name or "lat,lon". Empty fetches nothing.
+    pub weather_place: String,
+    // dock folder stacks: one dock cell per folder (first four), empty = Downloads
+    pub macos_dock_stacks: bool,
+    pub stack_folders: Vec<String>,
 }
 
 impl Default for PersonalConfig {
@@ -2620,6 +2692,18 @@ impl Default for PersonalConfig {
             icon_roundness_pct: 100,
             macos_frosted_glass: false,
             frost_intensity_pct: 60,
+            hot_corner_top_left: HotCornerAction::Desktop,
+            hot_corner_top_right: HotCornerAction::Settings,
+            hot_corner_bottom_left: HotCornerAction::Start,
+            hot_corner_bottom_right: HotCornerAction::Desktop,
+            widget_clock: false,
+            widget_calendar: false,
+            widget_weather: false,
+            widget_agenda: false,
+            widget_network: false,
+            weather_place: String::new(),
+            macos_dock_stacks: false,
+            stack_folders: Vec::new(),
         }
     }
 }
@@ -2640,6 +2724,34 @@ impl PersonalConfig {
             preset.night_warm_k = Some(self.night_warm_kelvin);
         }
         Some(preset)
+    }
+
+    /// The action assigned to one corner.
+    pub fn hot_corner_action(&self, corner: Corner) -> HotCornerAction {
+        match corner {
+            Corner::TopLeft => self.hot_corner_top_left,
+            Corner::TopRight => self.hot_corner_top_right,
+            Corner::BottomLeft => self.hot_corner_bottom_left,
+            Corner::BottomRight => self.hot_corner_bottom_right,
+        }
+    }
+
+    /// Any macOS surface switched on (dock, menu bar, overlays, widgets, stacks):
+    /// the bar only builds windows/timers for these while this is true.
+    pub fn any_macos_surface(&self) -> bool {
+        self.macos_dock_magnification
+            || self.macos_menu_bar
+            || self.macos_mission_control
+            || self.macos_launchpad
+            || self.macos_spotlight
+            || self.macos_stage_manager
+            || self.macos_genie
+            || self.macos_dock_stacks
+            || self.widget_clock
+            || self.widget_calendar
+            || self.widget_weather
+            || self.widget_agenda
+            || self.widget_network
     }
 
     /// Serialise to the tolerant `key=value` text form. This is also the backup format:
@@ -2771,6 +2883,22 @@ impl PersonalConfig {
         kv("icon-roundness", self.icon_roundness_pct.to_string());
         kv("macos-frosted-glass", b(self.macos_frosted_glass).into());
         kv("frost-intensity", self.frost_intensity_pct.to_string());
+        kv("hot-corner-top-left", self.hot_corner_top_left.as_str().into());
+        kv("hot-corner-top-right", self.hot_corner_top_right.as_str().into());
+        kv("hot-corner-bottom-left", self.hot_corner_bottom_left.as_str().into());
+        kv("hot-corner-bottom-right", self.hot_corner_bottom_right.as_str().into());
+        kv("widget-clock", b(self.widget_clock).into());
+        kv("widget-calendar", b(self.widget_calendar).into());
+        kv("widget-weather", b(self.widget_weather).into());
+        kv("widget-agenda", b(self.widget_agenda).into());
+        kv("widget-network", b(self.widget_network).into());
+        if !self.weather_place.is_empty() {
+            kv("weather-place", esc(&self.weather_place));
+        }
+        kv("macos-dock-stacks", b(self.macos_dock_stacks).into());
+        for folder in &self.stack_folders {
+            kv("stack-folder", esc(folder));
+        }
         out
     }
 
@@ -2987,6 +3115,39 @@ impl PersonalConfig {
                 "frost-intensity" => {
                     if let Ok(v) = value.parse::<u8>() {
                         cfg.frost_intensity_pct = v.min(100);
+                    }
+                }
+                "hot-corner-top-left" => {
+                    if let Some(a) = HotCornerAction::parse(value) {
+                        cfg.hot_corner_top_left = a;
+                    }
+                }
+                "hot-corner-top-right" => {
+                    if let Some(a) = HotCornerAction::parse(value) {
+                        cfg.hot_corner_top_right = a;
+                    }
+                }
+                "hot-corner-bottom-left" => {
+                    if let Some(a) = HotCornerAction::parse(value) {
+                        cfg.hot_corner_bottom_left = a;
+                    }
+                }
+                "hot-corner-bottom-right" => {
+                    if let Some(a) = HotCornerAction::parse(value) {
+                        cfg.hot_corner_bottom_right = a;
+                    }
+                }
+                "widget-clock" => flag(&mut cfg.widget_clock),
+                "widget-calendar" => flag(&mut cfg.widget_calendar),
+                "widget-weather" => flag(&mut cfg.widget_weather),
+                "widget-agenda" => flag(&mut cfg.widget_agenda),
+                "widget-network" => flag(&mut cfg.widget_network),
+                "weather-place" => cfg.weather_place = unesc(value).chars().take(80).collect(),
+                "macos-dock-stacks" => flag(&mut cfg.macos_dock_stacks),
+                "stack-folder" => {
+                    let folder = unesc(value);
+                    if !folder.trim().is_empty() && cfg.stack_folders.len() < 8 {
+                        cfg.stack_folders.push(folder);
                     }
                 }
                 _ => {}
@@ -3784,6 +3945,17 @@ mod tests {
         });
         cfg.macos_dock_magnification = true;
         cfg.macos_frosted_glass = true;
+        cfg.hot_corners = true;
+        cfg.hot_corner_top_left = HotCornerAction::MissionControl;
+        cfg.hot_corner_top_right = HotCornerAction::Spotlight;
+        cfg.hot_corner_bottom_left = HotCornerAction::Off;
+        cfg.hot_corner_bottom_right = HotCornerAction::Launchpad;
+        cfg.widget_clock = true;
+        cfg.widget_agenda = true;
+        cfg.widget_network = true;
+        cfg.weather_place = "Jakarta".into();
+        cfg.macos_dock_stacks = true;
+        cfg.stack_folders = vec![r"C:\Users\x\Downloads".into(), r"D:\Kerja, penting".into()];
         let text = cfg.to_text();
         assert_eq!(PersonalConfig::from_text(&text), cfg, "roundtrip via:\n{text}");
     }
@@ -3807,5 +3979,20 @@ mod tests {
         let imported = ThemePackage::import_text(&pkg.export_text()).unwrap();
         assert_eq!(imported, pkg);
         assert!(ThemePackage::import_text("scheduled-theme=1\n").is_err());
+    }
+
+    #[test]
+    fn macos_surfaces_default_off_and_corner_actions_parse() {
+        let cfg = PersonalConfig::default();
+        assert!(!cfg.any_macos_surface());
+        assert_eq!(cfg.hot_corner_action(Corner::TopLeft), HotCornerAction::Desktop);
+        assert_eq!(HotCornerAction::parse("mission-control"), Some(HotCornerAction::MissionControl));
+        assert_eq!(HotCornerAction::parse("stage"), Some(HotCornerAction::StageManager));
+        assert_eq!(HotCornerAction::parse("ngawur"), None);
+        for a in HotCornerAction::ALL {
+            assert_eq!(HotCornerAction::parse(a.as_str()), Some(a));
+        }
+        let on = PersonalConfig::from_text("widget-weather=1\nmacos-menu-bar=1\n");
+        assert!(on.any_macos_surface() && on.widget_weather && on.macos_menu_bar);
     }
 }

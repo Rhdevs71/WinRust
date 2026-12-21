@@ -135,7 +135,7 @@ pub(super) fn listed(op: Op) -> bool {
 /// `listed` without asking the system: paint uses this (the topology row only opens its list
 /// with a second display, but paint must not run QueryDisplayConfig to draw a chevron).
 pub(super) fn listed_static(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Topology)
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Topology | Op::Dns(_))
         || extra::listed(op)
 }
 
@@ -168,19 +168,33 @@ pub(super) fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
             (display::Topo::ALL.iter().map(|&t| topo_name(t).to_string()).collect(), display::Topo::ALL.iter().position(|&t| Some(t) == cur))
         }
         Op::OutDev | Op::InDev => {
-            let d = audio::devices(matches!(op, Op::InDev));
-            (d.iter().map(|d| d.name.clone()).collect(), d.iter().position(|d| d.default))
+            // the worker's last device list; opening this list enumerates nothing
+            let st = audio::state();
+            let d = if matches!(op, Op::InDev) { &st.inputs } else { &st.outputs };
+            (d.iter().map(|d| d.1.clone()).collect(), d.iter().position(|d| d.2))
         }
         Op::AppOut(pid) => {
             // Default first (clears the per-app route), then every active output device
-            let d = audio::devices(false);
-            let cur = audio::app_output(pid);
-            let at = cur.as_ref().and_then(|id| d.iter().position(|x| &x.id == id)).map(|i| i + 1).unwrap_or(0);
-            let mut names = vec![t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", cs: "Výchozí", ko: "기본값").to_string()];
-            names.extend(d.iter().map(|x| x.name.clone()));
+            let st = audio::state();
+            let cur = st.routed.iter().find(|(p, _)| *p == pid).and_then(|(_, id)| id.as_ref());
+            let at = cur.and_then(|id| st.outputs.iter().position(|x| &x.0 == id)).map(|i| i + 1).unwrap_or(0);
+            let mut names = vec![t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", cs: "Výchozí", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string()];
+            names.extend(st.outputs.iter().map(|x| x.1.clone()));
             (names, Some(at))
         }
         Op::Night => (night_labels(), ext::NIGHT_STEPS.iter().position(|&k| k == ext::night_kelvin())),
+        Op::Dns(key) => {
+            let a = net::adapter_by_key(key)?;
+            let mut items = vec![net::dns_automatic_text()];
+            items.extend(net::DNS_PRESETS.iter().map(|(name, v4, _)| format!("{name} · {}", v4[0])));
+            items.push(t!("Вручную…", "Manual…", ja: "手動…", pt: "Manual…", zh: "手动…", cs: "Ručně…", es: "Manual…", de: "Manuell…", fr: "Manuel…", tr: "Elle…", tw: "手動…", ko: "수동…").into());
+            let cur = match &a.dns_manual {
+                Some(m) if m.is_empty() => Some(0),
+                Some(m) => Some(net::dns_preset(m).map_or(4, |i| i + 1)),
+                None => None,
+            };
+            (items, cur)
+        }
         Op::Plan => power::plans(),
         Op::Screen => power::timeouts(power::Timeout::Screen),
         Op::Sleep => power::timeouts(power::Timeout::Sleep),
@@ -270,14 +284,33 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             }
         }
         (Op::OutDev | Op::InDev, _) => {
-            if let Some(d) = audio::devices(matches!(op, Op::InDev)).get(i) {
-                audio::set_default(&d.id);
+            let st = audio::state();
+            let d = if matches!(op, Op::InDev) { &st.inputs } else { &st.outputs };
+            if let Some(d) = d.get(i) {
+                audio::set_default(&d.0);
+                audio::refresh_async(true);
             }
         }
         (Op::AppOut(pid), _) => {
-            let id = if i == 0 { String::new() } else { audio::devices(false).get(i - 1).map(|d| d.id.clone()).unwrap_or_default() };
-            if (i == 0 || !id.is_empty()) && !audio::set_app_output(pid, &id) {
-                note(t!("Не удалось изменить, где играет это приложение. Включите в нём звук и попробуйте ещё раз.", "Could not change where this app plays. Start playing sound in it, then try again.", ja: "このアプリの再生先を変更できませんでした。アプリで音を再生してから、もう一度お試しください。", pt: "Não foi possível mudar onde este app toca. Comece a tocar som nele e tente de novo.", zh: "无法更改此应用的播放位置。请先在应用中播放声音，然后重试。", cs: "Nepodařilo se změnit, kde tato aplikace hraje. Spusťte v ní zvuk a zkuste to znovu.", es: "No se pudo cambiar dónde suena esta app. Reproduce sonido en ella y vuelve a intentarlo.", de: "Der Wiedergabeort dieser App konnte nicht geändert werden. Starten Sie darin Ton und versuchen Sie es erneut.", fr: "Impossible de changer où cette app joue. Lancez du son dedans, puis réessayez.", tr: "Bu uygulamanın nerede çalacağı değiştirilemedi. Uygulamada ses başlatıp yeniden deneyin.", tw: "無法變更此應用程式的播放位置。請先在其中播放聲音，再試一次。", ko: "이 앱이 재생되는 위치를 바꾸지 못했습니다. 앱에서 소리를 재생한 뒤 다시 시도하세요.").to_string());
+            // the undocumented call runs in the helper, in the background;
+            // its outcome is reported there and the page re-reads after it
+            let st = audio::state();
+            let id = if i == 0 { Some("-".to_string()) } else { st.outputs.get(i - 1).map(|d| d.0.clone()) };
+            if let Some(id) = id {
+                audio::set_app_output_async(pid, id);
+            }
+        }
+        (Op::Dns(key), _) => {
+            if let Some(a) = net::adapter_by_key(key) {
+                match i {
+                    0 => net::apply_dns_async(a.guid, a.name, vec![]),
+                    1..=3 => {
+                        let (_, v4, v6) = net::DNS_PRESETS[i - 1];
+                        let servers: Vec<std::net::IpAddr> = v4.iter().chain(v6.iter()).filter_map(|s| s.parse().ok()).collect();
+                        net::apply_dns_async(a.guid, a.name, servers);
+                    }
+                    _ => unsafe { open_prompt(hwnd, Prompt::Dns(a.guid, a.name)) },
+                }
             }
         }
         (Op::Night, _) => ext::set_night(ext::NIGHT_STEPS.get(i).copied().unwrap_or(0)),
@@ -327,9 +360,10 @@ pub(super) fn pick_geom(a: &App, cw: i32, ch: i32) -> Option<(RECT, usize, bool)
 /// The list item under (x, y), as an index into its items.
 pub(super) fn pick_item(a: &App, cw: i32, ch: i32, x: i32, y: i32) -> Option<usize> {
     let (r, n, _) = pick_geom(a, cw, ch)?;
-    let row = a.dpi * PICK_ROW / 96;
+    let row = (a.dpi * PICK_ROW / 96).max(1);
     let pad = a.dpi * 6 / 96;
-    (x >= r.left && x < r.right && y >= r.top + pad && y < r.top + pad + row * n as i32).then(|| a.pick.as_ref().unwrap().top + ((y - r.top - pad) / row) as usize)
+    let top = a.pick.as_ref()?.top;
+    (row > 0 && x >= r.left && x < r.right && y >= r.top + pad && y < r.top + pad + row * n as i32).then(|| top + ((y - r.top - pad) / row) as usize)
 }
 
 pub(super) fn night_labels() -> Vec<String> {
@@ -346,13 +380,6 @@ pub(super) fn night_labels() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn out_dev_text() -> String {
-    audio::default_name(false)
-}
-
-pub(super) fn in_dev_text() -> String {
-    audio::default_name(true)
-}
 
 pub(super) fn bt_on() -> Option<bool> {
     bt::state().bt

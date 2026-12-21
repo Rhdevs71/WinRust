@@ -66,6 +66,10 @@ fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
         let mut crumbs = vec![("TeleDrive".into(), PathBuf::from(CLOUD))];
         if crate::cloud::is_trash(dir) {
             crumbs.push((t!("Корзина", "Trash", ja: "ゴミ箱", pt: "Lixeira", zh: "回收站", cs: "Koš", es: "Papelera", de: "Papierkorb", fr: "Corbeille", tr: "Çöp kutusu", tw: "回收筒", ko: "휴지통").into(), PathBuf::from(CLOUD_TRASH)));
+        } else if dir.as_os_str() == CLOUD_BACKUP {
+            crumbs.push((crate::cloud::auto_backup_text().into(), PathBuf::from(CLOUD_BACKUP)));
+        } else if dir.as_os_str() == CLOUD_ACCOUNT {
+            crumbs.push((crate::cloud::account_text().into(), PathBuf::from(CLOUD_ACCOUNT)));
         }
         return crumbs;
     }
@@ -107,6 +111,9 @@ pub fn set_dpi(dpi: u32) {
 }
 
 pub fn sc(v: i32) -> i32 { (v as f32 * SCALE.get()).round() as i32 }
+
+/// The DPI scale `sc` uses, for pure layout functions that take it as a parameter.
+pub fn scale() -> f32 { SCALE.get() }
 
 fn now() -> u64 { unsafe { GetTickCount64() } }
 
@@ -573,6 +580,10 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
         return match cd.nmcd.dwDrawStage {
             CDDS_PREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
             CDDS_POSTPAINT => {
+                // Nothing of the folder list paints over the TeleDrive table.
+                if ST.with(|c| c.try_borrow().is_ok_and(|s| crate::cloud::is_cloud(&s.dir))) {
+                    return CDRF_DODEFAULT as isize;
+                }
                 let list = cd.nmcd.hdr.hwndFrom;
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(list, &mut cr);
@@ -588,6 +599,11 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     match cd.nmcd.dwDrawStage {
         CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
         CDDS_POSTPAINT => {
+            // TeleDrive draws its own table over this list and its listing here is empty
+            // by design: no dividers and no "This folder is empty" may show through it.
+            if ST.with(|c| c.try_borrow().is_ok_and(|s| crate::cloud::is_cloud(&s.dir))) {
+                return CDRF_DODEFAULT as isize;
+            }
             let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
             let mut hr: RECT = std::mem::zeroed();
             let mut top = 0;
@@ -834,6 +850,9 @@ unsafe fn grouped_icons_draw(lp: LPARAM) -> LRESULT {
     match cd.nmcd.dwDrawStage {
         CDDS_PREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
         CDDS_POSTPAINT => {
+            if ST.with(|c| c.try_borrow().is_ok_and(|s| crate::cloud::is_cloud(&s.dir))) {
+                return CDRF_DODEFAULT as isize; // TeleDrive covers this list; no headings through it
+            }
             let (list, dc) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.hdc);
             let hot = HDRHOT.get();
             for (b, band, folded) in icon_heading_bands(list) {
@@ -1890,6 +1909,10 @@ pub unsafe fn paint_status(h: HWND) {
             (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
         };
         let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
+        // On a TeleDrive tab the count comes from the TeleDrive table itself (the folder
+        // listing under it is empty), with the selection and any running transfer.
+        let cloud_status = crate::cloud::status_text();
+        let left = cloud_status.clone().unwrap_or(left);
         // Fase 6 split view: which pane is active and where the other one stands
         let left = match crate::split::other_dir() {
             Some(other) if crate::split::is_on() => format!("{}  \u{00B7}  {}: {}", left, t!("вторая панель", "other pane", ja: "もう一方のパネル", pt: "outro painel", zh: "另一个窗格", es: "otro panel", de: "anderes Fenster", fr: "autre volet", tr: "diğer bölme", tw: "另一個窗格", ko: "다른 창"), other.display()),
@@ -1905,8 +1928,9 @@ pub unsafe fn paint_status(h: HWND) {
         let f = font(12, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
-        text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
-        if !drives {
+        let left_right = if cloud_status.is_some() { strip.right - sc(14) } else { strip.right / 2 };
+        text(dc, &left, rc(strip.left + sc(14), strip.top, left_right, strip.bottom), pal().dim, DT_LEFT);
+        if !drives && cloud_status.is_none() {
             text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
         }
         SelectObject(dc, of);
@@ -2461,9 +2485,14 @@ pub fn nav_init(h: HWND) {
     if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
         v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
     }
-    // TeleDrive sits with Quick access, always visible so it can be switched on; off by default and
-    // opening the row only shows its tab (no helper process, no network) until enabled there.
-    v.push(NavItem { title: "TeleDrive".into(), path: PathBuf::from(CLOUD), glyph: "\u{E753}", cap: None });
+    // TeleDrive has its own sidebar section, always visible so it can be switched on; off by
+    // default and opening a row only shows its tab (no helper process, no network) until
+    // enabled there. All files / Auto backup / Trash / Account, as in the mockup.
+    v.push(head("TeleDrive"));
+    v.push(NavItem { title: crate::cloud::all_files_text().into(), path: PathBuf::from(CLOUD), glyph: "\u{E8B7}", cap: None });
+    v.push(NavItem { title: crate::cloud::auto_backup_text().into(), path: PathBuf::from(CLOUD_BACKUP), glyph: "\u{E895}", cap: None });
+    v.push(NavItem { title: t!("Корзина", "Trash", ja: "ゴミ箱", pt: "Lixeira", zh: "回收站", cs: "Koš", es: "Papelera", de: "Papierkorb", fr: "Corbeille", tr: "Çöp kutusu", tw: "回收筒", ko: "휴지통").into(), path: PathBuf::from(CLOUD_TRASH), glyph: "\u{E74D}", cap: None });
+    v.push(NavItem { title: crate::cloud::account_text().into(), path: PathBuf::from(CLOUD_ACCOUNT), glyph: "\u{E77B}", cap: None });
     v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
     let drives = drive_inventory();
@@ -2491,10 +2520,14 @@ pub const MAPDRIVE: &str = "::mapdrive";
 pub const CLOUD: &str = "::cloud";
 /// TeleDrive's trash, the same drive's second location.
 pub const CLOUD_TRASH: &str = "::cloud\\trash";
+/// TeleDrive's auto backup place: the same table with the side panel open.
+pub const CLOUD_BACKUP: &str = "::cloud\\backup";
+/// TeleDrive's account place: the same table with the side panel open.
+pub const CLOUD_ACCOUNT: &str = "::cloud\\account";
 
 /// A left-pane row that is an action, not a folder: no context menu, no drop target, no pinning.
 pub fn nav_sentinel(p: &Path) -> bool {
-    p.as_os_str() == MAPDRIVE || p.as_os_str() == CLOUD
+    p.as_os_str() == MAPDRIVE || crate::cloud::is_cloud(p)
 }
 
 pub fn nav_path(i: usize) -> Option<PathBuf> {

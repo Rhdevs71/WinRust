@@ -219,8 +219,107 @@ fn apps_end(n: i32) -> i32 {
 pub(crate) unsafe fn target_w() -> i32 {
     let big = 100_000;
     let l = layout(big);
-    let w = apps_end(primary_n() as i32) + divider_room() + (big - l.apps.0);
+    let n = primary_n() as i32;
+    let end = if l.stacks.1 > 0 {
+        l.stacks.0 + l.stacks.1
+    } else if n > 1 {
+        l.btn_pos(n - 1) + l.btn_width(n - 1)
+    } else {
+        apps_end(n)
+    };
+    let w = end + divider_room() + (big - l.apps.0);
     w.min(GetSystemMetrics(SM_CXSCREEN) - sc(16))
+}
+
+thread_local! {
+    static GROW: Cell<f32> = const { Cell::new(0.0) }; // extra window height while magnification is up
+    static LAST_SPREAD: Cell<f32> = const { Cell::new(0.0) }; // width the spread added last layout
+}
+
+/// Extra height the dock window currently has for magnified icons (0 at rest).
+pub(crate) fn grow_px() -> i32 {
+    GROW.get().round() as i32
+}
+
+/// Fullscreen (or the feature switched off): the dock is its resting size again at once.
+pub(crate) fn grow_reset() {
+    GROW.set(0.0);
+    LAST_SPREAD.set(0.0);
+}
+
+/// Folder stacks on the dock: (folder, label) per cell, empty while switched off.
+/// Cached by the config's stack fields: layout asks on every frame and must not stat.
+pub(crate) fn stacks() -> Vec<(std::path::PathBuf, String)> {
+    thread_local! {
+        static CACHE: RefCell<Option<((bool, Vec<String>), Vec<(std::path::PathBuf, String)>)>> = const { RefCell::new(None) };
+    }
+    let cfg = personal_ui::cfg();
+    let key = (cfg.macos_dock_stacks, cfg.stack_folders.clone());
+    if let Some(hit) = CACHE.with_borrow(|c| c.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+        return hit;
+    }
+    let out: Vec<(std::path::PathBuf, String)> = personal_ui::stack_folders()
+        .into_iter()
+        .map(|f| {
+            let label = f.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| f.to_string_lossy().into_owned());
+            (f, label)
+        })
+        .collect();
+    CACHE.with_borrow_mut(|c| *c = Some((key, out.clone())));
+    out
+}
+
+/// Width the stack cells take, divider included (0 = no stacks).
+pub(crate) fn stacks_w() -> i32 {
+    let n = stacks().len() as i32;
+    if n == 0 { 0 } else { n * cell() + divider_room() }
+}
+
+/// Magnification spread for the app cells: each cell widens by what its icon grows past
+/// the cell, so neighbours move aside instead of being covered, and the dock window
+/// widens by the total (layout/target_w). Returns (btn_x, btn_w) for buttons 0..n.
+/// Pointer away or magnification off: the resting cells, no spread.
+pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
+    let rest_cells = |spread: f32| {
+        LAST_SPREAD.set(spread);
+        ((0..n).map(|i| if i == 0 { pad() } else { a0 + (i - 1) * bw }).collect(), (0..n).map(|i| if i == 0 { cell() } else { bw }).collect())
+    };
+    let Some((max, radius)) = personal_ui::magnification() else { return rest_cells(0.0) };
+    let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
+    GetCursorPos(&mut pt);
+    let bar = BAR.load(Relaxed) as HWND;
+    if bar.is_null() || FULLSCREEN.load(Relaxed) || IsWindowVisible(bar) == 0 || GetWindowRect(bar, &mut wr) == 0 || pt.y < wr.top || pt.y >= wr.bottom || pt.x < wr.left || pt.x >= wr.right {
+        return rest_cells(0.0);
+    }
+    // pointer in resting coordinates: the grown window's left edge moved by half the spread
+    let px = (pt.x - wr.left) as f32 - LAST_SPREAD.get() / 2.0;
+    // only over the apps themselves (not the clock, tray or stacks) does the dock spread
+    let apps_end = (a0 + (n - 1).max(0) * bw) as f32;
+    if n <= 1 || px < a0 as f32 - radius || px > apps_end + radius {
+        return rest_cells(0.0);
+    }
+    let air = (bw as f32 - icon_rest()).max(sc(4) as f32);
+    let app_rest = (bw as f32 - air).max(sc(10) as f32);
+    let mut btn_x = Vec::with_capacity(n.max(0) as usize);
+    let mut btn_w = Vec::with_capacity(n.max(0) as usize);
+    let mut x = a0;
+    let mut total = 0.0f32;
+    for i in 0..n {
+        if i == 0 {
+            btn_x.push(pad());
+            btn_w.push(cell());
+            continue;
+        }
+        let cx = (a0 + (i - 1) * bw) as f32 + bw as f32 / 2.0;
+        let size = app_rest * winrust_common::personal::dock_scale(px - cx, max, radius);
+        let extra = (size + air - bw as f32).max(0.0);
+        total += extra;
+        btn_x.push(x);
+        btn_w.push(bw + extra.round() as i32);
+        x += bw + extra.round() as i32;
+    }
+    LAST_SPREAD.set(total);
+    (btn_x, btn_w)
 }
 
 pub(crate) unsafe fn width() -> i32 {
@@ -231,7 +330,7 @@ pub(crate) unsafe fn width() -> i32 {
 pub(crate) unsafe fn follow_width(hwnd: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    if cr.right != target_w() {
+    if cr.right != target_w() || cr.bottom != bar_h() + grow_px() {
         SetTimer(hwnd, 41, 1, None);
     }
 }
@@ -239,7 +338,7 @@ pub(crate) unsafe fn follow_width(hwnd: HWND) {
 pub(crate) unsafe fn width_step(hwnd: HWND) {
     KillTimer(hwnd, 41);
     let (x, w) = bar_x_w();
-    SetWindowPos(hwnd, null_mut(), x, bar_y(), w, bar_h(), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, null_mut(), x, bar_y(), w, bar_h() + grow_px(), SWP_NOZORDER | SWP_NOACTIVATE);
     InvalidateRect(hwnd, null(), 0);
     corner_place(hwnd);
 }
@@ -740,10 +839,25 @@ unsafe fn magnifier(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) {
     GdipDeleteGraphics(g);
 }
 
+/// A folder, drawn: body with a tab, tinted per stack so folders tell apart at a glance.
+pub(crate) unsafe fn folder_mark(dc: HDC, cx: f32, cy: f32, s: f32, tint: u32) {
+    let (w, h) = (s * 1.15, s * 0.88);
+    let (x, y) = (cx - w / 2.0, cy - h / 2.0);
+    fill_round(dc, x, y, w * 0.46, h * 0.30, s * 0.10, mix(tint, pal().bg, 0.25), 1.0); // the tab
+    fill_round(dc, x, y + h * 0.16, w, h * 0.84, s * 0.14, tint, 1.0); // the body
+    fill_round(dc, x + w * 0.07, y + h * 0.30, w * 0.86, h * 0.10, s * 0.05, mix(tint, rgb(255, 255, 255), 0.35), 0.8); // paper edge
+}
+
+/// The magnifier for the macOS overlays (macui.rs), same drawn shape as the dock's.
+pub(crate) unsafe fn magnifier_pub(dc: HDC, cx: i32, cy: i32, s: i32, c: u32) {
+    magnifier(dc, cx as f32, cy as f32, s as f32, c, 0.7);
+}
+
 /// An upright hairline (a divider).
-unsafe fn divider(dc: HDC, x: i32, h: i32) {
+unsafe fn divider(dc: HDC, x: i32, top: i32, bottom: i32) {
+    let h = bottom - top;
     let air = (h as f32 * 0.28).min(sc(13) as f32); // a small dock keeps a line worth the name
-    fill_round(dc, x as f32, air, sc(1).max(1) as f32, h as f32 - 2.0 * air, 0.0, pal().text, 0.2);
+    fill_round(dc, x as f32, top as f32 + air, sc(1).max(1) as f32, h as f32 - 2.0 * air, 0.0, pal().text, 0.2);
 }
 
 /// The product name of an exe ("Google Chrome"), else its file name; cached.
@@ -870,7 +984,10 @@ pub(crate) unsafe fn clock_line() -> String {
 /// Paints the bar over its glass.
 pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let [f_txt, f_small, f_glyph, _] = fonts;
-    let h = cr.bottom;
+    // the window may be taller than the resting dock (magnification): everything but the
+    // magnified icons lives in the bottom `h` px, the extra room is above them
+    let h = bar_height().min(cr.bottom);
+    let oy = cr.bottom - h;
     let _l = liquid::Span::new("    layout");
     let l = layout(cr.right);
     drop(_l);
@@ -878,11 +995,11 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let hot = HOT.get();
     let ink = pal().text;
     let rest = icon_rest();
-    let mid = h / 2;
+    let mid = oy + h / 2;
     let n = primary_n() as i32;
     let tile = |x: i32, w: i32| {
         let m = (w / 6).min(sc(4));
-        RECT { left: x + m, top: sc(3), right: x + w - m, bottom: h - sc(3) }
+        RECT { left: x + m, top: oy + sc(3), right: x + w - m, bottom: oy + h - sc(3) }
     };
     let lit = |k: i32, on: bool| hv(k, on) * 0.1 + press_t(k) * 0.07;
 
@@ -904,35 +1021,47 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         windows_mark(dc, (tx + tw / 2) as f32, mid as f32, (rest * 0.62).round(), ink, 0.9 - 0.3 * press_t(TASKVIEW));
     }
     if sw > 0 && pill {
-        let r = RECT { left: sx, top: sc(6), right: sx + sw, bottom: h - sc(6) };
+        let r = RECT { left: sx, top: oy + sc(6), right: sx + sw, bottom: oy + h - sc(6) };
         field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
         magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32, ink, 0.6);
         SelectObject(dc, f_txt);
         text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
     }
     if n > 1 {
-        divider(dc, apps_x0() - divider_room() / 2, h);
+        divider(dc, apps_x0() - divider_room() / 2, oy, oy + h);
     }
     let _a = liquid::Span::new("    apps");
 
     // the apps: a tile behind the one in front, a short line under each running one
     let a0 = apps_x0();
-    let apps_limit = (l.apps.0 - divider_room()).max(a0);
+    let apps_limit = if l.stacks.1 > 0 { (l.stacks.0 - divider_room() / 2).max(a0) } else { (l.apps.0 - divider_room()).max(a0) };
     let app_rest = if l.bw >= cell() {
         rest
     } else {
         let air = (sc(18) as f32 * l.bw as f32 / cell().max(1) as f32).round().clamp(sc(4) as f32, sc(18) as f32);
         rest.min((l.bw as f32 - air).max(sc(10) as f32))
     };
-    // opt-in dock magnification (personal.txt): the pointer's x along the bar, when it is over the bar
-    let magnify = personal_ui::magnification().and_then(|(max, radius)| {
+    // opt-in dock magnification (personal.txt): while the pointer is over the dock the
+    // window grows upward (GROW, animated here, resized by follow_width after the frame)
+    // and the cells spread (layout), so no icon is ever cut by the dock's edge
+    let magnify = personal_ui::magnification().filter(|_| {
         let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
         GetCursorPos(&mut pt);
         let bar = BAR.load(Relaxed) as HWND;
-        (!bar.is_null() && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom).then(|| ((pt.x - wr.left) as f32, max, radius))
+        let apps_end = if n > 1 { l.btn_pos(n - 1) + l.btn_width(n - 1) } else { a0 };
+        !bar.is_null() && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom && pt.x - wr.left >= a0 - sc(30) && pt.x - wr.left <= apps_end + sc(30) && !FULLSCREEN.load(Relaxed)
     });
+    let grow_target = magnify.map_or(0.0, |(max, _)| (app_rest * (max - 1.0) + sc(4) as f32).max(0.0));
+    let grow_now = GROW.get();
+    if (grow_target - grow_now).abs() > 0.5 {
+        GROW.set(grow_now + (grow_target - grow_now) * 0.35);
+        BUSY.set(true); // the next frame continues the growth
+    } else if grow_now != grow_target {
+        GROW.set(grow_target);
+    }
+    let grow_frac = if grow_target > 0.0 { (GROW.get() / grow_target).clamp(0.0, 1.0) } else { 1.0 };
     let saved = SaveDC(dc);
-    IntersectClipRect(dc, a0, 0, apps_limit, h);
+    IntersectClipRect(dc, a0 - sc(24), 0, apps_limit, cr.bottom);
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate().skip(1) {
             let k = i as i32;
@@ -940,13 +1069,19 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             if x >= apps_limit {
                 break;
             }
-            let cx = x as f32 + l.bw as f32 / 2.0;
+            let bw_i = l.btn_width(k);
+            let cx = x as f32 + bw_i as f32 / 2.0;
             let act = b.wins.contains(&fg);
             let tp = press_t(k);
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
-            wash(dc, tile(x, l.bw), if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
-            let s = (app_rest * (0.7 + 0.3 * appear(key)) * magnify.map_or(1.0, |(px, max, radius)| winrust_common::personal::dock_scale(px - cx, max, radius))).round();
+            // the icon's size is the cell's spread (layout) less its air; while the window
+            // is still growing the icon grows with it, so its top never leaves the window
+            let air = (l.bw as f32 - app_rest).max(sc(4) as f32);
+            let full = (bw_i as f32 - air).max(app_rest);
+            let s = ((app_rest + (full - app_rest) * grow_frac) * (0.7 + 0.3 * appear(key))).round();
+            let tile_top = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(3) as f32).max(0.0) as i32;
+            wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
             let ic = match b.pin {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
@@ -954,25 +1089,38 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
             if !ic.is_null() {
-                draw_icon(dc, ic, (cx - s / 2.0).round(), ((h as f32 - s) / 2.0 - sc(1) as f32 - lift).round(), s, tp);
+                // bottom-anchored: a magnified icon grows upward into the extra room
+                draw_icon(dc, ic, (cx - s / 2.0).round(), (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(1) as f32 - lift).round(), s, tp);
             }
-            if !b.wins.is_empty() && i18n::style::glass_cfg().dots {
+            if !b.wins.is_empty() && (i18n::style::glass_cfg().dots || magnify.is_some() || l.stacks.1 > 0) {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let w = if act { sc(14).min((l.bw - sc(4)).max(sc(5))) } else { sc(5).min((l.bw - sc(2)).max(sc(3))) } as f32;
                 let t = (sc(4) as f32 * 0.5).max(2.0);
                 let (c, a) = if att { (pal().accent, 1.0) } else { (ink, if act { 0.78 } else if min { 0.3 } else { 0.46 }) };
-                fill_round(dc, cx - w / 2.0, h as f32 - sc(5) as f32 * 0.5 - t, w, t, t / 2.0, c, a);
+                fill_round(dc, cx - w / 2.0, (oy + h) as f32 - sc(5) as f32 * 0.5 - t, w, t, t / 2.0, c, a);
             }
         }
     });
     RestoreDC(dc, saved);
-    let apps_right = if n > 1 { (a0 + (n - 1) * l.bw).min(apps_limit) } else { a0 - divider_room() };
-    divider(dc, apps_right + divider_room() / 2, h);
+    let apps_right = if n > 1 { (l.btn_pos(n - 1) + l.btn_width(n - 1)).min(apps_limit) } else { a0 - divider_room() };
+    divider(dc, apps_right + divider_room() / 2, oy, oy + h);
+    // folder stacks: one cell per folder after the apps, a drawn folder and its name
+    if l.stacks.1 > 0 {
+        let tints = [rgb(96, 165, 250), rgb(52, 199, 123), rgb(250, 176, 96), rgb(196, 141, 250)];
+        for (i, (_, label)) in stacks().iter().enumerate() {
+            let x = l.stacks.0 + i as i32 * cell();
+            wash(dc, tile(x, cell()), lit(STACK - i as i32, hot == STACK - i as i32), sc(9));
+            folder_mark(dc, x as f32 + cell() as f32 / 2.0, (mid - sc(7)) as f32, rest * 0.72, tints[i % tints.len()]);
+            SelectObject(dc, f_small);
+            text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + cell() - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
+        }
+        divider(dc, l.stacks.0 + l.stacks.1 + divider_room() / 2, oy, oy + h);
+    }
 
     drop(_a);
     let _r = liquid::Span::new("    right");
     // the right group: the same pieces as the other styles, soft washes for hover
-    let (top, bot) = (sc(6), h - sc(6));
+    let (top, bot) = (oy + sc(6), oy + h - sc(6));
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     // the chevron cell exists only while the overflow does, as in the other styles: painting it unconditionally
     // shifted every icon one cell into the widgets and the chevron took the first icon's click (#1004)

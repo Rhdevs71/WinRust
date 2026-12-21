@@ -781,6 +781,8 @@ unsafe fn widget_rows() -> Vec<Row> {
             DeskWidget::Note => t!("Заметка", "Sticky note"),
             DeskWidget::System => t!("Система (CPU, память, сеть)", "System (CPU, memory, network)"),
             DeskWidget::Photo => t!("Слайд-шоу фото", "Photo slideshow"),
+            DeskWidget::Agenda => t!("Расписание", "Agenda", ja: "予定", pt: "Agenda", zh: "日程", cs: "Program", es: "Agenda", de: "Termine", fr: "Agenda", tr: "Ajanda", tw: "行程", ko: "일정"),
+            DeskWidget::Network => t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", cs: "Síť", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크"),
         };
         v.push(toggle(label, c.desk(kind).on, move || {
             let mut c = crate::widgets::cfg();

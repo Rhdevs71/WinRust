@@ -40,11 +40,53 @@ pub(super) fn network_rows() -> Vec<Row> {
     if !adapters.is_empty() {
         rows.push(Row::Header(t!("Подключения", "Connections", ja: "接続", pt: "Conexões", zh: "连接", es: "Conexiones", de: "Verbindungen", fr: "Connexions", tr: "Bağlantılar", tw: "連線").into()));
     }
+    let usage: Vec<(String, String)> = adapters
+        .iter()
+        .map(|a| {
+            (
+                a.name.clone(),
+                tf!(
+                    "получено {} · отправлено {}",
+                    "received {} · sent {}",
+                    ja: "受信 {} · 送信 {}",
+                    pt: "recebido {} · enviado {}",
+                    zh: "已接收 {} · 已发送 {}",
+                    cs: "přijato {} · odesláno {}",
+                    es: "recibido {} · enviado {}",
+                    de: "empfangen {} · gesendet {}",
+                    fr: "reçu {} · envoyé {}",
+                    tr: "alınan {} · gönderilen {}",
+                    tw: "已接收 {} · 已傳送 {}",
+                    ko: "받은 데이터 {} · 보낸 데이터 {}",
+                    net::bytes_text(a.traffic.0),
+                    net::bytes_text(a.traffic.1)
+                ),
+            )
+        })
+        .collect();
     for a in adapters {
         let open = EXPANDED.with_borrow(|e| e.as_deref() == Some(a.name.as_str()));
         let details = if open { a.details() } else { vec![] };
+        // DNS is offered for every active adapter at once, not hidden
+        // behind expanding it first (adapters() lists physical cards only)
+        let dns_row = a.up.then(|| {
+            Row::Cycle(
+                t!("DNS-сервер", "DNS server", ja: "DNS サーバー", pt: "Servidor DNS", zh: "DNS 服务器", cs: "Server DNS", es: "Servidor DNS", de: "DNS-Server", fr: "Serveur DNS", tr: "DNS sunucusu", tw: "DNS 伺服器", ko: "DNS 서버").into(),
+                net::dns_label(&a),
+                Op::Dns(net::guid_key(&a.guid)),
+            )
+        });
         rows.push(Row::Adapter(a, open));
         rows.extend(details.into_iter().map(|(l, v)| Row::Info(l, v)));
+        rows.extend(dns_row);
+    }
+    if !usage.is_empty() {
+        rows.push(Row::Header(t!("Использование данных", "Data usage", ja: "データ使用量", pt: "Uso de dados", zh: "数据使用量", cs: "Využití dat", es: "Uso de datos", de: "Datennutzung", fr: "Utilisation des données", tr: "Veri kullanımı", tw: "數據用量", ko: "데이터 사용량").into()));
+        rows.extend(usage.into_iter().map(|(l, v)| Row::Info(l, v)));
+        rows.push(Row::Info(
+            t!("За какой срок", "Counted since", ja: "集計期間", pt: "Contado desde", zh: "统计起始", cs: "Počítáno od", es: "Contado desde", de: "Gezählt seit", fr: "Compté depuis", tr: "Sayım başlangıcı", tw: "統計起始", ko: "집계 시작").into(),
+            t!("подключения адаптера; счётчики сбрасываются при его перезапуске", "the adapter connected; counters reset when it restarts", ja: "アダプターの接続時から。再起動でリセットされます", pt: "a conexão do adaptador; os contadores zeram ao reiniciar", zh: "适配器连接以来；适配器重启时计数清零", cs: "připojení adaptéru; při jeho restartu se čítače vynulují", es: "la conexión del adaptador; los contadores se reinician con él", de: "der Verbindung des Adapters; Zähler setzen bei Neustart zurück", fr: "la connexion de l’adaptateur ; les compteurs repartent à zéro à son redémarrage", tr: "adaptörün bağlanmasından beri; yeniden başlayınca sayaçlar sıfırlanır", tw: "介面卡連線以來；介面卡重新啟動時計數歸零", ko: "어댑터 연결 이후; 어댑터가 다시 시작되면 카운터가 초기화됩니다").into(),
+        ));
     }
     let radio = wifi::radio();
     RADIO.set(radio);
@@ -120,50 +162,63 @@ pub(super) fn display_rows() -> Vec<Row> {
         head(t!("Цвет", "Colour", ja: "色", pt: "Cor", zh: "颜色", es: "Color", de: "Farbe", fr: "Couleur", tr: "Renk", tw: "色彩", ko: "색상")),
         Row::Cycle(t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式", es: "Luz nocturna", de: "Nachtlicht", fr: "Éclairage nocturne", tr: "Gece ışığı", tw: "夜間光線", ko: "야간 모드").into(), ext::night_text(), Op::Night),
     ]);
+    rows.extend(extra::multitasking_rows());
     rows
 }
 
 pub(super) fn sound_rows() -> Vec<Row> {
+    // Rows come from the sound worker's last read (audio.rs); building them
+    // enumerates nothing and calls no factory, so a refresh cannot stall or
+    // crash the window. Until the first read lands the page says so.
+    let st = audio::state();
     let head = |s: &str| Row::Header(s.into());
     let on = |muted: Option<bool>| muted.map(|m| !m);
     let mut rows = vec![
         head(t!("Вывод", "Output", ja: "出力", pt: "Saída", zh: "输出", cs: "Výstup", es: "Salida", de: "Ausgabe", fr: "Sortie", tr: "Çıkış", tw: "輸出", ko: "출력")),
         Row::Mixer {
             label: t!("Основной вывод", "Main output", ja: "メイン出力", pt: "Saída principal", zh: "主输出", cs: "Hlavní výstup", es: "Salida principal", de: "Hauptausgabe", fr: "Sortie principale", tr: "Ana çıkış", tw: "主要輸出", ko: "기본 출력").into(),
-            sub: out_dev_text(),
+            sub: if st.known { st.out_name.clone() } else { String::new() },
             src: audio::Src::Out,
             on: on(sound_muted()),
             mute: Op::Mute,
             out: Some((t!("Сменить вывод", "Change output", ja: "出力を変更", pt: "Mudar saída", zh: "更改输出", cs: "Změnit výstup", es: "Cambiar salida", de: "Ausgabe ändern", fr: "Changer de sortie", tr: "Çıkışı değiştir", tw: "變更輸出", ko: "출력 변경").into(), Op::OutDev)),
         },
-        head(t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用", cs: "Aplikace", es: "Aplicaciones", de: "Apps", fr: "Applications", tr: "Uygulamalar", tw: "應用程式", ko: "앱")),
     ];
-    // One row per app on each output it plays on. An app with its own output
-    // setting keeps it; the choice here routes apps that do not have one.
-    let apps = audio::apps();
-    if apps.is_empty() {
+    if !st.format.is_empty() {
+        rows.push(Row::Info(
+            t!("Формат звука", "Sound format", ja: "サウンド形式", pt: "Formato de som", zh: "声音格式", cs: "Formát zvuku", es: "Formato de sonido", de: "Soundformat", fr: "Format audio", tr: "Ses biçimi", tw: "音效格式", ko: "소리 형식").into(),
+            st.format.clone(),
+        ));
+    }
+    rows.push(head(t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用", cs: "Aplikace", es: "Aplicaciones", de: "Apps", fr: "Applications", tr: "Uygulamalar", tw: "應用程式", ko: "앱")));
+    if !st.known {
+        rows.push(Row::Info(
+            t!("Приложения со звуком", "Apps with sound", ja: "音を出しているアプリ", pt: "Apps com som", zh: "正在发声的应用", cs: "Aplikace se zvukem", es: "Aplicaciones con sonido", de: "Apps mit Ton", fr: "Applications avec du son", tr: "Ses kullanan uygulamalar", tw: "正在播放音效的應用程式", ko: "소리가 나는 앱").into(),
+            t!("проверка…", "checking…", ja: "確認中…", pt: "verificando…", zh: "正在检查…", cs: "kontrola…", es: "comprobando…", de: "Prüfung läuft …", fr: "vérification…", tr: "kontrol ediliyor…", tw: "正在檢查…", ko: "확인 중…").into(),
+        ));
+    } else if st.apps.is_empty() {
         rows.push(Row::Info(
             t!("Приложения со звуком", "Apps with sound", ja: "音を出しているアプリ", pt: "Apps com som", zh: "正在发声的应用", cs: "Aplikace se zvukem", es: "Aplicaciones con sonido", de: "Apps mit Ton", fr: "Applications avec du son", tr: "Ses kullanan uygulamalar", tw: "正在播放音效的應用程式", ko: "소리가 나는 앱").into(),
             t!("сейчас нет", "none right now", ja: "現在なし", pt: "nenhum no momento", zh: "当前没有", cs: "teď žádné", es: "ninguna por ahora", de: "derzeit keine", fr: "aucune pour le moment", tr: "şu anda yok", tw: "目前無項目", ko: "지금은 없음").into(),
         ));
     }
-    let routing = audio::routing_available();
     let mut routed: Vec<u32> = vec![];
-    for a in apps {
-        let out = if routing && a.pid != 0 && !routed.contains(&a.pid) {
+    for a in &st.apps {
+        // One row per app on each output it plays on. An app with its own
+        // output setting keeps it; the choice here routes apps without one.
+        let out = if st.routing && a.pid != 0 && !routed.contains(&a.pid) {
             routed.push(a.pid);
-            let cur = audio::app_output(a.pid);
+            let cur = st.routed.iter().find(|(pid, _)| *pid == a.pid).and_then(|(_, id)| id.as_ref());
             let value = cur
-                .as_ref()
-                .and_then(|id| audio::devices(false).into_iter().find(|d| &d.id == id))
-                .map(|d| d.name)
+                .and_then(|id| st.outputs.iter().find(|d| &d.0 == id))
+                .map(|d| d.1.clone())
                 .unwrap_or_else(|| t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", cs: "Výchozí", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string());
             Some((value, Op::AppOut(a.pid)))
         } else {
             None
         };
         rows.push(Row::Mixer {
-            label: a.name,
+            label: a.name.clone(),
             sub: tf!("Вывод: {}", "Output: {}", ja: "出力: {}", pt: "Saída: {}", zh: "输出：{}", cs: "Výstup: {}", es: "Salida: {}", de: "Ausgabe: {}", fr: "Sortie : {}", tr: "Çıkış: {}", tw: "輸出：{}", ko: "출력: {}", a.device),
             src: audio::Src::App(a.pid, a.dev),
             on: on(a.muted),
@@ -171,7 +226,7 @@ pub(super) fn sound_rows() -> Vec<Row> {
             out,
         });
     }
-    if !routing {
+    if st.known && !st.routing {
         rows.push(Row::Info(
             t!("Вывод для каждого приложения", "Output per app", ja: "アプリごとの出力", pt: "Saída por app", zh: "每个应用的输出", cs: "Výstup pro každou aplikaci", es: "Salida por aplicación", de: "Ausgabe pro App", fr: "Sortie par application", tr: "Uygulama başına çıkış", tw: "每個應用程式的輸出", ko: "앱별 출력").into(),
             t!("недоступно на этом компьютере", "not available on this PC", ja: "この PC では利用できません", pt: "indisponível neste PC", zh: "此电脑上不可用", cs: "na tomto počítači není k dispozici", es: "no disponible en este PC", de: "auf diesem PC nicht verfügbar", fr: "indisponible sur ce PC", tr: "bu bilgisayarda kullanılamıyor", tw: "此電腦上無法使用", ko: "이 PC에서는 사용할 수 없음").into(),
@@ -181,7 +236,7 @@ pub(super) fn sound_rows() -> Vec<Row> {
         head(t!("Микрофон", "Microphone", ja: "マイク", pt: "Microfone", zh: "麦克风", cs: "Mikrofon", es: "Micrófono", de: "Mikrofon", fr: "Microphone", tr: "Mikrofon", tw: "麥克風", ko: "마이크")),
         Row::Mixer {
             label: t!("Микрофон", "Microphone", ja: "マイク", pt: "Microfone", zh: "麦克风", cs: "Mikrofon", es: "Micrófono", de: "Mikrofon", fr: "Microphone", tr: "Mikrofon", tw: "麥克風", ko: "마이크").into(),
-            sub: in_dev_text(),
+            sub: if st.known { st.in_name.clone() } else { String::new() },
             src: audio::Src::Mic,
             on: on(mic_muted()),
             mute: Op::MicMute,
@@ -200,6 +255,16 @@ pub(super) fn power_rows() -> Vec<Row> {
             Row::Cycle(t!("Схема питания", "Power plan", ja: "電源プラン", pt: "Plano de energia", zh: "电源计划", es: "Plan de energía", de: "Energiesparplan", fr: "Mode de gestion de l’alimentation", tr: "Güç planı", tw: "電源計畫", ko: "전원 관리 옵션").into(), power::plan_text(), Op::Plan),
             Row::Cycle(t!("Отключать экран через", "Turn screen off after", ja: "ディスプレイの電源を切るまでの時間", pt: "Desligar a tela após", zh: "在此时间后关闭屏幕", es: "Apagar la pantalla después de", de: "Bildschirm ausschalten nach", fr: "Éteindre l’écran après", tr: "Ekranı şu süre sonra kapat", tw: "關閉螢幕時間", ko: "화면 끄기").into(), screen_text(), Op::Screen),
             Row::Cycle(t!("Переходить в сон через", "Sleep after", ja: "スリープするまでの時間", pt: "Suspender após", zh: "在此时间后进入睡眠", es: "Suspender después de", de: "Energiesparmodus nach", fr: "Mise en veille après", tr: "Şu süre sonra uykuya geç", tw: "進入睡眠時間", ko: "절전 모드 전환").into(), sleep_text(), Op::Sleep),
+            Row::Info(
+                t!("Экономия заряда", "Battery saver", ja: "バッテリー節約機能", pt: "Economia de bateria", zh: "节电模式", cs: "Úspora baterie", es: "Ahorro de batería", de: "Energiesparmodus", fr: "Économiseur de batterie", tr: "Pil tasarrufu", tw: "省電模式", ko: "배터리 절약 모드").into(),
+                match power::battery_saver_on() {
+                    Some(true) => t!("включена сейчас", "on right now", ja: "現在オン", pt: "ligada agora", zh: "当前开启", cs: "právě zapnutá", es: "activado ahora", de: "gerade ein", fr: "activé en ce moment", tr: "şu an açık", tw: "目前開啟", ko: "지금 켜짐").into(),
+                    Some(false) => t!("выключена сейчас", "off right now", ja: "現在オフ", pt: "desligada agora", zh: "当前关闭", cs: "právě vypnutá", es: "desactivado ahora", de: "gerade aus", fr: "désactivé en ce moment", tr: "şu an kapalı", tw: "目前關閉", ko: "지금 꺼짐").into(),
+                    None => t!("батареи нет", "no battery", ja: "バッテリーなし", pt: "sem bateria", zh: "无电池", cs: "bez baterie", es: "sin batería", de: "kein Akku", fr: "pas de batterie", tr: "pil yok", tw: "無電池", ko: "배터리 없음").into(),
+                },
+            ),
+            Row::Info(t!("Гибернация", "Hibernate", ja: "休止状態", pt: "Hibernar", zh: "休眠", cs: "Hibernace", es: "Hibernar", de: "Ruhezustand", fr: "Veille prolongée", tr: "Hazırda beklet", tw: "休眠", ko: "최대 절전 모드").into(), power::hibernate_text()),
+            Row::Switch(t!("Быстрый запуск", "Fast startup", ja: "高速スタートアップ", pt: "Inicialização rápida", zh: "快速启动", cs: "Rychlé spuštění", es: "Inicio rápido", de: "Schnellstart", fr: "Démarrage rapide", tr: "Hızlı başlatma", tw: "快速啟動", ko: "빠른 시작").into(), power::fast_startup(), Op::FastStartup),
             head(t!("Хранилище", "Storage", ja: "ストレージ", pt: "Armazenamento", zh: "存储", es: "Almacenamiento", de: "Speicher", fr: "Stockage", tr: "Depolama", tw: "儲存空間")),
             toggle_row(t!("Контроль памяти (автоочистка)", "Storage Sense (auto cleanup)", ja: "ストレージ センサー (自動クリーンアップ)", pt: "Sensor de Armazenamento (limpeza automática)", zh: "存储感知（自动清理）", es: "Sensor de almacenamiento (limpieza automática)", de: "Speicheroptimierung (automatische Bereinigung)", fr: "Storage Sense (nettoyage automatique)", tr: "Akıllı Depolama (otomatik temizlik)", tw: "儲存空間感知器（自動清理）"), STORAGE_SENSE, "01", 1, 0),
         ],
@@ -218,20 +283,30 @@ pub(super) fn power_rows() -> Vec<Row> {
 pub(super) fn bt_rows() -> Vec<Row> {
     let s = bt::state();
     let head = |x: &str| Row::Header(x.into());
-    let label = if s.bt.is_some() { "Bluetooth".into() } else { t!("Bluetooth: адаптера нет", "Bluetooth: no adapter", ja: "Bluetooth: アダプターなし", pt: "Bluetooth: sem adaptador", zh: "蓝牙：没有适配器", es: "Bluetooth: no hay adaptador", de: "Bluetooth: kein Adapter", fr: "Bluetooth\u{00a0}: aucun adaptateur", tr: "Bluetooth: bağdaştırıcı yok", tw: "藍牙：找不到介面卡").into() };
-    let mut rows = vec![head("Bluetooth"), Row::Switch(label, bt_on(), Op::Bt), Row::Switch(t!("Режим «в самолёте»", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式", es: "Modo avión", de: "Flugzeugmodus", fr: "Mode avion", tr: "Uçak modu", tw: "飛航模式").into(), air_on(), Op::Air)];
+    // before the first read lands, "no adapter" would be a guess: the page
+    // says it is checking, and the read runs in the background (bt.rs)
+    let label = if s.bt.is_some() || !s.known { "Bluetooth".into() } else { t!("Bluetooth: адаптера нет", "Bluetooth: no adapter", ja: "Bluetooth: アダプターなし", pt: "Bluetooth: sem adaptador", zh: "蓝牙：没有适配器", cs: "Bluetooth: žádný adaptér", es: "Bluetooth: no hay adaptador", de: "Bluetooth: kein Adapter", fr: "Bluetooth\u{00a0}: aucun adaptateur", tr: "Bluetooth: bağdaştırıcı yok", tw: "藍牙：找不到介面卡", ko: "Bluetooth: 어댑터 없음").into() };
+    let mut rows = vec![head("Bluetooth"), Row::Switch(label, bt_on(), Op::Bt), Row::Switch(t!("Режим «в самолёте»", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式", cs: "Režim v letadle", es: "Modo avión", de: "Flugzeugmodus", fr: "Mode avion", tr: "Uçak modu", tw: "飛航模式", ko: "비행기 모드").into(), air_on(), Op::Air)];
+    if !s.known || (s.loading && s.bt == Some(true) && s.paired.is_empty()) {
+        rows.push(Row::Info(t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙", cs: "Bluetooth", es: "Bluetooth", de: "Bluetooth", fr: "Bluetooth", tr: "Bluetooth", tw: "藍牙", ko: "Bluetooth").into(), t!("проверка…", "checking…", ja: "確認中…", pt: "verificando…", zh: "正在检查…", cs: "kontrola…", es: "comprobando…", de: "Prüfung läuft …", fr: "vérification…", tr: "kontrol ediliyor…", tw: "正在檢查…", ko: "확인 중…").into()));
+    }
     if s.bt == Some(true) {
         rows.push(head(t!("Сопряжённые устройства", "Paired devices", ja: "ペアリング済みデバイス", pt: "Dispositivos pareados", zh: "已配对设备", es: "Dispositivos emparejados", de: "Gekoppelte Geräte", fr: "Appareils associés", tr: "Eşleştirilmiş aygıtlar", tw: "已配對裝置")));
-        if s.paired.is_empty() {
+        if s.paired.is_empty() && !s.loading {
             rows.push(Row::Info(t!("Устройства", "Devices", ja: "デバイス", pt: "Dispositivos", zh: "设备", es: "Dispositivos", de: "Geräte", fr: "Appareils", tr: "Aygıtlar", tw: "裝置").into(), t!("нет", "none", ja: "なし", pt: "nenhum", zh: "无", es: "ninguno", de: "keine", fr: "aucun", tr: "yok", tw: "無").into()));
         }
         for d in &s.paired {
             let st = if d.connected { t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") } else { t!("Сопряжено", "Paired", ja: "ペアリング済み", pt: "Pareado", zh: "已配对", es: "Emparejado", de: "Gekoppelt", fr: "Associé", tr: "Eşleştirildi", tw: "已配對") };
-            rows.push(Row::Item(d.name.clone(), st.into(), Cmd::BtDevice(d.id.clone())));
+            let mut parts = vec![bt::kind_text(d.kind).to_string(), st.to_string()];
+            if let Some(level) = d.battery {
+                parts.push(format!("{level}%"));
+            }
+            rows.push(Row::Item(d.name.clone(), parts.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "), Cmd::BtDevice(d.id.clone())));
         }
         rows.push(head(t!("Устройства поблизости", "Nearby devices", ja: "近くのデバイス", pt: "Dispositivos próximos", zh: "附近的设备", es: "Dispositivos cercanos", de: "Geräte in der Nähe", fr: "Appareils à proximité", tr: "Yakındaki aygıtlar", tw: "附近的裝置")));
         rows.push(Row::Item(t!("Найти устройства", "Find devices", ja: "デバイスを検索", pt: "Procurar dispositivos", zh: "查找设备", es: "Buscar dispositivos", de: "Geräte suchen", fr: "Rechercher des appareils", tr: "Aygıtları bul", tw: "尋找裝置").into(), if s.scanning { t!("поиск…", "searching…", ja: "検索中…", pt: "procurando…", zh: "正在搜索…", es: "buscando…", de: "Suche läuft …", fr: "recherche…", tr: "aranıyor…", tw: "正在搜尋…").into() } else { String::new() }, Cmd::BtScan));
-        for d in s.nearby.iter().filter(|d| !s.paired.iter().any(|p| p.id == d.id)) {
+        // a paired device can reappear nearby under its other (classic/LE) id: match the name too
+        for d in s.nearby.iter().filter(|d| !s.paired.iter().any(|p| p.id == d.id || p.name.trim().eq_ignore_ascii_case(d.name.trim()))) {
             rows.push(Row::Item(d.name.clone(), t!("Сопрячь", "Pair", ja: "ペアリング", pt: "Parear", zh: "配对", es: "Emparejar", de: "Koppeln", fr: "Associer", tr: "Eşleştir", tw: "配對").into(), Cmd::BtPair(d.id.clone())));
         }
         // Explorer's tray icon for this is gone without Explorer (#341)
@@ -332,6 +407,23 @@ pub(super) fn wu_rows() -> Vec<Row> {
     let mut rows = vec![Row::Header(t!("Центр обновления Windows", "Windows Update", ja: "Windows Update", pt: "Windows Update", zh: "Windows 更新").into()), Row::Info(t!("Состояние", "Status", ja: "状態", pt: "Status", zh: "状态", es: "Estado", fr: "État", tr: "Durum", tw: "狀態").into(), status)];
     if !s.note.is_empty() {
         rows.push(Row::Info(t!("Результат", "Result", ja: "結果", pt: "Resultado", zh: "结果", es: "Resultado", de: "Ergebnis", fr: "Résultat", tr: "Sonuç", tw: "結果").into(), s.note.clone()));
+    }
+    // pausing is the same switch Windows' own page flips; administrator rights are asked once
+    match wu::pause_until() {
+        Some(until) => {
+            rows.push(Row::Info(
+                t!("Пауза обновлений", "Updates paused", ja: "更新の一時停止", pt: "Atualizações pausadas", zh: "更新已暂停", cs: "Aktualizace pozastaveny", es: "Actualizaciones pausadas", de: "Updates pausiert", fr: "Mises à jour en pause", tr: "Güncellemeler duraklatıldı", tw: "更新已暫停", ko: "업데이트 일시 중지됨").into(),
+                tf!("до {}", "until {}", ja: "{} まで", pt: "até {}", zh: "至 {}", cs: "do {}", es: "hasta el {}", de: "bis {}", fr: "jusqu’au {}", tr: "{} tarihine kadar", tw: "至 {}", ko: "{}까지", until),
+            ));
+            if s.busy.is_none() {
+                rows.push(Row::Item(t!("Возобновить обновления", "Resume updates", ja: "更新を再開", pt: "Retomar atualizações", zh: "恢复更新", cs: "Obnovit aktualizace", es: "Reanudar actualizaciones", de: "Updates fortsetzen", fr: "Reprendre les mises à jour", tr: "Güncellemeleri sürdür", tw: "繼續更新", ko: "업데이트 재개").into(), t!("нужны права администратора", "needs administrator rights", ja: "管理者権限が必要です", pt: "requer direitos de administrador", zh: "需要管理员权限", cs: "vyžaduje práva správce", es: "necesita permisos de administrador", de: "erfordert Administratorrechte", fr: "droits d’administrateur requis", tr: "yönetici izni gerekiyor", tw: "需要系統管理員權限", ko: "관리자 권한 필요").into(), Cmd::PauseUpdates(0)));
+            }
+        }
+        None => {
+            if s.busy.is_none() {
+                rows.push(Row::Item(t!("Пауза на неделю", "Pause for a week", ja: "1 週間一時停止", pt: "Pausar por uma semana", zh: "暂停一周", cs: "Pozastavit na týden", es: "Pausar una semana", de: "Eine Woche pausieren", fr: "Pause d’une semaine", tr: "Bir hafta duraklat", tw: "暫停一週", ko: "1주일 일시 중지").into(), t!("нужны права администратора", "needs administrator rights", ja: "管理者権限が必要です", pt: "requer direitos de administrador", zh: "需要管理员权限", cs: "vyžaduje práva správce", es: "necesita permisos de administrador", de: "erfordert Administratorrechte", fr: "droits d’administrateur requis", tr: "yönetici izni gerekiyor", tw: "需要系統管理員權限", ko: "관리자 권한 필요").into(), Cmd::PauseUpdates(7)));
+            }
+        }
     }
     for f in found.iter().filter(|f| !f.optional).take(30) {
         rows.push(Row::Info(t!("Обновление", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", fr: "Mettre à jour", tr: "Güncelle", tw: "更新").into(), f.title.clone()));
@@ -548,6 +640,8 @@ pub(super) struct PersStage {
     pub shown: (Option<std::path::PathBuf>, Option<std::time::SystemTime>),
     /// The playing videos, lower-case paths; stage 1 does not know them yet.
     pub chosen: Option<std::collections::HashSet<String>>,
+    /// Paint's look snapshot, read with stage 1 in the background.
+    pub look: Option<look::Snapshot>,
 }
 
 fn loading_live_row() -> Row {
@@ -574,7 +668,11 @@ pub(super) fn personalization_skeleton() -> Vec<Row> {
 /// desktop picture. Read with the page, in the background, never in paint.
 fn personalization_shown() -> (Option<std::path::PathBuf>, Option<std::time::SystemTime>) {
     let playing = winrust_common::live_wallpaper::Live::load();
-    live::shown(&playing).unwrap_or_else(winrust_common::wallpaper::stamp)
+    shown_for(&playing)
+}
+
+fn shown_for(playing: &winrust_common::live_wallpaper::Live) -> (Option<std::path::PathBuf>, Option<std::time::SystemTime>) {
+    live::shown(playing).unwrap_or_else(winrust_common::wallpaper::stamp)
 }
 
 /// Stage 1: the whole page but the live wallpapers, with a loading row where
@@ -583,7 +681,7 @@ pub(super) fn personalization_stage1(generation: u32) -> PersStage {
     let mut rows = personalization_base();
     let base = rows.len();
     rows.push(loading_live_row());
-    PersStage { generation, stage: 1, base, rows, shown: personalization_shown(), chosen: None }
+    PersStage { generation, stage: 1, base, rows, shown: personalization_shown(), chosen: None, look: Some(look::build_snapshot()) }
 }
 
 /// Stage 2: the whole page, live wallpapers and all. Enumerating their
@@ -594,14 +692,16 @@ pub(super) fn personalization_stage2(generation: u32) -> PersStage {
     let base = rows.len();
     rows.extend(live::rows());
     let playing = winrust_common::live_wallpaper::Live::load();
+    // the display key is read once, not enumerated again per video row
+    let screen = live::screen_key();
     let chosen = rows
         .iter()
         .filter_map(|r| match r {
-            Row::Item(_, _, Cmd::Video(v)) if live::chosen(&playing, &v.path) => Some(v.path.to_lowercase()),
+            Row::Item(_, _, Cmd::Video(v)) if live::chosen_on(&playing, &v.path, screen.as_deref()) => Some(v.path.to_lowercase()),
             _ => None,
         })
         .collect();
-    PersStage { generation, stage: 2, base, rows, shown: personalization_shown(), chosen: Some(chosen) }
+    PersStage { generation, stage: 2, base, rows, shown: shown_for(&playing), chosen: Some(chosen), look: None }
 }
 
 /// The page above the live wallpapers, in the mockup order.
@@ -654,6 +754,9 @@ fn about_rows() -> Vec<Row> {
         Row::Info(t!("Выпуск", "Edition", ja: "エディション", pt: "Edição", zh: "发行版", es: "Edición", fr: "Édition", tr: "Sürüm", tw: "發行版本").into(), os_name(&reg("ProductName"), build)),
         Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), reg("DisplayVersion")),
         Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建").into(), reg("CurrentBuild")),
+    ]);
+    rows.extend(extra::activation_rows());
+    rows.extend([
         head("WinRust"),
         Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
         Row::Switch(t!("Автообновление", "Auto-update", ja: "自動更新", pt: "Atualização automática", zh: "自动更新").into(), winrust_autoupdate_on(), Op::WinRustAutoUpdate),

@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::glyphs;
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use winrust_common::style::Style;
 
 /// `a` -> `b` by `t` (0..1), per channel.
@@ -19,6 +18,19 @@ pub(super) fn theme() -> Theme {
     Theme { bg: p.bg, side: up(0.03), card, sep: up(0.1), hover: mix(card, p.text, 0.045), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), square: winrust_common::style::style().square() }
 }
 
+static GDIPLUS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether GdiplusStartup succeeded (main reports it). No GDI+ call is
+/// allowed before a successful startup, so paint checks this first and
+/// falls back to plain GDI shapes instead of calling into a dead library.
+pub(super) fn set_gdiplus_ok(ok: bool) {
+    GDIPLUS_OK.store(ok, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn gdiplus_ok() -> bool {
+    GDIPLUS_OK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges;
 /// a GDI+ graphics per call keeps the order with the GDI text in between and follows the DC's clip.
 pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
@@ -27,14 +39,23 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
         if r.right <= r.left || r.bottom <= r.top {
             return;
         }
-        if d <= 0 {
+        if d <= 0 || !GDIPLUS_OK.load(std::sync::atomic::Ordering::Relaxed) {
             let b = CreateSolidBrush(color);
-            FillRect(dc, &r, b);
+            if d <= 0 {
+                FillRect(dc, &r, b);
+            } else {
+                let pen = CreatePen(PS_SOLID, 1, color);
+                let (was_brush, was_pen) = (SelectObject(dc, b), SelectObject(dc, pen));
+                RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+                SelectObject(dc, was_brush);
+                SelectObject(dc, was_pen);
+                DeleteObject(pen as _);
+            }
             DeleteObject(b as _);
             return;
         }
         let mut g = null_mut();
-        if GdipCreateFromHDC(dc, &mut g) != Ok {
+        if GdipCreateFromHDC(dc, &mut g) != Ok || g.is_null() {
             return;
         }
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -42,7 +63,10 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
         let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
         let d = (d as f32).min(w).min(h);
         let mut path = null_mut();
-        GdipCreatePath(FillModeAlternate, &mut path);
+        if GdipCreatePath(FillModeAlternate, &mut path) != Ok || path.is_null() {
+            GdipDeleteGraphics(g);
+            return;
+        }
         GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
         GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
         GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
@@ -62,11 +86,15 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
                 cache.clear();
             }
             let mut br = null_mut();
-            GdipCreateSolidFill(0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255), &mut br);
+            if GdipCreateSolidFill(0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255), &mut br) != Ok || br.is_null() {
+                return 0; // not cached: the next paint tries again
+            }
             cache.push((color, br as usize));
             br as usize
         });
-        GdipFillPath(g, br as *mut GpBrush, path);
+        if br != 0 {
+            GdipFillPath(g, br as *mut GpBrush, path);
+        }
         GdipDeletePath(path);
         GdipDeleteGraphics(g);
     }
@@ -174,6 +202,13 @@ pub(super) unsafe fn frame(hwnd: HWND) {
 /// (Re)creates the fonts when the style's face (Segoe UI Variable / Consolas) differs from the one in use.
 /// 0 body, 1 page title, 2 icons, 3 small text, 4 section headers, 5 small icons.
 pub(super) fn refresh_fonts() {
+    refresh_fonts_for(null_mut());
+}
+
+/// As `refresh_fonts`, and the window's edit fields are pointed at the new
+/// body font before the old one is deleted: a field left holding a deleted
+/// HFONT can paint with whatever GDI reuses the handle for.
+pub(super) fn refresh_fonts_for(hwnd: HWND) {
     let mono = winrust_common::style::style().mono();
     let face_now = format!("{}:{}", winrust_common::style::ui_face(), winrust_common::style::ui_font_size());
     APP.with_borrow_mut(|a| {
@@ -184,6 +219,13 @@ pub(super) fn refresh_fonts() {
         let (face, icons) = (winrust_common::style::ui_face(), winrust_common::style::icon_face());
         let k = winrust_common::style::ui_font_size() as f32 / 13.0; // the theme's font size scales the text fonts
         let new = [font(14.5 * k, 400, face), font(28.0 * k, 600, face), font(16.0, 400, icons), font(12.0 * k, 400, face), font(12.5 * k, 600, face), font(13.0, 400, icons)];
+        if !hwnd.is_null() {
+            for field in [unsafe { GetDlgItem(hwnd, APP_SEARCH) }, unsafe { GetDlgItem(hwnd, APPS_FILTER) }, a.edit as HWND] {
+                if !field.is_null() {
+                    unsafe { SendMessageW(field, WM_SETFONT, new[0] as usize, 0) };
+                }
+            }
+        }
         for f in a.fonts.into_iter().filter(|&f| f != 0) {
             unsafe { DeleteObject(f as _) };
         }
@@ -239,7 +281,7 @@ thread_local! {
     /// background (thumbs.rs) and only looked up here: paint never decodes a
     /// picture and never asks the shell for a frame. None is a file with no
     /// picture to show; its placeholder stays until the file itself changes.
-    static THUMBS: RefCell<std::collections::HashMap<thumbs::Key, Option<HBITMAP>>> = RefCell::new(std::collections::HashMap::new());
+    static THUMBS: RefCell<std::collections::HashMap<thumbs::Key, Option<(HBITMAP, i32, i32)>>> = RefCell::new(std::collections::HashMap::new());
     /// What the Personalization preview shows and which videos are playing on
     /// the chosen display, read with the page in the background (rows.rs):
     /// paint used to re-read the live-wallpaper file on every frame.
@@ -250,6 +292,8 @@ thread_local! {
 /// The preview picture and the playing videos of a freshly read Personalization
 /// page. A stage that does not know the playing videos yet keeps the old marks.
 pub(super) fn set_personalization(shown: (Option<std::path::PathBuf>, Option<std::time::SystemTime>), chosen: Option<std::collections::HashSet<String>>) {
+    // paint's look snapshot arrives with the stage (read in the background);
+    // reading the theme folder here froze the window on every stage landing
     SHOWN.with_borrow_mut(|s| *s = shown);
     if let Some(chosen) = chosen {
         CHOSEN.with_borrow_mut(|c| *c = chosen);
@@ -268,6 +312,9 @@ fn is_chosen(path: &str) -> bool {
 /// once. Copying its pixels into a bitmap is all that happens on this thread.
 pub(super) unsafe fn apply_thumb(done: thumbs::Done) {
     let (w, h) = (done.key.1, done.key.2);
+    if !thumbs::valid_box(w, h) {
+        return;
+    }
     let bmp = done.pixels.as_deref().and_then(|pixels| unsafe {
         let screen = GetDC(null_mut());
         let mut info: BITMAPINFO = std::mem::zeroed();
@@ -280,25 +327,25 @@ pub(super) unsafe fn apply_thumb(done: thumbs::Done) {
         let mut bits: *mut std::ffi::c_void = null_mut();
         let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         ReleaseDC(null_mut(), screen);
-        if bmp.is_null() || bits.is_null() || pixels.len() != (w * h * 4) as usize {
+        if bmp.is_null() || bits.is_null() || pixels.len() != (w as usize) * (h as usize) * 4 {
             if !bmp.is_null() {
                 DeleteObject(bmp as _);
             }
             return None;
         }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-        Some(bmp)
+        Some((bmp, w, h))
     });
     THUMBS.with_borrow_mut(|m| {
         if m.len() >= 160 && !m.contains_key(&done.key) {
             // sizes from every window resize would pile up for good; the disk
             // cache brings the visible ones back without decoding anything here
-            for old in m.values().flatten() {
+            for (old, _, _) in m.values().flatten() {
                 unsafe { DeleteObject(*old as _) };
             }
             m.clear();
         }
-        if let Some(Some(old)) = m.insert(done.key, bmp) {
+        if let Some(Some((old, _, _))) = m.insert(done.key, bmp) {
             unsafe { DeleteObject(old as _) };
         }
     });
@@ -341,7 +388,15 @@ unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>,
         return;
     }
     let video = source.0.as_deref().is_some_and(live::is_video);
-    let key = (source, w, h);
+    // a box past the helper's bound (a very wide window at a high scale)
+    // asks for the largest picture inside it and stretches that, instead
+    // of a placeholder that could never be filled
+    let (mut kw, mut kh) = (w, h);
+    while !thumbs::valid_box(kw, kh) {
+        kw = (kw / 2).max(1);
+        kh = (kh / 2).max(1);
+    }
+    let key = (source, kw, kh);
     let bmp = THUMBS.with_borrow(|m| m.get(&key).copied());
     if bmp.is_none() {
         thumbs::request(key);
@@ -351,12 +406,21 @@ unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>,
         let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
         ExtSelectClipRgn(dc, rgn, RGN_AND);
         match bmp.flatten() {
-            Some(bmp) => {
+            Some((bmp, bw, bh)) => {
                 let mem = CreateCompatibleDC(dc);
-                let old = SelectObject(mem, bmp);
-                BitBlt(dc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteDC(mem);
+                if !mem.is_null() {
+                    let old = SelectObject(mem, bmp);
+                    if (bw, bh) == (w, h) {
+                        BitBlt(dc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
+                    } else {
+                        SetStretchBltMode(dc, HALFTONE);
+                        StretchBlt(dc, r.left, r.top, w, h, mem, 0, 0, bw, bh, SRCCOPY);
+                    }
+                    SelectObject(mem, old);
+                    DeleteDC(mem);
+                } else {
+                    placeholder(dc, r, video);
+                }
             }
             None => placeholder(dc, r, video),
         }
@@ -369,15 +433,52 @@ pub(super) fn painting() -> bool {
     PAINTING.with(|c| c.get())
 }
 
+thread_local! {
+    /// The region the running animation repaints next frame: the region the
+    /// last paint was asked for, so a hover fade does not repaint the whole
+    /// window and a content scroll does not repaint the sidebar.
+    static FRAME_RECT: std::cell::Cell<Option<RECT>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn frame_rect() -> Option<RECT> {
+    FRAME_RECT.with(|c| c.get())
+}
+
+thread_local! {
+    /// Paint-frame numbers of this run: (frames, total, worst, fast frames,
+    /// fast total), microseconds. Written to settings-paint.txt by a timer
+    /// and on close, so scroll speed is measured, not claimed.
+    static PAINT_STATS: std::cell::Cell<(u64, u64, u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0, 0, 0)) };
+}
+
+pub(super) fn write_paint_stats() {
+    let (frames, total, worst, fast, fast_total) = PAINT_STATS.with(|c| c.get());
+    if frames == 0 {
+        return;
+    }
+    let avg = total as f64 / frames as f64 / 1000.0;
+    let fast_avg = if fast > 0 { fast_total as f64 / fast as f64 / 1000.0 } else { 0.0 };
+    crashnote::paint_stats(&format!(
+        "frames={frames}\navg_ms={avg:.2}\nworst_ms={:.2}\nscroll_fast_frames={fast}\nscroll_fast_avg_ms={fast_avg:.2}\n",
+        worst as f64 / 1000.0
+    ));
+}
+
 pub(super) unsafe fn paint(hwnd: HWND) {
     unsafe {
+        let paint_start = std::time::Instant::now();
         PAINTING.with(|c| c.set(true));
-        refresh_fonts();
+        refresh_fonts_for(hwnd);
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.right, rc.bottom);
+        if dc.is_null() || cw <= 0 || ch <= 0 {
+            EndPaint(hwnd, &ps);
+            PAINTING.with(|c| c.set(false));
+            return;
+        }
         let mem = CreateCompatibleDC(dc);
         let (bmp, kept) = SURFACE.with(|c| match c.get() {
             Some((bmp, w, h)) if (w, h) == (cw, ch) => (bmp, true),
@@ -390,7 +491,21 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 (bmp, false)
             }
         });
+        if mem.is_null() || bmp.is_null() {
+            // no surface this frame (minimized, out of GDI objects): the
+            // next paint tries again instead of drawing into a dead DC
+            if !mem.is_null() {
+                DeleteDC(mem);
+            }
+            EndPaint(hwnd, &ps);
+            PAINTING.with(|c| c.set(false));
+            return;
+        }
         let old = SelectObject(mem, bmp);
+        // what this paint was asked for: a wheel step invalidates one pane,
+        // a hover one row; only that part is redrawn and blitted. A fresh
+        // surface (resize) or an empty region means the whole window.
+        let dirty = if kept && ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top { ps.rcPaint } else { rc };
         let t = theme();
         home::FX.with_borrow_mut(|f| f.begin());
         let mut fast = false; // only the scroll moved
@@ -422,15 +537,24 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             } else {
                 a.pages.get(a.page).map_or(0, |pg| a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1))))
             };
-            let scroll = home::FX.with_borrow_mut(|f| f.scroll(p(target)));
+            let side_dirty = dirty.left < side;
+            let content_dirty = dirty.right > side;
+            // stepping the scroll on a sidebar-only paint would move the
+            // animation without drawing the content it belongs to
+            let scroll = if content_dirty { home::FX.with_borrow_mut(|f| f.scroll(p(target))) } else { p(target) };
             let plain = !matches!(winrust_common::style::style(), Style::Road | Style::Ruby | Style::Win98); // no backdrop to smear
             let shift = SCROLLED.get().filter(|&(page, _)| {
-                kept && plain && !searching && !sec_home && page == a.page && a.pick.is_none() && a.msg.is_none() && a.prompt.is_none() && a.pending == 0 && a.drag.is_none() && a.arr.is_none() && a.side_hover.is_none() && home::FX.with_borrow(|f| f.settled())
+                content_dirty && kept && plain && !searching && !sec_home && page == a.page && a.pick.is_none() && a.msg.is_none() && a.prompt.is_none() && a.pending == 0 && a.drag.is_none() && a.arr.is_none() && home::FX.with_borrow(|f| f.settled())
             });
             let shift = shift.map(|(_, was)| scroll - was).filter(|&d| d != 0 && d.abs() < ch - rows_top);
-            // no highlight while rows move: half a highlight would travel with the blitted picture
-            let hover = a.hover.filter(|_| !searching && scroll == p(target));
-            SCROLLED.set((!searching && !sec_home && hover.is_none()).then_some((a.page, scroll)));
+            // no highlight while rows move or the wheel is still fresh: half a
+            // highlight would travel with the blitted picture, and a highlight
+            // painted the moment scrolling stops would cancel the fast path
+            // for the next wheel step. It returns on the next pointer move.
+            let hover = a.hover.filter(|_| !searching && scroll == p(target) && !home::FX.with_borrow(|f| f.wheel_within(350)));
+            if content_dirty {
+                SCROLLED.set((!searching && !sec_home && hover.is_none()).then_some((a.page, scroll)));
+            }
             fast = shift.is_some();
             // the band of the content area that has to be drawn; the sidebar
             // beside it is painted whole every frame and never shifts
@@ -441,18 +565,23 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 }
                 None => (0, ch),
             };
-            shape(mem, RECT { left: side, top: band.0, bottom: band.1, ..rc }, t.bg, 0);
-            if shift.is_none() {
-                winrust_common::style::backdrop(mem, RECT { left: side, ..rc }, a.dpi as f32 / 96.0);
+            if content_dirty {
+                shape(mem, RECT { left: side, top: band.0, bottom: band.1, ..rc }, t.bg, 0);
+                if shift.is_none() && gdiplus_ok() {
+                    winrust_common::style::backdrop(mem, RECT { left: side, ..rc }, a.dpi as f32 / 96.0);
+                }
             }
-            paint_sidebar(mem, a, &t, cw, ch);
+            if side_dirty {
+                paint_sidebar(mem, a, &t, cw, ch, dirty);
+            }
+            if content_dirty {
             if searching {
                 paint_search(mem, a, &t, cw, ch, scroll);
             } else if sec_home {
                 security::paint_home(mem, a, &t, cw, ch);
             } else if let Some(pg) = a.pages.get(a.page) {
             let (cl, cr) = col(cw, a.dpi);
-            if shift.is_none() {
+            if shift.is_none() && dirty.top < p(ROWS_TOP) {
             let mut title_right = cr;
             if a.page == APPS_PAGE && !GetDlgItem(hwnd, APPS_FILTER).is_null() {
                 let (box_r, ed) = search_rect(cw, a.dpi);
@@ -503,7 +632,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let ap = home::FX.with_borrow_mut(|f| f.appear(i.saturating_sub(top_row), 0.3));
                 let y = y + ((1.0 - home::ease_out(ap)) * p(26) as f32) as i32;
                 let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
-                if r.bottom <= band.0 {
+                if r.bottom <= band.0 || (shift.is_none() && (r.bottom <= dirty.top || r.top >= dirty.bottom)) {
                     continue;
                 }
                 if let Row::Header(s) = row {
@@ -623,7 +752,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                             let top = (inner.top + inner.bottom - h) / 2;
                             picture(mem, RECT { left: inner.left, top, right: inner.left + w, bottom: top + h }, rd(8), (v.preview.clone(), None));
                             let chosen = is_chosen(&v.path);
-                            text(mem, body, label, RECT { left: inner.left + w + p(14), right: inner.right - p(30), ..inner }, if chosen { t.accent } else { t.fg }, DT_LEFT);
+                            let label_right = inner.right - if v.fav { p(54) } else { p(30) };
+                            text(mem, body, label, RECT { left: inner.left + w + p(14), right: label_right, ..inner }, if chosen { t.accent } else { t.fg }, DT_LEFT);
+                            if v.fav {
+                                home::mark(mem, glyphs::STAR, true, (inner.right - p(34)) as f32, ((r.top + r.bottom) / 2) as f32, p(15) as f32, t.accent);
+                            }
                             if chosen {
                                 home::mark(mem, glyphs::CHECK, false, (inner.right - p(10)) as f32, ((r.top + r.bottom) / 2) as f32, p(17) as f32, t.accent);
                             }
@@ -759,6 +892,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     Prompt::EapPass(n, _) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
                     Prompt::Key(n, true) => tf!("Пароль «{}» (пусто: открытая)", "Password for \"{}\" (empty: open)", ja: "「{}」のパスワード (空欄: オープン)", pt: "Senha de \"{}\" (vazio: aberta)", zh: "“{}”的密码（留空：开放网络）", es: "Contraseña para «{}» (vacía: red abierta)", de: "Kennwort für „{}“ (leer: offen)", fr: "Mot de passe pour « {} » (vide : réseau ouvert)", tr: "\"{}\" için parola (boş bırak: açık ağ)", tw: "「{}」的密碼（留空：開放式網路）", n.ssid),
                     Prompt::Key(n, false) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
+                    Prompt::Dns(_, adapter) => tf!("DNS для «{}» (через запятую)", "DNS for \"{}\" (comma separated)", ja: "「{}」の DNS（カンマ区切り）", pt: "DNS de \"{}\" (separado por vírgula)", zh: "“{}”的 DNS（逗号分隔）", cs: "DNS pro „{}“ (oddělené čárkou)", es: "DNS de «{}» (separado por comas)", de: "DNS für „{}“ (durch Kommas getrennt)", fr: "DNS de « {} » (séparés par des virgules)", tr: "\"{}\" için DNS (virgülle ayrılmış)", tw: "「{}」的 DNS（逗號分隔）", ko: "\"{}\"의 DNS(쉼표로 구분)", adapter),
                 };
                 let label = a.msg.clone().unwrap_or(ask);
                 text(mem, body, &label, RECT { left: r.left + p(18), right: e.left - p(14), ..r }, if a.msg.is_some() { winrust_common::style::BAD } else { t.fg }, DT_LEFT);
@@ -792,7 +926,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         shape(mem, ir, ink(t.hover), rd(8) * 2);
                     }
                     let sel = pk.cur == Some(idx);
-                    text(mem, body, &pk.items[idx], RECT { left: ir.left + p(12), right: ir.right - p(36), ..ir }, ink(if sel { t.accent } else { t.fg }), DT_LEFT);
+                    text(mem, body, pk.items.get(idx).map_or("", String::as_str), RECT { left: ir.left + p(12), right: ir.right - p(36), ..ir }, ink(if sel { t.accent } else { t.fg }), DT_LEFT);
                     if sel {
                         home::mark(mem, glyphs::CHECK, false, (ir.right - p(18)) as f32, ((ir.top + ir.bottom) / 2) as f32, p(16) as f32, ink(t.accent));
                     }
@@ -806,20 +940,35 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 }
                 RestoreDC(mem, saved);
             }
+            }
         });
-        BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+        BitBlt(dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, mem, dirty.left, dirty.top, SRCCOPY);
         SelectObject(mem, old);
         DeleteDC(mem);
         EndPaint(hwnd, &ps);
-        // the next frame, at the display's own rate, only while something moves
-        // a scroll that has just stopped gets one full frame (hover, values that changed meanwhile)
+        // the next frame only while something moves, on a timer over the
+        // same region: blocking here on DwmFlush held the window thread
+        // until vblank and delayed the wheel input behind it, which was
+        // the unresponsive scroll. Timer messages also yield to input, so
+        // a burst of wheel steps coalesces into the newest target.
+        // a scroll that has just stopped gets one full content frame
+        // (hover, values that changed meanwhile)
         if home::FX.with_borrow(|f| f.moving()) {
-            DwmFlush();
-            InvalidateRect(hwnd, null(), 0);
-        } else if fast {
-            SCROLLED.set(None);
-            InvalidateRect(hwnd, null(), 0);
+            FRAME_RECT.with(|c| c.set(Some(dirty)));
+            SetTimer(hwnd, FRAME_TIMER, 8, None);
+        } else {
+            FRAME_RECT.with(|c| c.set(None));
+            if fast {
+                SCROLLED.set(None);
+                let side = nav::side_width(cw, APP.with_borrow(|a| a.dpi));
+                InvalidateRect(hwnd, &RECT { left: side, top: 0, right: cw, bottom: ch }, 0);
+            }
         }
+        let took = paint_start.elapsed().as_micros() as u64;
+        PAINT_STATS.with(|c| {
+            let (frames, total, worst, fast_frames, fast_total) = c.get();
+            c.set((frames + 1, total + took, worst.max(took), fast_frames + fast as u64, fast_total + if fast { took } else { 0 }));
+        });
         PAINTING.with(|c| c.set(false));
     }
 }
@@ -835,7 +984,7 @@ pub(super) fn title_icon(cw: i32, dpi: i32, back: bool) -> (f32, f32, f32) {
 /// The flat sidebar: the search at the top, then every page at the same level
 /// under a small group label. The open page has the explorer's soft highlight
 /// and accent pill; a favorite carries a small star.
-unsafe fn paint_sidebar(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
+unsafe fn paint_sidebar(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, dirty: RECT) {
     unsafe {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
         let [body, _title, _icon, small, _section, _icon_s] = a.fonts;
@@ -845,16 +994,20 @@ unsafe fn paint_sidebar(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
         shape(mem, RECT { left: side - 1, top: 0, right: side, bottom: ch }, t.sep, 0);
         // the search box: a pill with the vector magnifier, the field inside it
         let (box_r, _ed) = nav::search_rect(cw, a.dpi);
-        shape(mem, box_r, t.sep, rd(12) * 2);
-        shape(mem, RECT { left: box_r.left + 1, top: box_r.top + 1, right: box_r.right - 1, bottom: box_r.bottom - 1 }, t.card, rd(11) * 2);
-        home::mark(mem, glyphs::SEARCH, false, (box_r.left + p(18)) as f32, ((box_r.top + box_r.bottom) / 2) as f32, p(17) as f32, t.dim);
+        if dirty.top < box_r.bottom {
+            shape(mem, box_r, t.sep, rd(12) * 2);
+            shape(mem, RECT { left: box_r.left + 1, top: box_r.top + 1, right: box_r.right - 1, bottom: box_r.bottom - 1 }, t.card, rd(11) * 2);
+            home::mark(mem, glyphs::SEARCH, false, (box_r.left + p(18)) as f32, ((box_r.top + box_r.bottom) / 2) as f32, p(17) as f32, t.dim);
+        }
         let searching = !a.nav_query.trim().is_empty();
         let scroll = p(a.side_scroll);
+        let layout = nav::side_layout(&a.side_items, cw, a.dpi);
         let saved = SaveDC(mem);
         IntersectClipRect(mem, 0, p(nav::SIDE_TOP - 8), side, ch);
-        for (i, (item, r)) in a.side_items.iter().zip(nav::side_layout(&a.side_items, cw, a.dpi)).enumerate() {
-            let r = RECT { top: r.top - scroll, bottom: r.bottom - scroll, ..r };
-            if r.bottom < p(nav::SIDE_TOP - 8) || r.top > ch {
+        IntersectClipRect(mem, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        for (i, (item, r)) in a.side_items.iter().zip(layout.iter()).enumerate() {
+            let r = RECT { top: r.top - scroll, bottom: r.bottom - scroll, ..*r };
+            if r.bottom < p(nav::SIDE_TOP - 8) || r.top > ch || r.bottom <= dirty.top || r.top >= dirty.bottom {
                 continue;
             }
             match item {
@@ -881,7 +1034,8 @@ unsafe fn paint_sidebar(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
         }
         RestoreDC(mem, saved);
         // a thin scroll thumb while the pane can scroll
-        let max = nav::side_max_scroll(&a.side_items, cw, ch, a.dpi.max(1));
+        let end = layout.last().map_or(0, |r| r.bottom);
+        let max = ((end + 16 * a.dpi / 96 - ch) * 96 / a.dpi.max(1)).max(0);
         if max > 0 {
             let (top, h) = (p(nav::SIDE_TOP), ch - p(nav::SIDE_TOP + 12));
             let total = max + (ch * 96 / a.dpi.max(1));

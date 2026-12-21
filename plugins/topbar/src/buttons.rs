@@ -426,7 +426,7 @@ pub(super) unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButto
     let layout = layout(length);
     let count = primary_n() as i32;
     let lead = layout.lead - i32::from(i18n::style::start_left()); // the same slots as Layout::btn_pos
-    let limit = if mac_dock() { layout.apps.0 - mac::divider_room() } else { layout.apps.0 };
+    let limit = if mac_dock() && layout.stacks.1 > 0 { layout.stacks.0 - mac::divider_room() / 2 } else if mac_dock() { layout.apps.0 - mac::divider_room() } else { layout.apps.0 };
     let slot = if layout.btn_x.is_empty() {
         drag_slot(axis, layout.x0, layout.bw, layout.gap, count, limit, lead)
     } else if count <= 1 || axis < layout.x0 || axis >= limit {
@@ -458,11 +458,13 @@ pub(super) fn layout(w: i32) -> Layout {
         let start_w = mac::cell();
         let n = primary_n() as i32;
         let a0 = mac::apps_x0();
-        let room = (apps.0 - mac::divider_room() - a0).max(0);
+        let stacks_w = mac::stacks_w();
+        let room = (apps.0 - mac::divider_room() - stacks_w - a0).max(0);
         let bw = fit::dock_cell(n - 1, room, start_w, sc(16));
-        let btn_x = (0..n).map(|i| if i == 0 { pad } else { a0 + (i - 1) * bw }).collect();
-        let btn_w = (0..n).map(|i| if i == 0 { start_w } else { bw }).collect();
-        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, edge: false };
+        let (btn_x, btn_w) = unsafe { mac::spread(a0, bw, n) };
+        let apps_end = if n > 1 { btn_x[(n - 1) as usize] + btn_w[(n - 1) as usize] } else { a0 - mac::divider_room() };
+        let stacks = if stacks_w > 0 { (apps_end + mac::divider_room(), stacks_w - mac::divider_room()) } else { (0, 0) };
+        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, stacks, edge: false };
     }
     let gap = sc(4);
     let clock = (w - sc(6) - clock_w(), w - sc(6));
@@ -515,7 +517,7 @@ pub(super) fn layout(w: i32) -> Layout {
             btn_w.push(w_i);
             cur += w_i + gap;
         }
-        return Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, edge };
+        return Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge };
     }
     // A Win 11 taskbar button has one fixed width: the icon plus the same air on both sides. Deriving it from "whatever is
     // left" made the whole row breathe with the tray, the clock and the widgets, so one digit more in "CPU 100%" shrank
@@ -535,7 +537,7 @@ pub(super) fn layout(w: i32) -> Layout {
     let gear_x = if sl { sc(GEAR_X.0) + bw + gap } else { sc(GEAR_X.0) };
     let x0 = if i18n::style::align_left() { left_min } else { ((w - group_w) / 2).clamp(left_min, right_limit) };
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x: Vec::new(), btn_w: Vec::new(), edge: x0 == left_min }
+    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x: Vec::new(), btn_w: Vec::new(), stacks: (0, 0), edge: x0 == left_min }
 }
 
 pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -562,9 +564,18 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
             return BELL;
         }
         let a0 = mac::apps_x0();
-        let apps_end = (a0 + (n - 1) * l.bw).min(l.apps.0 - mac::divider_room());
+        if l.stacks.1 > 0 && x >= l.stacks.0 && x < l.stacks.0 + l.stacks.1 {
+            return STACK - ((x - l.stacks.0) / mac::cell()).min(3);
+        }
+        let apps_end = if n > 1 { (l.btn_pos(n - 1) + l.btn_width(n - 1)).min(l.apps.0 - mac::divider_room()) } else { a0 };
         if n > 1 && x >= a0 && x < apps_end {
-            return 1 + (x - a0) / l.bw;
+            // spread cells have their own widths: the button whose cell holds x
+            for i in 1..n {
+                if x < l.btn_pos(i) + l.btn_width(i) {
+                    return i;
+                }
+            }
+            return n - 1;
         }
         if x < l.apps.0 {
             return NONE; // a divider's air

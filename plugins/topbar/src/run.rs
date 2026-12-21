@@ -446,6 +446,28 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+            // macOS overlays (personal.txt, off by default): Ctrl+Alt+Up Mission Control,
+            // Ctrl+Alt+L Launchpad, Ctrl+Alt+Space Spotlight. Only while switched on.
+            {
+                let keys = personal_ui::MAC_KEYS.load(Relaxed);
+                let mac_key = if cur == sc::MOD_CONTROL | sc::MOD_ALT {
+                    match k.vkCode as u16 {
+                        VK_UP if keys & 1 != 0 => Some(0usize),
+                        x if x == b'L' as u16 && keys & 2 != 0 => Some(1),
+                        VK_SPACE if keys & 4 != 0 => Some(2),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(which) = mac_key {
+                    if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
+                        eat_win();
+                        PostMessageW(BAR.load(Relaxed) as HWND, macui::MAC_KEY, which, 0);
+                    }
+                    return 1;
+                }
+            }
             // the panic button (personal.txt, off by default): only while switched on, else the chord is not ours
             if personal_ui::panic_on() && is(Action::BarPanic) {
                 if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {

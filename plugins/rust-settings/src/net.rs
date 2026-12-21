@@ -1,6 +1,10 @@
 //! Network adapters (Wi-Fi and Ethernet) through GetAdaptersAddresses: addresses, gateway, DNS, MAC, DHCP, link speed, and
-//! whether Windows sees the internet through each (Network List Manager). Read-only: changing IP/DNS needs admin, left to Windows.
-use std::net::{Ipv4Addr, Ipv6Addr};
+//! whether Windows sees the internet through each (Network List Manager). The DNS servers of one adapter can be changed
+//! here (automatic, a well-known provider, or typed by hand) through the documented SetInterfaceDnsSettings; that needs
+//! administrator rights, so a non-elevated window asks once through UAC (`rust-settings.exe --dns ...`, the same helper
+//! shape as the Startup and Security pages) and reports only what a re-read afterwards confirms. The old NameServer
+//! values are written to the settings backup first (backup.rs), so uninstalling puts them back.
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows_sys::Win32::{
     Foundation::*,
     NetworkManagement::IpHelper::*,
@@ -12,6 +16,7 @@ const IF_WIFI: u32 = 71;
 const OPER_UP: i32 = 1;
 
 pub struct Adapter {
+    pub guid: String, // "{GUID}", how Windows names the interface in the registry and the DNS API
     pub name: String,
     pub desc: String,
     pub wifi: bool,
@@ -25,6 +30,68 @@ pub struct Adapter {
     pub traffic: (u64, u64), // bytes received, sent since the adapter came up
     pub dhcp: bool,
     pub internet: Option<bool>, // None: Windows does not say
+    /// The DNS servers set by hand on this adapter (GetInterfaceDnsSettings); empty = automatic
+    /// (from DHCP/router), None = Windows would not say.
+    pub dns_manual: Option<Vec<String>>,
+}
+
+/// The DNS providers the list offers: name, IPv4 servers, IPv6 servers.
+pub const DNS_PRESETS: [(&str, [&str; 2], [&str; 2]); 3] = [
+    ("Cloudflare", ["1.1.1.1", "1.0.0.1"], ["2606:4700:4700::1111", "2606:4700:4700::1001"]),
+    ("Google", ["8.8.8.8", "8.8.4.4"], ["2001:4860:4860::8888", "2001:4860:4860::8844"]),
+    ("Quad9", ["9.9.9.9", "149.112.112.112"], ["2620:fe::fe", "2620:fe::9"]),
+];
+
+/// Which preset the hand-set servers are, if they are one (the IPv4 pair must match; the IPv6
+/// pair may match or be automatic, a hand-typed IPv4-only pair still reads as the provider).
+pub fn dns_preset(manual: &[String]) -> Option<usize> {
+    let v4: Vec<&str> = manual.iter().map(String::as_str).filter(|s| s.contains('.')).collect();
+    let v6: Vec<&str> = manual.iter().map(String::as_str).filter(|s| s.contains(':')).collect();
+    DNS_PRESETS.iter().position(|(_, p4, p6)| v4 == p4[..] && (v6.is_empty() || v6 == p6[..]))
+}
+
+pub fn dns_automatic_text() -> String {
+    t!("Автоматически", "Automatic", ja: "自動", pt: "Automático", zh: "自动", cs: "Automaticky", es: "Automático", de: "Automatisch", fr: "Automatique", tr: "Otomatik", tw: "自動", ko: "자동").into()
+}
+
+/// The value on the adapter's DNS row: the provider, the hand-typed list, or automatic.
+pub fn dns_label(a: &Adapter) -> String {
+    match &a.dns_manual {
+        Some(m) if m.is_empty() => dns_automatic_text(),
+        Some(m) => match dns_preset(m) {
+            Some(i) => format!("{} · {}", DNS_PRESETS[i].0, DNS_PRESETS[i].1[0]),
+            None => m.join(", "),
+        },
+        None if a.dns.is_empty() => "—".into(),
+        None => a.dns.join(", "),
+    }
+}
+
+/// A typed DNS list ("1.1.1.1, 8.8.8.8"): 1 to 4 real server addresses, IPv4 and/or IPv6.
+pub fn parse_dns_list(s: &str) -> Option<Vec<IpAddr>> {
+    let parts: Vec<&str> = s.split([',', ';', ' ', '\t']).filter(|p| !p.trim().is_empty()).collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut out: Vec<IpAddr> = vec![];
+    for p in parts {
+        let ip: IpAddr = p.trim().parse().ok()?;
+        if ip.is_unspecified() || out.contains(&ip) {
+            return None;
+        }
+        out.push(ip);
+    }
+    Some(out)
+}
+
+/// A short key for one adapter GUID, so a row can name its adapter without owning the string.
+pub fn guid_key(guid: &str) -> u64 {
+    guid.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// The adapter a `guid_key` names, read again (the list may have changed since the row was built).
+pub fn adapter_by_key(key: u64) -> Option<Adapter> {
+    adapters().into_iter().find(|a| guid_key(&a.guid) == key)
 }
 
 pub fn speed_text(bits_per_sec: u64) -> Option<String> {
@@ -35,7 +102,7 @@ pub fn speed_text(bits_per_sec: u64) -> Option<String> {
     }
 }
 
-fn bytes_text(b: u64) -> String {
+pub fn bytes_text(b: u64) -> String {
     match b as f64 / 1_048_576.0 {
         m if m >= 1024.0 => format!("{:.1} GB", m / 1024.0),
         m => format!("{m:.1} MB"),
@@ -161,6 +228,146 @@ fn guid_of(name: &str) -> Option<windows::core::GUID> {
     u128::from_str_radix(&h, 16).ok().filter(|_| h.len() == 32).map(windows::core::GUID::from_u128)
 }
 
+/// The same GUID in windows-sys' spelling (the DNS API's), from the `windows` crate's.
+fn sys_guid(id: windows::core::GUID) -> windows_sys::core::GUID {
+    windows_sys::core::GUID { data1: id.data1, data2: id.data2, data3: id.data3, data4: id.data4 }
+}
+
+/// The hand-set DNS servers of one family (empty = automatic); None when Windows refuses to say.
+fn configured_family(id: windows::core::GUID, v6: bool) -> Option<Vec<String>> {
+    let mut settings = DNS_INTERFACE_SETTINGS { Version: DNS_INTERFACE_SETTINGS_VERSION1, Flags: (DNS_SETTING_NAMESERVER | if v6 { DNS_SETTING_IPV6 } else { 0 }) as u64, ..Default::default() };
+    if unsafe { GetInterfaceDnsSettings(sys_guid(id), &mut settings) } != ERROR_SUCCESS {
+        return None;
+    }
+    let list = if settings.NameServer.is_null() {
+        vec![]
+    } else {
+        pwstr(settings.NameServer).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+    unsafe { FreeInterfaceDnsSettings(&mut settings) };
+    Some(list)
+}
+
+/// The hand-set DNS servers of an adapter, IPv4 first; None when either family cannot be read.
+pub fn configured_dns(guid: &str) -> Option<Vec<String>> {
+    let id = guid_of(guid)?;
+    let mut out = configured_family(id, false)?;
+    out.extend(configured_family(id, true)?);
+    Some(out)
+}
+
+/// Sets one family's servers (empty list = automatic again, the DHCP/router servers return).
+fn set_family(id: windows::core::GUID, v6: bool, servers: &[String]) -> bool {
+    let joined: Vec<u16> = servers.join(",").encode_utf16().chain([0]).collect();
+    let settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        Flags: (DNS_SETTING_NAMESERVER | if v6 { DNS_SETTING_IPV6 } else { 0 }) as u64,
+        NameServer: joined.as_ptr() as *mut u16,
+        ..Default::default()
+    };
+    unsafe { SetInterfaceDnsSettings(sys_guid(id), &settings) == ERROR_SUCCESS }
+}
+
+/// Applies `servers` to the adapter: each family present in the list is set, a family left out
+/// keeps what it had; an empty list returns both families to automatic.
+pub fn set_dns(guid: &str, servers: &[IpAddr]) -> bool {
+    let Some(id) = guid_of(guid) else { return false };
+    let (v4, v6): (Vec<String>, Vec<String>) = (
+        servers.iter().filter(|ip| ip.is_ipv4()).map(IpAddr::to_string).collect(),
+        servers.iter().filter(|ip| ip.is_ipv6()).map(IpAddr::to_string).collect(),
+    );
+    let mut ok = true;
+    if servers.is_empty() || !v4.is_empty() {
+        ok &= set_family(id, false, &v4);
+    }
+    if servers.is_empty() || !v6.is_empty() {
+        ok &= set_family(id, true, &v6);
+    }
+    ok
+}
+
+/// Whether a re-read shows exactly what was asked for (the families that were set).
+fn dns_applied(guid: &str, servers: &[IpAddr]) -> bool {
+    let Some(now) = configured_dns(guid) else { return false };
+    let want: Vec<String> = servers.iter().map(IpAddr::to_string).collect();
+    if servers.is_empty() {
+        return now.is_empty();
+    }
+    // every asked server is set, and no other server of an asked family remains
+    want.iter().all(|w| now.contains(w))
+        && now.iter().all(|n| {
+            let asked_family = want.iter().any(|w| w.contains(':') == n.contains(':'));
+            !asked_family || want.contains(n)
+        })
+}
+
+/// Runs this exe elevated for one DNS change. None = UAC refused, Some = helper result.
+fn run_elevated(guid: &str, list: &str) -> Option<bool> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError},
+        System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+        UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+    };
+    let me = std::env::current_exe().ok()?;
+    let args = ["--dns", guid, list].iter().map(|a| crate::security::quote_win_arg(a)).collect::<Vec<_>>().join(" ");
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, exe, params) = (wide("runas"), wide(&me.to_string_lossy()), wide(&args));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    (info.lpVerb, info.lpFile, info.lpParameters) = (verb.as_ptr(), exe.as_ptr(), params.as_ptr());
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 {
+            return (GetLastError() != ERROR_CANCELLED).then_some(false);
+        }
+        if info.hProcess.is_null() {
+            return Some(false);
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        Some(code == 0)
+    }
+}
+
+/// Changes one adapter's DNS in the background (`servers` empty = automatic): the old values go
+/// to the backup first, administrator rights are asked through UAC when this window has none,
+/// and the result is reported only after a re-read confirms it.
+pub fn apply_dns_async(guid: String, adapter: String, servers: Vec<IpAddr>) {
+    for tcp in ["Tcpip", "Tcpip6"] {
+        crate::backup::record_old_full(&format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{tcp}\Parameters\Interfaces\{guid}"), "NameServer");
+    }
+    std::thread::spawn(move || {
+        let list = if servers.is_empty() { "auto".to_string() } else { servers.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(",") };
+        let done = if crate::security::is_admin() { Some(set_dns(&guid, &servers)) } else { run_elevated(&guid, &list) };
+        let msg = match done {
+            None => t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消", cs: "Zrušeno", es: "Cancelado", de: "Abgebrochen", fr: "Annulé", tr: "İptal edildi", tw: "已取消", ko: "취소됨").into(),
+            Some(true) if dns_applied(&guid, &servers) => {
+                if servers.is_empty() {
+                    tf!("DNS для «{}»: автоматически", "DNS for \"{}\": automatic", ja: "「{}」の DNS：自動", pt: "DNS de \"{}\": automático", zh: "“{}”的 DNS：自动", cs: "DNS pro „{}“: automaticky", es: "DNS de «{}»: automático", de: "DNS für „{}“: automatisch", fr: "DNS de « {} » : automatique", tr: "\"{}\" için DNS: otomatik", tw: "「{}」的 DNS：自動", ko: "\"{}\"의 DNS: 자동", adapter)
+                } else {
+                    tf!("DNS для «{}»: {}", "DNS for \"{}\": {}", ja: "「{}」の DNS：{}", pt: "DNS de \"{}\": {}", zh: "“{}”的 DNS：{}", cs: "DNS pro „{}“: {}", es: "DNS de «{}»: {}", de: "DNS für „{}“: {}", fr: "DNS de « {} » : {}", tr: "\"{}\" için DNS: {}", tw: "「{}」的 DNS：{}", ko: "\"{}\"의 DNS: {}", adapter, list)
+                }
+            }
+            _ => tf!("Не удалось изменить DNS для «{}»", "Could not change the DNS for \"{}\"", ja: "「{}」の DNS を変更できませんでした", pt: "Não foi possível mudar o DNS de \"{}\"", zh: "无法更改“{}”的 DNS", cs: "DNS pro „{}“ se nepodařilo změnit", es: "No se pudo cambiar el DNS de «{}»", de: "DNS für „{}“ konnte nicht geändert werden", fr: "Impossible de changer le DNS de « {} »", tr: "\"{}\" için DNS değiştirilemedi", tw: "無法變更「{}」的 DNS", ko: "\"{}\"의 DNS를 바꾸지 못했습니다", adapter),
+        };
+        crate::note(msg);
+    });
+}
+
+/// Entry point for the elevated helper: `rust-settings.exe --dns <{GUID}> <auto|ip,ip,...>`.
+/// The adapter must really exist and every server must parse; anything else is refused.
+/// Exit code: 0 ok, 1 refused/failed, 2 invalid arguments.
+pub fn run_cli(args: &[String]) -> i32 {
+    let [guid, list] = args else { return 2 };
+    if guid_of(guid).is_none() || !adapters().iter().any(|a| a.guid.eq_ignore_ascii_case(guid)) {
+        return 1;
+    }
+    let servers = if list == "auto" { vec![] } else { match parse_dns_list(list) { Some(s) => s, None => return 2 } };
+    if set_dns(guid, &servers) && dns_applied(guid, &servers) { 0 } else { 1 }
+}
+
 /// The Wi-Fi and Ethernet cards (virtual ones left out), connected ones first.
 pub fn adapters() -> Vec<Adapter> {
     let mut n = 16 * 1024u32;
@@ -194,6 +401,8 @@ pub fn adapters() -> Vec<Adapter> {
                 let id = guid_of(&name);
                 let mac = a.PhysicalAddress[..(a.PhysicalAddressLength as usize).min(8)].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
                 Adapter {
+                    dns_manual: configured_dns(&name),
+                    guid: name,
                     name: pwstr(a.FriendlyName),
                     desc: pwstr(a.Description),
                     wifi: a.IfType == IF_WIFI,
@@ -226,7 +435,7 @@ mod tests {
     use super::*;
 
     fn eth(up: bool, ip: [u8; 4], internet: Option<bool>) -> Adapter {
-        Adapter { name: "Ethernet".into(), desc: String::new(), wifi: false, up, speed: 1_000_000_000, ipv4: vec![(Ipv4Addr::from(ip), 24)], ipv6: vec![], gateway: vec![], dns: vec![], mac: String::new(), traffic: (0, 0), dhcp: true, internet }
+        Adapter { guid: "{12345678-9ABC-DEF0-1234-56789ABCDEF0}".into(), name: "Ethernet".into(), desc: String::new(), wifi: false, up, speed: 1_000_000_000, ipv4: vec![(Ipv4Addr::from(ip), 24)], ipv6: vec![], gateway: vec![], dns: vec![], mac: String::new(), traffic: (0, 0), dhcp: true, internet, dns_manual: Some(vec![]) }
     }
 
     #[test]
@@ -251,6 +460,23 @@ mod tests {
     fn adapter_guids_parse() {
         assert_eq!(guid_of("{12345678-9ABC-DEF0-1234-56789ABCDEF0}"), Some(windows::core::GUID::from_u128(0x12345678_9abc_def0_1234_56789abcdef0)));
         assert_eq!(guid_of("junk"), None);
+    }
+
+    #[test]
+    fn dns_lists_parse_and_presets_are_recognised() {
+        assert_eq!(parse_dns_list("1.1.1.1, 1.0.0.1").unwrap().len(), 2);
+        assert_eq!(parse_dns_list("2606:4700:4700::1111").unwrap().len(), 1);
+        assert_eq!(parse_dns_list(""), None);
+        assert_eq!(parse_dns_list("999.1.1.1"), None);
+        assert_eq!(parse_dns_list("0.0.0.0"), None);
+        assert_eq!(parse_dns_list("1.1.1.1,1.1.1.1"), None);
+        assert_eq!(parse_dns_list("1.1.1.1,8.8.8.8,9.9.9.9,8.8.4.4,1.0.0.1"), None);
+        let cf: Vec<String> = ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(dns_preset(&cf), Some(0));
+        assert_eq!(dns_preset(&cf[..2]), Some(0)); // IPv6 left automatic still reads as Cloudflare
+        assert_eq!(dns_preset(&["8.8.8.8".to_string()]), None);
+        assert_eq!(guid_key("{A}"), guid_key("{A}"));
+        assert_ne!(guid_key("{A}"), guid_key("{B}"));
     }
 
     #[test]

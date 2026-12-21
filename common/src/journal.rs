@@ -111,6 +111,36 @@ const SETTINGS_VALUES: &[(&str, &str)] = &[
     (r"HKCU\Control Panel\International", "sShortDate"),
     (r"HKCU\Control Panel\International", "sTimeFormat"),
     (r"HKCU\Control Panel\International", "iTime"),
+    // multitasking (snap, Alt+Tab tabs, virtual-desktop filters)
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "WindowArrangementActive"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "SnapAssist"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssistFlyout"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "JointResize"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "DisallowShaking"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "MultiTaskingAltTabFilter"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "VirtualDesktopTaskbarFilter"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "VirtualDesktopAltTabFilter"),
+    // accessibility: colour filters and mono audio
+    (r"HKCU\Software\Microsoft\ColorFiltering", "Active"),
+    (r"HKCU\Software\Microsoft\ColorFiltering", "FilterType"),
+    (r"HKCU\Software\Microsoft\Multimedia\Audio", "AccessibilityMonoMixState"),
+    // precision touchpad switches and cursor speed
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "TapsEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "TwoFingerTapEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "TapAndDrag"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "RightClickZoneEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "PanEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "ZoomEnabled"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "LeaveOnWithMouse"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "CursorSpeed"),
+    // the two administrator switches: fast startup and the Windows Update pause times
+    (r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled"),
+    (r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseUpdatesStartTime"),
+    (r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseUpdatesExpiryTime"),
+    (r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseFeatureUpdatesStartTime"),
+    (r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseFeatureUpdatesEndTime"),
+    (r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseQualityUpdatesStartTime"),
+    (r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseQualityUpdatesEndTime"),
 ];
 
 /// Whether the elevated uninstaller may restore this entry from rust-settings' user-writable
@@ -143,19 +173,45 @@ pub fn settings_restorable(e: &Entry) -> bool {
         r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"]
         .iter().any(|k| k.eq_ignore_ascii_case(key))
         && !name.is_empty() && name.len() <= 255 && !name.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | '|'));
-    if !listed && !per_app && !startup_word && !consent {
+    // one adapter's DNS servers: Tcpip/Tcpip6 interface key named by its {GUID}, the NameServer
+    // value only, and the data a plain list of IP addresses (checked below)
+    let dns = name.eq_ignore_ascii_case("NameServer") && {
+        let lower = key.to_ascii_lowercase();
+        [r"hklm\system\currentcontrolset\services\tcpip\parameters\interfaces\", r"hklm\system\currentcontrolset\services\tcpip6\parameters\interfaces\"]
+            .iter()
+            .any(|prefix| {
+                lower.strip_prefix(prefix).is_some_and(|guid| {
+                    guid.len() == 38
+                        && guid.starts_with('{')
+                        && guid.ends_with('}')
+                        && guid[1..37].bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+                })
+            })
+    };
+    if !listed && !per_app && !startup_word && !consent && !dns {
         return false;
     }
     // the type each value actually holds: a planted entry of another type is refused too
-    let text_value = ["sShortDate", "sTimeFormat", "iTime", "Flags", "MouseSensitivity", "SwapMouseButtons", "WheelScrollLines"].iter().any(|n| n.eq_ignore_ascii_case(name));
+    let text_value = [
+        "sShortDate", "sTimeFormat", "iTime", "Flags", "MouseSensitivity", "SwapMouseButtons", "WheelScrollLines",
+        "PauseUpdatesStartTime", "PauseUpdatesExpiryTime", "PauseFeatureUpdatesStartTime", "PauseFeatureUpdatesEndTime",
+        "PauseQualityUpdatesStartTime", "PauseQualityUpdatesEndTime",
+    ]
+    .iter()
+    .any(|n| n.eq_ignore_ascii_case(name));
     match old {
         None => true,
         Some((ty, d)) => match ty.as_str() {
-            "REG_DWORD" => !text_value && !consent && d.parse::<u32>().is_ok(),
+            "REG_DWORD" => !text_value && !consent && !dns && d.parse::<u32>().is_ok(),
             "REG_BINARY" => (name.eq_ignore_ascii_case("UserPreferencesMask") || (startup_word && d.len() == 24)) && e.line().is_some(),
             "REG_SZ" | "REG_EXPAND_SZ" => {
                 if consent {
                     matches!(d.as_str(), "Allow" | "Deny") && e.line().is_some()
+                } else if dns {
+                    // an empty text (automatic) or addresses separated by commas/spaces, nothing else
+                    d.len() <= 200
+                        && d.split([',', ' ']).filter(|p| !p.is_empty()).all(|p| p.parse::<std::net::IpAddr>().is_ok())
+                        && e.line().is_some()
                 } else {
                     text_value && e.line().is_some()
                 }
@@ -217,6 +273,24 @@ mod tests {
         assert!(!settings_restorable(&word(hklm, "SunJavaUpdateSched", Some(("REG_BINARY", "03"))))); // not a 12-byte word
         assert!(!settings_restorable(&word(hklm, "..\\evil", None)));
         assert!(!settings_restorable(&word(r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", "X", None)));
+    }
+
+    #[test]
+    fn dns_and_admin_switches_are_restorable_only_in_shape() {
+        let ok = |key: &str, name: &str, old: Option<(&str, &str)>| settings_restorable(&Entry::Reg { key: key.into(), name: name.into(), old: old.map(|(t, d)| (t.into(), d.into())) });
+        let iface = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{12345678-9ABC-DEF0-1234-56789ABCDEF0}";
+        assert!(ok(iface, "NameServer", None));
+        assert!(ok(iface, "NameServer", Some(("REG_SZ", "1.1.1.1,1.0.0.1"))));
+        assert!(ok(iface, "NameServer", Some(("REG_SZ", "")))); // automatic
+        assert!(!ok(iface, "NameServer", Some(("REG_SZ", "calc.exe"))));
+        assert!(!ok(iface, "NameServer", Some(("REG_DWORD", "1"))));
+        assert!(!ok(iface, "IPAddress", Some(("REG_SZ", "1.2.3.4")))); // only the DNS value
+        assert!(!ok(r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\evil", "NameServer", None));
+        assert!(ok(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled", Some(("REG_DWORD", "1"))));
+        assert!(ok(r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseUpdatesExpiryTime", Some(("REG_SZ", "2026-12-28T09:30:00Z"))));
+        assert!(!ok(r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "PauseUpdatesExpiryTime", Some(("REG_DWORD", "1"))));
+        assert!(ok(r"HKCU\Software\Microsoft\ColorFiltering", "Active", Some(("REG_DWORD", "0"))));
+        assert!(ok(r"HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", "TapsEnabled", Some(("REG_DWORD", "1"))));
     }
 
     #[test]

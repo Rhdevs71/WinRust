@@ -26,6 +26,7 @@ pub(super) struct Fx {
     moving: bool,
     dt: f32,
     still: bool, // Windows' "animation effects" are off
+    last_wheel: Option<Instant>, // the periodic refresh waits while this is fresh
 }
 
 thread_local! { pub(super) static FX: RefCell<Fx> = RefCell::new(Fx::default()) }
@@ -109,7 +110,9 @@ impl Fx {
         v
     }
     pub(super) fn scroll(&mut self, target: i32) -> i32 {
-        self.scroll = self.step(self.scroll, target as f32, 14.0);
+        // fast enough to feel attached to the wheel (a ~45 ms time constant),
+        // still smooth between the wheel's coarse steps
+        self.scroll = self.step(self.scroll, target as f32, 22.0);
         self.scroll.round() as i32
     }
     /// How far (logical px) a wheel step of `delta` scrolls; touchpads send many tiny ones, so fractions add up.
@@ -119,9 +122,20 @@ impl Fx {
         self.wheel -= by;
         by as i32
     }
+    pub(super) fn note_wheel(&mut self) {
+        self.last_wheel = Some(Instant::now());
+    }
+    /// The wheel turned a moment ago: a page rebuild now would land in the
+    /// middle of the scroll the hand is still making.
+    pub(super) fn wheel_recent(&self) -> bool {
+        self.wheel_within(1200)
+    }
+    pub(super) fn wheel_within(&self, ms: u64) -> bool {
+        self.last_wheel.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(ms))
+    }
     /// Nothing but the scroll position can be changing on the page: it has finished coming in.
     pub(super) fn settled(&self) -> bool {
-        self.shown.is_some_and(|s| s.elapsed().as_secs_f32() > 1.0)
+        self.shown.is_some_and(|s| s.elapsed().as_secs_f32() > 0.7) // rows have finished coming in (0.3 s + stagger)
     }
 }
 
@@ -212,9 +226,12 @@ unsafe fn draw_segs(g: *mut GpGraphics, segs: &[Seg], x: f32, y: f32, k: f32, in
 }
 
 unsafe fn canvas(dc: HDC) -> Option<*mut GpGraphics> {
+    if !draw::gdiplus_ok() {
+        return None; // no GDI+ call is allowed before a successful startup
+    }
     unsafe {
         let mut g = null_mut();
-        if GdipCreateFromHDC(dc, &mut g) != Ok {
+        if GdipCreateFromHDC(dc, &mut g) != Ok || g.is_null() {
             return None;
         }
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);

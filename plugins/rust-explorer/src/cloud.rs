@@ -63,6 +63,12 @@ const ID_BACKUP_MODE: usize = 130;
 const ID_BACKUP_TIME: usize = 131;
 const ID_BACKUP_NOW: usize = 132;
 const ID_ACCOUNT: usize = 133;
+const ID_PANEL: usize = 134; // toolbar: show / hide the auto backup side panel (a drawer when narrow)
+const ID_MORE: usize = 135; // toolbar overflow menu: actions that did not fit, plus the TeleDrive places
+const ID_PANEL_CLOSE: usize = 136; // closes the narrow drawer
+const ID_VIEW_BACKUP: usize = 137; // menu only: the auto backup place
+const ID_VIEW_ACCOUNT: usize = 138; // menu only: the account place
+const ID_PANEL_BG: usize = 139; // drawer background: covers the table between panel controls
 const ES_PASSWORD: u32 = 0x0020;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -80,6 +86,7 @@ const LB_SETCURSEL: u32 = 0x0186;
 const LB_ITEMFROMPOINT: u32 = 0x01A9;
 const LBN_DBLCLK: usize = 2;
 const BS_OWNERDRAW: u32 = 0x000B;
+const SS_OWNERDRAW: u32 = 0x000D;
 const LBS_OWNERDRAWFIXED: u32 = 0x0010;
 const LBS_HASSTRINGS: u32 = 0x0040;
 const WM_DRAWITEM: u32 = 0x002B;
@@ -89,12 +96,17 @@ const ODS_DISABLED: u32 = 0x0004;
 const ODS_FOCUS: u32 = 0x0010;
 const CHUNK: u64 = 512 * 1024 * 1024; // one stored piece; a file of any size is more pieces
 
-/// The two TeleDrive locations: the drive and its trash, as tab addresses.
+/// The TeleDrive locations as tab addresses: all files, trash, and the auto backup and
+/// account places from the sidebar (the same file table, with the side panel open).
 pub(super) fn is_cloud(p: &Path) -> bool {
-    p.as_os_str() == ui::CLOUD || p.as_os_str() == ui::CLOUD_TRASH
+    let s = p.as_os_str();
+    s == ui::CLOUD || s == ui::CLOUD_TRASH || s == ui::CLOUD_BACKUP || s == ui::CLOUD_ACCOUNT
 }
 pub(super) fn is_trash(p: &Path) -> bool {
     p.as_os_str() == ui::CLOUD_TRASH
+}
+pub(super) fn is_panel_place(p: &Path) -> bool {
+    p.as_os_str() == ui::CLOUD_BACKUP || p.as_os_str() == ui::CLOUD_ACCOUNT
 }
 
 /// Which request a response belongs to, so the view knows how to read it.
@@ -197,6 +209,10 @@ struct Panel {
     sig_entries: String,
     sig_jobs: String,
     sig_folders: String,
+    /// Wide window: the side panel sits beside the table unless the user hid it.
+    /// Narrow window: it is a drawer over the table, closed until asked for.
+    side_shown: bool,
+    drawer_open: bool,
 }
 
 thread_local! {
@@ -268,6 +284,21 @@ fn trash_text() -> &'static str {
 }
 fn restore_text() -> &'static str {
     t!("Восстановить", "Restore", ja: "復元", pt: "Restaurar", zh: "恢复", cs: "Obnovit", es: "Restaurar", de: "Wiederherstellen", fr: "Restaurer", tr: "Geri yükle", tw: "還原", ko: "복원")
+}
+pub(super) fn all_files_text() -> &'static str {
+    t!("Все файлы", "All files", ja: "すべてのファイル", pt: "Todos os arquivos", zh: "全部文件", cs: "Všechny soubory", es: "Todos los archivos", de: "Alle Dateien", fr: "Tous les fichiers", tr: "Tüm dosyalar", tw: "全部檔案", ko: "모든 파일")
+}
+pub(super) fn auto_backup_text() -> &'static str {
+    t!("Автокопия папок", "Auto backup", ja: "自動バックアップ", pt: "Cópia automática", zh: "自动备份", cs: "Automatická záloha", es: "Copia automática", de: "Automatische Sicherung", fr: "Sauvegarde automatique", tr: "Otomatik yedek", tw: "自動備份", ko: "자동 백업")
+}
+pub(super) fn account_text() -> &'static str {
+    t!("Аккаунт", "Account", ja: "アカウント", pt: "Conta", zh: "账户", cs: "Účet", es: "Cuenta", de: "Konto", fr: "Compte", tr: "Hesap", tw: "帳戶", ko: "계정")
+}
+fn transfers_text() -> &'static str {
+    t!("Передачи", "Transfers", ja: "転送", pt: "Transferências", zh: "传输", cs: "Přenosy", es: "Transferencias", de: "Übertragungen", fr: "Transferts", tr: "Aktarımlar", tw: "傳輸", ko: "전송")
+}
+fn more_text() -> &'static str {
+    t!("Ещё действия", "More actions", ja: "その他の操作", pt: "Mais ações", zh: "更多操作", cs: "Další akce", es: "Más acciones", de: "Weitere Aktionen", fr: "Plus d'actions", tr: "Diğer eylemler", tw: "更多操作", ko: "추가 작업")
 }
 fn off_text() -> &'static str {
     t!(
@@ -652,6 +683,78 @@ fn display_rows() -> Vec<EntryRow> {
     })
 }
 
+/// The explorer status line while a TeleDrive tab is active, counted from the same rows
+/// the table shows (stored files plus uploads on their way), never from the empty folder
+/// listing underneath. `None` on folder tabs, where the explorer counts its own rows.
+pub(super) unsafe fn status_text() -> Option<String> {
+    if !is_cloud(&cur_dir()) {
+        return None;
+    }
+    let rows = display_rows();
+    let mut parts = vec![tf!(
+        "объектов: {}",
+        "{} item(s)",
+        ja: "{} 個の項目",
+        pt: "{} item(ns)",
+        zh: "{} 个项目",
+        cs: "{} položek",
+        es: "{} elemento(s)",
+        de: "{} Element(e)",
+        fr: "{} élément(s)",
+        tr: "{} öğe",
+        tw: "{} 個項目",
+        ko: "{}개 항목",
+        rows.len()
+    )];
+    let win = PANEL.with_borrow(|p| p.as_ref().map(|p| p.win));
+    if let Some(win) = win {
+        if selected(win, ID_ENTRIES).is_some_and(|i| i < rows.len()) {
+            parts.push(tf!(
+                "выбрано: {}",
+                "{} selected",
+                ja: "{} 個選択",
+                pt: "{} selecionado(s)",
+                zh: "已选择 {} 项",
+                cs: "vybráno: {}",
+                es: "{} seleccionados",
+                de: "{} ausgewählt",
+                fr: "{} élément(s) sélectionné(s)",
+                tr: "{} seçili",
+                tw: "已選取 {} 個項目",
+                ko: "{}개 선택됨",
+                1
+            ));
+        }
+    }
+    let job = PANEL.with_borrow(|p| p.as_ref().and_then(|p| p.jobs.iter().find(|j| j.running()).cloned()));
+    if let Some(job) = job {
+        parts.push(if job.state == "paused" {
+            tf!("Пауза: {} · {}%", "Paused: {} · {}%", ja: "一時停止: {} · {}%", pt: "Pausado: {} · {}%", zh: "已暂停：{} · {}%", cs: "Pozastaveno: {} · {}%", es: "Pausado: {} · {}%", de: "Pause: {} · {}%", fr: "En pause : {} · {}%", tr: "Duraklatıldı: {} · %{}", tw: "已暫停：{} · {}%", ko: "일시 중지: {} · {}%", job.name, job.pct())
+        } else if job.upload {
+            tf!("Загрузка {} · {}%", "Uploading {} · {}%", ja: "{} をアップロード中 · {}%", pt: "Enviando {} · {}%", zh: "正在上传 {} · {}%", cs: "Nahrávání {} · {}%", es: "Subiendo {} · {}%", de: "{} wird hochgeladen · {}%", fr: "Envoi de {} · {}%", tr: "{} yükleniyor · %{}", tw: "正在上傳 {} · {}%", ko: "{} 업로드 중 · {}%", job.name, job.pct())
+        } else {
+            tf!("Скачивание {} · {}%", "Downloading {} · {}%", ja: "{} をダウンロード中 · {}%", pt: "Baixando {} · {}%", zh: "正在下载 {} · {}%", cs: "Stahování {} · {}%", es: "Descargando {} · {}%", de: "{} wird heruntergeladen · {}%", fr: "Téléchargement de {} · {}%", tr: "{} indiriliyor · %{}", tw: "正在下載 {} · {}%", ko: "{} 다운로드 중 · {}%", job.name, job.pct())
+        });
+    }
+    Some(parts.join("  \u{00B7}  "))
+}
+
+/// The file list's own column header is a sibling window of this view and the list keeps
+/// bringing it to the front, so it painted over the TeleDrive table as a second header.
+/// Hide it while TeleDrive is up; give it back on folder tabs, but only in details view
+/// (in icon view the list keeps it hidden itself, and forcing it shown would strand it).
+unsafe fn set_list_header(list: HWND, show: bool) {
+    if list.is_null() {
+        return;
+    }
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if hdr.is_null() {
+        return;
+    }
+    let report = GetWindowLongPtrW(list, GWL_STYLE) & 0x0003 == 0x0001; // LVS_TYPEMASK / LVS_REPORT
+    ShowWindow(hdr, if show && report { SW_SHOW } else { SW_HIDE });
+}
+
 unsafe fn refresh_lists(win: HWND) {
     // Refill a list only when its rows really changed: the job poll runs every second
     // and must not reset the user's scroll position or selection.
@@ -686,6 +789,11 @@ unsafe fn refresh_lists(win: HWND) {
         fill_list(win, ID_BACKUP_LIST, counts.2);
     }
     refresh_controls(win);
+    // The status line counts these rows and the running transfer, so it follows them.
+    let root = GetAncestor(win, GA_ROOT);
+    if !root.is_null() {
+        ui::status_dirty(root);
+    }
 }
 
 /// Show the form or the files, and enable only what can work right now.
@@ -709,7 +817,10 @@ unsafe fn refresh_controls(win: HWND) {
     GetClientRect(win, &mut client);
     let enable2 = GetDlgItem(win, ID_ENABLE2 as i32);
     if !enable2.is_null() {
-        ShowWindow(enable2, if !signed && side_w(client.right) == 0 { SW_SHOW } else { SW_HIDE });
+        // The form carries its own switch only while the side panel (with the other
+        // switch) is not on screen: narrow drawer closed, or panel hidden by the user.
+        let (side_shown, drawer_open) = PANEL.with_borrow(|p| p.as_ref().map_or((true, false), |p| (p.side_shown, p.drawer_open)));
+        ShowWindow(enable2, if !signed && !panel_geo(client.right, side_shown, drawer_open, ui::scale()).show_side { SW_SHOW } else { SW_HIDE });
     }
     let entries = GetDlgItem(win, ID_ENTRIES as i32);
     if !entries.is_null() {
@@ -730,8 +841,13 @@ unsafe fn refresh_controls(win: HWND) {
     enable(ID_TRASH, signed && entry_sel);
     enable(ID_PURGE, signed && entry_sel && trash_view);
     enable(ID_REFRESH, on);
-    enable(ID_VIEW_ALL, signed);
-    enable(ID_VIEW_TRASH, signed);
+    enable(ID_PANEL, true); // auto backup, transfers and the account are always one click away
+    enable(ID_MORE, true);
+    enable(ID_PANEL_CLOSE, true);
+    let purge = GetDlgItem(win, ID_PURGE as i32);
+    if !purge.is_null() {
+        ShowWindow(purge, if trash_view { SW_SHOW } else { SW_HIDE }); // only the trash can delete for good
+    }
     enable(ID_SIGN_OUT, signed);
     enable(ID_JOB_PAUSE, job_sel.as_ref().is_some_and(|j| matches!(j.state.as_str(), "active" | "queued")));
     enable(ID_JOB_RESUME, job_sel.as_ref().is_some_and(|j| j.state == "paused"));
@@ -1390,6 +1506,7 @@ enum Icon {
     Backup,
     Account,
     File,
+    More,
 }
 
 unsafe fn pen(dc: isize, color: u32, width: i32) -> isize {
@@ -1500,6 +1617,16 @@ unsafe fn draw_icon(dc: isize, icon: Icon, r: RECT, color: u32) {
             Ellipse(dc as _, cx - sc(4), y + sc(3), cx + sc(4), y + sc(11));
             Ellipse(dc as _, x + sc(3), y + sc(12), x + w - sc(3), y + h + sc(4));
         }
+        Icon::More => {
+            // Three dots, drawn as small filled circles.
+            let brush = CreateSolidBrush(color);
+            let old = SelectObject(dc as _, brush);
+            for dx in [-sc(7), 0, sc(7)] {
+                Ellipse(dc as _, cx + dx - sc(2), y + h / 2 - sc(2), cx + dx + sc(2), y + h / 2 + sc(2));
+            }
+            SelectObject(dc as _, old);
+            DeleteObject(brush);
+        }
         Icon::File => {
             let pts = [
                 POINT { x: x + sc(5), y: y + sc(2) },
@@ -1548,17 +1675,34 @@ fn button_icon(id: usize) -> Option<Icon> {
         ID_JOB_PAUSE => Some(Icon::Pause),
         ID_JOB_RESUME => Some(Icon::Play),
         ID_JOB_CANCEL => Some(Icon::Cancel),
+        ID_PANEL => Some(Icon::Backup),
+        ID_MORE => Some(Icon::More),
+        ID_PANEL_CLOSE => Some(Icon::Cancel),
         _ => None,
     }
 }
 
-/// Column edges of the file table inside a main area `w` wide (logical pixels in,
-/// physical out): name, original size, in Telegram, status.
+/// Column edges of the file table inside a main area `w` wide: name, original size,
+/// in Telegram, status. The edges always land inside `w` and in order, at any width:
+/// a narrow pane (split view, small window) shrinks every column instead of pushing
+/// the status column off the right edge.
 fn columns(w: i32) -> [i32; 5] {
-    let status = sc(176);
-    let telegram = sc(168);
-    let size = sc(104);
-    let name_end = (w - status - telegram - size).max(sc(140));
+    columns_scaled(w, ui::scale())
+}
+
+fn columns_scaled(w: i32, scale: f32) -> [i32; 5] {
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    let w = w.max(0);
+    let (size, telegram, status) = (s(104), s(168), s(176));
+    if w >= s(140) + size + telegram + status {
+        let name_end = w - status - telegram - size;
+        return [0, name_end, name_end + size, name_end + size + telegram, w];
+    }
+    // Narrow: the name keeps a readable share, the rest split what is left.
+    let name_end = (w * 38 / 100).clamp(0, w);
+    let rest = w - name_end;
+    let size = rest * 24 / 100;
+    let telegram = rest * 36 / 100;
     [0, name_end, name_end + size, name_end + size + telegram, w]
 }
 
@@ -1644,7 +1788,7 @@ unsafe fn draw_item(lp: LPARAM) {
             } else {
                 (t!("Сохранено", "Stored", ja: "保存済み", pt: "Guardado", zh: "已保存", cs: "Uloženo", es: "Guardado", de: "Gespeichert", fr: "Enregistré", tr: "Saklandı", tw: "已儲存", ko: "저장됨"), rgb_ok())
             };
-            let badge = RECT { top: di.rc.top + sc(9), bottom: di.rc.bottom - sc(9), right: status_r.left + sc(104), ..status_r };
+            let badge = RECT { top: di.rc.top + sc(9), bottom: di.rc.bottom - sc(9), right: (status_r.left + sc(104)).min(status_r.right), ..status_r };
             ui::fill(dc as _, badge, p.hover, sc(12));
             draw_text(dc, label, badge, color, DT_CENTER);
             if row.modified > 0 {
@@ -1730,12 +1874,48 @@ unsafe fn draw_item(lp: LPARAM) {
         ui::fill(dc as _, RECT { left: knob_x, right: knob_x + sc(16), top: sw.top + sc(2), bottom: sw.bottom - sc(2) }, 0x00FF_FFFF, sc(16));
         return;
     }
-    // Buttons: rounded, accent for the main action, drawn icon plus label.
+    if id == ID_PANEL_BG {
+        // The narrow drawer's background, with the same headings the wide panel paints:
+        // it covers the table beneath, so the headings must be drawn here, not by the
+        // parent underneath it.
+        use windows_sys::Win32::Graphics::Gdi::DT_LEFT;
+        ui::fill(dc as _, di.rc, p.bg, 0);
+        ui::fill(dc as _, RECT { left: di.rc.left, right: di.rc.left + 1, ..di.rc }, p.line, 0);
+        ui::fill(dc as _, RECT { top: di.rc.top, bottom: di.rc.top + 1, ..di.rc }, p.line, 0);
+        let parent = GetParent(di.hwnd_item);
+        let mut cr: RECT = std::mem::zeroed();
+        if !parent.is_null() {
+            GetClientRect(parent, &mut cr);
+        }
+        let block = side_block(cr.bottom, sc(52), ui::scale());
+        let font_head = PANEL.with_borrow(|panel| panel.as_ref().map_or(0, |panel| panel.font_head));
+        if font_head != 0 {
+            SelectObject(dc as _, font_head as _);
+        }
+        let head = |text: &str, y: i32, icon: Icon| {
+            let y = di.rc.top + y - sc(52);
+            draw_icon(dc, icon, RECT { left: di.rc.left + sc(16), top: y, right: di.rc.left + sc(40), bottom: y + sc(24) }, p.accent);
+            draw_text(dc, text, RECT { left: di.rc.left + sc(46), right: di.rc.right - sc(14), top: y, bottom: y + sc(24) }, p.text, DT_LEFT);
+        };
+        head(auto_backup_text(), block.head_backup, Icon::Backup);
+        head(transfers_text(), block.head_transfers, Icon::Upload);
+        head(account_text(), block.head_account, Icon::Account);
+        return;
+    }
+    // Buttons: rounded, accent for the main action, drawn icon plus label. A button the
+    // toolbar shrank to icon width draws the icon alone, centred; the label stays as the
+    // button's text (and in the overflow menu) so the action keeps its name.
     let primary = id == ID_UPLOAD || id == ID_SIGN_IN;
-    let segment_on = (id == ID_VIEW_ALL && !is_trash(&cur_dir())) || (id == ID_VIEW_TRASH && is_trash(&cur_dir()));
+    let panel_on = id == ID_PANEL && {
+        let mut client: RECT = std::mem::zeroed();
+        let parent = GetParent(di.hwnd_item);
+        !parent.is_null() && GetClientRect(parent, &mut client) != 0 && PANEL.with_borrow(|panel| {
+            panel.as_ref().is_some_and(|panel| panel_geo(client.right, panel.side_shown, panel.drawer_open, ui::scale()).show_side)
+        })
+    };
     let bg = if primary && !disabled {
         p.accent
-    } else if segment_on {
+    } else if panel_on {
         p.active
     } else {
         p.hover
@@ -1753,13 +1933,21 @@ unsafe fn draw_item(lp: LPARAM) {
         GetWindowTextW(di.hwnd_item, buf.as_mut_ptr(), buf.len() as i32);
         text = String::from_utf16_lossy(&buf[..len as usize]);
     }
+    let icon_only = di.rc.right - di.rc.left < sc(64) && button_icon(id).is_some();
     let mut text_r = di.rc;
     if let Some(icon) = button_icon(id) {
-        let icon_r = RECT { left: di.rc.left + sc(9), top: di.rc.top + sc(6), right: di.rc.left + sc(31), bottom: di.rc.bottom - sc(6) };
+        let icon_r = if icon_only {
+            let cx = (di.rc.left + di.rc.right) / 2;
+            RECT { left: cx - sc(11), top: di.rc.top + sc(6), right: cx + sc(11), bottom: di.rc.bottom - sc(6) }
+        } else {
+            RECT { left: di.rc.left + sc(9), top: di.rc.top + sc(6), right: di.rc.left + sc(31), bottom: di.rc.bottom - sc(6) }
+        };
         draw_icon(dc, if id == ID_TRASH && is_trash(&cur_dir()) { Icon::Restore } else { icon }, icon_r, fg);
         text_r.left += sc(34);
     }
-    draw_text(dc, &text, text_r, fg, DT_CENTER);
+    if !icon_only {
+        draw_text(dc, &text, text_r, fg, DT_CENTER);
+    }
 }
 
 fn rgb_ok() -> u32 {
@@ -1771,9 +1959,151 @@ fn rgb_warn() -> u32 {
 
 // ---------- layout and painting ----------
 
-/// Side panel width, or 0 when the window is too narrow for it (backup still runs).
-fn side_w(w: i32) -> i32 {
-    if w > sc(820) { sc(308) } else { 0 }
+/// Where the side panel lives at this width. Wide: beside the table, taking its width
+/// out of the main area. Narrow: a drawer over the table's right edge, below the toolbar,
+/// so auto backup, transfers and the account stay reachable instead of vanishing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PanelGeo {
+    main_w: i32,   // table / form area width
+    side_x: i32,   // panel left edge (its divider), when shown
+    side_w: i32,   // panel width, when shown
+    show_side: bool,
+    overlay: bool, // drawer over the table rather than a column beside it
+}
+
+fn panel_geo(w: i32, side_shown: bool, drawer_open: bool, scale: f32) -> PanelGeo {
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    let w = w.max(0);
+    if w > s(820) {
+        // Beside the table; the user may hide it for a wider table and bring it back
+        // with the toolbar button or the sidebar places.
+        let side_w = if side_shown { s(308) } else { 0 };
+        PanelGeo { main_w: w - side_w, side_x: w - side_w, side_w, show_side: side_shown, overlay: false }
+    } else {
+        // Drawer: as wide as the panel wants, never wider than the view minus a strip
+        // of table showing beside it, so it reads as a panel and can be closed.
+        let side_w = s(308).min((w - s(56)).max(s(120))).min(w);
+        PanelGeo { main_w: w, side_x: w - side_w, side_w, show_side: drawer_open, overlay: true }
+    }
+}
+
+/// One toolbar button placed by `toolbar_layout`: control id, left edge, width, and
+/// whether it shrank to its icon alone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ToolPlace {
+    id: usize,
+    x: i32,
+    w: i32,
+    icon_only: bool,
+}
+
+/// Lay the TeleDrive toolbar out inside `main_w` so buttons never overlap at any width
+/// or scale. Upload keeps its label longest; secondary actions first shrink to icons
+/// (refresh, delete-for-good, trash, download, panel, in that order), then move into
+/// the overflow menu in the same order. The panel button and the overflow menu sit at
+/// the right edge when there is room, otherwise they follow the rest in line. Returns
+/// the placements and the ids that went to the menu. Sequential placement by
+/// construction: every button starts after the previous one ends.
+fn toolbar_layout(main_w: i32, trash_view: bool, scale: f32) -> (Vec<ToolPlace>, Vec<usize>) {
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    let (pad, gap, icon_w) = (s(14), s(8), s(40));
+    let avail = (main_w - pad * 2).max(0);
+    // (id, label width) in display order; delete-for-good only exists in the trash.
+    let mut left: Vec<(usize, i32)> = vec![(ID_UPLOAD, s(132)), (ID_DOWNLOAD, s(140)), (ID_TRASH, s(118))];
+    if trash_view {
+        left.push((ID_PURGE, s(128)));
+    }
+    left.push((ID_REFRESH, s(122)));
+    let right: Vec<(usize, i32)> = vec![(ID_PANEL, s(148)), (ID_MORE, icon_w)];
+    // Shrink / overflow priority: least important first. Upload and the menu stay.
+    let shrink_order = [ID_REFRESH, ID_PURGE, ID_TRASH, ID_DOWNLOAD, ID_PANEL];
+    let mut widths: Vec<(usize, i32)> = left.iter().chain(right.iter()).copied().collect();
+    let total = |widths: &[(usize, i32)]| widths.iter().map(|(_, w)| *w).sum::<i32>() + gap * (widths.len().saturating_sub(1) as i32);
+    for id in shrink_order {
+        if total(&widths) <= avail {
+            break;
+        }
+        if let Some(slot) = widths.iter_mut().find(|(i, _)| *i == id) {
+            slot.1 = icon_w;
+        }
+    }
+    let mut overflow: Vec<usize> = Vec::new();
+    for id in shrink_order {
+        if total(&widths) <= avail {
+            break;
+        }
+        if let Some(pos) = widths.iter().position(|(i, _)| *i == id) {
+            widths.remove(pos);
+            overflow.push(id);
+        }
+    }
+    if total(&widths) > avail {
+        // Absurdly narrow (a sliver of a split pane): Upload becomes an icon too, then
+        // the menu alone remains, then nothing overlaps because widths clamp to avail.
+        if let Some(slot) = widths.iter_mut().find(|(i, _)| *i == ID_UPLOAD) {
+            slot.1 = icon_w;
+        }
+    }
+    if total(&widths) > avail && widths.len() > 1 {
+        if let Some(pos) = widths.iter().position(|(i, _)| *i == ID_UPLOAD) {
+            widths.remove(pos);
+            overflow.push(ID_UPLOAD);
+        }
+    }
+    let right_ids: Vec<usize> = right.iter().map(|(i, _)| *i).collect();
+    let right_w: i32 = widths.iter().filter(|(i, _)| right_ids.contains(i)).map(|(_, w)| *w).sum::<i32>()
+        + gap * (widths.iter().filter(|(i, _)| right_ids.contains(i)).count().saturating_sub(1) as i32);
+    let left_w: i32 = widths.iter().filter(|(i, _)| !right_ids.contains(i)).map(|(_, w)| *w).sum::<i32>()
+        + gap * (widths.iter().filter(|(i, _)| !right_ids.contains(i)).count().saturating_sub(1) as i32);
+    // Right group hugs the right edge only when a real gap separates the groups;
+    // otherwise everything flows in one line from the left.
+    let right_x = if left_w + gap + right_w < avail { pad + avail - right_w } else { pad + left_w + if left_w > 0 { gap } else { 0 } };
+    let (mut lx, mut rx) = (pad, right_x);
+    let mut places = Vec::new();
+    for (id, w) in widths {
+        let w = w.min(avail).max(0);
+        if right_ids.contains(&id) {
+            places.push(ToolPlace { id, x: rx, w, icon_only: w <= icon_w });
+            rx += w + gap;
+        } else {
+            places.push(ToolPlace { id, x: lx, w, icon_only: w <= icon_w });
+            lx += w + gap;
+        }
+    }
+    (places, overflow)
+}
+
+/// Vertical rhythm of the side panel, shared by layout and paint so headings always sit
+/// above their lists. `top` is where the panel starts (0 beside the table, below the
+/// toolbar as a drawer); short windows shrink the two lists instead of pushing the
+/// account block off the bottom.
+#[derive(Clone, Copy)]
+struct SideBlock {
+    head_backup: i32,
+    backup_list: i32,
+    backup_h: i32,
+    head_transfers: i32,
+    jobs: i32,
+    jobs_h: i32,
+    head_account: i32,
+    account: i32,
+    enable: i32,
+}
+
+fn side_block(h: i32, top: i32, scale: f32) -> SideBlock {
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    let room = h - top;
+    let backup_h = if room < s(560) { s(64) } else if room < s(700) { s(92) } else { s(138) };
+    let jobs_h = if room < s(560) { s(56) } else if room < s(700) { s(82) } else { s(118) };
+    let head_backup = top + s(16);
+    let backup_list = top + s(52);
+    let after_backup = backup_list + backup_h + s(8) + s(40) + s(40) + s(52);
+    let head_transfers = after_backup;
+    let jobs = head_transfers + s(28);
+    let head_account = jobs + jobs_h + s(8) + s(32) + s(4);
+    let account = head_account + s(28);
+    let enable = account + s(48);
+    SideBlock { head_backup, backup_list, backup_h, head_transfers, jobs, jobs_h, head_account, account, enable }
 }
 
 unsafe fn place(win: HWND, id: usize, x: i32, y: i32, w: i32, h: i32) {
@@ -1784,86 +2114,138 @@ unsafe fn place(win: HWND, id: usize, x: i32, y: i32, w: i32, h: i32) {
 }
 
 /// Lay the view out at its current size: toolbar, table or sign-in form, side panel.
+/// Everything is measured from the visible client area, so the panel can neither be
+/// cut off at the right edge nor collide with the toolbar, at any window width.
 unsafe fn layout(win: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(win, &mut cr);
     let (w, h) = (cr.right, cr.bottom);
-    let side = side_w(w);
-    let main_w = w - side;
+    let scale = ui::scale();
+    let (side_shown, drawer_open) = PANEL.with_borrow(|p| p.as_ref().map_or((true, false), |p| (p.side_shown, p.drawer_open)));
+    let geo = panel_geo(w, side_shown, drawer_open, scale);
+    let main_w = geo.main_w;
     let pad = sc(14);
-    // Toolbar
-    let mut x = pad;
-    let y = sc(10);
-    let bh = sc(34);
-    for (id, bw) in [(ID_UPLOAD, 132), (ID_DOWNLOAD, 140), (ID_TRASH, 118), (ID_PURGE, 128), (ID_REFRESH, 122)] {
-        place(win, id, x, y, sc(bw), bh);
-        x += sc(bw + 8);
+    // Toolbar: placed by the pure layout above; overflow actions hide into the menu.
+    let trash_view = is_trash(&cur_dir());
+    let (places, _overflow) = toolbar_layout(main_w, trash_view, scale);
+    for id in [ID_UPLOAD, ID_DOWNLOAD, ID_TRASH, ID_PURGE, ID_REFRESH, ID_PANEL, ID_MORE] {
+        let item = GetDlgItem(win, id as i32);
+        if item.is_null() {
+            continue;
+        }
+        match places.iter().find(|p| p.id == id) {
+            Some(p) => {
+                MoveWindow(item, p.x, sc(10), p.w, sc(34), 1);
+                ShowWindow(item, SW_SHOW);
+            }
+            None => {
+                ShowWindow(item, SW_HIDE);
+            }
+        }
     }
-    place(win, ID_VIEW_TRASH, main_w - pad - sc(104), y, sc(104), bh);
-    place(win, ID_VIEW_ALL, main_w - pad - sc(216), y, sc(104), bh);
     // Table under a painted header; status line at the bottom.
     let table_y = sc(84);
     let status_h = sc(40);
     place(win, ID_ENTRIES, 0, table_y, main_w, h - table_y - status_h);
     place(win, ID_STATUS, pad, h - status_h, main_w - pad * 2, status_h - sc(4));
-    // Sign-in form in the same area (shown only while not connected).
-    let form_w = (main_w - pad * 2).min(sc(560));
+    // Sign-in form in the same area (shown only while not connected). Field widths come
+    // from the space there is, so buttons share a row instead of running off the edge.
+    let form_w = (main_w - pad * 2).clamp(0, sc(560));
     let fx = pad;
+    let label_w = if form_w >= sc(460) { sc(110) } else { sc(76) };
+    let edit_x = fx + label_w + sc(6);
+    let edit_w = (form_w - label_w - sc(6)).max(0);
     let mut fy = sc(158);
-    place(win, ID_ENABLE2, fx, fy, sc(240), sc(26));
+    place(win, ID_ENABLE2, fx, fy, sc(240).min(form_w), sc(26));
     fy += sc(38);
     for (label_id, edit_id) in [(201usize, ID_API_ID), (202, ID_API_HASH)] {
-        place(win, label_id, fx, fy + sc(3), sc(110), sc(22));
-        place(win, edit_id, fx + sc(116), fy, form_w - sc(116), sc(28));
+        place(win, label_id, fx, fy + sc(3), label_w, sc(22));
+        place(win, edit_id, edit_x, fy, edit_w, sc(28));
         fy += sc(38);
     }
-    place(win, ID_SAVE, fx + sc(116), fy, sc(200), sc(32));
-    place(win, ID_DELETE, fx + sc(324), fy, sc(200), sc(32));
+    let half = (edit_w - sc(8)) / 2;
+    place(win, ID_SAVE, edit_x, fy, half, sc(32));
+    place(win, ID_DELETE, edit_x + half + sc(8), fy, edit_w - half - sc(8), sc(32));
     fy += sc(46);
-    place(win, 203, fx, fy + sc(3), sc(110), sc(22));
-    place(win, ID_PHONE, fx + sc(116), fy, form_w - sc(116) - sc(146), sc(28));
-    place(win, ID_SEND_CODE, fx + form_w - sc(138), fy - sc(2), sc(138), sc(32));
+    let send_w = sc(138).min(edit_w / 3).max(0);
+    place(win, 203, fx, fy + sc(3), label_w, sc(22));
+    place(win, ID_PHONE, edit_x, fy, edit_w - send_w - sc(8), sc(28));
+    place(win, ID_SEND_CODE, edit_x + edit_w - send_w, fy - sc(2), send_w, sc(32));
     fy += sc(38);
-    place(win, 204, fx, fy + sc(3), sc(110), sc(22));
-    place(win, ID_CODE, fx + sc(116), fy, sc(180), sc(28));
-    place(win, ID_SIGN_IN, fx + sc(304), fy - sc(2), sc(220), sc(32));
+    let sign_w = sc(220).min(edit_w / 2).max(0);
+    place(win, 204, fx, fy + sc(3), label_w, sc(22));
+    place(win, ID_CODE, edit_x, fy, edit_w - sign_w - sc(8), sc(28));
+    place(win, ID_SIGN_IN, edit_x + edit_w - sign_w, fy - sc(2), sign_w, sc(32));
     fy += sc(38);
-    place(win, 205, fx, fy + sc(3), sc(110), sc(22));
-    place(win, ID_PASSWORD, fx + sc(116), fy, form_w - sc(116), sc(28));
-    // Side panel: auto backup, transfers, account.
-    let sx = main_w + sc(16);
-    let sw = side - sc(32);
-    let show_side = side > 0;
-    for id in [ID_BACKUP_LIST, ID_BACKUP_ADD, ID_BACKUP_REMOVE, ID_BACKUP_TOGGLE, ID_BACKUP_MODE, ID_BACKUP_TIME, ID_BACKUP_NOW, 206, ID_JOBS, ID_JOB_PAUSE, ID_JOB_RESUME, ID_JOB_CANCEL, ID_ACCOUNT, ID_ENABLE, ID_SIGN_OUT] {
+    place(win, 205, fx, fy + sc(3), label_w, sc(22));
+    place(win, ID_PASSWORD, edit_x, fy, edit_w, sc(28));
+    // Side panel: auto backup, transfers, account. Beside the table when wide, a
+    // drawer below the toolbar when narrow; hidden only when the user closed it.
+    let side_ids = [ID_BACKUP_LIST, ID_BACKUP_ADD, ID_BACKUP_REMOVE, ID_BACKUP_TOGGLE, ID_BACKUP_MODE, ID_BACKUP_TIME, ID_BACKUP_NOW, 206, ID_JOBS, ID_JOB_PAUSE, ID_JOB_RESUME, ID_JOB_CANCEL, ID_ACCOUNT, ID_ENABLE, ID_SIGN_OUT];
+    for id in side_ids {
         let item = GetDlgItem(win, id as i32);
         if !item.is_null() {
-            ShowWindow(item, if show_side { SW_SHOW } else { SW_HIDE });
+            ShowWindow(item, if geo.show_side { SW_SHOW } else { SW_HIDE });
         }
     }
-    if show_side {
-        let mut sy = sc(52);
-        place(win, ID_BACKUP_LIST, sx, sy, sw, sc(138));
-        sy += sc(146);
+    let close = GetDlgItem(win, ID_PANEL_CLOSE as i32);
+    if !close.is_null() {
+        ShowWindow(close, if geo.show_side && geo.overlay { SW_SHOW } else { SW_HIDE });
+    }
+    // The drawer's own background window: without it the table (a child window, painted
+    // above this view's background) would show through the gaps between panel controls.
+    let panel_bg = GetDlgItem(win, ID_PANEL_BG as i32);
+    if !panel_bg.is_null() {
+        if geo.show_side && geo.overlay {
+            MoveWindow(panel_bg, geo.side_x, sc(52), geo.side_w, (h - sc(52)).max(0), 1);
+            ShowWindow(panel_bg, SW_SHOW);
+            BringWindowToTop(panel_bg);
+        } else {
+            ShowWindow(panel_bg, SW_HIDE);
+        }
+    }
+    if geo.show_side {
+        let sx = geo.side_x + sc(16);
+        let sw = (geo.side_w - sc(32)).max(0);
+        let top = if geo.overlay { sc(52) } else { 0 };
+        let block = side_block(h, top, scale);
+        if geo.overlay {
+            place(win, ID_PANEL_CLOSE, w - sc(52), top + sc(10), sc(38), sc(32));
+        }
+        place(win, ID_BACKUP_LIST, sx, block.backup_list, sw, block.backup_h);
+        let mut sy = block.backup_list + block.backup_h + sc(8);
         place(win, ID_BACKUP_ADD, sx, sy, (sw - sc(8)) / 2, sc(32));
         place(win, ID_BACKUP_REMOVE, sx + (sw + sc(8)) / 2, sy, (sw - sc(8)) / 2, sc(32));
         sy += sc(40);
         place(win, ID_BACKUP_TOGGLE, sx, sy, (sw - sc(8)) / 2, sc(32));
         place(win, ID_BACKUP_MODE, sx + (sw + sc(8)) / 2, sy, (sw - sc(8)) / 2, sc(32));
         sy += sc(40);
-        place(win, 206, sx, sy + sc(4), sc(120), sc(22));
-        place(win, ID_BACKUP_TIME, sx + sc(126), sy, sc(76), sc(28));
-        place(win, ID_BACKUP_NOW, sx + sc(210), sy - sc(2), sw - sc(210), sc(32));
-        sy += sc(52);
-        place(win, ID_JOBS, sx, sy + sc(28), sw, sc(118));
-        sy += sc(154);
-        place(win, ID_JOB_PAUSE, sx, sy, (sw - sc(16)) / 3, sc(32));
-        place(win, ID_JOB_RESUME, sx + (sw - sc(16)) / 3 + sc(8), sy, (sw - sc(16)) / 3, sc(32));
-        place(win, ID_JOB_CANCEL, sx + 2 * ((sw - sc(16)) / 3 + sc(8)), sy, (sw - sc(16)) / 3, sc(32));
-        sy += sc(64);
-        place(win, ID_ACCOUNT, sx, sy, sw, sc(44));
-        sy += sc(48);
-        place(win, ID_ENABLE, sx, sy, sc(170), sc(26));
-        place(win, ID_SIGN_OUT, sx + sw - sc(104), sy - sc(3), sc(104), sc(32));
+        let now_w = sc(128).min(sw / 2).max(0);
+        let time_w = sc(76).min((sw - now_w - sc(8)) / 2).max(0);
+        place(win, 206, sx, sy + sc(4), (sw - now_w - time_w - sc(16)).max(0), sc(22));
+        place(win, ID_BACKUP_TIME, sx + sw - now_w - time_w - sc(8), sy, time_w, sc(28));
+        place(win, ID_BACKUP_NOW, sx + sw - now_w, sy - sc(2), now_w, sc(32));
+        place(win, ID_JOBS, sx, block.jobs, sw, block.jobs_h);
+        sy = block.jobs + block.jobs_h + sc(8);
+        let third = (sw - sc(16)) / 3;
+        place(win, ID_JOB_PAUSE, sx, sy, third, sc(32));
+        place(win, ID_JOB_RESUME, sx + third + sc(8), sy, third, sc(32));
+        place(win, ID_JOB_CANCEL, sx + 2 * (third + sc(8)), sy, sw - 2 * (third + sc(8)), sc(32));
+        place(win, ID_ACCOUNT, sx, block.account, sw, sc(44));
+        place(win, ID_ENABLE, sx, block.enable, sc(170).min(sw), sc(26));
+        place(win, ID_SIGN_OUT, sx + sw - sc(104), block.enable - sc(3), sc(104).min(sw), sc(32));
+        // The drawer floats over the table: its controls come to the front together.
+        if geo.overlay {
+            for id in side_ids {
+                let item = GetDlgItem(win, id as i32);
+                if !item.is_null() {
+                    BringWindowToTop(item);
+                }
+            }
+            if !close.is_null() {
+                BringWindowToTop(close);
+            }
+        }
     }
     InvalidateRect(win, ptr::null(), 0);
 }
@@ -1878,8 +2260,9 @@ unsafe fn paint(win: HWND) {
     let brush = PANEL.with_borrow(|panel| panel.as_ref().map_or(0, |panel| panel.brush));
     FillRect(dc as _, &cr, brush as _);
     let (font, font_head, font_small) = PANEL.with_borrow(|panel| panel.as_ref().map_or((0, 0, 0), |panel| (panel.font, panel.font_head, panel.font_small)));
-    let side = side_w(cr.right);
-    let main_w = cr.right - side;
+    let (side_shown, drawer_open) = PANEL.with_borrow(|panel| panel.as_ref().map_or((true, false), |panel| (panel.side_shown, panel.drawer_open)));
+    let geo = panel_geo(cr.right, side_shown, drawer_open, ui::scale());
+    let main_w = geo.main_w;
     if font != 0 {
         SelectObject(dc as _, font as _);
     }
@@ -1972,9 +2355,19 @@ unsafe fn paint(win: HWND) {
             DrawTextW(dc as _, w(intro).as_ptr(), -1, &mut r, DT_WORDBREAK | DT_NOPREFIX);
         }
     }
-    if side > 0 {
-        let sx = cr.right - side;
-        ui::fill(dc as _, RECT { left: sx, right: sx + 1, top: 0, bottom: cr.bottom }, p.line, 0);
+    if geo.show_side && !geo.overlay {
+        // Wide panel only: as a drawer the background window draws this itself, above
+        // the table it covers.
+        let sx = geo.side_x;
+        let top = 0;
+        let block = side_block(cr.bottom, top, ui::scale());
+        // Panel background first: as a drawer it covers the table beneath it, so no
+        // table row or header text shows through the panel.
+        ui::fill(dc as _, RECT { left: sx, right: cr.right, top, bottom: cr.bottom }, p.bg, 0);
+        ui::fill(dc as _, RECT { left: sx, right: sx + 1, top, bottom: cr.bottom }, p.line, 0);
+        if geo.overlay {
+            ui::fill(dc as _, RECT { left: sx, right: cr.right, top, bottom: top + 1 }, p.line, 0);
+        }
         if font_head != 0 {
             SelectObject(dc as _, font_head as _);
         }
@@ -1982,45 +2375,35 @@ unsafe fn paint(win: HWND) {
             draw_icon(dc, icon, RECT { left: sx + sc(16), top: y, right: sx + sc(40), bottom: y + sc(24) }, p.accent);
             draw_text(dc, text, RECT { left: sx + sc(46), right: cr.right - sc(14), top: y, bottom: y + sc(24) }, p.text, DT_LEFT);
         };
-        head(
-            t!("Автокопия папок", "Auto backup", ja: "自動バックアップ", pt: "Cópia automática", zh: "自动备份", cs: "Automatická záloha", es: "Copia automática", de: "Automatische Sicherung", fr: "Sauvegarde automatique", tr: "Otomatik yedek", tw: "自動備份", ko: "자동 백업"),
-            sc(16),
-            Icon::Backup,
-        );
-        // Transfers heading sits above its list (layout: backup block ends at 52+146+40+40+52).
-        head(
-            t!("Передачи", "Transfers", ja: "転送", pt: "Transferências", zh: "传输", cs: "Přenosy", es: "Transferencias", de: "Übertragungen", fr: "Transferts", tr: "Aktarımlar", tw: "傳輸", ko: "전송"),
-            sc(330),
-            Icon::Upload,
-        );
-        head(
-            t!("Аккаунт", "Account", ja: "アカウント", pt: "Conta", zh: "账户", cs: "Účet", es: "Cuenta", de: "Konto", fr: "Compte", tr: "Hesap", tw: "帳戶", ko: "계정"),
-            sc(520),
-            Icon::Account,
-        );
-        if font_small != 0 {
-            SelectObject(dc as _, font_small as _);
+        head(auto_backup_text(), block.head_backup, Icon::Backup);
+        head(transfers_text(), block.head_transfers, Icon::Upload);
+        head(account_text(), block.head_account, Icon::Account);
+        // The note only where it cannot run into the account controls above it.
+        if cr.bottom - sc(58) > block.enable + sc(30) {
+            if font_small != 0 {
+                SelectObject(dc as _, font_small as _);
+            }
+            draw_text(
+                dc,
+                t!(
+                    "Удалённый на компьютере файл остаётся в TeleDrive.",
+                    "A file deleted on this PC stays in TeleDrive.",
+                    ja: "この PC で削除したファイルは TeleDrive に残ります。",
+                    pt: "Um arquivo excluído neste PC continua no TeleDrive.",
+                    zh: "在此电脑上删除的文件仍保留在 TeleDrive 中。",
+                    cs: "Soubor smazaný v tomto PC zůstává v TeleDrive.",
+                    es: "Un archivo eliminado en este PC sigue en TeleDrive.",
+                    de: "Eine auf diesem PC gelöschte Datei bleibt in TeleDrive.",
+                    fr: "Un fichier supprimé sur ce PC reste dans TeleDrive.",
+                    tr: "Bu bilgisayarda silinen dosya TeleDrive'da kalır.",
+                    tw: "在此電腦上刪除的檔案仍保留在 TeleDrive 中。",
+                    ko: "이 PC에서 삭제한 파일은 TeleDrive에 남습니다."
+                ),
+                RECT { left: sx + sc(16), right: cr.right - sc(14), top: cr.bottom - sc(58), bottom: cr.bottom - sc(28) },
+                p.dim,
+                DT_LEFT,
+            );
         }
-        draw_text(
-            dc,
-            t!(
-                "Удалённый на компьютере файл остаётся в TeleDrive.",
-                "A file deleted on this PC stays in TeleDrive.",
-                ja: "この PC で削除したファイルは TeleDrive に残ります。",
-                pt: "Um arquivo excluído neste PC continua no TeleDrive.",
-                zh: "在此电脑上删除的文件仍保留在 TeleDrive 中。",
-                cs: "Soubor smazaný v tomto PC zůstává v TeleDrive.",
-                es: "Un archivo eliminado en este PC sigue en TeleDrive.",
-                de: "Eine auf diesem PC gelöschte Datei bleibt in TeleDrive.",
-                fr: "Un fichier supprimé sur ce PC reste dans TeleDrive.",
-                tr: "Bu bilgisayarda silinen dosya TeleDrive'da kalır.",
-                tw: "在此電腦上刪除的檔案仍保留在 TeleDrive 中。",
-                ko: "이 PC에서 삭제한 파일은 TeleDrive에 남습니다."
-            ),
-            RECT { left: sx + sc(16), right: cr.right - sc(14), top: cr.bottom - sc(58), bottom: cr.bottom - sc(28) },
-            p.dim,
-            DT_LEFT,
-        );
     }
     EndPaint(win, &ps);
 }
@@ -2203,6 +2586,74 @@ unsafe fn set_enabled(win: HWND, on: bool) {
     refresh_lists(win);
 }
 
+/// The toolbar overflow menu: the actions that did not fit at this width (same ids and
+/// same enable rules as their buttons), then the TeleDrive places, so All files / Auto
+/// backup / Trash / Account stay reachable even when the explorer sidebar is hidden in
+/// a narrow window.
+unsafe fn more_menu(win: HWND) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(win, &mut cr);
+    let (side_shown, drawer_open) = PANEL.with_borrow(|p| p.as_ref().map_or((true, false), |p| (p.side_shown, p.drawer_open)));
+    let geo = panel_geo(cr.right, side_shown, drawer_open, ui::scale());
+    let trash_view = is_trash(&cur_dir());
+    let (_, overflow) = toolbar_layout(geo.main_w, trash_view, ui::scale());
+    let signed = signed_in();
+    let on = rs_cloud::settings::load().enabled;
+    let entry_sel = selected_entry(win).is_some();
+    let label = |id: usize| -> &'static str {
+        match id {
+            ID_UPLOAD => t!("Загрузить", "Upload", ja: "アップロード", pt: "Enviar", zh: "上传", cs: "Nahrát", es: "Subir", de: "Hochladen", fr: "Envoyer", tr: "Yükle", tw: "上傳", ko: "업로드"),
+            ID_DOWNLOAD => t!("Скачать", "Download", ja: "ダウンロード", pt: "Baixar", zh: "下载", cs: "Stáhnout", es: "Descargar", de: "Herunterladen", fr: "Télécharger", tr: "İndir", tw: "下載", ko: "다운로드"),
+            ID_TRASH => if trash_view { restore_text() } else { trash_text() },
+            ID_PURGE => t!("Удалить навсегда", "Delete for good", ja: "完全削除", pt: "Excluir de vez", zh: "永久删除", cs: "Smazat natrvalo", es: "Eliminar para siempre", de: "Endgültig löschen", fr: "Supprimer définitivement", tr: "Kalıcı sil", tw: "永久刪除", ko: "영구 삭제"),
+            ID_REFRESH => t!("Обновить", "Refresh", ja: "更新", pt: "Atualizar", zh: "刷新", cs: "Obnovit", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", ko: "새로 고침"),
+            ID_PANEL => auto_backup_text(),
+            _ => "",
+        }
+    };
+    let enabled = |id: usize| match id {
+        ID_UPLOAD => signed && !trash_view,
+        ID_DOWNLOAD | ID_TRASH => signed && entry_sel,
+        ID_PURGE => signed && entry_sel && trash_view,
+        ID_REFRESH => on,
+        _ => true,
+    };
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    for id in &overflow {
+        AppendMenuW(menu, MF_STRING | if enabled(*id) { 0 } else { MF_GRAYED }, *id, w(label(*id)).as_ptr());
+    }
+    if !overflow.is_empty() {
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    }
+    let dir = cur_dir();
+    for (id, text, here) in [
+        (ID_VIEW_ALL, all_files_text(), dir.as_os_str() == ui::CLOUD),
+        (ID_VIEW_BACKUP, auto_backup_text(), dir.as_os_str() == ui::CLOUD_BACKUP),
+        (ID_VIEW_TRASH, trash_text(), trash_view),
+        (ID_VIEW_ACCOUNT, account_text(), dir.as_os_str() == ui::CLOUD_ACCOUNT),
+    ] {
+        AppendMenuW(menu, MF_STRING | if here { MF_CHECKED } else { 0 }, id, w(text).as_ptr());
+    }
+    // Under the menu button, right-aligned with it.
+    let btn = GetDlgItem(win, ID_MORE as i32);
+    let mut pt = POINT { x: cr.right - sc(14), y: sc(48) };
+    if !btn.is_null() {
+        let mut br: RECT = std::mem::zeroed();
+        GetWindowRect(btn, &mut br);
+        pt = POINT { x: br.right, y: br.bottom + sc(4) };
+    } else {
+        ClientToScreen(win, &mut pt);
+    }
+    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN, pt.x, pt.y, 0, win, ptr::null());
+    DestroyMenu(menu);
+    if picked > 0 {
+        command(win, picked as usize, 0);
+    }
+}
+
 unsafe fn command(win: HWND, id: usize, code: usize) {
     match (id, code) {
         (ID_ENABLE, 0) | (ID_ENABLE2, 0) => {
@@ -2230,6 +2681,34 @@ unsafe fn command(win: HWND, id: usize, code: usize) {
         (ID_SIGN_OUT, 0) => send(Request::SignOut),
         (ID_VIEW_ALL, 0) => load(GetAncestor(win, GA_ROOT), PathBuf::from(ui::CLOUD)),
         (ID_VIEW_TRASH, 0) => load(GetAncestor(win, GA_ROOT), PathBuf::from(ui::CLOUD_TRASH)),
+        (ID_VIEW_BACKUP, 0) => load(GetAncestor(win, GA_ROOT), PathBuf::from(ui::CLOUD_BACKUP)),
+        (ID_VIEW_ACCOUNT, 0) => load(GetAncestor(win, GA_ROOT), PathBuf::from(ui::CLOUD_ACCOUNT)),
+        (ID_PANEL, 0) => {
+            // Wide: hide / show the column beside the table. Narrow: open / close the drawer.
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(win, &mut cr);
+            PANEL.with_borrow_mut(|p| {
+                if let Some(p) = p {
+                    if panel_geo(cr.right, p.side_shown, p.drawer_open, ui::scale()).overlay {
+                        p.drawer_open = !p.drawer_open;
+                    } else {
+                        p.side_shown = !p.side_shown;
+                    }
+                }
+            });
+            layout(win);
+            refresh_controls(win);
+        }
+        (ID_PANEL_CLOSE, 0) => {
+            PANEL.with_borrow_mut(|p| {
+                if let Some(p) = p {
+                    p.drawer_open = false;
+                }
+            });
+            layout(win);
+            refresh_controls(win);
+        }
+        (ID_MORE, 0) => more_menu(win),
         (ID_REFRESH, 0) => {
             if signed_in() {
                 send(Request::List { trashed: is_trash(&cur_dir()), refresh: true });
@@ -2415,6 +2894,10 @@ unsafe fn command(win: HWND, id: usize, code: usize) {
                 }
             }
             refresh_controls(win);
+            let root = GetAncestor(win, GA_ROOT);
+            if !root.is_null() {
+                ui::status_dirty(root);
+            }
         }
         _ => {}
     }
@@ -2458,6 +2941,10 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             command(GetParent(h), ID_DOWNLOAD, 0);
             0
         }
+        WM_KEYDOWN if wp == 0x1B => {
+            command(GetParent(h), ID_PANEL_CLOSE, 0); // Esc closes the narrow drawer
+            0
+        }
         _ => CallWindowProcW(std::mem::transmute::<isize, Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>>(old), h, m, wp, lp),
     }
 }
@@ -2473,6 +2960,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             layout(h);
             0
         }
+        WM_KEYDOWN if wp == 0x1B => {
+            command(h, ID_PANEL_CLOSE, 0);
+            0
+        }
         WM_TIMER => {
             let parent = GetParent(h);
             if !parent.is_null() && IsWindowVisible(h) != 0 {
@@ -2481,6 +2972,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 GetWindowRect(h, &mut wr);
                 if wr.right - wr.left != cr.right || wr.bottom - wr.top != cr.bottom {
                     MoveWindow(h, 0, 0, cr.right, cr.bottom, 1);
+                }
+                // Resizing can make the list re-show its own header over this view;
+                // while TeleDrive is the active tab, only its header may show.
+                if IsWindowVisible(h) != 0 && is_cloud(&cur_dir()) {
+                    set_list_header(parent, false);
                 }
             }
             // A deferred helper start (previous helper still exiting) lands here.
@@ -2638,7 +3134,9 @@ unsafe fn control(win: HWND, inst: HINSTANCE, font: isize, class: &str, text: &s
     } else {
         style
     };
-    let c = CreateWindowExW(0, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, win, id as HMENU, inst, ptr::null());
+    // WS_CLIPSIBLINGS: the narrow drawer floats over the table, and the table repainting
+    // (every transfer poll) must not paint its rows over the panel controls.
+    let c = CreateWindowExW(0, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style, 0, 0, 10, 10, win, id as HMENU, inst, ptr::null());
     if class == "LISTBOX" && !c.is_null() {
         let height = match id {
             ID_ENTRIES => 38,
@@ -2668,7 +3166,7 @@ unsafe fn ensure(main: HWND) -> Option<HWND> {
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() });
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(main_list, &mut cr);
-    let win = CreateWindowExW(0, class.as_ptr(), w("TeleDrive").as_ptr(), WS_CHILD | WS_CLIPCHILDREN, 0, 0, cr.right, cr.bottom, main_list, ptr::null_mut(), inst, ptr::null());
+    let win = CreateWindowExW(0, class.as_ptr(), w("TeleDrive").as_ptr(), WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, cr.right, cr.bottom, main_list, ptr::null_mut(), inst, ptr::null());
     if win.is_null() {
         return None;
     }
@@ -2703,6 +3201,8 @@ unsafe fn ensure(main: HWND) -> Option<HWND> {
         sig_entries: String::new(),
         sig_jobs: String::new(),
         sig_folders: String::new(),
+        side_shown: true,
+        drawer_open: false,
     }));
     let btn = |text: &str, id: usize| control(win, inst, font, "BUTTON", text, WS_TABSTOP, id);
     btn(t!("Загрузить", "Upload", ja: "アップロード", pt: "Enviar", zh: "上传", cs: "Nahrát", es: "Subir", de: "Hochladen", fr: "Envoyer", tr: "Yükle", tw: "上傳", ko: "업로드"), ID_UPLOAD);
@@ -2710,8 +3210,11 @@ unsafe fn ensure(main: HWND) -> Option<HWND> {
     btn(trash_text(), ID_TRASH);
     btn(t!("Удалить навсегда", "Delete for good", ja: "完全削除", pt: "Excluir de vez", zh: "永久删除", cs: "Smazat natrvalo", es: "Eliminar para siempre", de: "Endgültig löschen", fr: "Supprimer définitivement", tr: "Kalıcı sil", tw: "永久刪除", ko: "영구 삭제"), ID_PURGE);
     btn(t!("Обновить", "Refresh", ja: "更新", pt: "Atualizar", zh: "刷新", cs: "Obnovit", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", ko: "새로 고침"), ID_REFRESH);
-    btn(t!("Все файлы", "All files", ja: "すべてのファイル", pt: "Todos os arquivos", zh: "全部文件", cs: "Všechny soubory", es: "Todos los archivos", de: "Alle Dateien", fr: "Tous les fichiers", tr: "Tüm dosyalar", tw: "全部檔案", ko: "모든 파일"), ID_VIEW_ALL);
-    btn(trash_text(), ID_VIEW_TRASH);
+    // All files / Trash live in the explorer sidebar (and the overflow menu), not as a
+    // second toolbar toggle competing for the same row.
+    btn(auto_backup_text(), ID_PANEL);
+    btn(more_text(), ID_MORE);
+    btn(t!("Закрыть панель", "Close panel", ja: "パネルを閉じる", pt: "Fechar painel", zh: "关闭面板", cs: "Zavřít panel", es: "Cerrar panel", de: "Panel schließen", fr: "Fermer le panneau", tr: "Paneli kapat", tw: "關閉面板", ko: "패널 닫기"), ID_PANEL_CLOSE);
     let entries = control(win, inst, font, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, ID_ENTRIES);
     if !entries.is_null() {
         let old = SetWindowLongPtrW(entries, GWLP_WNDPROC, list_proc as *const () as isize);
@@ -2735,7 +3238,8 @@ unsafe fn ensure(main: HWND) -> Option<HWND> {
     btn(t!("Войти", "Sign in", ja: "サインイン", pt: "Entrar", zh: "登录", cs: "Přihlásit se", es: "Iniciar sesión", de: "Anmelden", fr: "Se connecter", tr: "Giriş yap", tw: "登入", ko: "로그인"), ID_SIGN_IN);
     control(win, inst, font, "STATIC", t!("Пароль 2FA", "2FA password", ja: "2FA パスワード", pt: "Senha 2FA", zh: "2FA 密码", cs: "Heslo 2FA", es: "Contraseña 2FA", de: "2FA-Passwort", fr: "Mot de passe 2FA", tr: "2FA parolası", tw: "2FA 密碼", ko: "2FA 비밀번호"), 0, 205);
     control(win, inst, font, "EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, ID_PASSWORD);
-    // Side panel.
+    // Side panel (background first, so the drawer covers the table beneath it).
+    control(win, inst, font, "STATIC", "", SS_OWNERDRAW, ID_PANEL_BG);
     control(win, inst, font, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, ID_BACKUP_LIST);
     btn(t!("Добавить папку…", "Add folder…", ja: "フォルダを追加…", pt: "Adicionar pasta…", zh: "添加文件夹…", cs: "Přidat složku…", es: "Añadir carpeta…", de: "Ordner hinzufügen…", fr: "Ajouter un dossier…", tr: "Klasör ekle…", tw: "加入資料夾…", ko: "폴더 추가…"), ID_BACKUP_ADD);
     btn(t!("Убрать", "Remove", ja: "削除", pt: "Remover", zh: "移除", cs: "Odebrat", es: "Quitar", de: "Entfernen", fr: "Retirer", tr: "Kaldır", tw: "移除", ko: "제거"), ID_BACKUP_REMOVE);
@@ -2784,13 +3288,24 @@ pub(super) unsafe fn sync(main: HWND) {
     }
     let Some(win) = ensure(main) else { return };
     if on_cloud {
+        // The Auto backup / Account places are this same table with the panel open.
+        if is_panel_place(&dir) {
+            PANEL.with_borrow_mut(|p| {
+                if let Some(p) = p {
+                    p.side_shown = true;
+                    p.drawer_open = true;
+                }
+            });
+        }
         // The grouped icon list would cover the view; the plain list hosts it.
         let (main_list, glist) = ST.with_borrow(|st| (st.main_list, st.glist));
         if !glist.is_null() {
             ShowWindow(glist, SW_HIDE);
+            set_list_header(glist, false);
         }
         if !main_list.is_null() {
             ShowWindow(main_list, SW_SHOW);
+            set_list_header(main_list, false); // one header: TeleDrive's own, painted below
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(main_list, &mut cr);
             MoveWindow(win, 0, 0, cr.right, cr.bottom, 1);
@@ -2810,8 +3325,14 @@ pub(super) unsafe fn sync(main: HWND) {
             set_status(win, off_text());
         }
         refresh_lists(win);
+        ui::status_dirty(main);
     } else {
         ShowWindow(win, SW_HIDE);
+        // Back to folder tabs: the list gets its own header again (details view only),
+        // however fast the tabs were switched, and the status line counts folders again.
+        let main_list = ST.with_borrow(|st| st.main_list);
+        set_list_header(main_list, true);
+        ui::status_dirty(main);
         // Leaving the tab keeps transfers and auto backup going. With neither, the
         // helper stops instead of idling behind folder tabs.
         let keep = PANEL.with_borrow(|p| {
@@ -2826,3 +3347,74 @@ pub(super) unsafe fn sync(main: HWND) {
     }
 }
 
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// No two toolbar buttons overlap and none runs past the main area, at the plan's
+    /// window widths and scales, in both places. Upload or the menu always remains.
+    #[test]
+    fn toolbar_never_overlaps() {
+        for scale in [1.0f32, 1.25, 1.5] {
+            for logical in [320, 480, 640, 800, 1024, 1280, 1600] {
+                for trash_view in [false, true] {
+                    // main_w is what is left beside the side panel when it is shown.
+                    let geo = panel_geo((logical as f32 * scale) as i32, true, false, scale);
+                    for main_w in [geo.main_w, (logical as f32 * scale) as i32] {
+                        let (places, overflow) = toolbar_layout(main_w, trash_view, scale);
+                        let mut sorted = places.clone();
+                        sorted.sort_by_key(|p| p.x);
+                        for pair in sorted.windows(2) {
+                            assert!(pair[0].x + pair[0].w <= pair[1].x, "overlap {pair:?} main_w={main_w} scale={scale} trash={trash_view}");
+                        }
+                        for p in &places {
+                            assert!(p.x >= 0 && p.x + p.w <= main_w, "past edge {p:?} main_w={main_w} scale={scale}");
+                            assert!(!overflow.contains(&p.id), "placed and overflowed {p:?}");
+                        }
+                        assert!(places.iter().any(|p| p.id == ID_MORE), "menu always reachable main_w={main_w}");
+                        if main_w >= (640.0 * scale) as i32 {
+                            assert!(places.iter().any(|p| p.id == ID_UPLOAD && !p.icon_only), "upload labelled main_w={main_w} scale={scale}");
+                            assert!(places.iter().any(|p| p.id == ID_PANEL), "panel reachable main_w={main_w}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wide windows get the panel beside the table; narrow ones a drawer inside the
+    /// view, and the table keeps the full width under it.
+    #[test]
+    fn panel_geo_wide_and_narrow() {
+        for scale in [1.0f32, 1.25, 1.5] {
+            let wide = panel_geo((1280.0 * scale) as i32, true, false, scale);
+            assert!(wide.show_side && !wide.overlay);
+            assert_eq!(wide.main_w + wide.side_w, (1280.0 * scale) as i32);
+            let hidden = panel_geo((1280.0 * scale) as i32, false, false, scale);
+            assert!(!hidden.show_side && hidden.main_w == (1280.0 * scale) as i32);
+            let narrow = panel_geo((640.0 * scale) as i32, true, true, scale);
+            assert!(narrow.show_side && narrow.overlay);
+            assert_eq!(narrow.main_w, (640.0 * scale) as i32);
+            assert!(narrow.side_x >= 0 && narrow.side_x + narrow.side_w <= narrow.main_w);
+            let closed = panel_geo((640.0 * scale) as i32, true, false, scale);
+            assert!(!closed.show_side && closed.overlay);
+        }
+    }
+
+    /// Table columns stay ordered and inside the area at every width.
+    #[test]
+    fn columns_stay_inside() {
+        for scale in [1.0f32, 1.25, 1.5] {
+            for logical in [240, 320, 480, 640, 900, 1400] {
+                let w = (logical as f32 * scale) as i32;
+                let cols = columns_scaled(w, scale);
+                assert_eq!(cols[0], 0);
+                assert_eq!(cols[4], w);
+                for pair in cols.windows(2) {
+                    assert!(pair[0] <= pair[1], "columns out of order {cols:?} w={w} scale={scale}");
+                }
+            }
+        }
+    }
+}

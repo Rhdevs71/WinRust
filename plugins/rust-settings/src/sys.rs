@@ -17,7 +17,7 @@ pub fn string(root: HKEY, key: &str, name: &str) -> Option<String> {
     let mut n = size_of_val(&buf) as u32;
     let rc = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as _, &mut n) };
     // n counts bytes including the closing NUL
-    (rc == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
+    (rc == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..((n as usize / 2).saturating_sub(1)).min(buf.len())]))
 }
 
 /// Writes a REG_DWORD under HKCU (the key is created when missing).
@@ -36,10 +36,17 @@ pub fn set_hklm_string(key: &str, name: &str, v: &str) -> bool {
     unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, wide(key).as_ptr(), wide(name).as_ptr(), REG_SZ, w.as_ptr() as _, (w.len() * 2) as u32) == ERROR_SUCCESS }
 }
 
+/// Deletes a value under HKLM (requires administrator privileges); already gone counts as done.
+pub fn delete_hklm_value(key: &str, name: &str) -> bool {
+    let rc = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, wide(key).as_ptr(), wide(name).as_ptr()) };
+    rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND
+}
+
 /// Tells running programs a setting changed (`what` is the WM_SETTINGCHANGE area: "ImmersiveColorSet",
 /// "intl", "WindowMetrics"...). In a thread: a hung window can hold the broadcast for seconds.
 pub fn announce(what: &'static str) {
-    std::thread::spawn(move || {
+    // Builder: a refused thread drops the announcement, never the process
+    let _ = std::thread::Builder::new().name("announce".into()).spawn(move || {
         let what = wide(what);
         unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, what.as_ptr() as isize, SMTO_ABORTIFHUNG, 2000, null_mut()) };
     });
@@ -53,13 +60,15 @@ pub fn announce_theme() {
 pub fn string_long(root: HKEY, key: &str, name: &str) -> Option<String> {
     let mut n = 0u32;
     let (k, v) = (wide(key), wide(name));
-    if unsafe { RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut n) } != ERROR_SUCCESS || n < 2 {
+    // bounded: a registry value can be planted at any size, and the paths
+    // and commands read here are never near a megabyte
+    if unsafe { RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut n) } != ERROR_SUCCESS || !(2..=1024 * 1024).contains(&n) {
         return None;
     }
     let mut buf = vec![0u16; n as usize / 2 + 1];
     let mut n2 = (buf.len() * 2) as u32;
     let rc = unsafe { RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as _, &mut n2) };
-    (rc == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(n2 as usize / 2).saturating_sub(1)]))
+    (rc == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..((n2 as usize / 2).saturating_sub(1)).min(buf.len())]))
 }
 
 /// Writes a REG_SZ under HKCU (the key is created when missing); an empty text deletes the value.

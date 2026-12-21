@@ -29,6 +29,7 @@ mod nav;
 mod home;
 use handlers::*;
 mod audio;
+mod crashnote;
 mod backup;
 mod extra;
 mod bt;
@@ -192,9 +193,20 @@ enum Op {
     ClipCloud,     // clipboard sync across devices (EnableCloudClipboard)
     ClipCloudAuto, // upload automatically (CloudClipboardAutomaticUpload)
     Privacy(u8),   // a capability consent switch, see extra::CAPS
+    PrivacyApp(u16), // one app's consent switch, see extra::privacy_rows
     MouseSpeed,    // pointer speed list (SPI_GETMOUSESPEED)
     MouseSwap,     // swap the primary mouse button
     WheelLines,    // lines per wheel notch list
+    Dns(u64),      // one adapter's DNS servers, picked from a list (net::guid_key of the adapter)
+    AltTabTabs,    // browser tabs in Alt+Tab (MultiTaskingAltTabFilter)
+    DesktopTaskbar, // windows on the taskbar: this desktop or all (VirtualDesktopTaskbarFilter)
+    DesktopAltTab, // windows in Alt+Tab: this desktop or all (VirtualDesktopAltTabFilter)
+    ColorFilter,   // colour filters on/off (ColorFiltering\Active)
+    ColorFilterType, // which colour filter (ColorFiltering\FilterType)
+    MonoAudio,     // mono sound (AccessibilityMonoMixState)
+    Touchpad(u8),  // one precision-touchpad switch, see extra::TOUCHPAD_SWITCHES
+    TouchpadSpeed, // touchpad cursor speed list (PrecisionTouchPad\CursorSpeed)
+    FastStartup,   // fast startup on/off (HiberbootEnabled, administrator)
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -263,6 +275,10 @@ enum Cmd {
     LockNow,
     /// Opens the game captures folder (Videos\\Captures).
     CapturesFolder,
+    /// Pauses Windows Update for this many days (0 = resume now); administrator rights.
+    PauseUpdates(u32),
+    /// Restarts into the Windows recovery options (advanced startup), after a second click.
+    AdvancedStartup,
 }
 
 const CONFIRM_SECS: u32 = 15;
@@ -350,6 +366,8 @@ enum Prompt {
     HotPass,
     /// The name of the theme being saved.
     ThemeName,
+    /// Hand-typed DNS servers for one adapter (its GUID and name).
+    Dns(String, String),
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -443,6 +461,8 @@ enum Act {
 }
 
 const MSG_TIMER: usize = 5;
+const METER_TIMER: usize = 6; // the Sound page meters; was 5, colliding with MSG_TIMER, so the meter arm never ran
+const FRAME_TIMER: usize = 7; // animation frames, capped instead of blocking paint on DwmFlush
 const MSG_MS: u32 = 2500;
 
 const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the bottom bar
@@ -450,6 +470,7 @@ const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the p
 const WM_APPS: u32 = 0x8000 + 5; // WM_APP + 5: lParam is a Box<(generation, Vec<ext::App>)> from the background read
 const WM_THUMB: u32 = 0x8000 + 6; // WM_APP + 6: lParam is a Box<thumbs::Done>, a picture made in the background
 const WM_PERS: u32 = 0x8000 + 7; // WM_APP + 7: lParam is a Box<rows::PersStage>, one stage of the Personalization page
+const WM_SOUND: u32 = 0x8000 + 8; // WM_APP + 8: the sound worker read again; wParam 1 = the rows changed, 0 = meters only
 
 const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
 const APP_SEARCH: i32 = 101; // the global search in the sidebar
@@ -465,6 +486,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // input/paint/timers; Windows keeps the invalid region, so the frame
         // is repainted right after.
         if draw::painting() && msg != WM_DESTROY && msg != WM_ERASEBKGND {
+            // a message that owns a Box (a finished picture, a Personalization
+            // stage, a note) is re-posted, not dropped: dropping WM_PERS
+            // would leave the page loading for good, and the Box would leak
+            if matches!(msg, WM_THUMB | WM_PERS | WM_NOTE | WM_APPS) || msg == wifi::WM_WIFI || msg == winrust_common::style::msg() || msg == winrust_common::shortcuts::msg() {
+                PostMessageW(hwnd, msg, wp, lp);
+            }
             return 0;
         }
         if msg == winrust_common::style::msg() {
@@ -610,7 +637,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_PERS => {
                 // one stage of the Personalization page, read in the background;
                 // a stale generation or an older stage never replaces a newer one
-                let rows::PersStage { generation, stage, base, rows, shown, chosen } = *Box::from_raw(lp as *mut rows::PersStage);
+                let rows::PersStage { generation, stage, base, rows, shown, chosen, look } = *Box::from_raw(lp as *mut rows::PersStage);
                 let mut again = false;
                 let landed = APP.with_borrow_mut(|a| {
                     if generation != a.pers_gen {
@@ -646,12 +673,32 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     true
                 });
                 if landed {
+                    if let Some(snap) = look {
+                        look::install_snapshot(snap);
+                    }
+                    crashnote::note("personalization", if stage == 2 { "ready" } else { "stage-1" });
                     set_personalization(shown, chosen);
                     clamp_scroll(hwnd, 0);
                     InvalidateRect(hwnd, null(), 0);
                 }
                 if again {
                     load_pers_async();
+                }
+                0
+            }
+            WM_SOUND => {
+                // the sound worker's answer: meters repaint the content only;
+                // changed rows (an app came or went) rebuild the page from
+                // the worker's state, still without enumerating here
+                if APP.with_borrow(|a| a.page == 1 && a.nav_query.trim().is_empty()) && IsIconic(hwnd) == 0 {
+                    if wp == 1 {
+                        refresh_page(hwnd);
+                    } else {
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        let side = nav::side_width(rc.right, APP.with_borrow(|a| a.dpi));
+                        InvalidateRect(hwnd, &RECT { left: side, top: 0, right: rc.right, bottom: rc.bottom }, 0);
+                    }
                 }
                 0
             }
@@ -679,13 +726,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
-            WM_TIMER if wp == 5 => {
-                // the volume-mixer meters: repaint only while the Sound page is open, then stop (no cost when closed)
+            WM_TIMER if wp == METER_TIMER => {
+                // the volume-mixer meters, while the Sound page is open
                 if APP.with_borrow(|a| a.page == 1 && a.nav_query.trim().is_empty()) && IsIconic(hwnd) == 0 {
-                    InvalidateRect(hwnd, null(), 0);
-                    SetTimer(hwnd, 5, 150, None);
+                    // enumeration and meters run on the sound worker; its
+                    // answer arrives as WM_SOUND and repaints there
+                    audio::refresh_async(false);
+                    SetTimer(hwnd, METER_TIMER, 150, None);
                 } else {
-                    KillTimer(hwnd, 5);
+                    KillTimer(hwnd, METER_TIMER);
+                }
+                0
+            }
+            WM_TIMER if wp == FRAME_TIMER => {
+                // the next animation frame, over the same region the last
+                // paint was asked for (a row, a pane, or the whole window)
+                KillTimer(hwnd, FRAME_TIMER);
+                if let Some(r) = draw::frame_rect() {
+                    InvalidateRect(hwnd, &r, 0);
                 }
                 0
             }
@@ -693,7 +751,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if APP.with_borrow(|a| a.pick.as_ref().is_none_or(|pk| pk.t0.elapsed().as_millis() > 220)) {
                     KillTimer(hwnd, 4);
                 }
-                InvalidateRect(hwnd, null(), 0);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let side = nav::side_width(rc.right, APP.with_borrow(|a| a.dpi));
+                InvalidateRect(hwnd, &RECT { left: side, top: 0, right: rc.right, bottom: rc.bottom }, 0);
                 0
             }
             WM_MOUSEWHEEL if APP.with_borrow(|a| a.pick.is_some()) => {
@@ -705,27 +766,35 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         pk.top = if up { pk.top.saturating_sub(1) } else { (pk.top + 1).min(max) };
                     }
                 });
-                InvalidateRect(hwnd, null(), 0);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let side = nav::side_width(rc.right, APP.with_borrow(|a| a.dpi));
+                InvalidateRect(hwnd, &RECT { left: side, top: 0, right: rc.right, bottom: rc.bottom }, 0);
                 0
             }
             WM_MOUSEWHEEL => {
+                home::FX.with_borrow_mut(|f| f.note_wheel());
                 let by = home::FX.with_borrow_mut(|f| f.wheel((wp >> 16) as i16));
                 // the wheel scrolls the pane under the pointer: sidebar or content
                 let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: (lp >> 16) as i16 as i32 };
                 ScreenToClient(hwnd, &mut pt);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                if pt.x < nav::side_width(rc.right, APP.with_borrow(|a| a.dpi)) {
+                // only the pane under the pointer repaints: the other pane's
+                // icons and rows are not redrawn per wheel step
+                let side = nav::side_width(rc.right, APP.with_borrow(|a| a.dpi));
+                if pt.x < side {
                     APP.with_borrow_mut(|a| {
                         let max = nav::side_max_scroll(&a.side_items, rc.right, rc.bottom, a.dpi.max(1));
                         a.side_scroll = (a.side_scroll + by).clamp(0, max);
                         a.side_hover = None;
                     });
+                    InvalidateRect(hwnd, &RECT { left: 0, top: 0, right: side, bottom: rc.bottom }, 0);
                 } else {
                     APP.with_borrow_mut(|a| (a.hover, a.search_hover) = (None, None));
                     clamp_scroll(hwnd, by);
+                    InvalidateRect(hwnd, &RECT { left: side, top: 0, right: rc.right, bottom: rc.bottom }, 0);
                 }
-                InvalidateRect(hwnd, null(), 0);
                 0
             }
             WM_TIMER if wp == 2 => {
@@ -736,14 +805,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if page == NET_PAGE && n % 8 == 0 {
                     wifi::scan(); // about every 30 s; the result arrives as an event
                 }
-                if page == BT_PAGE {
+                if page == BT_PAGE && bt::periodic_worthwhile() {
+                    // no adapter or radio off: nothing to re-read every 4 s;
+                    // the page re-checks when it is opened or refreshed by hand
                     bt::refresh(ping);
+                }
+                if n % 8 == 0 {
+                    draw::write_paint_stats(); // the measured frame numbers, for the owner
                 }
                 // Only the pages whose values change by themselves are re-read (Personalization would
                 // re-scan the live videos, About/Accounts/Gaming/Clipboard have nothing to re-read),
-                // not in the middle of a scroll and not while minimized.
-                let live = matches!(page, 0..=4 | WU_PAGE | MENU_PAGE | SECURITY_PAGE | SHORTCUTS_PAGE | STARTUP_PAGE | NOTIF_PAGE | TIME_PAGE);
-                if live && IsIconic(hwnd) == 0 && APP.with_borrow(|a| a.nav_query.trim().is_empty()) && !home::FX.with_borrow(|f| f.moving()) {
+                // not in the middle of a scroll (or just after one) and not while minimized.
+                let live = matches!(page, 0..=3 | WU_PAGE | MENU_PAGE | SECURITY_PAGE | SHORTCUTS_PAGE | STARTUP_PAGE | NOTIF_PAGE | TIME_PAGE);
+                if live && IsIconic(hwnd) == 0 && APP.with_borrow(|a| a.nav_query.trim().is_empty()) && !home::FX.with_borrow(|f| f.moving() || f.wheel_recent()) {
                     refresh_page(hwnd);
                 }
                 SetTimer(hwnd, 2, 4000, None);
@@ -773,7 +847,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     a.arr.take().map(|d| (d, a.layout.clone()))
                 });
                 if let Some((d, mons)) = dropped {
-                    let m = mons[d.idx];
+                    // the layout can have changed under the drag (a display
+                    // unplugged): a stale index must not abort the window
+                    let Some(m) = mons.get(d.idx).copied() else { return 0 };
                     if d.moved {
                         // flush against the nearest edge of another display; Windows refuses gaps and overlaps
                         let others: Vec<_> = mons.iter().enumerate().filter(|(j, _)| *j != d.idx).map(|(_, m)| *m).collect();
@@ -803,6 +879,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_KEYDOWN => on_keydown(hwnd, wp),
             WM_DESTROY => {
+                draw::write_paint_stats();
+                // background threads post to MAIN: clear it so a late result
+                // fails cleanly instead of landing on a recycled HWND
+                MAIN.store(0, std::sync::atomic::Ordering::Relaxed);
                 PostQuitMessage(0);
                 0
             }
@@ -825,6 +905,18 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--sec") {
         std::process::exit(security::run_cli(&args[2..])); // elevated helper for system security writes
     }
+    if args.get(1).map(String::as_str) == Some("--dns") {
+        std::process::exit(net::run_cli(&args[2..])); // elevated helper for one adapter's DNS servers
+    }
+    if args.get(1).map(String::as_str) == Some("--wu-pause") {
+        std::process::exit(wu::run_cli(&args[2..])); // elevated helper for pausing Windows Update
+    }
+    if args.get(1).map(String::as_str) == Some("--power") {
+        std::process::exit(power::run_cli(&args[2..])); // elevated helper for fast startup
+    }
+    if args.get(1).map(String::as_str) == Some("--audio-route") {
+        std::process::exit(audio::run_route_helper(&args[2..])); // the per-app routing helper, away from the window
+    }
     if args.get(1).map(String::as_str) == Some("--thumb") {
         return thumbs::run_helper(); // the picture helper: shell frames and decoding, away from the window
     }
@@ -839,7 +931,9 @@ fn main() {
     unsafe {
         let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
         input.GdiplusVersion = 1;
-        windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
+        // for the smooth rounded shapes; paint falls back to plain GDI
+        // when this fails, because no GDI+ call is allowed before it succeeds
+        draw::set_gdiplus_ok(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()) == 0);
         SetProcessDPIAware();
         let dpi = GetDpiForSystem() as i32;
         let start = start_page(std::env::args().nth(1).as_deref());

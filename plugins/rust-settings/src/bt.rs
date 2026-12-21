@@ -1,43 +1,152 @@
 //! Bluetooth and airplane mode through Windows.Devices.Radios / Devices.Enumeration (no admin, no Settings app): the radio switch,
 //! paired devices with their connection state, pairing a nearby device and removing a paired one. The WinRT calls wait, so they
-//! run in a thread and leave their result in `STATE`, which the window reads on its next refresh.
+//! run in a thread and leave their result in `STATE`, which the window reads on its next refresh. Opening the page never waits
+//! for them: the radio state lands first (no adapter or Bluetooth off is then known at once and no device list is read at
+//! all), the paired classic + Bluetooth LE devices after it, and a read that hangs leaves the page saying it is checking
+//! instead of freezing it. A fresh answer is kept for a few seconds, so the page's own timer does not re-enumerate.
 use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering::Relaxed},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use windows::{
     Devices::{
-        Bluetooth::BluetoothDevice,
+        Bluetooth::{BluetoothDevice, BluetoothLEDevice},
         Enumeration::{DeviceInformation, DevicePairingKinds, DevicePairingResultStatus, DeviceUnpairingResultStatus},
         Radios::{Radio, RadioKind, RadioState},
     },
-    Foundation::TypedEventHandler,
-    core::HSTRING,
+    Foundation::{IPropertyValue, TypedEventHandler},
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+    core::{HSTRING, Interface},
 };
 use winrust_common::radios::switch;
+
+/// WinRT in a spawned thread needs its own apartment; without one the
+/// activation calls can fail or stall depending on what ran before.
+fn init_thread() {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dev {
     pub id: String,
     pub name: String,
     pub connected: bool,
+    /// The enumeration itself reported the connection state; without it the
+    /// state is asked per device (in parallel) instead of guessed.
+    pub connected_known: bool,
+    /// A Bluetooth LE device (most keyboards and mice): the classic selector
+    /// alone never lists it, which is why a connected keyboard was missing.
+    pub ble: bool,
+    /// What sort of device it is, when Windows says (see `kind_of`).
+    pub kind: Kind,
+    /// Battery percent, only when the device itself reports one.
+    pub battery: Option<u8>,
+}
+
+/// The sort of a paired device, from its class/appearance values.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    #[default]
+    Other,
+    Keyboard,
+    Mouse,
+    Headset,
+    Speaker,
+    Phone,
+    Computer,
+    Gamepad,
+    Watch,
+}
+
+pub fn kind_text(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Other => "",
+        Kind::Keyboard => t!("Клавиатура", "Keyboard", ja: "キーボード", pt: "Teclado", zh: "键盘", es: "Teclado", de: "Tastatur", fr: "Clavier", tr: "Klavye", tw: "鍵盤", cs: "Klávesnice", ko: "키보드"),
+        Kind::Mouse => t!("Мышь", "Mouse", ja: "マウス", pt: "Mouse", zh: "鼠标", es: "Ratón", de: "Maus", fr: "Souris", tr: "Fare", tw: "滑鼠", cs: "Myš", ko: "마우스"),
+        Kind::Headset => t!("Наушники", "Headset", ja: "ヘッドセット", pt: "Fone de ouvido", zh: "耳机", es: "Auriculares", de: "Headset", fr: "Casque", tr: "Kulaklık", tw: "耳機", cs: "Sluchátka", ko: "헤드셋"),
+        Kind::Speaker => t!("Колонка", "Speaker", ja: "スピーカー", pt: "Caixa de som", zh: "音箱", es: "Altavoz", de: "Lautsprecher", fr: "Enceinte", tr: "Hoparlör", tw: "喇叭", cs: "Reproduktor", ko: "스피커"),
+        Kind::Phone => t!("Телефон", "Phone", ja: "電話", pt: "Telefone", zh: "手机", es: "Teléfono", de: "Telefon", fr: "Téléphone", tr: "Telefon", tw: "手機", cs: "Telefon", ko: "전화"),
+        Kind::Computer => t!("Компьютер", "Computer", ja: "コンピューター", pt: "Computador", zh: "电脑", es: "Ordenador", de: "Computer", fr: "Ordinateur", tr: "Bilgisayar", tw: "電腦", cs: "Počítač", ko: "컴퓨터"),
+        Kind::Gamepad => t!("Геймпад", "Gamepad", ja: "ゲームパッド", pt: "Controle", zh: "手柄", es: "Mando", de: "Gamepad", fr: "Manette", tr: "Oyun kumandası", tw: "遊戲手把", cs: "Gamepad", ko: "게임패드"),
+        Kind::Watch => t!("Часы", "Watch", ja: "時計", pt: "Relógio", zh: "手表", es: "Reloj", de: "Uhr", fr: "Montre", tr: "Saat", tw: "手錶", cs: "Hodinky", ko: "시계"),
+    }
+}
+
+/// The kind from the values Windows reports: the classic class of device
+/// (major/minor) or the LE appearance. Unknown values stay Other; the row
+/// then shows no kind rather than a guess.
+fn kind_of(cod_major: Option<u32>, cod_minor: Option<u32>, appearance: Option<u32>) -> Kind {
+    if let Some(a) = appearance {
+        return match a {
+            0x03C1 => Kind::Keyboard,
+            0x03C2 => Kind::Mouse,
+            0x03C4 => Kind::Gamepad,
+            0x0040..=0x007F => Kind::Phone,
+            0x0080..=0x00BF => Kind::Computer,
+            0x00C0..=0x00FF => Kind::Watch,
+            0x0840..=0x087F | 0x0941 | 0x0942 => Kind::Headset,
+            0x0880..=0x08BF => Kind::Speaker,
+            _ => Kind::Other,
+        };
+    }
+    match (cod_major, cod_minor) {
+        // peripheral: the minor's top bits say keyboard / pointing / both
+        (Some(5), Some(minor)) => match minor >> 4 {
+            1 => Kind::Keyboard,
+            2 | 3 => Kind::Mouse,
+            _ => match minor & 0x3F {
+                0x04 | 0x08 => Kind::Gamepad, // joystick / gamepad
+                _ => Kind::Other,
+            },
+        },
+        // audio/video: headset, hands-free, loudspeaker, headphones
+        (Some(4), Some(minor)) => match minor >> 2 {
+            1 | 2 | 6 => Kind::Headset,
+            5 => Kind::Speaker,
+            _ => Kind::Other,
+        },
+        (Some(2), _) => Kind::Phone,
+        (Some(1), _) => Kind::Computer,
+        (Some(7), _) => Kind::Watch, // wearable
+        _ => Kind::Other,
+    }
 }
 
 #[derive(Default, Clone)]
 pub struct State {
-    pub bt: Option<bool>,        // a Bluetooth radio: on or off; None without one
+    pub bt: Option<bool>,        // a Bluetooth radio: on or off; None without one (or before the first read, see `known`)
     pub air: Option<bool>,       // every radio is off
     pub paired: Vec<Dev>,
     pub nearby: Vec<Dev>,
     pub scanning: bool,
     pub note: String,            // the outcome of the last pairing / removal
+    pub known: bool,             // the radios have been read at least once: None above then really means no adapter
+    pub loading: bool,           // a read is running now
 }
 
-static STATE: Mutex<State> = Mutex::new(State { bt: None, air: None, paired: vec![], nearby: vec![], scanning: false, note: String::new() });
+static STATE: Mutex<State> = Mutex::new(State { bt: None, air: None, paired: vec![], nearby: vec![], scanning: false, note: String::new(), known: false, loading: false });
 static BUSY: AtomicBool = AtomicBool::new(false);
+static GEN: AtomicU64 = AtomicU64::new(0);
+static BUSY_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static LAST_READ: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static PENDING: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
+static SCAN_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 pub fn state() -> State {
     STATE.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// Whether the 4 s timer is worth a re-read: only while a radio is on.
+/// Without an adapter, or with Bluetooth off, the page already shows the
+/// honest state and re-enumerating radios every few seconds was pure lag
+/// on machines that do not use Bluetooth at all. Opening the page and the
+/// switches still read at once.
+pub fn periodic_worthwhile() -> bool {
+    let s = state();
+    !s.known || s.bt == Some(true)
 }
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
@@ -49,35 +158,186 @@ fn radios() -> Vec<Radio> {
     Radio::GetRadiosAsync().and_then(|a| a.join()).map(|v| v.into_iter().collect()).unwrap_or_default()
 }
 
-/// Radio and device lists, read again in a thread (one at a time); `done` runs afterwards (to repaint).
-pub fn refresh(done: impl FnOnce() + Send + 'static) {
-    if BUSY.swap(true, Relaxed) {
-        return;
+/// Radio and device lists, read again in a thread; `done` runs when the
+/// radio state lands and again when the device list does (to repaint).
+/// A read younger than a few seconds is kept, one already running is not
+/// duplicated (a forced read queues behind it), and one running for over
+/// 15 s is treated as hung: a new read takes over and the old one's result
+/// is dropped when it finally arrives.
+pub fn refresh(done: impl Fn() + Send + Sync + 'static) {
+    refresh_arc(Arc::new(done), false);
+}
+
+fn refresh_forced(done: impl Fn() + Send + Sync + 'static) {
+    refresh_arc(Arc::new(done), true);
+}
+
+fn refresh_arc(done: Arc<dyn Fn() + Send + Sync>, force: bool) {
+    if !force {
+        let fresh = state().known && LAST_READ.lock().is_ok_and(|at| at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(2500)));
+        if fresh {
+            return;
+        }
     }
+    if BUSY.swap(true, Relaxed) {
+        let hung = BUSY_SINCE.lock().is_ok_and(|at| at.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(15)));
+        if !hung {
+            if force {
+                if let Ok(mut pending) = PENDING.lock() {
+                    *pending = Some(done);
+                }
+            }
+            return;
+        }
+        // hung: take over below; the generation check drops the old result
+    }
+    let generation = GEN.fetch_add(1, Relaxed) + 1;
+    if let Ok(mut at) = BUSY_SINCE.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+    with(|s| s.loading = true);
     std::thread::spawn(move || {
+        init_thread();
+        let current = || GEN.load(Relaxed) == generation;
         let rs = radios();
         let bt: Vec<_> = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::Bluetooth)).collect();
         let bt_on = (!bt.is_empty()).then(|| bt.iter().any(|r| r.State().is_ok_and(|s| s == RadioState::On)));
         let air = (!rs.is_empty()).then(|| rs.iter().all(|r| r.State().is_ok_and(|s| s != RadioState::On)));
-        let paired = if bt_on == Some(true) { list(true) } else { vec![] };
-        with(|s| (s.bt, s.air, s.paired) = (bt_on, air, paired));
-        BUSY.store(false, Relaxed);
-        done();
+        if current() {
+            with(|s| {
+                (s.bt, s.air, s.known) = (bt_on, air, true);
+                if bt_on != Some(true) {
+                    s.paired.clear(); // no adapter or off: no device enumeration at all
+                }
+            });
+            done();
+        }
+        if bt_on == Some(true) {
+            let paired = list(true);
+            if current() {
+                with(|s| s.paired = paired);
+                done();
+            }
+        }
+        if current() {
+            with(|s| s.loading = false);
+            if let Ok(mut at) = LAST_READ.lock() {
+                *at = Some(std::time::Instant::now());
+            }
+            BUSY.store(false, Relaxed);
+            if let Ok(mut pending) = PENDING.lock() {
+                if let Some(next) = pending.take() {
+                    drop(pending);
+                    refresh_arc(next, true);
+                }
+            }
+        }
     });
 }
 
+/// One device's connection state. Asked per paired device, in parallel:
+/// sequentially, a list with a few stale pairings took seconds to answer.
+fn connected(id: &str, ble: bool) -> bool {
+    init_thread();
+    if ble {
+        BluetoothLEDevice::FromIdAsync(&HSTRING::from(id)).and_then(|a| a.join()).and_then(|b| b.ConnectionStatus()).is_ok_and(|c| c.0 == 1)
+    } else {
+        BluetoothDevice::FromIdAsync(&HSTRING::from(id)).and_then(|a| a.join()).and_then(|b| b.ConnectionStatus()).is_ok_and(|c| c.0 == 1)
+    }
+}
+
+/// Classic and LE entries for the same device collapse into one row: the
+/// connected entry wins, then the classic one (its id is what connect and
+/// remove were built on). An LE-only keyboard keeps its LE entry.
+fn merge(mut devs: Vec<Dev>) -> Vec<Dev> {
+    devs.sort_by(|a, b| a.name.trim().to_lowercase().cmp(&b.name.trim().to_lowercase()).then(b.connected.cmp(&a.connected)).then(a.ble.cmp(&b.ble)));
+    devs.dedup_by(|b, a| {
+        let same = a.name.trim().eq_ignore_ascii_case(b.name.trim());
+        if same {
+            // the kept entry may be the one without kind/battery
+            if a.kind == Kind::Other {
+                a.kind = b.kind;
+            }
+            if a.battery.is_none() {
+                a.battery = b.battery;
+            }
+        }
+        same
+    });
+    devs.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    devs
+}
+
 fn list(paired: bool) -> Vec<Dev> {
-    let Ok(sel) = BluetoothDevice::GetDeviceSelectorFromPairingState(paired) else { return vec![] };
-    let Ok(all) = DeviceInformation::FindAllAsyncAqsFilter(&sel).and_then(|a| a.join()) else { return vec![] };
-    let mut out: Vec<Dev> = all
-        .into_iter()
-        .filter_map(|d| {
+    let mut out: Vec<Dev> = vec![];
+    // IsConnected comes with the enumeration when Windows has it: asking
+    // every paired device separately (FromIdAsync) on every refresh is the
+    // slow path, and for LE it can wake the device just to look at it.
+    let props: windows_collections::IIterable<HSTRING> = [
+        "System.Devices.Aep.IsConnected",
+        "System.Devices.Aep.Bluetooth.Cod.Major",
+        "System.Devices.Aep.Bluetooth.Cod.Minor",
+        "System.Devices.Aep.Bluetooth.Le.Appearance",
+        // battery keys some builds report; absent on others, then no
+        // battery is shown rather than an invented one
+        "System.Devices.Aep.Bluetooth.BatteryLevel",
+        "System.Devices.Bluetooth.BatteryLevel",
+    ]
+    .iter()
+    .map(|k| HSTRING::from(*k))
+    .collect::<Vec<_>>()
+    .into();
+    for ble in [false, true] {
+        let sel = if ble { BluetoothLEDevice::GetDeviceSelectorFromPairingState(paired) } else { BluetoothDevice::GetDeviceSelectorFromPairingState(paired) };
+        let Ok(sel) = sel else { continue };
+        let all = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&sel, &props).and_then(|a| a.join()).or_else(|_| DeviceInformation::FindAllAsyncAqsFilter(&sel).and_then(|a| a.join()));
+        let Ok(all) = all else { continue };
+        out.extend(all.into_iter().filter_map(|d| {
             let (id, name) = (d.Id().ok()?.to_string(), d.Name().ok()?.to_string());
-            let connected = paired && BluetoothDevice::FromIdAsync(&HSTRING::from(&id)).and_then(|a| a.join()).and_then(|b| b.ConnectionStatus()).is_ok_and(|c| c.0 == 1);
-            (!name.trim().is_empty()).then_some(Dev { id, name, connected })
-        })
-        .collect();
-    out.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            let props = d.Properties().ok();
+            let number = |key: &str| {
+                props
+                    .as_ref()
+                    .and_then(|m| m.Lookup(&HSTRING::from(key)).ok())
+                    .and_then(|v| v.cast::<IPropertyValue>().ok())
+                    .and_then(|v| v.GetUInt32().ok().or_else(|| v.GetUInt16().ok().map(u32::from)).or_else(|| v.GetInt32().ok().and_then(|n| u32::try_from(n).ok())))
+            };
+            let reported = props
+                .as_ref()
+                .and_then(|m| m.Lookup(&HSTRING::from("System.Devices.Aep.IsConnected")).ok())
+                .and_then(|v| v.cast::<IPropertyValue>().ok())
+                .and_then(|v| v.GetBoolean().ok());
+            let kind = kind_of(
+                number("System.Devices.Aep.Bluetooth.Cod.Major"),
+                number("System.Devices.Aep.Bluetooth.Cod.Minor"),
+                number("System.Devices.Aep.Bluetooth.Le.Appearance"),
+            );
+            let battery = number("System.Devices.Aep.Bluetooth.BatteryLevel")
+                .or_else(|| number("System.Devices.Bluetooth.BatteryLevel"))
+                .filter(|&level| level <= 100)
+                .map(|level| level as u8);
+            (!name.trim().is_empty()).then_some(Dev { id, name, connected: reported.unwrap_or(false), connected_known: reported.is_some(), ble, kind, battery })
+        }));
+    }
+    let mut out = merge(out);
+    if paired {
+        // only the devices the enumeration did not report, in parallel
+        let unknown: Vec<usize> = out.iter().enumerate().filter(|(_, d)| !d.connected_known).map(|(i, _)| i).collect();
+        for chunk in unknown.chunks(8) {
+            let ids: Vec<(String, bool)> = chunk.iter().map(|&i| (out[i].id.clone(), out[i].ble)).collect();
+            let states: Vec<bool> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = ids.iter().map(|(id, ble)| scope.spawn(|| connected(id, *ble))).collect();
+                jobs.into_iter().map(|job| job.join().unwrap_or(false)).collect()
+            });
+            for (&i, state) in chunk.iter().zip(states) {
+                out[i].connected = state;
+                out[i].connected_known = true;
+            }
+        }
+        out = merge(out);
+    } else {
+        out.truncate(24);
+    }
     out
 }
 
@@ -88,44 +348,54 @@ fn denied_note() -> String {
 }
 
 /// Switches every radio of that kind (`None`: all radios, which is airplane mode) and re-reads the state.
-pub fn set(kind: Option<RadioKind>, on: bool, done: impl FnOnce() + Send + 'static) {
+pub fn set(kind: Option<RadioKind>, on: bool, done: impl Fn() + Send + Sync + 'static) {
     std::thread::spawn(move || {
+        init_thread();
         let state = if on { RadioState::On } else { RadioState::Off };
         let rs = radios();
         if switch(rs.iter().filter(|r| kind.is_none_or(|k| r.Kind().is_ok_and(|rk| rk == k))), state) == Some(false) {
             with(|s| s.note = denied_note());
         }
-        BUSY.store(false, Relaxed);
-        refresh(done);
+        refresh_forced(done);
     });
 }
 
-pub fn set_bluetooth(on: bool, done: impl FnOnce() + Send + 'static) {
+pub fn set_bluetooth(on: bool, done: impl Fn() + Send + Sync + 'static) {
     set(Some(RadioKind::Bluetooth), on, done);
 }
 
-pub fn set_airplane(on: bool, done: impl FnOnce() + Send + 'static) {
+pub fn set_airplane(on: bool, done: impl Fn() + Send + Sync + 'static) {
     // airplane mode: everything off; back from it: Wi-Fi and Bluetooth on (the radios that have a switch of their own)
     std::thread::spawn(move || {
+        init_thread();
         let state = if on { RadioState::Off } else { RadioState::On };
         let rs = radios();
         if switch(rs.iter().filter(|r| on || r.Kind().is_ok_and(|k| matches!(k, RadioKind::WiFi | RadioKind::Bluetooth))), state) == Some(false) {
             with(|s| s.note = denied_note());
         }
-        BUSY.store(false, Relaxed);
-        refresh(done);
+        refresh_forced(done);
     });
 }
 
-/// Looks for devices in range (it takes about ten seconds).
-pub fn scan(done: impl FnOnce() + Send + 'static) {
-    if with(|s| std::mem::replace(&mut s.scanning, true)) != Some(false) {
+/// Looks for devices in range (it takes about ten seconds). A scan running
+/// far longer than that is treated as hung and a new one takes over; the
+/// old result is dropped when it arrives.
+pub fn scan(done: impl Fn() + Send + Sync + 'static) {
+    let hung = SCAN_SINCE.lock().is_ok_and(|at| at.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(30)));
+    if with(|s| std::mem::replace(&mut s.scanning, true)) != Some(false) && !hung {
         return;
     }
+    let generation = SCAN_GEN.fetch_add(1, Relaxed) + 1;
+    if let Ok(mut at) = SCAN_SINCE.lock() {
+        *at = Some(std::time::Instant::now());
+    }
     std::thread::spawn(move || {
+        init_thread();
         let found = list(false);
-        with(|s| (s.nearby, s.scanning) = (found, false));
-        done();
+        if SCAN_GEN.load(Relaxed) == generation {
+            with(|s| (s.nearby, s.scanning) = (found, false));
+            done();
+        }
     });
 }
 
@@ -141,8 +411,9 @@ fn pairing_text(code: i32) -> String {
 
 /// Pairs a device from `nearby`: confirmation and a displayed PIN are accepted here (the PIN is shown in the note so it can be
 /// compared with the device); a device that wants a PIN typed in is reported.
-pub fn pair(id: String, done: impl FnOnce() + Send + 'static) {
+pub fn pair(id: String, done: impl Fn() + Send + Sync + 'static) {
     std::thread::spawn(move || {
+        init_thread();
         let msg = (|| -> windows::core::Result<String> {
             let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&id))?.join()?;
             let custom = info.Pairing()?.Custom()?;
@@ -162,8 +433,7 @@ pub fn pair(id: String, done: impl FnOnce() + Send + 'static) {
         })()
         .unwrap_or_else(|e| tf!("Не удалось сопрячь: {}", "Could not pair: {}", ja: "ペアリングできませんでした: {}", pt: "Não foi possível parear: {}", zh: "无法配对：{}", es: "No se pudo emparejar: {}", de: "Koppeln nicht möglich: {}", fr: "Impossible d’associer : {}", tr: "Eşleştirilemedi: {}", tw: "無法配對：{}", e.message()));
         with(|s| s.note = msg);
-        BUSY.store(false, Relaxed);
-        refresh(|| {});
+        refresh_forced(|| {});
         done();
     });
 }
@@ -223,11 +493,14 @@ unsafe fn audio_ks(mac: &str, name: &str, connect: bool) -> windows::core::Resul
     }
 }
 
-fn toggle_connection(id: String, name: String, connect: bool, done: impl FnOnce() + Send + 'static) {
+fn toggle_connection(id: String, name: String, connect: bool, done: impl Fn() + Send + Sync + 'static) {
     std::thread::spawn(move || {
+        init_thread();
+        // classic id first, then LE: a keyboard's LE id does not open as a classic device
         let mac = BluetoothDevice::FromIdAsync(&HSTRING::from(&id))
             .and_then(|a| a.join())
             .and_then(|b| b.BluetoothAddress())
+            .or_else(|_| BluetoothLEDevice::FromIdAsync(&HSTRING::from(&id)).and_then(|a| a.join()).and_then(|b| b.BluetoothAddress()))
             .map(format_mac)
             .unwrap_or_default();
         let accepted = unsafe { audio_ks(&mac, &name, connect) }.unwrap_or(0) > 0;
@@ -246,23 +519,23 @@ fn toggle_connection(id: String, name: String, connect: bool, done: impl FnOnce(
         if accepted {
             std::thread::sleep(std::time::Duration::from_secs(2)); // the link takes a moment: then the list updates
         }
-        BUSY.store(false, Relaxed);
-        refresh(|| {});
+        refresh_forced(|| {});
         done();
     });
 }
 
-pub fn connect(id: String, name: String, done: impl FnOnce() + Send + 'static) {
+pub fn connect(id: String, name: String, done: impl Fn() + Send + Sync + 'static) {
     toggle_connection(id, name, true, done);
 }
 
-pub fn disconnect(id: String, name: String, done: impl FnOnce() + Send + 'static) {
+pub fn disconnect(id: String, name: String, done: impl Fn() + Send + Sync + 'static) {
     toggle_connection(id, name, false, done);
 }
 
 /// Removes a paired device.
-pub fn unpair(id: String, done: impl FnOnce() + Send + 'static) {
+pub fn unpair(id: String, done: impl Fn() + Send + Sync + 'static) {
     std::thread::spawn(move || {
+        init_thread();
         let msg = (|| -> windows::core::Result<String> {
             let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&id))?.join()?;
             let r = info.Pairing()?.UnpairAsync()?.join()?;
@@ -270,8 +543,7 @@ pub fn unpair(id: String, done: impl FnOnce() + Send + 'static) {
         })()
         .unwrap_or_else(|e| tf!("Не удалось удалить: {}", "Could not remove: {}", ja: "削除できませんでした: {}", pt: "Não foi possível remover: {}", zh: "无法移除：{}", es: "No se pudo quitar: {}", de: "Entfernen nicht möglich: {}", fr: "Impossible de supprimer : {}", tr: "Kaldırılamadı: {}", tw: "無法移除：{}", e.message()));
         with(|s| s.note = msg);
-        BUSY.store(false, Relaxed);
-        refresh(|| {});
+        refresh_forced(|| {});
         done();
     });
 }
@@ -282,7 +554,34 @@ pub fn take_note() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_mac, matches_bt_endpoint};
+    use super::{Dev, Kind, format_mac, kind_of, matches_bt_endpoint, merge};
+
+    #[test]
+    fn classic_and_le_entries_collapse_and_le_only_devices_stay() {
+        let dev = |id: &str, name: &str, connected: bool, ble: bool| Dev { id: id.into(), name: name.into(), connected, connected_known: true, ble, kind: Kind::Other, battery: None };
+        let out = merge(vec![
+            dev("le-buds", "Buds FE", false, true),
+            dev("classic-buds", "Buds FE", true, false),
+            dev("le-keys", "Keyboard K380", true, true),
+            dev("classic-mouse", "Mouse", false, false),
+        ]);
+        assert_eq!(out.len(), 3);
+        // connected first, and the classic entry of the duplicated device
+        assert_eq!(out[0].id, "classic-buds");
+        assert!(out.iter().any(|d| d.id == "le-keys" && d.connected));
+    }
+
+    #[test]
+    fn device_kinds_come_from_class_and_appearance() {
+        assert_eq!(kind_of(Some(5), Some(0x10), None), Kind::Keyboard);
+        assert_eq!(kind_of(Some(5), Some(0x20), None), Kind::Mouse);
+        assert_eq!(kind_of(Some(4), Some(0x04), None), Kind::Headset);
+        assert_eq!(kind_of(Some(4), Some(0x14), None), Kind::Speaker);
+        assert_eq!(kind_of(None, None, Some(0x03C1)), Kind::Keyboard);
+        assert_eq!(kind_of(None, None, Some(0x03C2)), Kind::Mouse);
+        assert_eq!(kind_of(None, None, Some(0x9999)), Kind::Other);
+        assert_eq!(kind_of(None, None, None), Kind::Other);
+    }
 
     #[test]
     fn formats_and_matches_bt_endpoint_by_mac_or_name() {

@@ -12,7 +12,7 @@
 //! - Drive layout and rules are `drive`'s; this file only moves messages and bytes.
 
 use grammers_client::session::{PackedChat, Session};
-use grammers_client::types::{Chat, Downloadable, LoginToken, PasswordToken};
+use grammers_client::types::{Chat, Downloadable, LoginToken, Media, PasswordToken};
 use grammers_client::{grammers_tl_types as tl, Client, Config, FixedReconnect, InitParams, InputMessage, InvocationError, SignInError};
 use rs_cloud::auth::{self, AuthError, AuthMachine, AuthState};
 use rs_cloud::creds::{self, CredError, Creds};
@@ -325,6 +325,7 @@ impl Helper {
         }
         let mut index = DriveIndex::new();
         let mut captions: Vec<(i64, String)> = Vec::new();
+        let mut seen: Vec<drive::ChunkSeen> = Vec::new();
         let mut scanned = 0usize;
         let mut messages = client.iter_messages(channel).limit(MAX_MESSAGE_SCAN);
         while let Some(message) = messages.next().await.map_err(|e| rpc_fail(&e, &[]))? {
@@ -334,12 +335,29 @@ impl Helper {
                 index.ingest(message.id() as i64, entry);
             } else if drive::parse_chunk_caption(text).is_some() {
                 captions.push((message.id() as i64, text.to_string()));
+                let (doc_name, doc_len) = match message.media() {
+                    Some(Media::Document(doc)) => (doc.name().to_string(), doc.size().max(0) as u64),
+                    _ => (String::new(), 0),
+                };
+                seen.push(drive::ChunkSeen { message_id: message.id() as i64, caption: text.to_string(), doc_name, doc_len });
             }
         }
         if scanned >= MAX_MESSAGE_SCAN {
             return Err(Fail::new("drive-too-large", "the drive channel has too many messages to scan safely"));
         }
         let uploading = self.lock().uploading.clone();
+        // A completed upload whose record never landed (or cannot be read back) is
+        // rebuilt from its parts and written back, so the file is listed for good
+        // instead of sitting in the channel invisible.
+        for entry in drive::recover_entries(&index, &seen, &uploading) {
+            match drive::record_text(&entry) {
+                Ok(text) => match client.send_message(channel, InputMessage::text(text).silent(true)).await {
+                    Ok(message) => index.upsert(message.id() as i64, entry),
+                    Err(_) => index.insert_recovered(entry),
+                },
+                Err(_) => index.insert_recovered(entry),
+            }
+        }
         let orphans = index
             .orphans(captions.iter().filter(|(_, c)| drive::parse_chunk_caption(c).is_none_or(|(entry, _)| !uploading.contains(&entry))).map(|(m, c)| (*m, c.as_str())))
             .len();
@@ -815,6 +833,7 @@ impl Helper {
             }
             UploadDecision::New => {
                 let planned = plan::plan(size, 0).map_err(|_| Fail::new("record-too-large", "that file needs too many chunks"))?;
+                let total_parts = planned.len() as u32;
                 let mut refs = Vec::with_capacity(planned.len());
                 let mut done = 0u64;
                 let mut uploaded_hasher = Sha256::new();
@@ -831,8 +850,7 @@ impl Helper {
                         read: 0,
                         hasher: uploaded_hasher,
                     };
-                    // Neutral document name: the real name lives in the record, not on every chunk.
-                    let doc_name = format!("winrust-cloud-{entry_id}-{}.bin", chunk.index);
+                    let doc_name = drive::chunk_doc_name(&name, chunk.index, total_parts);
                     let uploaded = match client.upload_stream(&mut reader, chunk.len as usize, doc_name).await {
                         Ok(uploaded) => uploaded,
                         Err(_e) if control.cancelled.load(Ordering::SeqCst) => return Err(Fail::new("cancelled", "cancelled")),
@@ -840,7 +858,7 @@ impl Helper {
                     };
                     uploaded_hasher = reader.hasher;
                     let message = client
-                        .send_message(channel, InputMessage::text(drive::chunk_caption(entry_id, chunk.index)).file(uploaded).silent(true))
+                        .send_message(channel, InputMessage::text(drive::chunk_caption(&name, entry_id, chunk.index, total_parts, size, &sha256, modified)).file(uploaded).silent(true))
                         .await
                         .map_err(|e| rpc_fail(&e, &[]))?;
                     refs.push(ChunkRef { message_id: message.id() as i64, len: chunk.len });
@@ -858,14 +876,38 @@ impl Helper {
         self.checkpoint(job, control).await?;
         let entry = Entry { id: entry_id, name, size, sha256, modified, trashed: false, chunks };
         let text = drive::record_text(&entry).map_err(drive_fail)?;
-        let message = client
-            .send_message(channel, InputMessage::text(text).silent(true))
-            .await
-            .map_err(|e| rpc_fail(&e, &[]))?;
-        if let Some(cached) = &mut self.lock().index {
-            cached.upsert(message.id() as i64, entry);
+        // The listing record is verified by reading it back: an upload is only done
+        // when the file will actually show in TeleDrive. One retry, then an honest
+        // failure — the parts are complete, so the next scan recovers the listing.
+        let mut confirmed = None;
+        for _ in 0..2 {
+            let message = client
+                .send_message(channel, InputMessage::text(text.clone()).silent(true))
+                .await
+                .map_err(|e| rpc_fail(&e, &[]))?;
+            let read_back = client.get_messages_by_id(channel, &[message.id()]).await;
+            if let Ok(messages) = read_back {
+                if messages.into_iter().next().flatten().is_some_and(|m| drive::parse_record(m.text()).is_some_and(|e| e.id == entry_id)) {
+                    confirmed = Some(message.id() as i64);
+                    break;
+                }
+            }
         }
-        Ok(())
+        {
+            let mut inner = self.lock();
+            let cached = inner.index.get_or_insert_with(DriveIndex::new);
+            match confirmed {
+                Some(record_msg) => cached.upsert(record_msg, entry),
+                None => cached.insert_recovered(entry),
+            }
+        }
+        match confirmed {
+            Some(_) => Ok(()),
+            None => Err(Fail::new(
+                "record-unconfirmed",
+                "the file parts are in TeleDrive, but its listing could not be confirmed; refresh TeleDrive and it will be recovered",
+            )),
+        }
     }
 
     async fn run_download(

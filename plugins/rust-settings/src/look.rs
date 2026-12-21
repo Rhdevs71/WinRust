@@ -89,12 +89,12 @@ pub(super) fn choose(id: u8, i: usize) {
     let res = match id {
         0 => SIDES.get(i).copied().map_or(Ok(()), st::try_set_side),
         1 => AUTOHIDES.get(i).copied().map_or(Ok(()), st::try_set_autohide_mode),
-        2 => st::try_set_bar_size(i as u8),
+        2 => if i < 3 { st::try_set_bar_size(i as u8) } else { Ok(()) },
         3 => ICON_SIZES.get(i).copied().map_or(Ok(()), st::try_set_icon_size),
         4 => OPACITIES.get(i).copied().map_or(Ok(()), st::try_set_bar_opacity),
-        5 => st::try_set_align_left(i == 1),
-        6 => st::try_set_start_left(i == 1),
-        7 => winrust_common::icons::try_set_variant(i as u8),
+        5 => if i < 2 { st::try_set_align_left(i == 1) } else { Ok(()) },
+        6 => if i < 2 { st::try_set_start_left(i == 1) } else { Ok(()) },
+        7 => if i < 3 { winrust_common::icons::try_set_variant(i as u8) } else { Ok(()) },
         8 => choose_theme(i),
         9 => RADII.get(i).copied().map_or(Ok(()), set_radius),
         11 => wallpaper::FITS.get(i).copied().map_or(Ok(()), |f| if wallpaper::set_fit(f) { Ok(()) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }),
@@ -105,6 +105,7 @@ pub(super) fn choose(id: u8, i: usize) {
     if res.is_err() {
         write_denied_note();
     } else {
+        refresh_snapshot();
         st::broadcast();
     }
 }
@@ -120,6 +121,8 @@ pub(super) fn pick_style(x: i32, left: i32, right: i32, slot: u8) {
     if let Some(&s) = card.and_then(|i| ALL.get(i)) {
         if st::try_set_style(s).is_err() {
             write_denied_note();
+        } else {
+            refresh_snapshot();
         }
     }
 }
@@ -136,17 +139,23 @@ pub(super) unsafe fn pick_color(hwnd: HWND, x: i32, left: i32, right: i32) {
     let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
     cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
     cc.hwndOwner = hwnd;
-    cc.rgbResult = shown()[i];
+    cc.rgbResult = shown().get(i).copied().unwrap_or(0);
     cc.lpCustColors = own.as_mut_ptr();
     cc.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if unsafe { ChooseColorW(&mut cc) } != 0 && st::try_set_custom_color(i, Some(cc.rgbResult)).is_err() {
-        write_denied_note();
+    if unsafe { ChooseColorW(&mut cc) } != 0 {
+        if st::try_set_custom_color(i, Some(cc.rgbResult)).is_err() {
+            write_denied_note();
+        } else {
+            refresh_snapshot();
+        }
     }
 }
 
 pub(super) fn reset_colors() {
     if st::try_reset_custom().is_err() {
         write_denied_note();
+    } else {
+        refresh_snapshot();
     }
 }
 
@@ -170,13 +179,14 @@ fn color_name(i: usize) -> &'static str {
 /// One card of the gallery in `r`: a little screen in the style's own colours, its name under it, a ring around the current one.
 pub(super) unsafe fn card(dc: HDC, r: RECT, i: usize, font: isize, t: &Theme, dpi: i32) {
     let Some(&s) = ALL.get(i) else { return };
+    let Some(pal) = PALS.get(i) else { return };
+    let current = snapshot().map(|snap| snap.style);
     let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
-    let pal = &PALS[i];
     let corner = |v: i32| if s.square() { 0 } else { p(v) * 2 };
     let inset = |r: RECT, d: i32| RECT { left: r.left + d, top: r.top + d, right: r.right - d, bottom: r.bottom - d };
     let view = RECT { left: r.left + p(8), top: r.top + p(8), right: r.right - p(8), bottom: r.top + p(76) };
     unsafe {
-        if s == st::style() {
+        if current == Some(s) {
             draw::shape(dc, inset(view, -p(3)), t.accent, corner(11));
             draw::shape(dc, inset(view, -p(1)), t.card, corner(9));
         }
@@ -194,16 +204,18 @@ pub(super) unsafe fn card(dc: HDC, r: RECT, i: usize, font: isize, t: &Theme, dp
             draw::shape(dc, RECT { left: x, top: bar.top + p(3), right: x + p(7), bottom: bar.bottom - p(2) }, c, corner(3));
         }
         let name = RECT { left: r.left, top: view.bottom + p(4), right: r.right, bottom: r.bottom };
-        draw::text(dc, font, s.title(), name, if s == st::style() { t.fg } else { t.dim }, DT_CENTER);
+        draw::text(dc, font, s.title(), name, if current == Some(s) { t.fg } else { t.dim }, DT_CENTER);
     }
 }
 
 /// The colour circles, a ring around the user's own ones.
 pub(super) unsafe fn swatches(dc: HDC, r: RECT, font: isize, t: &Theme, dpi: i32) {
     let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
-    let mine = st::custom_colors().unwrap_or([u32::MAX; SWATCHES]);
+    let snap = snapshot();
+    let mine = snap.as_ref().map_or([u32::MAX; SWATCHES], |snap| snap.custom);
+    let colors = snap.as_ref().map_or([t.bg, t.sep, t.hover, t.accent, t.accent, t.fg, t.dim], |snap| snap.shown);
     let step = (r.right - r.left) / SWATCHES as i32;
-    for (i, c) in shown().into_iter().enumerate() {
+    for (i, c) in colors.into_iter().enumerate() {
         let cx = r.left + step * i as i32 + step / 2;
         let dot = |d: i32| RECT { left: cx - p(d), top: r.top + p(36 - d), right: cx + p(d), bottom: r.top + p(36 + d) };
         unsafe {
@@ -223,9 +235,59 @@ thread_local! { static WP_SCREEN: std::cell::Cell<usize> = const { std::cell::Ce
 // they are cached for a second and dropped at once when this window changes them.
 thread_local! {
     static THEME_CACHE: std::cell::RefCell<Option<(u64, Vec<String>, usize)>> = const { std::cell::RefCell::new(None) };
-    static GALLERY_CACHE: std::cell::RefCell<Option<(u64, Vec<(String, theme_file::ThemeFile)>, Option<String>)>> = const { std::cell::RefCell::new(None) };
-    static MONITOR_CACHE: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static MONITOR_CACHE: std::cell::RefCell<Option<(u64, Vec<String>)>> = const { std::cell::RefCell::new(None) };
     static SLIDESHOW_CACHE: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Everything paint needs from disk for this page, read outside paint and
+/// only looked up inside it: the theme gallery, the colour circles, the
+/// editor preview and which style is current. A hover animation repaints at
+/// the display's rate; none of these may touch a file, a folder or COM there.
+pub(super) struct Snapshot {
+    themes: Vec<(String, theme_file::ThemeFile)>,
+    active_id: Option<String>,
+    custom: [u32; SWATCHES],
+    shown: [u32; SWATCHES],
+    style: st::Style,
+    pal: st::Pal,
+    preview_name: String,
+    radius: u8,
+    opacity: u8,
+}
+
+thread_local! {
+    static SNAPSHOT: std::cell::RefCell<Option<std::rc::Rc<Snapshot>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn snapshot() -> Option<std::rc::Rc<Snapshot>> {
+    SNAPSHOT.with_borrow(|snap| snap.clone())
+}
+
+/// Reads the snapshot from disk. The Personalization background read calls
+/// this and posts the result with its stage; the window only installs it.
+pub(super) fn build_snapshot() -> Snapshot {
+    let themes: Vec<_> = theme_file::all_themes().into_iter().take(512).collect();
+    Snapshot {
+        active_id: theme_file::active_id(),
+        custom: st::custom_colors().unwrap_or([u32::MAX; SWATCHES]),
+        shown: shown(),
+        style: st::style(),
+        pal: *st::pal(),
+        preview_name: theme_file::active().map_or_else(|| st::style().title().to_string(), |th| th.name),
+        radius: st::corner_radius(),
+        opacity: st::bar_opacity(),
+        themes,
+    }
+}
+
+pub(super) fn install_snapshot(snap: Snapshot) {
+    SNAPSHOT.with_borrow_mut(|slot| *slot = Some(std::rc::Rc::new(snap)));
+}
+
+/// Re-reads the snapshot after this window changes the look itself (a click,
+/// never paint and never a stage landing: stages carry theirs).
+pub(super) fn refresh_snapshot() {
+    install_snapshot(build_snapshot());
 }
 
 fn now_ms() -> u64 {
@@ -238,18 +300,19 @@ fn theme_choices() -> (Vec<String>, Option<usize>) {
         if c.as_ref().is_none_or(|(at, _, _)| now_ms().saturating_sub(*at) > 1000) {
             let mut names = vec![t!("Без темы (только стиль)", "No theme (style only)", ja: "テーマなし（スタイルのみ）", pt: "Sem tema (só o estilo)", zh: "无主题（仅样式）", tw: "無佈景主題（僅樣式）", ko: "테마 없음(스타일만)").to_string()];
             let themes = theme_file::all_themes();
-            names.extend(themes.iter().map(|(_, t)| if t.author.is_empty() { t.name.clone() } else { format!("{} · {}", t.name, t.author) }));
+            names.extend(themes.iter().take(512).map(|(_, t)| if t.author.is_empty() { t.name.clone() } else { format!("{} · {}", t.name, t.author) }));
             let cur = theme_file::active_id().and_then(|id| themes.iter().position(|(i, _)| *i == id)).map_or(0, |i| i + 1);
             *c = Some((now_ms(), names, cur));
         }
-        let (_, names, cur) = c.as_ref().unwrap();
-        (names.clone(), Some(*cur))
+        match c.as_ref() {
+            Some((_, names, cur)) => (names.clone(), Some(*cur)),
+            None => (Vec::new(), None),
+        }
     })
 }
 
 fn forget_theme_cache() {
     THEME_CACHE.with(|c| *c.borrow_mut() = None);
-    GALLERY_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
 /// The chosen picture display, for the background read of the page (see live.rs).
@@ -265,32 +328,24 @@ pub(super) fn set_wp_screen_index(n: usize) {
 /// from what is on disk now, not from a second ago on another thread.
 pub(super) fn forget_caches() {
     forget_theme_cache();
-    MONITOR_CACHE.with(|c| c.set((0, 0)));
+    MONITOR_CACHE.with_borrow_mut(|c| *c = None);
     SLIDESHOW_CACHE.with(|c| c.set((0, 0)));
 }
 
-/// The gallery's themes, cached for a second: paint must never read the themes folder
-/// (a hover animation repaints at the display's rate).
-fn gallery_themes() -> (Vec<(String, theme_file::ThemeFile)>, Option<String>) {
-    GALLERY_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.as_ref().is_none_or(|(at, _, _)| now_ms().saturating_sub(*at) > 1000) {
-            *c = Some((now_ms(), theme_file::all_themes(), theme_file::active_id()));
+/// The IDesktopWallpaper monitor ids, cached for a few seconds: asking COM
+/// for them per row build (or per click) loads the shell's wallpaper
+/// object in-process again and again.
+fn monitor_ids() -> Vec<String> {
+    MONITOR_CACHE.with_borrow_mut(|c| {
+        if c.as_ref().is_none_or(|(at, _)| now_ms().saturating_sub(*at) > 5000) {
+            *c = Some((now_ms(), wallpaper::monitor_ids()));
         }
-        let (_, themes, active) = c.as_ref().unwrap();
-        (themes.clone(), active.clone())
+        c.as_ref().map_or_else(Vec::new, |(_, ids)| ids.clone())
     })
 }
 
 fn monitor_count() -> usize {
-    let (at, n) = MONITOR_CACHE.with(|c| c.get());
-    if at == 0 || now_ms().saturating_sub(at) > 5000 {
-        let n = wallpaper::monitor_ids().len();
-        MONITOR_CACHE.with(|c| c.set((now_ms(), n)));
-        n
-    } else {
-        n
-    }
+    monitor_ids().len()
 }
 
 fn slideshow_interval() -> u32 {
@@ -307,7 +362,7 @@ fn slideshow_interval() -> u32 {
 /// The display the wallpaper rows act on (None = all), as an IDesktopWallpaper monitor id.
 pub(super) fn wallpaper_monitor() -> Option<String> {
     let n = WP_SCREEN.with(|c| c.get());
-    if n == 0 { None } else { wallpaper::monitor_ids().into_iter().nth(n - 1) }
+    if n == 0 { None } else { monitor_ids().into_iter().nth(n - 1) }
 }
 
 fn interval_text(secs: u32) -> String {
@@ -324,17 +379,25 @@ pub(super) const THEME_GALLERY_MAX: usize = 24;
 /// One theme card: a little screen in the theme's own colours, its name under it, a ring
 /// around the active one. Card 0 is "no theme" (the plain style).
 pub(super) unsafe fn theme_card(dc: HDC, r: RECT, i: usize, font: isize, t: &Theme, dpi: i32) {
-    let (themes, active_id) = gallery_themes();
-    if i > themes.len() || i >= THEME_GALLERY_MAX {
+    let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
+    // paint only looks in the snapshot; before the first stage lands the
+    // skeleton shows a plain empty card, never a folder read
+    let Some(snap) = snapshot() else {
+        if i < THEME_GALLERY_MAX {
+            let view = RECT { left: r.left + p(8), top: r.top + p(8), right: r.right - p(8), bottom: r.top + p(76) };
+            unsafe { draw::shape(dc, view, t.card, p(16)) };
+        }
+        return;
+    };
+    if i > snap.themes.len() || i >= THEME_GALLERY_MAX {
         return;
     }
-    let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
     let (pal, name, active) = if i == 0 {
-        (*st::pal(), t!("Без темы", "No theme", ja: "テーマなし", pt: "Sem tema", zh: "无主题", cs: "Bez motivu", es: "Sin tema", de: "Kein Design", fr: "Aucun thème", tr: "Tema yok", tw: "無佈景主題", ko: "테마 없음").to_string(), active_id.is_none())
+        (snap.pal, t!("Без темы", "No theme", ja: "テーマなし", pt: "Sem tema", zh: "无主题", cs: "Bez motivu", es: "Sin tema", de: "Kein Design", fr: "Aucun thème", tr: "Tema yok", tw: "無佈景主題", ko: "테마 없음").to_string(), snap.active_id.is_none())
     } else {
-        let (id, th) = &themes[i - 1];
+        let Some((id, th)) = snap.themes.get(i - 1) else { return };
         let base = st::PALS[th.bar_style as usize % st::PALS.len()];
-        (th.pal(&base), th.name.clone(), active_id.as_deref() == Some(id.as_str()))
+        (th.pal(&base), th.name.clone(), snap.active_id.as_deref() == Some(id.as_str()))
     };
     let inset = |r: RECT, d: i32| RECT { left: r.left + d, top: r.top + d, right: r.right - d, bottom: r.bottom - d };
     let view = RECT { left: r.left + p(8), top: r.top + p(8), right: r.right - p(8), bottom: r.top + p(76) };
@@ -375,6 +438,8 @@ pub(super) fn pick_theme(x: i32, left: i32, right: i32, slot: u8) {
     };
     if res.is_err() {
         write_denied_note();
+    } else {
+        refresh_snapshot();
     }
 }
 
@@ -395,7 +460,7 @@ pub(super) fn theme_rows() -> Vec<Row> {
     }
     // the gallery: one card per theme (plus "no theme"), a click applies it at once; the list
     // below stays for a long user collection the cards would flood
-    let cards = (gallery_themes().0.len() + 1).min(THEME_GALLERY_MAX);
+    let cards = (theme_file::all_themes().len().min(512) + 1).min(THEME_GALLERY_MAX);
     let mut rows = vec![
         Row::Header(t!("Темы", "Themes", ja: "テーマ", pt: "Temas", zh: "主题", cs: "Motivy", es: "Temas", de: "Designs", fr: "Thèmes", tr: "Temalar", tw: "佈景主題", ko: "테마").into()),
     ];
@@ -465,6 +530,8 @@ pub(super) fn reset_theme() {
     forget_theme_cache();
     if theme_file::clear_active().is_err() || st::try_reset_custom().is_err() {
         write_denied_note();
+    } else {
+        refresh_snapshot();
     }
 }
 
@@ -473,7 +540,7 @@ pub(super) fn export_theme(hwnd: HWND) {
     use windows_sys::Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     let t = theme_file::active().unwrap_or_else(|| theme_file::current("My theme"));
     let mut file = [0u16; 1024];
-    let name: Vec<u16> = format!("{}.wrtheme", theme_file::slug(&t.name)).encode_utf16().collect();
+    let name: Vec<u16> = format!("{}.wrtheme", theme_file::slug(&t.name)).encode_utf16().take(file.len() - 1).collect();
     file[..name.len()].copy_from_slice(&name);
     let filter: Vec<u16> = "WinRust theme\0*.wrtheme\0\0".encode_utf16().collect();
     let ext: Vec<u16> = "wrtheme\0".encode_utf16().collect();
@@ -508,8 +575,25 @@ pub(super) fn set_slideshow_folder(folder: &str) {
     let mut sh = Slideshow::load();
     sh.folder = folder.into();
     let _ = sh.save();
-    apply_slideshow(&sh);
-    winrust_common::live_wallpaper::off(); // a still slideshow must not hide behind a video
+    apply_slideshow_async(sh, true);
+}
+
+/// Enumerating the folder and setting the picture (COM, a settings
+/// broadcast) happen off the window thread: the folder is the user's, and
+/// can be a whole drive or a network share.
+fn apply_slideshow_async(sh: Slideshow, stop_live: bool) {
+    let screen = wp_screen_index();
+    let spawned = std::thread::Builder::new().name("slideshow".into()).spawn(move || {
+        set_wp_screen_index(screen);
+        apply_slideshow(&sh);
+        if stop_live {
+            winrust_common::live_wallpaper::off(); // a still slideshow must not hide behind a video
+        }
+    });
+    if spawned.is_err() {
+        // no thread: the saved slideshow still starts at the next sign-in
+        // through the player; the window does not freeze enumerating here
+    }
 }
 
 pub(super) fn slideshow_off() {
@@ -524,13 +608,14 @@ fn set_slideshow_interval(secs: u32) -> std::io::Result<()> {
     sh.save()?;
     SLIDESHOW_CACHE.with(|c| c.set((0, 0)));
     if sh.active() {
-        apply_slideshow(&sh);
+        apply_slideshow_async(sh, false);
     }
     Ok(())
 }
 
 fn apply_slideshow(sh: &Slideshow) {
-    let images = winrust_common::live_wallpaper::slideshow_images(std::path::Path::new(&sh.folder));
+    let mut images = winrust_common::live_wallpaper::slideshow_images(std::path::Path::new(&sh.folder));
+    images.truncate(2000);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if let Some(p) = sh.pick(&images, now) {
         let _ = sys::set_wallpaper_file(&p.to_string_lossy(), wallpaper_monitor().as_deref());
@@ -541,8 +626,9 @@ fn apply_slideshow(sh: &Slideshow) {
 /// corner radius and bar opacity, so a colour/radius/opacity change is visible before it is saved.
 pub(super) unsafe fn theme_preview(dc: HDC, r: RECT, font: isize, t: &Theme, dpi: i32) {
     let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
-    let pal = st::pal();
-    let rad = p(st::corner_radius() as i32) * 2;
+    let snap = snapshot();
+    let pal = snap.as_ref().map_or(st::Pal { bg: t.bg, line: t.sep, hover: t.hover, active: t.accent, accent: t.accent, text: t.fg, dim: t.dim }, |snap| snap.pal);
+    let rad = p(snap.as_ref().map_or(8, |snap| snap.radius) as i32) * 2;
     let view = RECT { left: r.left + p(16), top: r.top + p(8), right: r.right - p(16), bottom: r.top + p(96) };
     unsafe {
         draw::shape(dc, view, draw::mix(pal.bg, t.card, 0.35), rad.max(p(4)));
@@ -556,14 +642,14 @@ pub(super) unsafe fn theme_preview(dc: HDC, r: RECT, font: isize, t: &Theme, dpi
             draw::shape(dc, RECT { left: x, top: panel.bottom - p(24), right: x + p(18), bottom: panel.bottom - p(8) }, if k == 0 { pal.accent } else { pal.hover }, rad.min(p(8)));
         }
         // the bar, at its opacity over the backdrop
-        let bar_bg = draw::mix(t.card, pal.active, st::bar_opacity() as f32 / 100.0);
+        let bar_bg = draw::mix(t.card, pal.active, snap.as_ref().map_or(100, |snap| snap.opacity) as f32 / 100.0);
         let bar = RECT { left: view.left + p(10), top: view.bottom - p(24), right: view.right - p(10), bottom: view.bottom - p(8) };
         draw::shape(dc, bar, bar_bg, rad);
         for (k, c) in [pal.accent, pal.text, pal.dim].into_iter().enumerate() {
             let x = (bar.left + bar.right) / 2 - p(24) + p(18) * k as i32;
             draw::shape(dc, RECT { left: x, top: bar.top + p(3), right: x + p(11), bottom: bar.bottom - p(3) }, c, rad.min(p(6)));
         }
-        let name = theme_file::active().map_or_else(|| st::style().title().to_string(), |th| th.name);
+        let name = snap.as_ref().map_or_else(String::new, |snap| snap.preview_name.clone());
         draw::text(dc, font, &name, RECT { left: panel.right + p(16), top: view.top + p(12), right: view.right - p(12), bottom: view.top + p(34) }, t.fg, DT_LEFT);
     }
 }

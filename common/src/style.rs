@@ -53,7 +53,17 @@ pub fn data_file(name: &str) -> Option<PathBuf> {
 }
 
 fn read_file_in(dir: Option<&Path>, name: &str) -> Option<String> {
-    std::fs::read_to_string(dir?.join(name)).ok()
+    // every file read through here is a few lines of settings, re-read on a
+    // timer by paint paths: a giant or planted file is refused by size
+    // instead of being read whole once a second
+    use std::io::Read;
+    let path = dir?.join(name);
+    if std::fs::metadata(&path).map_or(true, |m| !m.is_file() || m.len() > 1024 * 1024) {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(1024 * 1024).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 pub(crate) fn read_file(name: &str) -> Option<String> {

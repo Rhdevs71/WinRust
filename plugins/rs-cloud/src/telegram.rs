@@ -189,7 +189,7 @@ impl Helper {
             api_id: stored.api_id,
             api_hash: stored.api_hash.clone(),
             params: InitParams {
-                device_model: "WinRust Cloud".into(),
+                device_model: "TeleDrive".into(),
                 system_version: "Windows".into(),
                 app_version: env!("CARGO_PKG_VERSION").into(),
                 system_lang_code: "en".into(),
@@ -242,7 +242,7 @@ impl Helper {
                 None => {
                     return Err(Fail::new(
                         "channel-missing",
-                        "the WinRust Cloud channel was not found in this account; it may have been deleted in Telegram",
+                        "the TeleDrive channel was not found in this account; it may have been deleted in Telegram",
                     ));
                 }
             }
@@ -265,7 +265,7 @@ impl Helper {
         let mut matches = Vec::new();
         while let Some(dialog) = dialogs.next().await.map_err(|e| rpc_fail(&e, &[]))? {
             if let Chat::Channel(channel) = dialog.chat() {
-                let ours = channel.raw.creator && channel.username().is_none() && channel.title() == drive::CHANNEL_TITLE;
+                let ours = channel.raw.creator && channel.username().is_none() && drive::is_channel_title(channel.title());
                 let by_stored_id = by_id == Some(channel.id());
                 if by_stored_id || (by_id.is_none() && ours) {
                     matches.push(channel.pack());
@@ -277,7 +277,7 @@ impl Helper {
             1 => Ok(matches.pop()),
             _ => Err(Fail::new(
                 "channel-ambiguous",
-                "more than one private channel is titled WinRust Cloud; rename the others in Telegram, then retry",
+                "more than one private channel is titled TeleDrive; rename the others in Telegram, then retry",
             )),
         }
     }
@@ -304,7 +304,7 @@ impl Helper {
         };
         for chat in chats {
             if let Chat::Channel(channel) = Chat::from_raw(chat) {
-                if channel.title() == drive::CHANNEL_TITLE {
+                if drive::is_channel_title(channel.title()) {
                     return Ok(channel.pack());
                 }
             }
@@ -312,7 +312,7 @@ impl Helper {
         // The channel was created but not in the update payload; find it by scanning.
         self.find_channel(client, None)
             .await?
-            .ok_or_else(|| Fail::new("channel-missing", "the WinRust Cloud channel was created but could not be found again"))
+            .ok_or_else(|| Fail::new("channel-missing", "the TeleDrive channel was created but could not be found again"))
     }
 
     /// The drive index, from cache or by scanning the channel's record messages.

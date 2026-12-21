@@ -88,3 +88,4 @@ sync/time/net), measured offline from the local registry cache:
   proven by building with that toolchain, not assumed.
 - Binary size on Windows is unproven until CI builds the feature; the Fase 5 Linux floor was
   ≈ 512 KiB stripped for a config-only binary, which understates a connected client.
+

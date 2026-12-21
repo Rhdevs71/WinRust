@@ -39,6 +39,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Item(_, _, cmd) => Some(Act::Cmd(cmd.clone())),
             Row::Arrange(_) => Some(Act::Arr(x, y)),
             Row::Styles(k) => Some(Act::Gallery(x, *k)),
+            Row::Themes(k) => Some(Act::ThemeGallery(x, *k)),
             Row::Swatches(_) => Some(Act::Swatch(x)),
             Row::Preview(_) | Row::ThemePreview(_) => None,
             Row::Toggle { key, name, on_when, on, .. } => Some(Act::Flip(key.clone(), name, if *on { 1 - on_when } else { *on_when })),
@@ -105,7 +106,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             }
         }
         Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause | Op::LivePlaylist | Op::LiveInterval | Op::LiveShuffle | Op::LiveFavOnly | Op::LiveParticles | Op::LiveParallax | Op::LiveClock | Op::LiveAudio => live::change(op),
-        Op::GameMode | Op::GameOverlay | Op::GameCapture | Op::ClipHistory | Op::AnimFx | Op::StickyKeys | Op::FilterKeys => extra::toggle(op),
+        Op::GameMode | Op::GameOverlay | Op::GameCapture | Op::ClipHistory | Op::AnimFx | Op::StickyKeys | Op::FilterKeys | Op::Contrast | Op::GameBgRecord | Op::ClipCloud | Op::ClipCloudAuto | Op::Privacy(_) | Op::MouseSwap => extra::toggle(op),
         Op::FwDomain | Op::FwPrivate | Op::FwPublic | Op::SmartScreen | Op::Pua | Op::EdgeSmartScreen | Op::EdgePua | Op::Cfa | Op::MemoryIntegrity => security::toggle(op),
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
@@ -321,6 +322,17 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
         }
                     Cmd::SaveTheme => open_prompt(hwnd, Prompt::ThemeName),
                     Cmd::ExportTheme => look::export_theme(hwnd),
+                    Cmd::ExportThemeDownloads => look::export_theme_downloads(),
+                    Cmd::LockNow => {
+                        windows_sys::Win32::System::Shutdown::LockWorkStation();
+                    }
+                    Cmd::CapturesFolder => {
+                        let dir = std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join(r"Videos\Captures"));
+                        if let Some(dir) = dir {
+                            let _ = std::fs::create_dir_all(&dir);
+                            winrust_common::launch::executable_args(&std::path::PathBuf::from("explorer.exe"), &[&dir.to_string_lossy()]);
+                        }
+                    }
                     Cmd::ImportTheme => {
                         if look::import_theme(hwnd) {
                             APP.with_borrow_mut(|a| a.pages = pages());

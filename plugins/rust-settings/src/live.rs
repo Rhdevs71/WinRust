@@ -295,6 +295,20 @@ fn particles_text() -> String {
     }
 }
 
+/// The player's own measurements (wallpaper-perf.txt, written by rs-wallpaper every few
+/// seconds while it runs): CPU/GPU of this process and the overlay paint cost, as measured
+/// on this machine. None when the player has not run yet.
+fn perf_text() -> Option<String> {
+    let file = winrust_common::live_wallpaper::file()?.with_file_name("wallpaper-perf.txt");
+    let text = std::fs::read_to_string(file).ok()?;
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::to_string);
+    let cpu = get("cpu_pct_one_core")?;
+    let gpu = get("gpu_pct")?;
+    let paint = get("paint_avg_us")?;
+    let gpu = if gpu == "-1" { "?".into() } else { format!("{gpu}%") };
+    Some(format!("CPU {cpu}% · GPU {gpu} · paint {paint} µs"))
+}
+
 /// The end of the Personalization page.
 pub(super) fn rows() -> Vec<Row> {
     let mut rows = vec![
@@ -326,6 +340,7 @@ pub(super) fn rows() -> Vec<Row> {
         Row::Switch(t!("Часы и дата", "Clock and date").into(), clock_on(), Op::LiveClock),
         Row::Switch(t!("Реакция на звук (визуализатор)", "React to sound (visualizer)").into(), audio_on(), Op::LiveAudio),
         Row::Info(t!("Звук", "Sound").into(), t!("слушается только вывод, ничего не записывается и не отправляется", "only playback is listened to; nothing is recorded or sent").into()),
+        Row::Info(t!("Измеренная нагрузка плеера", "Measured player load", ja: "プレーヤーの実測負荷", pt: "Carga medida do reprodutor", zh: "播放器实测负载", cs: "Naměřená zátěž přehrávače", es: "Carga medida del reproductor", de: "Gemessene Player-Last", fr: "Charge mesurée du lecteur", tr: "Ölçülen oynatıcı yükü", tw: "播放器實測負載", ko: "측정된 플레이어 부하").into(), perf_text().unwrap_or_else(|| t!("плеер ещё не запускался", "the player has not run yet", ja: "プレーヤーはまだ実行されていません", pt: "o reprodutor ainda não rodou", zh: "播放器尚未运行", cs: "přehrávač ještě neběžel", es: "el reproductor aún no se ejecutó", de: "der Player lief noch nicht", fr: "le lecteur n’a pas encore tourné", tr: "oynatıcı henüz çalışmadı", tw: "播放器尚未執行", ko: "플레이어가 아직 실행되지 않음").into())),
         Row::Item(t!("Выключить живые обои", "Turn live wallpaper off", ja: "ライブ壁紙をオフにする", pt: "Desativar plano de fundo animado", zh: "关闭动态壁纸", es: "Desactivar el fondo animado", de: "Live-Hintergrund ausschalten", fr: "Désactiver le fond animé", tr: "Canlı duvar kâğıdını kapat", tw: "關閉動態桌布", ko: "라이브 배경 화면 끄기").into(), String::new(), Cmd::LiveOff),
     ]);
     let live = Live::load();

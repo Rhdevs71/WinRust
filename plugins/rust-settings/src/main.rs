@@ -107,6 +107,8 @@ enum Row {
     Preview(u8),
     /// The theme editor's mini preview (bar + Start), over two rows like `Swatches`.
     ThemePreview(u8),
+    /// One row of the theme gallery (cards like `Styles`); a click applies that theme at once.
+    Themes(u8),
     /// A startup app: its switch writes the StartupApproved word.
     Startup(startup::Entry),
 }
@@ -177,6 +179,14 @@ enum Op {
     TextScale,
     DateFmt,
     TimeFmt,
+    Contrast,      // high contrast on/off (SPI_GETHIGHCONTRAST)
+    GameBgRecord,  // record in the background (HistoricalCaptureEnabled)
+    ClipCloud,     // clipboard sync across devices (EnableCloudClipboard)
+    ClipCloudAuto, // upload automatically (CloudClipboardAutomaticUpload)
+    Privacy(u8),   // a capability consent switch, see extra::CAPS
+    MouseSpeed,    // pointer speed list (SPI_GETMOUSESPEED)
+    MouseSwap,     // swap the primary mouse button
+    WheelLines,    // lines per wheel notch list
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -214,6 +224,8 @@ enum Cmd {
     /// Save what is on screen as the user's own .wrtheme (asks for its name).
     SaveTheme,
     ExportTheme,
+    /// One click: the theme into Downloads as a .wrtheme file, no dialog.
+    ExportThemeDownloads,
     ImportTheme,
     ResetTheme,
     SlideshowFolder,
@@ -239,6 +251,10 @@ enum Cmd {
     ClearClip,
     /// Starts a Windows tool by name (osk.exe, narrator.exe, magnify.exe).
     Launch(&'static str),
+    /// Locks the workstation now (LockWorkStation).
+    LockNow,
+    /// Opens the game captures folder (Videos\\Captures).
+    CapturesFolder,
 }
 
 const CONFIRM_SECS: u32 = 15;
@@ -411,6 +427,7 @@ enum Act {
     Cmd(Cmd),
     Arr(i32, i32),
     Gallery(i32, u8), // x and the gallery row
+    ThemeGallery(i32, u8), // x and the theme gallery row
     Swatch(i32),
     Wifi(wifi::Net),
     Adapter(String),

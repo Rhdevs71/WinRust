@@ -1514,7 +1514,8 @@ pub(super) fn rows() -> Vec<Row> {
             Row::Header(t!("Дополнительно", "More options", ja: "詳細オプション", pt: "Mais opções", zh: "更多选项", es: "Más opciones", de: "Weitere Optionen", fr: "Plus d’options", tr: "Diğer seçenekler", tw: "更多選項", ko: "추가 옵션").into()),
             Row::Item(t!("Параметры брандмауэра…", "Firewall settings…", ja: "ファイアウォール設定…", pt: "Configurações do firewall…", zh: "防火墙设置…", es: "Configuración del firewall…", de: "Firewalleinstellungen …", fr: "Paramètres du pare-feu…", tr: "Güvenlik duvarı ayarları…", tw: "防火牆設定…", ko: "방화벽 설정…").into(), open_win.into(), Cmd::DefenderUri("windowsdefender://network/")),
         ],
-        SecView::AppBrowser => vec![
+        SecView::AppBrowser => {
+            let mut rows = vec![
             Row::Header(t!("Репутация и защита от нежелательных программ", "Reputation-based protection", ja: "評価ベースの保護", pt: "Proteção baseada em reputação", zh: "基于声誉的保护", es: "Protección basada en reputación", de: "Reputationsbasierter Schutz", fr: "Protection basée sur la réputation", tr: "İtibar tabanlı koruma", tw: "信譽評等式防護", ko: "평판 기반 보호").into()),
             Row::Switch(t!("SmartScreen (приложения и файлы)", "SmartScreen (apps and files)", ja: "SmartScreen (アプリとファイル)", pt: "SmartScreen (aplicativos e arquivos)", zh: "SmartScreen（应用和文件）", es: "SmartScreen (aplicaciones y archivos)", de: "SmartScreen (Apps & Dateien)", fr: "SmartScreen (applications et fichiers)", tr: "SmartScreen (uygulamalar ve dosyalar)", tw: "SmartScreen（應用程式與檔案）", ko: "SmartScreen(앱 및 파일)").into(), smartscreen_on(), Op::SmartScreen),
             Row::Switch(t!("Блокировка нежелательных приложений (PUA)", "Block potentially unwanted apps (PUA)", ja: "望ましくない可能性のあるアプリ (PUA)", pt: "Bloquear apps potencialmente indesejados (PUA)", zh: "阻止潜在不需要的应用 (PUA)", es: "Bloquear apps no deseadas (PUA)", de: "Unerwünschte Apps blockieren (PUA)", fr: "Bloquer les applications indésirables (PUA)", tr: "İstenmeyebilecek uygulamaları engelle (PUA)", tw: "封鎖潛在不需要的應用程式 (PUA)", ko: "사용자 동의 없이 설치되는 앱 차단(PUA)").into(), pua_on(), Op::Pua),
@@ -1524,7 +1525,10 @@ pub(super) fn rows() -> Vec<Row> {
             Row::Item(t!("Интеллектуальное управление приложениями…", "Smart App Control…", ja: "スマート アプリ コントロール…", pt: "Controle Inteligente de Aplicativos…", zh: "智能应用控制…", es: "Control inteligente de aplicaciones…", de: "Intelligente App-Steuerung …", fr: "Contrôle intelligent des applications…", tr: "Akıllı Uygulama Denetimi…", tw: "智慧應用程式控制…", ko: "스마트 앱 제어…").into(), open_win.into(), Cmd::DefenderUri("windowsdefender://smartapp/")),
             Row::Item(t!("Защита от эксплойтов…", "Exploit protection…", ja: "エクスプロイト保護…", pt: "Proteção contra explorações…", zh: "漏洞利用防护…", es: "Protección contra vulnerabilidades…", de: "Exploit-Schutz …", fr: "Protection contre les exploits…", tr: "Açık koruması…", tw: "弱點防護…", ko: "악용 방지…").into(), open_win.into(), Cmd::DefenderUri("windowsdefender://exploitprotection/")),
             Row::Item(t!("Репутация и браузер…", "Reputation-based protection…", ja: "評価ベースの保護…", pt: "Proteção baseada em reputação…", zh: "基于声誉的保护…", es: "Protección basada en reputación…", de: "Reputationsbasierter Schutz …", fr: "Protection basée sur la réputation…", tr: "İtibar tabanlı koruma…", tw: "信譽評等式防護…", ko: "평판 기반 보호…").into(), open_win.into(), Cmd::DefenderUri("windowsdefender://smartscreenpua/")),
-        ],
+            ];
+            rows.extend(extra::privacy_rows());
+            rows
+        }
         SecView::Device => {
             let needs_restart = hvci_needs_restart(hvci_on(), hvci_running());
             let hvci_label = if needs_restart {

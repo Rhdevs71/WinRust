@@ -56,9 +56,12 @@ fn island_opts_from(raw: [Option<u32>; 4], slim: Option<u32>, keep_open: Option<
     [raw[0].unwrap_or(0), raw[1].unwrap_or(0), resolve_island_rest(raw[2], slim, keep_open), raw[3].unwrap_or(0)]
 }
 
-/// Re-reads the island's option files into the atomics: Settings (a preset, say) writes the
-/// files and broadcasts the style change, and the island follows without a bar restart.
-/// Returns whether anything actually changed.
+/// Re-reads the option files Settings writes into the atomics: the island's
+/// four, the running-app indicator and the content-fit switch. Settings (a
+/// preset, say) writes the files and broadcasts the style change, and the
+/// bar follows without a restart; reading them only at startup left a dock
+/// preset's indicator and fit choices waiting for one. Returns whether
+/// anything actually changed.
 pub(crate) fn reload_island_opts() -> bool {
     let want = island_opts_from(
         [Opt::Island, Opt::IslandNotch, Opt::IslandRest, Opt::IslandQuiet].map(|o| read_opt_file(OPTS[o as usize].1)),
@@ -67,6 +70,10 @@ pub(crate) fn reload_island_opts() -> bool {
     );
     let mut changed = false;
     for (o, v) in [Opt::Island, Opt::IslandNotch, Opt::IslandRest, Opt::IslandQuiet].into_iter().zip(want) {
+        changed |= opt_vals()[o as usize].swap(v, Relaxed) != v;
+    }
+    for o in [Opt::IndicatorStyle, Opt::FitContent] {
+        let v = read_opt_file(OPTS[o as usize].1).unwrap_or(0);
         changed |= opt_vals()[o as usize].swap(v, Relaxed) != v;
     }
     changed

@@ -139,7 +139,7 @@ pub(super) fn listed(op: Op) -> bool {
 /// `listed` without asking the system: paint uses this (the topology row only opens its list
 /// with a second display, but paint must not run QueryDisplayConfig to draw a chevron).
 pub(super) fn listed_static(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Personal(_) | Op::Topology | Op::Dns(_))
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::AppMic(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Personal(_) | Op::Topology | Op::Dns(_))
         || extra::listed(op)
 }
 
@@ -190,6 +190,15 @@ pub(super) fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
             let at = cur.and_then(|id| st.outputs.iter().position(|x| &x.0 == id)).map(|i| i + 1).unwrap_or(0);
             let mut names = vec![t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", cs: "Výchozí", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string()];
             names.extend(st.outputs.iter().map(|x| x.1.clone()));
+            (names, Some(at))
+        }
+        Op::AppMic(pid) => {
+            // Default first (clears the per-app route), then every active microphone
+            let st = audio::state();
+            let cur = st.routed_mic.iter().find(|(p, _)| *p == pid).and_then(|(_, id)| id.as_ref());
+            let at = cur.and_then(|id| st.inputs.iter().position(|x| &x.0 == id)).map(|i| i + 1).unwrap_or(0);
+            let mut names = vec![t!("По умолчанию", "Default", ja: "既定", pt: "Padrão", zh: "默认", cs: "Výchozí", es: "Predeterminado", de: "Standard", fr: "Par défaut", tr: "Varsayılan", tw: "預設", ko: "기본값").to_string()];
+            names.extend(st.inputs.iter().map(|x| x.1.clone()));
             (names, Some(at))
         }
         Op::Night => (night_labels(), ext::NIGHT_STEPS.iter().position(|&k| k == ext::night_kelvin())),
@@ -312,7 +321,14 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             let st = audio::state();
             let id = if i == 0 { Some("-".to_string()) } else { st.outputs.get(i - 1).map(|d| d.0.clone()) };
             if let Some(id) = id {
-                audio::set_app_output_async(pid, id);
+                audio::set_app_route_async(pid, id, false);
+            }
+        }
+        (Op::AppMic(pid), _) => {
+            let st = audio::state();
+            let id = if i == 0 { Some("-".to_string()) } else { st.inputs.get(i - 1).map(|d| d.0.clone()) };
+            if let Some(id) = id {
+                audio::set_app_route_async(pid, id, true);
             }
         }
         (Op::Dns(key), _) => {

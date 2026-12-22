@@ -6,13 +6,19 @@
 //! previous / play-pause / next, or the time and date, and four buttons (mute, next sound output, screenshot, timer).
 //! A click keeps it open (a second click lets it go), a right click closes it. It hides while a fullscreen app runs.
 //!
-//! Live activities share the pill by priority (`choose_activity`): a TeleDrive transfer or a browser download
-//! still growing in Downloads, then the timer, playing music, the last notification, and a system warning
-//! (low battery, memory nearly full). The compact pill shows the top one with its progress; the open island
-//! adds a strip of activity rows under its usual content (transfer, last notification, timer, battery + RAM),
-//! each row clickable, and the spring grows or shrinks the island as rows come and go. TeleDrive publishes
-//! its top transfer to `%APPDATA%\WinRust\island-activity.txt` (`kind|title|pct|until_unix_ms`, read at most
-//! once a second); Downloads is scanned at most every two seconds for a partial file still changing size.
+//! Live activities share the pill by priority (`choose_activity`): work in progress first (a file job —
+//! copy, move, pack, extract, delete — a TeleDrive transfer, or a browser download still growing in
+//! Downloads), then the timer the user set, an auto backup copying, playing music, the last notification,
+//! a Windows update waiting for a restart, and a system warning (low battery, memory nearly full). The
+//! compact pill shows the top one with its percent and progress (a moving segment while the source does
+//! not know a percent yet); the open island adds a strip of activity rows under its usual content, in the
+//! same priority order and capped at seven, each row clickable back to its source, and the spring grows
+//! or shrinks the island as rows come and go. The explorer publishes its top TeleDrive transfer and its
+//! auto backup to `%APPDATA%\WinRust\island-activity.txt` and its running file job to
+//! `island-filejob.txt` beside it (one `kind|title|pct|until_unix_ms` line each, pct empty while unknown;
+//! both read at most once a second, and not at all while their show switch is off); Downloads is scanned
+//! at most every two seconds for a partial file still changing size, and the update key is asked at most
+//! every ten seconds (`mac::update_waits`). With the island off its timer is dead and none of this runs.
 //!
 //! The window is layered with per-pixel alpha (UpdateLayeredWindow): GDI draws the content on an opaque canvas,
 //! GDI+ draws the pill's anti-aliased outline as a mask, and the mask becomes the alpha, so the corners stay smooth at
@@ -70,6 +76,14 @@ const G_TIMER: &str = "\u{E916}";
 const G_DOWN: &str = "\u{E896}"; // Downloads, as the explorer's own nav uses it
 const G_UP: &str = "\u{E898}";
 const G_SYS: &str = "\u{E946}";
+const G_COPY: &str = "\u{E8C8}"; // the explorer's own Copy menu glyph
+const G_MOVE: &str = "\u{E8C6}"; // its Cut glyph: the files are on their way
+const G_PACK: &str = "\u{E8B7}"; // its pack-into-ZIP glyph
+const G_EXTRACT: &str = "\u{E896}"; // its extract glyph (out of the archive, down to the folder)
+const G_DELETE: &str = "\u{E74D}";
+const G_BACKUP: &str = "\u{E895}"; // the explorer nav's auto-backup glyph
+const G_UPDATE: &str = "\u{E777}"; // the power menu's restart glyph: the update waits for one
+const STRIP_MAX: usize = 7; // activity rows under the open island; the lowest priority ones drop first
 
 /// The `island_*` personalisation fields, clamped to their contract ranges. Defaults are the
 /// island as it always was, so an absent or untouched personal.txt changes nothing.
@@ -164,44 +178,75 @@ pub(crate) enum Btn {
     Strip(u8),  // an activity row of the open island, by its place in the strip
 }
 
-/// What a live activity is. The first three are transfers: TeleDrive up / down (published to the
-/// activity file) and a browser download still growing in Downloads.
+/// What a live activity is. Work in progress: a file job (copy, move, pack, extract, delete) and
+/// TeleDrive up / down, both published by the explorer, and a browser download still growing in
+/// Downloads. Then the timer, an auto backup copying (also the explorer's), music, the last
+/// notification, a Windows update waiting for a restart, and the system row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ActKind {
+    Copy,
+    Move,
+    Pack,
+    Extract,
+    Delete,
     Upload,
     Download,
     LocalDownload,
     Timer,
+    Backup,
     Music,
     Note,
+    Update,
     System,
 }
 
 impl ActKind {
-    /// Lower wins the compact pill: transfer > timer > music > last notification > system.
+    /// Lower wins the compact pill: work in progress > timer > backup > music > last notification >
+    /// update waiting > system. A backup is background work nobody asked to watch, so it never takes
+    /// the pill from a job, a transfer or the timer; an update waits quietly below anything fresh.
     fn rank(self) -> u8 {
         match self {
-            ActKind::Upload | ActKind::Download | ActKind::LocalDownload => 0,
+            ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete
+            | ActKind::Upload | ActKind::Download | ActKind::LocalDownload => 0,
             ActKind::Timer => 1,
-            ActKind::Music => 2,
-            ActKind::Note => 3,
-            ActKind::System => 4,
+            ActKind::Backup => 2,
+            ActKind::Music => 3,
+            ActKind::Note => 4,
+            ActKind::Update => 5,
+            ActKind::System => 6,
         }
     }
     fn glyph(self) -> &'static str {
         match self {
+            ActKind::Copy => G_COPY,
+            ActKind::Move => G_MOVE,
+            ActKind::Pack => G_PACK,
+            ActKind::Extract => G_EXTRACT,
+            ActKind::Delete => G_DELETE,
             ActKind::Upload => G_UP,
             ActKind::Download | ActKind::LocalDownload => G_DOWN,
             ActKind::Timer => G_TIMER,
+            ActKind::Backup => G_BACKUP,
             ActKind::Music => G_NOTE,
             ActKind::Note => G_BELL,
+            ActKind::Update => G_UPDATE,
             ActKind::System => G_SYS,
         }
     }
-    /// A transfer (and the timer, which the user asked for) holds the pill even over a maximized
-    /// window; music, a notification and a system warning get out of its way like the clock does.
+    /// Work in progress (and the timer, which the user asked for) holds the pill even over a maximized
+    /// window; a backup, music, a notification, an update and a system warning get out of its way
+    /// like the clock does.
     fn strong(self) -> bool {
         self.rank() <= 1
+    }
+    /// The source is doing something whose percent may not be known yet (scanning a tree, unpacking
+    /// a 7z, a partial download): the pill and the row show a moving segment instead of a filled bar.
+    fn loading(self) -> bool {
+        self.rank() == 0 || self == ActKind::Backup
+    }
+    /// A file job of the explorer: its row opens the job's own progress dialog.
+    fn file_job(self) -> bool {
+        matches!(self, ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete)
     }
     /// The rank under a priority preset (`island_priority`): the chosen kind jumps the queue and
     /// everything else keeps the default order behind it. Preset 0 (transfer) is the default order
@@ -215,14 +260,17 @@ impl ActKind {
         };
         (u8::from(!first), self.rank())
     }
-    /// Whether the show switches let this kind into the pill and the strip at all. Pure.
+    /// Whether the show switches let this kind into the pill and the strip at all. File jobs and a
+    /// backup are file transfers, an update is a system event: they follow the switches that already
+    /// exist for those, so no setting changes its meaning. Pure.
     fn shown(self, p: Prefs) -> bool {
         match self {
-            ActKind::Upload | ActKind::Download | ActKind::LocalDownload => p.show_transfer,
+            ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete
+            | ActKind::Upload | ActKind::Download | ActKind::LocalDownload | ActKind::Backup => p.show_transfer,
             ActKind::Timer => p.show_timer,
             ActKind::Music => p.show_music,
             ActKind::Note => p.show_notes,
-            ActKind::System => p.show_system,
+            ActKind::Update | ActKind::System => p.show_system,
         }
     }
 }
@@ -287,10 +335,12 @@ struct State {
     burst: u64,     // a volume key was pressed: look often until this tick
     timer_end: u64, // the tick the timer runs out at, 0 = no timer
     // live activities: the sources, and what the pill / strip last showed of them
-    transfer: Option<Activity>,          // TeleDrive's top transfer, from the activity file
+    cloud: Vec<Activity>,                // TeleDrive's top transfer and its auto backup, from the activity file
+    filejob: Option<Activity>,           // the explorer's running file job, from its own file beside it
     download: Option<Activity>,          // a partial file still growing in Downloads
     note: Option<(String, u64)>,         // the last notification (or reminder) and when it came
     ram: Option<u32>,                    // memory load, percent
+    update: bool,                        // a Windows update waits for a restart (mac::update_waits)
     top: Option<Activity>,               // the compact pill's activity, rebuilt every step
     strip: Vec<Activity>,                // the open island's activity rows, rebuilt every step
     prefs: Prefs,                        // the island_* snapshot (refresh_prefs, at most 4x a second)
@@ -312,7 +362,7 @@ thread_local! {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, block: false, enter: 0, left: 0, pt: (0, 0), moved: 0,
         hot: None, hud: None, track: String::new(), phase: 0.0, shown: false, through: true, dirty: false, last_frame: 0, last_draw: 0,
         last_poll: 0, last_watch: 0, last_top: 0, burst: 0, timer_end: 0, vol: None, out: String::new(), ac: None, bright: None,
-        no_lcd: false, last_bright: 0, transfer: None, download: None, note: None, ram: None, top: None, strip: Vec::new(),
+        no_lcd: false, last_bright: 0, cloud: Vec::new(), filejob: None, download: None, note: None, ram: None, update: false, top: None, strip: Vec::new(),
         last_act_file: 0, last_dl_scan: 0, dl_seen: Vec::new(), prefs: Prefs { pos: 0, size_pct: 100, material: 0, color: 0, anim: 0, expr: false, show_transfer: true, show_music: true, show_timer: true, show_notes: true, show_system: true, priority: 0, fullscreen: 0, maximized: 0, click: 0 }, prefs_at: 0,
     }) };
 }
@@ -561,10 +611,35 @@ fn timer_text() -> &'static str {
     t!("Таймер", "Timer", ja: "タイマー", pt: "Temporizador", zh: "计时器", cs: "Časovač", es: "Temporizador", de: "Timer", fr: "Minuteur", tr: "Zamanlayıcı", tw: "計時器", ko: "타이머")
 }
 
+/// A published activity's name when the writer sent none: the work itself, in the explorer's own
+/// words for it. The writers name their work already, so this is only the tolerant fallback.
+fn kind_text(kind: ActKind) -> &'static str {
+    match kind {
+        ActKind::Copy => t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制", cs: "Kopírování", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製", ko: "복사 중"),
+        ActKind::Move => t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动", cs: "Přesouvání", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", ko: "이동 중"),
+        ActKind::Pack => t!("Упаковка", "Packing", ja: "圧縮中", pt: "Compactando", zh: "正在压缩", cs: "Balení", es: "Comprimiendo", de: "Packen", fr: "Création de l’archive", tr: "Paketleniyor", tw: "正在壓縮", ko: "압축 중"),
+        ActKind::Extract => t!("Распаковка", "Extracting", ja: "展開中", pt: "Extraindo", zh: "正在解压", cs: "Rozbalování", es: "Extrayendo", de: "Entpacken", fr: "Extraction", tr: "Çıkarılıyor", tw: "正在解壓縮", ko: "압축 푸는 중"),
+        ActKind::Delete => t!("Удаление", "Deleting", ja: "削除中", pt: "Excluindo", zh: "正在删除", cs: "Mazání", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除", ko: "삭제 중"),
+        ActKind::Upload => uploading_text(),
+        ActKind::Download | ActKind::LocalDownload => downloading_text(),
+        ActKind::Backup => t!("Автокопия папок", "Auto backup", ja: "自動バックアップ", pt: "Cópia automática", zh: "自动备份", cs: "Automatická záloha", es: "Copia automática", de: "Automatische Sicherung", fr: "Sauvegarde automatique", tr: "Otomatik yedek", tw: "自動備份", ko: "자동 백업"),
+        ActKind::Timer => timer_text(),
+        ActKind::Update => t!("Обновление готово", "Update ready", ja: "更新の準備ができました", pt: "Atualização pronta", zh: "更新已就绪", cs: "Aktualizace je připravená", es: "Actualización lista", de: "Update bereit", fr: "Mise à jour prête", tr: "Güncelleme hazır", tw: "更新已就緒", ko: "업데이트 준비됨"),
+        ActKind::Music | ActKind::Note | ActKind::System => "",
+    }
+}
+
+fn update_detail() -> &'static str {
+    t!("Нужна перезагрузка", "Restart to finish", ja: "再起動して完了", pt: "Reinicie para terminar", zh: "重启以完成", cs: "Restartujte pro dokončení", es: "Reinicia para terminar", de: "Neustart zum Abschließen", fr: "Redémarrez pour terminer", tr: "Bitirmek için yeniden başlat", tw: "重新啟動以完成", ko: "다시 시작해 완료")
+}
+
 /// What clicking an activity row does, shown while the pointer rests on it.
 fn strip_label(a: &Activity) -> String {
     match a.kind {
+        ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete => t!("Открыть ход работы", "Open progress", ja: "進行状況を開く", pt: "Abrir o progresso", zh: "打开进度", cs: "Otevřít průběh", es: "Abrir el progreso", de: "Fortschritt öffnen", fr: "Ouvrir la progression", tr: "İlerlemeyi aç", tw: "開啟進度", ko: "진행 상황 열기").to_string(),
         ActKind::Upload | ActKind::Download => t!("Открыть TeleDrive", "Open TeleDrive", ja: "TeleDrive を開く", pt: "Abrir o TeleDrive", zh: "打开 TeleDrive", cs: "Otevřít TeleDrive", es: "Abrir TeleDrive", de: "TeleDrive öffnen", fr: "Ouvrir TeleDrive", tr: "TeleDrive'ı aç", tw: "開啟 TeleDrive", ko: "TeleDrive 열기").to_string(),
+        ActKind::Backup => t!("Открыть автокопию", "Open auto backup", ja: "自動バックアップを開く", pt: "Abrir a cópia automática", zh: "打开自动备份", cs: "Otevřít automatickou zálohu", es: "Abrir la copia automática", de: "Automatische Sicherung öffnen", fr: "Ouvrir la sauvegarde automatique", tr: "Otomatik yedeği aç", tw: "開啟自動備份", ko: "자동 백업 열기").to_string(),
+        ActKind::Update => t!("Открыть Центр обновления", "Open Windows Update", ja: "Windows Update を開く", pt: "Abrir o Windows Update", zh: "打开 Windows 更新", cs: "Otevřít Windows Update", es: "Abrir Windows Update", de: "Windows Update öffnen", fr: "Ouvrir Windows Update", tr: "Windows Update'i aç", tw: "開啟 Windows Update", ko: "Windows 업데이트 열기").to_string(),
         ActKind::LocalDownload => t!("Открыть папку загрузок", "Open Downloads", ja: "ダウンロードを開く", pt: "Abrir Downloads", zh: "打开下载文件夹", cs: "Otevřít Stažené soubory", es: "Abrir Descargas", de: "Downloads öffnen", fr: "Ouvrir Téléchargements", tr: "İndirilenler'i aç", tw: "開啟下載資料夾", ko: "다운로드 열기").to_string(),
         ActKind::Note => t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", cs: "Oznámení", es: "Notificaciones", de: "Benachrichtigungen", fr: "Notifications", tr: "Bildirimler", tw: "通知", ko: "알림").to_string(),
         ActKind::Timer => t!("+5 мин", "+5 min", ja: "+5 分", pt: "+5 min", zh: "+5 分钟", cs: "+5 min", es: "+5 min", de: "+5 Min.", fr: "+5 min", tr: "+5 dk", tw: "+5 分鐘", ko: "+5분").to_string(),
@@ -573,12 +648,11 @@ fn strip_label(a: &Activity) -> String {
     }
 }
 
-/// TeleDrive's published transfer, `kind|title|pct|until_unix_ms` (the explorer writes it while a
-/// job runs). Tolerant: a title may itself hold `|`, a missing percent is just unknown, anything
-/// malformed or past its deadline is no activity at all. Pure.
-pub(crate) fn parse_activity_file(text: &str, now_unix_ms: u64) -> Option<Activity> {
-    let line = text.lines().next()?.trim();
-    let (kind, rest) = line.split_once('|')?;
+/// One published activity line, `kind|title|pct|until_unix_ms` (the explorer writes it while the
+/// work runs; an empty pct is a percent not known yet). Tolerant: a title may itself hold `|`,
+/// anything malformed or past its deadline is no activity at all. Pure.
+fn parse_activity_line(line: &str, now_unix_ms: u64) -> Option<Activity> {
+    let (kind, rest) = line.trim().split_once('|')?;
     let (rest, until) = rest.rsplit_once('|')?;
     if until.trim().parse::<u64>().ok()? <= now_unix_ms {
         return None; // expired: the writer stopped saying it is alive
@@ -588,14 +662,55 @@ pub(crate) fn parse_activity_file(text: &str, now_unix_ms: u64) -> Option<Activi
         None => (rest, None),
     };
     let kind = match kind.trim() {
+        "copy" => ActKind::Copy,
+        "move" => ActKind::Move,
+        "pack" => ActKind::Pack,
+        "extract" => ActKind::Extract,
+        "delete" => ActKind::Delete,
         "upload" => ActKind::Upload,
         "download" => ActKind::Download,
+        "backup" => ActKind::Backup,
         _ => return None,
     };
     let title = title.trim();
-    let title = if title.is_empty() { if kind == ActKind::Upload { uploading_text() } else { downloading_text() } } else { title };
-    let detail = pct.map_or_else(|| if kind == ActKind::Upload { uploading_text() } else { downloading_text() }.to_string(), |p| format!("{p}%"));
+    let title = if title.is_empty() { kind_text(kind) } else { title };
+    // a percent at the right, or the work's own word while it is unknown; a file job's title
+    // already says the work ("Copying · big.iso"), so its right side stays clear for the bar
+    let detail = match pct {
+        Some(p) => format!("{p}%"),
+        None if kind.file_job() => String::new(),
+        None => kind_text(kind).to_string(),
+    };
     Some(Activity { kind, title: title.to_string(), detail, pct })
+}
+
+/// A published activity file: a line per activity (TeleDrive's transfer and its backup share one
+/// file; the file job has its own, so the writers never overwrite each other). The first line of a
+/// kind stands, a planted file cannot flood the strip. Pure.
+pub(crate) fn parse_activity_lines(text: &str, now_unix_ms: u64) -> Vec<Activity> {
+    let mut out: Vec<Activity> = Vec::new();
+    for line in text.lines().take(8) {
+        if let Some(a) = parse_activity_line(line, now_unix_ms) {
+            if !out.iter().any(|b| b.kind == a.kind) {
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn parse_activity_file(text: &str, now_unix_ms: u64) -> Option<Activity> {
+    parse_activity_lines(text, now_unix_ms).into_iter().next()
+}
+
+/// The moving segment of a loading bar: a third of the track, sliding through it and wrapping,
+/// clamped inside. `phase` is the island's animation clock in seconds. Pure.
+pub(crate) fn loading_segment(x0: i32, x1: i32, phase: f32) -> (i32, i32) {
+    let w = (x1 - x0).max(0) as f32;
+    let seg = w / 3.0;
+    let at = x0 as f32 + ((phase * 0.55).fract() * (w + seg) - seg);
+    ((at.max(x0 as f32)) as i32, ((at + seg).min(x1 as f32)) as i32)
 }
 
 /// The name a partial download will have when it lands, when `name` is one: Chrome's
@@ -688,30 +803,47 @@ fn scan_downloads(s: &mut State, t: u64) -> Option<Activity> {
     best.map(|(_, _, a)| a)
 }
 
-/// Refreshes the activity sources on their own slow clocks: the TeleDrive file and RAM at most
-/// once a second, the Downloads scan at most every two. Nothing here polls hard, and with the
-/// island off its timer is dead, so none of this runs at all.
+/// One published activity file, bounded: a planted giant file is not read whole once a second.
+fn read_activity_file(name: &str) -> Vec<Activity> {
+    let path = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("WinRust").join(name);
+    let text = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 64 * 1024).and_then(|_| std::fs::read_to_string(&path).ok());
+    text.as_deref().map_or_else(Vec::new, |x| parse_activity_lines(x, unix_ms()))
+}
+
+/// Refreshes the activity sources on their own slow clocks: the published files and RAM at most
+/// once a second, the Downloads scan at most every two, the update key at most every ten (its own
+/// cache). A source whose show switch is off is not read at all. Nothing here polls hard, and with
+/// the island off its timer is dead, so none of this runs at all.
 fn refresh_activities(t: u64) {
     ST.with_borrow_mut(|s| {
         if s.last_act_file == 0 || t.saturating_sub(s.last_act_file) >= 1000 {
             s.last_act_file = t;
-            let path = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\island-activity.txt");
-            // bounded: a planted giant file is not read whole once a second
-            let text = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 64 * 1024).and_then(|_| std::fs::read_to_string(&path).ok());
-            let transfer = text.as_deref().and_then(|x| parse_activity_file(x, unix_ms()));
-            if s.transfer != transfer {
-                s.transfer = transfer;
+            let (cloud, filejob) = if s.prefs.show_transfer {
+                (read_activity_file("island-activity.txt"), read_activity_file("island-filejob.txt").into_iter().next())
+            } else {
+                (Vec::new(), None)
+            };
+            if s.cloud != cloud {
+                s.cloud = cloud;
                 s.dirty = true;
             }
-            let ram = ram_pct();
+            if s.filejob != filejob {
+                s.filejob = filejob;
+                s.dirty = true;
+            }
+            let (ram, update) = if s.prefs.show_system { (ram_pct(), crate::mac::update_waits()) } else { (None, false) };
             if s.ram != ram {
                 s.ram = ram;
+                s.dirty = true;
+            }
+            if s.update != update {
+                s.update = update;
                 s.dirty = true;
             }
         }
         if s.last_dl_scan == 0 || t.saturating_sub(s.last_dl_scan) >= 2000 {
             s.last_dl_scan = t;
-            let download = scan_downloads(s, t);
+            let download = if s.prefs.show_transfer { scan_downloads(s, t) } else { s.dl_seen.clear(); None };
             if s.download != download {
                 s.download = download;
                 s.dirty = true;
@@ -720,9 +852,12 @@ fn refresh_activities(t: u64) {
     });
 }
 
-/// What the compact pill and the open strip show now, from the sources and the player.
-/// The strip keeps the last notification for the session and always ends with the system row;
-/// the pill's notification and system warning are the fresh / noteworthy ones only.
+/// What the compact pill and the open strip show now, from the sources and the player. Both follow
+/// the one priority order (`ActKind::rank`, under the preset); of equals the source order below
+/// stands (the file job the user just started, then TeleDrive, then a browser download). The strip
+/// keeps the last notification for the session and the system row, capped at STRIP_MAX rows with the
+/// lowest priority dropping first; the pill's notification and system warning are the fresh /
+/// noteworthy ones only, and a waiting update holds the pill only when nothing fresher does.
 fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs) -> (Option<Activity>, Vec<Activity>) {
     let timer = (s.timer_end != 0).then(|| Activity {
         kind: ActKind::Timer,
@@ -739,33 +874,41 @@ fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs
     let note = s.note.as_ref().map(|(text, _)| Activity { kind: ActKind::Note, title: text.clone(), detail: String::new(), pct: None });
     let note_fresh = s.note.as_ref().is_some_and(|(_, at)| t.saturating_sub(*at) <= NOTE_FRESH_MS);
     let (system, warn) = system_activity(s.ram);
+    let update = s.update.then(|| Activity {
+        kind: ActKind::Update,
+        title: kind_text(ActKind::Update).to_string(),
+        detail: update_detail().to_string(),
+        pct: None,
+    });
     // the show switches filter here, once: a hidden kind reaches neither the pill nor the strip
     // (the timer still rings and the player still opens; only the activity rows go)
-    let mut cands: Vec<Activity> = Vec::with_capacity(6);
-    cands.extend(s.transfer.iter().cloned());
+    let mut cands: Vec<Activity> = Vec::with_capacity(9);
+    cands.extend(s.filejob.iter().cloned());
+    cands.extend(s.cloud.iter().cloned());
     cands.extend(s.download.iter().cloned());
     cands.extend(timer.iter().cloned());
     cands.extend(music);
     if note_fresh {
         cands.extend(note.iter().cloned());
     }
+    cands.extend(update.iter().cloned());
     if warn {
         cands.push(system.clone());
     }
     cands.retain(|a| a.kind.shown(p));
     let top = choose_activity_preset(&cands, p.priority).cloned();
-    let mut strip: Vec<Activity> = Vec::with_capacity(5);
-    strip.extend(s.transfer.iter().cloned());
+    let mut strip: Vec<Activity> = Vec::with_capacity(8);
+    strip.extend(s.filejob.iter().cloned());
+    strip.extend(s.cloud.iter().cloned());
     strip.extend(s.download.iter().cloned());
-    strip.extend(note);
     strip.extend(timer);
+    strip.extend(note);
+    strip.extend(update);
     strip.push(system);
     strip.retain(|a| a.kind.shown(p));
-    if p.priority != 0 {
-        // the strip follows the preset too (stable: equals keep their source order);
-        // preset 0 keeps the strip's long-standing order exactly
-        strip.sort_by_key(|a| a.kind.rank_preset(p.priority));
-    }
+    // one order for pill and strip (stable: equals keep their source order), lowest priority cut
+    strip.sort_by_key(|a| a.kind.rank_preset(p.priority));
+    strip.truncate(STRIP_MAX);
     (top, strip)
 }
 
@@ -1081,15 +1224,20 @@ unsafe fn step(fs: bool) -> bool {
         if (s.alpha - ta).abs() < 0.01 {
             s.alpha = ta;
         }
-        if playing {
+        // the loading segment of work whose percent is not known yet, where it is actually on show:
+        // the compact pill's top activity, or a strip row of the open island
+        let loading = s.alpha > 0.0 && ((size == Size::Compact && s.top.as_ref().is_some_and(|a| a.pct.is_none() && a.kind.loading()))
+            || (size == Size::Expanded && s.strip.iter().any(|a| a.pct.is_none() && a.kind.loading())));
+        if playing || loading {
             s.phase += dt;
         }
         let settled = (s.w - tw).abs() < 0.3 && (s.h - th).abs() < 0.3 && s.vw.abs() < 1.0 && s.vh.abs() < 1.0 && s.alpha == ta;
         if settled {
             (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
         }
-        // the equalizer moves in the clock pill while music plays; an open island is drawn while the pointer is on it anyway
-        let animating = !settled || (wide && size == Size::Compact && s.alpha > 0.0);
+        // the equalizer moves in the clock pill while music plays, and so does a loading segment;
+        // an open island is drawn while the pointer is on it anyway
+        let animating = !settled || loading || (wide && size == Size::Compact && s.alpha > 0.0);
         // at rest the clock and the countdown are drawn once a second; the line never changes (drawn again now and
         // then all the same: the colours or the screen's scale may have)
         let every = if matches!(size, Size::Nub | Size::Hidden) { 10_000 } else { 1000 };
@@ -1185,8 +1333,9 @@ enum Face {
 fn face_for(kind: Option<ActKind>, playing: bool) -> Face {
     match kind {
         Some(ActKind::Music) => Face::Happy,
-        Some(ActKind::Upload | ActKind::Download | ActKind::LocalDownload | ActKind::Timer) => Face::Focus,
-        Some(ActKind::Note | ActKind::System) => Face::Alert,
+        Some(ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete
+            | ActKind::Upload | ActKind::Download | ActKind::LocalDownload | ActKind::Timer | ActKind::Backup) => Face::Focus,
+        Some(ActKind::Note | ActKind::Update | ActKind::System) => Face::Alert,
         None if playing => Face::Happy,
         None => Face::Calm,
     }
@@ -1481,14 +1630,11 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                     SelectObject(dc, fonts.small);
                     text(dc, &a.detail, RECT { left: r.right - detail_w, right: r.right - sc(8), ..r }, mix(bg, dim, fade), DT_RIGHT);
                 }
-                if let Some(p) = a.pct {
+                if a.pct.is_some() || a.kind.loading() {
                     // progress along the row's bottom edge, clear of the text
-                    let (x0, x1, th) = (r.left + sc(32), r.right - sc(8), sc(3).max(2));
-                    let bar = RECT { left: x0, top: r.bottom - th, right: x1, bottom: r.bottom };
-                    round_fill(dc, bar, mix(bg, wash(0.18), fade), th as f32);
-                    if p > 0 {
-                        round_fill(dc, RECT { right: (x0 + (x1 - x0) * p.min(100) as i32 / 100).max(x0 + th), ..bar }, mix(bg, accent, fade), th as f32);
-                    }
+                    let th = sc(3).max(2);
+                    let bar = RECT { left: r.left + sc(32), top: r.bottom - th, right: r.right - sc(8), bottom: r.bottom };
+                    progress_bar(dc, bar, mix(bg, wash(0.18), fade), mix(bg, accent, fade), a, phase);
                 }
             }
         }
@@ -1525,20 +1671,17 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             SelectObject(dc, fonts.glyph);
             text(dc, a.kind.glyph(), RECT { left: fx + sc(8), top: top_pad, right: fx + sc(32), bottom: h }, accent, DT_CENTER);
             let detail_w = if a.detail.is_empty() { 0 } else { sc(76) };
-            let text_bottom = if a.pct.is_some() { h - sc(3) } else { h };
+            let text_bottom = if a.pct.is_some() || a.kind.loading() { h - sc(3) } else { h };
             SelectObject(dc, fonts.semi);
             text(dc, &a.title, RECT { left: fx + sc(34), top: top_pad, right: w - detail_w - sc(6), bottom: text_bottom }, white, DT_LEFT);
             if !a.detail.is_empty() {
                 SelectObject(dc, fonts.small);
                 text(dc, &a.detail, RECT { left: w - detail_w, top: top_pad, right: w - sc(10), bottom: text_bottom }, dim, DT_RIGHT);
             }
-            if let Some(p) = a.pct {
-                let (x0, x1, th) = (fx + sc(34), w - sc(12), sc(3).max(2));
-                let bar = RECT { left: x0, top: h - th - sc(2), right: x1, bottom: h - sc(2) };
-                round_fill(dc, bar, wash(0.18), th as f32);
-                if p > 0 {
-                    round_fill(dc, RECT { right: (x0 + (x1 - x0) * p.min(100) as i32 / 100).max(x0 + th), ..bar }, accent, th as f32);
-                }
+            if a.pct.is_some() || a.kind.loading() {
+                let th = sc(3).max(2);
+                let bar = RECT { left: fx + sc(34), top: h - th - sc(2), right: w - sc(12), bottom: h - sc(2) };
+                progress_bar(dc, bar, wash(0.18), accent, a, phase);
             }
         } else {
             SelectObject(dc, fonts.semi);
@@ -1598,6 +1741,23 @@ unsafe fn equalizer(dc: HDC, x: i32, mid: i32, phase: f32, c: u32) {
         let bh = (maxh * (0.3 + 0.7 * k)).round() as i32;
         let bx = x + i * (bw + gap);
         round_fill(dc, RECT { left: bx, top: mid - bh / 2, right: bx + bw, bottom: mid - bh / 2 + bh }, c, bw as f32);
+    }
+}
+
+/// An activity's progress along `bar`: filled to its percent, or a segment sliding through the
+/// track while the percent is not known yet and the work is loading.
+unsafe fn progress_bar(dc: HDC, bar: RECT, track: u32, fill: u32, a: &Activity, phase: f32) {
+    let th = (bar.bottom - bar.top) as f32;
+    round_fill(dc, bar, track, th);
+    let (x0, x1) = (bar.left, bar.right);
+    let (l, r) = match a.pct {
+        Some(p) if p > 0 => (x0, (x0 + (x1 - x0) * p.min(100) as i32 / 100).max(x0 + th as i32)),
+        Some(_) => return,
+        None if a.kind.loading() => loading_segment(x0, x1, phase),
+        None => return,
+    };
+    if r > l {
+        round_fill(dc, RECT { left: l, right: r, ..bar }, fill, th);
     }
 }
 
@@ -1772,12 +1932,27 @@ unsafe fn strip_click(i: u8) {
                 open(&wide(&PathBuf::from(home).join("Downloads").to_string_lossy()));
             }
         }
-        ActKind::Upload | ActKind::Download => {
-            // TeleDrive lives in the rust explorer at its ::cloud address; without it, Downloads
+        ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete => {
+            // the job's own progress dialog (the explorer's RxProgress window) comes to the front,
+            // with its pause and cancel; gone already, the file manager itself opens
+            let dlg = FindWindowW(wide("RxProgress").as_ptr(), null());
+            if !dlg.is_null() {
+                AllowSetForegroundWindow(u32::MAX);
+                ShowWindow(dlg, SW_RESTORE);
+                SetForegroundWindow(dlg);
+            } else if let Some(rx) = crate::file_manager::replacement() {
+                AllowSetForegroundWindow(u32::MAX);
+                winrust_common::launch::executable_args(&rx, &["--new-window"]);
+            }
+        }
+        ActKind::Upload | ActKind::Download | ActKind::Backup => {
+            // TeleDrive lives in the rust explorer at its ::cloud address (the backup place for a
+            // backup); without it, Downloads
+            let at = if kind == ActKind::Backup { r"::cloud\backup" } else { "::cloud" };
             match crate::file_manager::replacement() {
                 Some(rx) => {
                     AllowSetForegroundWindow(u32::MAX);
-                    winrust_common::launch::executable_args(&rx, &["::cloud", "--new-window"]);
+                    winrust_common::launch::executable_args(&rx, &[at, "--new-window"]);
                 }
                 None => {
                     if let Some(home) = std::env::var_os("USERPROFILE") {
@@ -1786,6 +1961,7 @@ unsafe fn strip_click(i: u8) {
                 }
             }
         }
+        ActKind::Update => open(&wide("ms-settings:windowsupdate")),
         ActKind::System => crate::fly::toggle(crate::fly::Kind::Quick),
         ActKind::Timer | ActKind::Music => {}
     }
@@ -2126,7 +2302,7 @@ mod tests {
 
     #[test]
     fn show_switches_filter_each_kind() {
-        let kinds = [ActKind::Upload, ActKind::Download, ActKind::LocalDownload, ActKind::Timer, ActKind::Music, ActKind::Note, ActKind::System];
+        let kinds = [ActKind::Copy, ActKind::Move, ActKind::Pack, ActKind::Extract, ActKind::Delete, ActKind::Upload, ActKind::Download, ActKind::LocalDownload, ActKind::Timer, ActKind::Backup, ActKind::Music, ActKind::Note, ActKind::Update, ActKind::System];
         assert!(kinds.iter().all(|k| k.shown(Prefs::default()))); // default shows everything, as before
         let off = Prefs { show_transfer: false, show_music: false, show_timer: false, show_notes: false, show_system: false, ..Prefs::default() };
         assert!(kinds.iter().all(|k| !k.shown(off)));
@@ -2135,6 +2311,10 @@ mod tests {
         assert!(!ActKind::Music.shown(no_music) && ActKind::Timer.shown(no_music) && ActKind::Upload.shown(no_music));
         let no_transfer = Prefs { show_transfer: false, ..Prefs::default() };
         assert!(!ActKind::Upload.shown(no_transfer) && !ActKind::LocalDownload.shown(no_transfer) && ActKind::Note.shown(no_transfer));
+        // file jobs and a backup follow the transfer switch, an update the system one
+        assert!(!ActKind::Copy.shown(no_transfer) && !ActKind::Extract.shown(no_transfer) && !ActKind::Backup.shown(no_transfer));
+        let no_system = Prefs { show_system: false, ..Prefs::default() };
+        assert!(!ActKind::Update.shown(no_system) && !ActKind::System.shown(no_system) && ActKind::Copy.shown(no_system));
         // and a filtered-out winner hands the pill to the next in line
         let cands: Vec<Activity> = [act(ActKind::Upload, "up"), act(ActKind::Music, "song")].into_iter().filter(|a| a.kind.shown(no_transfer)).collect();
         assert_eq!(choose_activity(&cands).unwrap().title, "song");
@@ -2211,7 +2391,10 @@ mod tests {
         assert_eq!(face_for(Some(ActKind::Music), false), Face::Happy);
         assert_eq!(face_for(Some(ActKind::Upload), true), Face::Focus); // the top activity wins over the music behind it
         assert_eq!(face_for(Some(ActKind::Timer), false), Face::Focus);
+        assert_eq!(face_for(Some(ActKind::Extract), false), Face::Focus);
+        assert_eq!(face_for(Some(ActKind::Backup), false), Face::Focus);
         assert_eq!(face_for(Some(ActKind::Note), false), Face::Alert);
+        assert_eq!(face_for(Some(ActKind::Update), false), Face::Alert);
         assert_eq!(face_for(Some(ActKind::System), false), Face::Alert);
         assert_eq!(face_for(None, true), Face::Happy);
         assert_eq!(face_for(None, false), Face::Calm);
@@ -2222,18 +2405,23 @@ mod tests {
     }
 
     #[test]
-    fn activity_priority_is_transfer_timer_music_note_system() {
+    fn activity_priority_is_work_timer_backup_music_note_update_system() {
+        // in build_activities' source order: the file job, TeleDrive (transfer, then backup),
+        // a browser download, the timer, music, a fresh note, a waiting update, the system warning
         let all = [
             act(ActKind::System, "sys"),
+            act(ActKind::Update, "update"),
             act(ActKind::Note, "note"),
             act(ActKind::Music, "song"),
+            act(ActKind::Backup, "backup"),
             act(ActKind::Timer, "timer"),
-            act(ActKind::Upload, "photo.jpg"), // build_activities puts TeleDrive before a local download
+            act(ActKind::Extract, "extract"),
+            act(ActKind::Upload, "photo.jpg"),
             act(ActKind::LocalDownload, "file.zip"),
         ];
-        // peeling the winner off walks the whole priority order; of two transfers the first stands
+        // peeling the winner off walks the whole priority order; of equal work the first stands
         let mut rest: Vec<Activity> = all.to_vec();
-        for want in ["photo.jpg", "file.zip", "timer", "song", "note", "sys"] {
+        for want in ["extract", "photo.jpg", "file.zip", "timer", "backup", "song", "note", "update", "sys"] {
             let top = choose_activity(&rest).unwrap();
             assert_eq!(top.title, want);
             let at = rest.iter().position(|a| a.title == want).unwrap();
@@ -2243,7 +2431,9 @@ mod tests {
         // of two transfers the first candidate stands, whichever way round they arrive
         assert_eq!(choose_activity(&[act(ActKind::Upload, "up"), act(ActKind::LocalDownload, "down")]).unwrap().title, "up");
         assert_eq!(choose_activity(&[act(ActKind::LocalDownload, "down"), act(ActKind::Upload, "up")]).unwrap().title, "down");
-        assert!(ActKind::Upload.strong() && ActKind::Timer.strong() && !ActKind::Music.strong() && !ActKind::System.strong());
+        assert!(ActKind::Copy.strong() && ActKind::Upload.strong() && ActKind::Timer.strong());
+        assert!(!ActKind::Backup.strong() && !ActKind::Music.strong() && !ActKind::Update.strong() && !ActKind::System.strong());
+        assert!(ActKind::Extract.loading() && ActKind::Backup.loading() && !ActKind::Update.loading() && !ActKind::Music.loading());
     }
 
     #[test]
@@ -2260,6 +2450,25 @@ mod tests {
         assert!(parse_activity_file("download|a.zip|10|soon", 1000).is_none());
         let a = parse_activity_file("download||x|2000", 1000).unwrap(); // no title, no percent: still an activity
         assert_eq!((a.pct, a.title.is_empty(), a.detail.is_empty()), (None, false, false));
+        // every published kind, a percent not known yet, and a file job's clear right side
+        for (tag, kind) in [("copy", ActKind::Copy), ("move", ActKind::Move), ("pack", ActKind::Pack), ("extract", ActKind::Extract), ("delete", ActKind::Delete), ("backup", ActKind::Backup)] {
+            let a = parse_activity_file(&format!("{tag}|work||2000"), 1000).unwrap();
+            assert_eq!((a.kind, a.pct), (kind, None), "{tag}");
+            assert_eq!(a.detail.is_empty(), kind.file_job(), "{tag}");
+        }
+        // a file holds a line per activity; an expired or repeated kind does not come back
+        let many = parse_activity_lines("upload|a.zip|10|2000\nbackup|docs|40|2000\nupload|b.zip|90|2000\ncopy|old||999\njunk\n", 1000);
+        assert_eq!(many.iter().map(|a| (a.kind, a.pct)).collect::<Vec<_>>(), [(ActKind::Upload, Some(10)), (ActKind::Backup, Some(40))]);
+    }
+
+    #[test]
+    fn loading_segment_slides_inside_its_track() {
+        for phase in [0.0, 0.4, 0.9, 1.7, 12.3] {
+            let (l, r) = loading_segment(10, 110, phase);
+            assert!((10..=110).contains(&l) && (10..=110).contains(&r) && l <= r, "{phase}: {l}..{r}");
+        }
+        assert_eq!(loading_segment(10, 10, 0.5), (10, 10)); // no track, no segment
+        assert_ne!(loading_segment(0, 90, 0.2), loading_segment(0, 90, 0.8)); // it moves
     }
 
     #[test]

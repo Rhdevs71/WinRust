@@ -163,6 +163,9 @@ pub enum PageId {
     Accessibility,
     Gaming,
     Clipboard,
+    Theme,
+    Wallpaper,
+    Widgets,
     // New sub-pages.
     Multitasking,
     Touchpad,
@@ -252,15 +255,23 @@ pub const PAGES: &[PageInfo] = &[
     page(P::DataUsage, C::Network, None, Some(P::Network), "data-usage", "Data usage", "Использование данных",
         &["data usage", "traffic", "quota", "использование данных", "трафик", "penggunaan data", "kuota"], Some("ms-settings:datausage")),
     // --- Personalization --------------------------------------------------
-    page(P::Personalization, C::Personalization, Some(7), None, "personalization", "Personalization", "Персонализация",
-        &["personal", "color", "theme", "wallpaper", "персонализация", "тема", "обои", "tema", "warna", "wallpaper"], Some("ms-settings:personalization")),
+    page(P::Theme, C::Personalization, Some(19), None, "theme", "Theme", "Тема",
+        &["theme", "color", "colors", "style", "personal", "dark mode", "accent", "тема", "цвет", "стиль", "tema", "warna", "gaya"], Some("ms-settings:personalization-colors")),
+    page(P::Wallpaper, C::Personalization, Some(20), None, "wallpaper", "Wallpaper", "Обои",
+        &["wallpaper", "background", "live wallpaper", "slideshow", "обои", "фон", "wallpaper", "latar"], Some("ms-settings:personalization-background")),
+    page(P::Widgets, C::Personalization, Some(21), None, "widgets", "Widgets", "Виджеты",
+        &["widget", "widgets", "dynamic island", "island", "виджеты", "остров", "widget", "pulau"], None),
+    // the old Personalization page (slug kept, so favorites/recents survive):
+    // what is left on it is the bar itself, so it is named for that now
+    page(P::Personalization, C::Personalization, Some(7), None, "personalization", "Taskbar & dock", "Панель задач и док",
+        &["taskbar", "dock", "personalization", "панель задач", "док", "taskbar", "dock"], Some("ms-settings:personalization-taskbar")),
     page(P::RightClickMenu, C::Personalization, Some(8), None, "right-click-menu", "Right-click menu", "Меню правой кнопки",
         &["contextmenu", "rightclick", "контекстное меню", "menu klik kanan"], None),
-    page(P::LockScreen, C::Personalization, None, Some(P::Personalization), "lock-screen", "Lock screen", "Экран блокировки",
+    page(P::LockScreen, C::Personalization, None, Some(P::Theme), "lock-screen", "Lock screen", "Экран блокировки",
         &["lock screen", "lockscreen", "экран блокировки", "layar kunci"], Some("ms-settings:lockscreen")),
     page(P::StartMenu, C::Personalization, None, Some(P::Personalization), "start-menu", "Start", "Пуск",
         &["start", "start menu", "пуск", "menu mulai", "startmenu"], Some("ms-settings:personalization-start")),
-    page(P::Fonts, C::Personalization, None, Some(P::Personalization), "fonts", "Fonts", "Шрифты",
+    page(P::Fonts, C::Personalization, None, Some(P::Theme), "fonts", "Fonts", "Шрифты",
         &["fonts", "font", "typeface", "шрифты", "huruf"], Some("ms-settings:fonts")),
     // --- Apps -------------------------------------------------------------
     page(P::Apps, C::Apps, Some(5), None, "apps", "Apps", "Приложения",
@@ -332,7 +343,10 @@ impl PageId {
             P::Bluetooth => "Bluetooth",
             P::Apps => t!("Приложения", "Apps"),
             P::WindowsUpdate => t!("Центр обновления", "Windows Update"),
-            P::Personalization => t!("Персонализация", "Personalization"),
+            P::Personalization => t!("Панель задач и док", "Taskbar & dock"),
+            P::Theme => t!("Тема", "Theme"),
+            P::Wallpaper => t!("Обои", "Wallpaper"),
+            P::Widgets => t!("Виджеты", "Widgets"),
             P::RightClickMenu => t!("Меню правой кнопки", "Right-click menu"),
             P::Security => t!("Безопасность", "Security"),
             P::Shortcuts => t!("Горячие клавиши", "Shortcuts"),
@@ -368,8 +382,8 @@ impl PageId {
 pub fn validate_catalog() -> Result<(), String> {
     let mut legacy: Vec<usize> = PAGES.iter().filter_map(|p| p.legacy_index).collect();
     legacy.sort_unstable();
-    if legacy != (0..19).collect::<Vec<_>>() {
-        return Err(format!("legacy indices are not exactly 0..19: {legacy:?}"));
+    if legacy != (0..22).collect::<Vec<_>>() {
+        return Err(format!("legacy indices are not exactly 0..22: {legacy:?}"));
     }
     for category in Category::ALL {
         if pages_in(category).is_empty() {
@@ -675,8 +689,10 @@ pub const SETTING_LABELS: &[(PageId, &str, &str, &[&str])] = &[
     (P::Apps, "Uninstall", "Удалить приложение", &["uninstall", "remove app", "удалить", "hapus aplikasi"]),
     (P::DefaultApps, "Default browser", "Браузер по умолчанию", &["default browser", "браузер по умолчанию", "browser default"]),
     (P::WindowsUpdate, "Check for updates", "Проверить обновления", &["check for updates", "проверить обновления", "cek pembaruan"]),
-    (P::Personalization, "Dark theme", "Тёмная тема", &["dark mode", "dark theme", "тёмная тема", "mode gelap", "tema gelap"]),
-    (P::Personalization, "Accent color", "Цвет акцента", &["accent", "цвет акцента", "warna aksen"]),
+    (P::Theme, "Dark theme", "Тёмная тема", &["dark mode", "dark theme", "тёмная тема", "mode gelap", "tema gelap"]),
+    (P::Theme, "Accent color", "Цвет акцента", &["accent", "цвет акцента", "warna aksen"]),
+    (P::Wallpaper, "Live wallpaper", "Живые обои", &["live wallpaper", "video wallpaper", "живые обои", "wallpaper hidup"]),
+    (P::Widgets, "Dynamic Island", "Dynamic Island", &["dynamic island", "island", "остров", "pulau dinamis"]),
     (P::Security, "Windows Defender", "Защитник Windows", &["defender", "antivirus", "защитник"]),
     (P::Security, "Firewall", "Брандмауэр", &["firewall", "брандмауэр"]),
     (P::AppPermissions, "Camera access", "Доступ к камере", &["camera", "камера", "izin kamera"]),
@@ -893,7 +909,7 @@ impl CardKind {
             CardKind::Wifi => P::Network,
             CardKind::Update => P::WindowsUpdate,
             CardKind::Defender => P::Security,
-            CardKind::Theme => P::Personalization,
+            CardKind::Theme => P::Theme,
             CardKind::Storage => P::PowerStorage,
         }
     }
@@ -1774,16 +1790,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_is_valid_and_covers_nineteen_legacy_pages() {
+    fn catalog_is_valid_and_covers_every_page() {
         validate_catalog().unwrap();
         assert_eq!(Category::ALL.len(), 9);
-        assert_eq!(PAGES.iter().filter(|p| p.legacy_index.is_some()).count(), 19);
-        for index in 0..19 {
+        assert_eq!(PAGES.iter().filter(|p| p.legacy_index.is_some()).count(), 22);
+        for index in 0..22 {
             assert!(legacy_page(index).is_some(), "legacy {index}");
         }
         assert_eq!(legacy_page(0), Some(P::Display));
         assert_eq!(legacy_page(18), Some(P::Clipboard));
-        assert_eq!(legacy_page(19), None);
+        assert_eq!(legacy_page(19), Some(P::Theme));
+        assert_eq!(legacy_page(20), Some(P::Wallpaper));
+        assert_eq!(legacy_page(21), Some(P::Widgets));
+        assert_eq!(legacy_page(22), None);
         // The named new sub-pages all exist.
         for id in [
             P::Multitasking, P::Touchpad, P::Recovery, P::Activation, P::AppPermissions,
@@ -1804,7 +1823,8 @@ mod tests {
             (P::Shortcuts, C::Devices), (P::About, C::About), (P::StartupApps, C::Apps),
             (P::Notifications, C::System), (P::Accounts, C::AccountsTime),
             (P::TimeLanguage, C::AccountsTime), (P::Accessibility, C::System),
-            (P::Gaming, C::System), (P::Clipboard, C::System),
+            (P::Gaming, C::System), (P::Clipboard, C::System), (P::Theme, C::Personalization),
+            (P::Wallpaper, C::Personalization), (P::Widgets, C::Personalization),
         ];
         for (id, category) in expected {
             assert_eq!(id.category(), category, "{id:?}");
@@ -1908,7 +1928,9 @@ mod tests {
         assert_eq!(search("wifi", 5)[0].page, P::Network);
         assert_eq!(search("default browser", 5)[0].page, P::DefaultApps);
         assert_eq!(search("izin kamera", 5)[0].page, P::AppPermissions);
-        assert_eq!(search("тёмная тема", 5)[0].page, P::Personalization);
+        assert_eq!(search("тёмная тема", 5)[0].page, P::Theme);
+        assert_eq!(search("widget", 5)[0].page, P::Widgets);
+        assert_eq!(search("wallpaper", 5)[0].page, P::Wallpaper);
         assert_eq!(search("touchpad", 5)[0].page, P::Touchpad);
         assert!(search("", 5).is_empty());
         assert!(search("zzzqqq", 5).is_empty());

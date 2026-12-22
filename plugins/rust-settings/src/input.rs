@@ -41,7 +41,9 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
                 if on.is_some() && x >= g.switch.left - p(6) && x < g.switch.right + p(6) {
                     Some(Act::Do(*mute))
                 } else if let (Some((_, op)), Some(btn)) = (out, g.out) {
-                    (x >= btn.left && x < btn.right).then_some(Act::Pick(*op, row))
+                    // a picker that opens no list (routing unavailable, app
+                    // not running) acts on the click instead: it re-probes
+                    (x >= btn.left && x < btn.right).then_some(if listed(*op) { Act::Pick(*op, row) } else { Act::Do(*op) })
                 } else if x >= g.slider.0 - p(12) && x <= g.slider.1 + p(12) {
                     Some(Act::Volume(slider_value(x, g.slider.0, g.slider.1), *src))
                 } else {
@@ -52,8 +54,9 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Arrange(_) => Some(Act::Arr(x, y)),
             Row::Styles(k) => Some(Act::Gallery(x, *k)),
             Row::Themes(k) => Some(Act::ThemeGallery(x, *k)),
+            Row::Templates(k) => Some(Act::TemplateGallery(x, *k)),
             Row::Swatches(_) => Some(Act::Swatch(x)),
-            Row::Preview(_) | Row::ThemePreview(_) => None,
+            Row::Preview(_) | Row::ThemePreview(_) | Row::DockPreview(_) | Row::Note(_) => None,
             Row::Toggle { key, name, on_when, on, .. } => Some(Act::Flip(key.clone(), name, if *on { 1 - on_when } else { *on_when })),
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
             Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
@@ -91,6 +94,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::Mute => audio::set_mute(false, !audio::muted(false).unwrap_or(false)),
         Op::MicMute => audio::set_mute(true, !audio::muted(true).unwrap_or(false)),
         Op::AppMute(pid, dev) => audio::set_app_mute(pid, dev, !audio::app_muted(pid, dev).unwrap_or(false)),
+        Op::SoundRetry => audio::refresh_async(true), // forced: routing is probed again, cache or not
         Op::Primary => {
             let _ = display::make_primary();
             display::refresh_async(true);
@@ -222,11 +226,13 @@ pub(super) fn load_pers_async() {
     PERS_GEN.store(generation, std::sync::atomic::Ordering::Relaxed);
     // the choices the rows are built for, made on this thread
     let (screen, wp_screen) = (live::screen_index(), look::wp_screen_index());
+    let theme_advanced = APP.with_borrow(|a| a.theme_advanced);
     // Builder, not spawn: a refused thread must not abort the process
     // (release panics do) or leave the page marked loading for good
     let spawned = std::thread::Builder::new().name("personalization".into()).spawn(move || {
         live::set_screen_index(screen);
         look::set_wp_screen_index(wp_screen);
+        look::set_theme_advanced(theme_advanced);
         look::forget_caches();
         let post = |stage: rows::PersStage| {
             let hwnd = MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
@@ -248,7 +254,10 @@ pub(super) fn load_pers_async() {
                 generation,
                 stage: 2,
                 base: 0,
-                rows: rows::personalization_skeleton(),
+                taskbar: rows::personalization_skeleton(PERS_PAGE),
+                theme: rows::personalization_skeleton(THEME_PAGE),
+                wallpaper: rows::personalization_skeleton(WALLPAPER_PAGE),
+                widgets: rows::personalization_skeleton(WIDGETS_PAGE),
                 shown: (None, None),
                 chosen: Some(std::collections::HashSet::new()),
                 look: None,
@@ -280,14 +289,15 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
         if page == APPS_PAGE && apps.is_none() {
             load_apps_async(); // the rows below are the loading row until WM_APPS lands
         }
-        if page == PERS_PAGE && !busy {
-            // the page is read in the background in stages; until the first one
-            // lands the skeleton (first open) or the rows already shown stay
+        if PERS_PAGES.contains(&page) && !busy {
+            // the look pages are read in the background in stages; until the
+            // first one lands the skeleton (first open) or the rows already
+            // shown stay
             APP.with_borrow_mut(|a| {
-                if a.pages.get(PERS_PAGE).is_some_and(|p| p.rows.is_empty()) {
+                if a.pages.get(page).is_some_and(|p| p.rows.is_empty()) {
                     a.pers_base = 0;
-                    if let Some(p) = a.pages.get_mut(PERS_PAGE) {
-                        p.rows = rows::personalization_skeleton();
+                    if let Some(p) = a.pages.get_mut(page) {
+                        p.rows = rows::personalization_skeleton(page);
                     }
                 }
             });
@@ -553,7 +563,12 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             look::reset_colors();
             InvalidateRect(hwnd, null(), 0);
         }
+                    Cmd::ToggleThemeAdvanced => {
+                        APP.with_borrow_mut(|a| a.theme_advanced = !a.theme_advanced);
+                        refresh_page(hwnd);
+                    }
                     Cmd::SaveTheme => open_prompt(hwnd, Prompt::ThemeName),
+                    Cmd::SaveTemplate => open_prompt(hwnd, Prompt::TemplateName),
                     Cmd::ExportTheme => look::export_theme(hwnd),
                     Cmd::ExportThemeDownloads => look::export_theme_downloads(),
                     Cmd::LockNow => {

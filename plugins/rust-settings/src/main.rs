@@ -3,7 +3,7 @@
 // Pages: Display (resolution, refresh rate, scale, orientation, HDR, night light, arrangement of several displays by dragging), Sound (output/input
 // device, volume, mute, volume per app), Power & storage (battery, power plan, drives, disk cleanup), Network (adapters, Wi-Fi on every adapter:
 // radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; mobile hotspot; VPN; proxy), Bluetooth (radio,
-// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About,
+// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Taskbar & dock, Theme, Wallpaper, Widgets, Right-click menu, About,
 // Startup apps (Run keys and Startup folders with their StartupApproved switch), Notifications (master, sound and per-sender switches),
 // Accounts, Time & language, Accessibility, Gaming, Clipboard. What only Windows' own Settings can do (Do not disturb, PIN/Hello,
 // contrast themes, clipboard sync) is a row that opens that page and says so; every HKCU value written here first records its old
@@ -112,7 +112,13 @@ enum Row {
     /// The theme editor's mini preview (bar + Start), over two rows like `Swatches`.
     ThemePreview(u8),
     /// One row of the theme gallery (cards like `Styles`); a click applies that theme at once.
-    Themes(u8),
+    Themes(u16),
+    /// One row of the Template Style gallery (cards like `Styles`); a click applies the whole template.
+    Templates(u8),
+    /// The live dock preview picture, over two rows like `Swatches`.
+    DockPreview(u8),
+    /// A short explanation under a setting, in small dim text; not clickable.
+    Note(String),
     /// A startup app: its switch writes the StartupApproved word.
     Startup(startup::Entry),
     /// One line of the volume mixer: name and where it plays on the left, then
@@ -129,6 +135,8 @@ enum Op {
     MicMute,
     AppMute(u32, u64), // one app's mute in the volume mixer (pid, output-device hash)
     AppOut(u32), // one app's output device in the volume mixer (pid), picked from a list
+    AppMic(u32), // one app's microphone in the volume mixer (pid), picked from a list
+    SoundRetry, // per-app routing was unavailable: probe it again now
     Orient,
     Scale,
     Hdr,
@@ -250,6 +258,10 @@ enum Cmd {
     ExportThemeDownloads,
     ImportTheme,
     ResetTheme,
+    /// Folds or unfolds the Theme page's rare rows (save/export/import/reset).
+    ToggleThemeAdvanced,
+    /// Save the whole current look as the user's own template (asks for its name).
+    SaveTemplate,
     SlideshowFolder,
     SlideshowOff,
     WeatherPlace,
@@ -326,6 +338,7 @@ struct App {
     pers_stage: u8,              // the stage of it already on screen (1: above the live wallpapers, 2: whole page)
     pers_base: usize,            // where the live section starts in the rows on screen; 0 = skeleton, nothing read yet
     pers_loading: bool,          // that read is running
+    theme_advanced: bool,        // the Theme page's folded rare rows are shown
     pers_pending: bool,          // a refresh was asked for while it ran: read once more after it
     side_items: Vec<nav::SideItem>, // the sidebar lines, rebuilt when titles or favorites change
     side_scroll: i32,               // how far the sidebar is scrolled up, logical px
@@ -372,6 +385,7 @@ enum Prompt {
     HotPass,
     /// The name of the theme being saved.
     ThemeName,
+    TemplateName,
     WeatherPlace,
     CountdownDate,
     CountdownLabel,
@@ -381,13 +395,18 @@ enum Prompt {
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 19] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["about"], &["startupapps", "autostart"], &["notifications", "notification"], &["accounts", "signinoptions", "yourinfo", "account"], &["timelanguage", "dateandtime", "regionlanguage", "language"], &["accessibility", "easeofaccess"], &["gaming", "gamemode", "gamebar", "gamedvr"], &["clipboard"]];
+const PAGE_KEYS: [&[&str]; 22] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["taskbar", "dock"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["about"], &["startupapps", "autostart"], &["notifications", "notification"], &["accounts", "signinoptions", "yourinfo", "account"], &["timelanguage", "dateandtime", "regionlanguage", "language"], &["accessibility", "easeofaccess"], &["gaming", "gamemode", "gamebar", "gamedvr"], &["clipboard"], &["theme", "color", "personal"], &["wallpaper", "background"], &["widget", "island"]];
 
 const NET_PAGE: usize = 3;
 const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
-const PERS_PAGE: usize = 7;
+const PERS_PAGE: usize = 7; // Taskbar & dock (the old Personalization page)
+const THEME_PAGE: usize = 19;
+const WALLPAPER_PAGE: usize = 20;
+const WIDGETS_PAGE: usize = 21;
+/// The pages read in the background in stages (input::load_pers_async).
+const PERS_PAGES: [usize; 4] = [PERS_PAGE, THEME_PAGE, WALLPAPER_PAGE, WIDGETS_PAGE];
 const MENU_PAGE: usize = 8;
 const SECURITY_PAGE: usize = 9;
 const SHORTCUTS_PAGE: usize = 10;
@@ -425,11 +444,12 @@ struct Theme {
 use winrust_common::style::rgb;
 
 /// The colour behind each page's vector mark, in the order of `pages()`.
-const ICONS: [u32; 19] = [
+const ICONS: [u32; 22] = [
     rgb(10, 132, 255), rgb(255, 55, 95), rgb(48, 209, 88), rgb(50, 173, 230), rgb(0, 122, 255),
     rgb(255, 159, 10), rgb(52, 199, 89), rgb(191, 90, 242), rgb(255, 159, 10), rgb(48, 176, 199),
     rgb(50, 173, 230), rgb(142, 142, 147), rgb(255, 159, 10), rgb(255, 69, 58), rgb(100, 210, 255),
     rgb(255, 214, 10), rgb(48, 209, 88), rgb(94, 92, 230), rgb(255, 159, 10),
+    rgb(191, 90, 242), rgb(48, 176, 199), rgb(255, 159, 10),
 ];
 
 const ROW_H: i32 = 52;
@@ -465,7 +485,8 @@ enum Act {
     Cmd(Cmd),
     Arr(i32, i32),
     Gallery(i32, u8), // x and the gallery row
-    ThemeGallery(i32, u8), // x and the theme gallery row
+    ThemeGallery(i32, u16), // x and the theme gallery row
+    TemplateGallery(i32, u8), // x and the template gallery row
     Swatch(i32),
     Wifi(wifi::Net),
     Adapter(String),
@@ -654,7 +675,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_PERS => {
                 // one stage of the Personalization page, read in the background;
                 // a stale generation or an older stage never replaces a newer one
-                let rows::PersStage { generation, stage, base, rows, shown, chosen, look } = *Box::from_raw(lp as *mut rows::PersStage);
+                let rows::PersStage { generation, stage, base, taskbar, theme, wallpaper, widgets, shown, chosen, look } = *Box::from_raw(lp as *mut rows::PersStage);
                 let mut again = false;
                 let landed = APP.with_borrow_mut(|a| {
                     if generation != a.pers_gen {
@@ -669,15 +690,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         return false;
                     }
                     a.pers_stage = stage;
-                    if let Some(p) = a.pages.get_mut(PERS_PAGE) {
+                    for (page, rows) in [(PERS_PAGE, taskbar), (THEME_PAGE, theme), (WIDGETS_PAGE, widgets)] {
+                        if let Some(p) = a.pages.get_mut(page) {
+                            p.rows = rows;
+                        }
+                    }
+                    if let Some(p) = a.pages.get_mut(WALLPAPER_PAGE) {
                         if stage == 1 && a.pers_base > 0 && p.rows.len() > a.pers_base {
                             // keep the live rows already on screen under the fresh
                             // rows above them: no jump while the folders are read
                             let tail: Vec<Row> = p.rows.drain(a.pers_base..).collect();
-                            p.rows = rows.into_iter().take(base).collect();
+                            p.rows = wallpaper.into_iter().take(base).collect();
                             p.rows.extend(tail);
                         } else {
-                            p.rows = rows;
+                            p.rows = wallpaper;
                         }
                     }
                     a.pers_base = base;
@@ -1095,7 +1121,8 @@ mod tests {
         assert_eq!(page_for("ms-settings:windowsdefender"), SECURITY_PAGE);
         assert_eq!((page_for("ms-settings:startupapps"), page_for("startupapps"), page_for("ms-settings:appsfeatures")), (STARTUP_PAGE, STARTUP_PAGE, APPS_PAGE));
         assert_eq!(page_for("ms-settings:shortcuts"), SHORTCUTS_PAGE);
-        assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
+        assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, THEME_PAGE));
+        assert_eq!((page_for("ms-settings:personalization-background"), page_for("widget"), page_for("taskbar")), (WALLPAPER_PAGE, WIDGETS_PAGE, PERS_PAGE));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
         assert_eq!((page_for("ms-settings:notifications"), page_for("ms-settings:signinoptions"), page_for("ms-settings:yourinfo")), (NOTIF_PAGE, ACCOUNTS_PAGE, ACCOUNTS_PAGE));

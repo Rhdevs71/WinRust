@@ -253,6 +253,16 @@ pub(super) unsafe fn submit_prompt(hwnd: HWND) {
                     refresh_page(hwnd);
                 }
             }
+            Some(Prompt::TemplateName) if s.trim().is_empty() => {
+                APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::TemplateName), Some(t!("Введите название шаблона", "Enter a template name", ja: "テンプレート名を入力してください", pt: "Digite um nome para o modelo", zh: "输入模板名称", cs: "Zadejte název šablony", es: "Escribe un nombre para la plantilla", de: "Namen für die Vorlage eingeben", fr: "Saisissez un nom de modèle", tr: "Bir şablon adı girin", tw: "輸入範本名稱", ko: "템플릿 이름을 입력하세요").into())));
+            }
+            Some(Prompt::TemplateName) => {
+                close_prompt(hwnd);
+                if personal::save_current_template(s.trim()) {
+                    APP.with_borrow_mut(|a| a.pages = pages());
+                    refresh_page(hwnd);
+                }
+            }
             Some(Prompt::WeatherPlace) => {
                 close_prompt(hwnd);
                 personal::set_weather_place(&s);

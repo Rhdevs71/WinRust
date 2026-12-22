@@ -97,6 +97,7 @@ pub(super) unsafe fn show(what: &str) {
 /// Refresh the snapshot from the running job; when the job is gone, latch the completed state (once); the caller then
 /// closes the window after a short pause.
 unsafe fn tick() -> bool {
+    jobs::publish_island(); // heartbeat for the island while this dialog is up (throttled inside)
     if let Some(s) = jobs::progress() {
         let changed = SNAP.with_borrow(|old| old.as_ref().is_none_or(|o| {
             o.pct != s.pct || o.files != s.files || o.bytes != s.bytes || o.done || o.paused != s.paused

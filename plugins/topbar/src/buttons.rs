@@ -469,6 +469,14 @@ pub(super) fn layout(w: i32) -> Layout {
         return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, stacks, edge: false };
     }
     let gap = sc(4);
+    // the floating pill's wave is measured in resting coordinates; with the
+    // wave off (or labels on, where cells do not wave) any old spread is
+    // forgotten so the window takes its resting width back
+    let wave = wave_dock() && !show_labels();
+    if !wave {
+        mac::grow_reset();
+    }
+    let w = if wave { w - mac::spread_px() } else { w };
     let clock = (w - sc(6) - clock_w(), w - sc(6));
     let power = if power_keys().is_empty() {
         (clock.0, clock.0)
@@ -537,8 +545,34 @@ pub(super) fn layout(w: i32) -> Layout {
     let right_limit = (apps.0 - sc(8) - group_w).max(left_min);
     let start_left_x = if sl { sc(GEAR_X.0) } else { 0 };
     let gear_x = if sl { sc(GEAR_X.0) + bw + gap } else { sc(GEAR_X.0) };
+    // the floating pill's wave: layout is measured in resting coordinates
+    // (the grown window is wider by the spread), then the whole row and the
+    // right group shift by half the spread as the window widens symmetrically
     let x0 = if i18n::style::align_left() { left_min } else { ((w - group_w) / 2).clamp(left_min, right_limit) };
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
+    if wave {
+        let a0 = x0 + (lead + i32::from(!sl)) * (bw + gap);
+        let (btn_x, btn_w) = unsafe { mac::spread_floating(a0, bw, gap, btns_len, start_x, icon_px()) };
+        let off = (mac::spread_px() / 2).max(0);
+        let shift = |(a, b): (i32, i32)| (a + off, b + off);
+        return Layout {
+            lead,
+            gear_x: gear_x + off,
+            start_x: start_x + off,
+            x0: x0 + off,
+            bw,
+            gap,
+            power: shift(power),
+            apps: shift(apps),
+            sys: shift(sys),
+            wid: shift(wid),
+            clock: shift(clock),
+            btn_x,
+            btn_w,
+            stacks: (0, 0),
+            edge: x0 == left_min,
+        };
+    }
     Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x: Vec::new(), btn_w: Vec::new(), stacks: (0, 0), edge: x0 == left_min }
 }
 

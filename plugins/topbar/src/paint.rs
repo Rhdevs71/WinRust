@@ -564,7 +564,17 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
+    // the floating pill's wave grows the window upward: the resting bar sits
+    // at the bottom of the taller window and magnified icons rise into it
+    let wave = wave_dock() && !mac_dock() && !show_labels();
+    if wave {
+        mac::grow_step();
+        if cr.right != bar_x_w().1 || cr.bottom != bar_h() + mac::grow_px() {
+            SetTimer(hwnd, 41, 1, None); // the pill takes its new size after the frame
+        }
+    }
+    let oy = (h - bar_h()).max(0);
+    let (top, bot) = (oy + sc(4), h - sc(4));
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
@@ -590,7 +600,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let x = dragging.as_ref().map_or(0, |d| d.1).clamp(l.x0, (l.apps.0 - l.bw).max(l.x0));
                 SLIDE.with_borrow_mut(|v| if let Some(e) = v.iter_mut().find(|(k, _)| Some(k) == keys[i].as_ref()) { e.1 = x as f32 }); // dropping glides from here
                 x
-            } else if i == 0 { l.btn_pos(0) } else { slide_x(&keys[i], l.btn_pos(i as i32)) };
+            } else if i == 0 || wave { l.btn_pos(i as i32) } else { slide_x(&keys[i], l.btn_pos(i as i32)) }; // wave cells move every frame: no glide on top of the wave
             let bw = l.btn_width(i as i32);
             let r = RECT { left: x, top, right: x + bw, bottom: bot };
             let labeled = show_labels() && i > 0 && !b.wins.is_empty() && bw > l.bw + sc(16);
@@ -634,9 +644,18 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
                 app_mark(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, bw, &b.wins, col, act || att, false);
             } else {
-                // squeezes a little on click, lifts a pixel on hover; the size itself never changes
-                let isz = (icon_px().min(bw - sc(6)).min(bot - top - sc(4)) as f32 * (1.0 - 0.10 * tp)) as i32;
-                task_icon(dc, ic, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, isz, att, &b.wins);
+                // squeezes a little on click, lifts a pixel on hover; on the
+                // floating pill the icon itself waves with its cell, bottom
+                // anchored on the resting baseline so neighbours rise and
+                // fall around the pointer like a wave
+                let rest = icon_px().min(l.bw - sc(6)).min(bar_h() - sc(12));
+                let isz = if wave {
+                    ((rest as f32 * bw as f32 / l.bw.max(1) as f32).min((bot - sc(2)) as f32) * (1.0 - 0.10 * tp)) as i32
+                } else {
+                    (rest as f32 * (1.0 - 0.10 * tp)) as i32
+                };
+                let iy = if wave { bot - sc(6) - isz } else { mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32 };
+                task_icon(dc, ic, x + (bw - isz) / 2, iy, isz, att, &b.wins);
                 if !b.wins.is_empty() {
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                     let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active

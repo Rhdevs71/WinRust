@@ -1118,7 +1118,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetTimer(hwnd, 2, if mac_dock() { 380 } else { 450 }, None);
                 }
                 InvalidateRect(hwnd, null(), 0);
-            } else if mac_dock() && personal_ui::magnification().is_some() {
+            } else if wave_dock() {
                 InvalidateRect(hwnd, null(), 0); // dock magnification follows the pointer, not just the hovered button
             }
         }

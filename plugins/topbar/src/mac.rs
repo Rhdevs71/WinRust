@@ -300,18 +300,18 @@ pub(crate) fn stacks_w() -> i32 {
 /// exactly, their widths sum to the window's widening, and no cell jitters by a rounding px
 /// while the pointer stands still. Returns (btn_x, btn_w, tallest icon) for buttons 0..n
 /// (button 0 is Start, never magnified).
-fn dock_cells(a0: i32, bw: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, air: f32, px: f32, strength: f32, max: f32, radius: f32) -> (Vec<i32>, Vec<i32>, f32) {
+fn dock_cells(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, air: f32, px: f32, strength: f32, max: f32, radius: f32) -> (Vec<i32>, Vec<i32>, f32) {
     let mut btn_x = Vec::with_capacity(n.max(0) as usize);
     let mut btn_w = Vec::with_capacity(n.max(0) as usize);
     let mut tallest = app_rest;
-    let mut edge = a0 as f32; // the next cell's left edge, unrounded: rounding only ever happens once per edge
+    let mut edge = edge0 as f32; // the next cell's left edge, unrounded: rounding only ever happens once per edge
     for i in 0..n {
         if i == 0 {
             btn_x.push(pad);
             btn_w.push(start_w);
             continue;
         }
-        let cx = (a0 + (i - 1) * bw) as f32 + bw as f32 / 2.0;
+        let cx = (a0 + (i - 1) * (bw + gap)) as f32 + bw as f32 / 2.0;
         let scale = 1.0 + (winrust_common::personal::dock_scale(px - cx, max, radius) - 1.0) * strength.clamp(0.0, 1.0);
         let size = app_rest * scale;
         tallest = tallest.max(size);
@@ -320,6 +320,7 @@ fn dock_cells(a0: i32, bw: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, a
         edge += w;
         btn_x.push(x);
         btn_w.push(edge.round() as i32 - x);
+        edge += gap as f32;
     }
     (btn_x, btn_w, tallest)
 }
@@ -330,10 +331,28 @@ fn dock_cells(a0: i32, bw: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, a
 /// moving the painter is asked for another frame. Pointer away: strength falls to 0 and the
 /// cells settle back to rest. Magnification off: rest at once.
 pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
+    let air = (bw as f32 - icon_rest()).max(sc(4) as f32);
+    let app_rest = (bw as f32 - air).max(sc(10) as f32);
+    spread_inner(a0, bw, 0, a0, n, cell(), pad(), app_rest, air)
+}
+
+/// The same wave for the floating (Hyprland-style) pill, which is not the macOS
+/// shelf: its cells keep their gap, Start sits where the floating layout put
+/// it, and the whole row is offset by half the spread because that window
+/// widens symmetrically around its centre. `a0` is the first app cell in
+/// resting coordinates; the returned positions are in the grown window.
+pub(crate) unsafe fn spread_floating(a0: i32, bw: i32, gap: i32, n: i32, start_x: i32, icon: i32) -> (Vec<i32>, Vec<i32>) {
+    let app_rest = (icon as f32).max(sc(10) as f32);
+    let air = (bw as f32 - app_rest).max(sc(4) as f32);
+    let off = (LAST_SPREAD.get() / 2.0).round() as i32;
+    spread_inner(a0, bw, gap, a0 + off, n, bw, start_x + off, app_rest, air)
+}
+
+unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, start_x: i32, app_rest: f32, air: f32) -> (Vec<i32>, Vec<i32>) {
     let rest_cells = || {
         LAST_SPREAD.set(0.0);
         MAG_GROW.set(0.0);
-        ((0..n).map(|i| if i == 0 { pad() } else { a0 + (i - 1) * bw }).collect(), (0..n).map(|i| if i == 0 { cell() } else { bw }).collect())
+        ((0..n).map(|i| if i == 0 { start_x } else { edge0 + (i - 1) * (bw + gap) }).collect(), (0..n).map(|i| if i == 0 { start_w } else { bw }).collect())
     };
     let Some((max, radius)) = personal_ui::magnification() else {
         MAG.set((0.0, 0.0, 0));
@@ -350,7 +369,7 @@ pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
     let over_bar = !bar.is_null() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom && pt.x >= wr.left && pt.x < wr.right;
     // pointer in resting coordinates: the grown window's left edge moved by half the spread
     let want_px = (pt.x - wr.left) as f32 - LAST_SPREAD.get() / 2.0;
-    let apps_end = (a0 + (n - 1) * bw) as f32;
+    let apps_end = (a0 + (n - 2).max(0) * (bw + gap) + bw) as f32;
     let want = if over_bar && want_px >= a0 as f32 - radius && want_px <= apps_end + radius { 1.0 } else { 0.0 };
     let now = now_ms();
     let (mut px, mut strength, last) = MAG.get();
@@ -380,13 +399,29 @@ pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
     if strength <= 0.0 {
         return rest_cells();
     }
-    let air = (bw as f32 - icon_rest()).max(sc(4) as f32);
-    let app_rest = (bw as f32 - air).max(sc(10) as f32);
-    let (btn_x, btn_w, tallest) = dock_cells(a0, bw, n, cell(), pad(), app_rest, air, px, strength, max, radius);
+    let (btn_x, btn_w, tallest) = dock_cells(a0, bw, gap, edge0, n, start_w, start_x, app_rest, air, px, strength, max, radius);
     // the spread the window really gained (rounded cells), so resting coordinates stay exact
     LAST_SPREAD.set(btn_w.iter().skip(1).map(|&w| (w - bw) as f32).sum());
     MAG_GROW.set((tallest - app_rest + sc(4) as f32).max(0.0));
     (btn_x, btn_w)
+}
+
+/// Damps the window's extra height toward what the wave wants this frame, by
+/// elapsed time; asks for another frame while it is still moving. Shared by
+/// the macOS shelf paint and the floating pill paint.
+pub(crate) unsafe fn grow_step() {
+    let grow_target = if personal_ui::magnification().is_some() { MAG_GROW.get() } else { 0.0 };
+    let now = now_ms();
+    let grow_now = GROW.get();
+    if GROW_T.get() != now {
+        let dt = if GROW_T.get() == 0 { 16.0 } else { now.saturating_sub(GROW_T.get()).min(100) as f32 };
+        GROW_T.set(now);
+        let next = grow_now + (grow_target - grow_now) * damp(dt, 75.0);
+        GROW.set(if (grow_target - next).abs() < 0.5 { grow_target } else { next });
+    }
+    if GROW.get() != grow_target {
+        BUSY.set(true); // the next frame continues the growth
+    }
 }
 
 pub(crate) unsafe fn width() -> i32 {
@@ -1113,18 +1148,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     // damped by the same elapsed time, resized by follow_width after the frame. Entering, moving
     // and leaving are one motion: cells, icons and shelf never settle in separate pieces.
     let magnify = personal_ui::magnification().filter(|_| MAG.get().1 > 0.0);
-    let grow_target = if personal_ui::magnification().is_some() { MAG_GROW.get() } else { 0.0 };
-    let now = now_ms();
-    let grow_now = GROW.get();
-    if GROW_T.get() != now {
-        let dt = if GROW_T.get() == 0 { 16.0 } else { now.saturating_sub(GROW_T.get()).min(100) as f32 };
-        GROW_T.set(now);
-        let next = grow_now + (grow_target - grow_now) * damp(dt, 75.0);
-        GROW.set(if (grow_target - next).abs() < 0.5 { grow_target } else { next });
-    }
-    if GROW.get() != grow_target {
-        BUSY.set(true); // the next frame continues the growth
-    }
+    grow_step();
     let saved = SaveDC(dc);
     IntersectClipRect(dc, a0 - sc(24), 0, apps_limit, cr.bottom);
     BTNS.with_borrow(|btns| {
@@ -1448,7 +1472,7 @@ mod dock_tests {
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
-        dock_cells(100, 56, 6, 56, 12, 38.0, 18.0, px, strength, 1.6, 90.0)
+        dock_cells(100, 56, 0, 100, 6, 56, 12, 38.0, 18.0, px, strength, 1.6, 90.0)
     }
 
     #[test]
@@ -1471,6 +1495,20 @@ mod dock_tests {
         assert!((tallest - 38.0 * 1.6).abs() < 0.01);
         // the widening is exactly the sum of the rounded extras
         assert_eq!(x[5] + w[5] - 380, w[1..].iter().map(|&c| c - 56).sum::<i32>());
+    }
+
+    #[test]
+    fn floating_wave_keeps_its_gap_and_wave_shape() {
+        // the floating pill: cells of 48 with a 4 px gap, the row offset by
+        // half the spread (edge0), pointer over the middle app's resting centre
+        let (x, w, tallest) = dock_cells(100, 48, 4, 130, 6, 48, 42, 32.0, 16.0, 228.0, 1.0, 1.6, 90.0);
+        assert_eq!(x[0], 42, "Start keeps its place, offset with the row");
+        for i in 2..6 {
+            assert_eq!(x[i], x[i - 1] + w[i - 1] + 4, "the gap survives the wave: {x:?} {w:?}");
+        }
+        assert!(w[3] > w[2] && w[2] > w[1] && w[1] >= 48, "neighbours rise and fall like a wave: {w:?}");
+        assert_eq!(w[2], w[4]);
+        assert!((tallest - 32.0 * 1.6).abs() < 0.01);
     }
 
     #[test]

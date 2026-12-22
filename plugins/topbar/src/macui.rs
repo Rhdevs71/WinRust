@@ -698,9 +698,15 @@ fn lp_cell(cr: RECT, index_in_page: usize) -> RECT {
 
 unsafe fn paint_launchpad(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
-    let dc = BeginPaint(hwnd, &mut ps);
+    let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
+    // double-buffered: the whole screen repainting straight to the window
+    // (backdrop, then 35 icons, on every hover change and icon timer tick)
+    // flickered and tore; draw off-screen and blit once
+    let dc = CreateCompatibleDC(wdc);
+    let bmp = CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1));
+    let old_bmp = SelectObject(dc, bmp);
     backdrop(dc, cr);
     let p = pal();
     UI.with_borrow(|ui| {
@@ -749,6 +755,10 @@ unsafe fn paint_launchpad(hwnd: HWND) {
             }
         }
     });
+    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
     EndPaint(hwnd, &ps);
 }
 

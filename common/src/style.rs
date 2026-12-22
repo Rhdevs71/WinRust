@@ -74,7 +74,7 @@ fn write_file_in(dir: Option<&Path>, name: &str, text: &str) -> io::Result<()> {
     use std::io::Write;
     let dir = dir.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ProgramData"))?;
     std::fs::create_dir_all(dir)?;
-    // in place, never rename: users hold write-only access to these files
+    // in place, never rename: users hold read+write access to these files
     // (topbar/src/shared.rs), so a rename would need delete rights they do
     // not have. Sync + read back instead, so a short or refused write is an
     // error the caller can show, not a setting that silently reverts.

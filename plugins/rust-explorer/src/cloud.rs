@@ -178,24 +178,56 @@ fn island_name(name: &str) -> String {
     name.chars().map(|c| if matches!(c, '|' | '\r' | '\n') { ' ' } else { c }).take(160).collect::<String>().trim().to_string()
 }
 
-/// The transfer the topbar's Dynamic Island shows: the first active job, else the first running
-/// one, as `kind|title|pct|until_unix_ms`. No running job is the empty line. Pure.
-fn island_activity_line(jobs: &[JobRow], until_unix_ms: u64) -> String {
-    let Some(job) = jobs.iter().find(|j| j.state == "active").or_else(|| jobs.iter().find(|j| j.running())) else {
-        return String::new();
-    };
-    format!("{}|{}|{}|{until_unix_ms}", if job.upload { "upload" } else { "download" }, island_name(&job.name), job.pct())
+/// What the topbar's Dynamic Island shows of TeleDrive, a line per activity, each
+/// `kind|title|pct|until_unix_ms`: the top transfer the user started (the first active job that is
+/// not a backup copy, else the first running one), and the auto backup while it copies — its top
+/// job's percent, or an empty percent while its files are still only waiting to go. A backup copy
+/// is never also the transfer: `backup_ids` are its job ids, `backup_waiting` its files not yet
+/// jobs, `backup_name` the first of those. Nothing running or waiting is the empty text.
+fn island_activity_lines(jobs: &[JobRow], backup_ids: &[u64], backup_waiting: usize, backup_name: &str, until_unix_ms: u64) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let transfer = jobs.iter().filter(|j| !backup_ids.contains(&j.id)).find(|j| j.state == "active")
+        .or_else(|| jobs.iter().filter(|j| !backup_ids.contains(&j.id)).find(|j| j.running()));
+    if let Some(job) = transfer {
+        lines.push(format!("{}|{}|{}|{until_unix_ms}", if job.upload { "upload" } else { "download" }, island_name(&job.name), job.pct()));
+    }
+    let backup_jobs: Vec<&JobRow> = jobs.iter().filter(|j| backup_ids.contains(&j.id) && j.running()).collect();
+    let top = backup_jobs.iter().find(|j| j.state == "active").or_else(|| backup_jobs.first());
+    if top.is_some() || backup_waiting > 0 {
+        let (name, pct, queued) = match top {
+            Some(job) => (job.name.as_str(), job.pct().to_string(), backup_waiting + backup_jobs.len() - 1),
+            None => (backup_name, String::new(), backup_waiting - 1),
+        };
+        let mut title = auto_backup_text().to_string();
+        if !name.is_empty() {
+            title += &format!(" \u{00B7} {name}");
+        }
+        if queued > 0 {
+            title += &format!(" \u{00B7} {}", tf!("в очереди: {}", "{} in queue", ja: "キューに {}", pt: "{} na fila", zh: "队列中 {} 个", cs: "{} ve frontě", es: "{} en cola", de: "{} in der Warteschlange", fr: "{} en file", tr: "kuyrukta {}", tw: "佇列中 {} 個", ko: "대기 중 {}개", queued));
+        }
+        lines.push(format!("backup|{}|{pct}|{until_unix_ms}", island_name(&title)));
+    }
+    lines.join("\n")
 }
 
-/// Publishes the top transfer for the Dynamic Island (`%APPDATA%\WinRust\island-activity.txt`,
-/// the topbar reads it at most once a second). Jobs are polled every second while signed in, so
-/// the file is written only when the transfer itself changed (kind, name or percent) — plus a
-/// renewal shortly before its 15 s deadline, so a paused job does not expire off the island.
+/// Publishes the top transfer and the auto backup for the Dynamic Island
+/// (`%APPDATA%\WinRust\island-activity.txt`, the topbar reads it at most once a second). Jobs are
+/// polled every second while signed in, so the file is written only when an activity itself changed
+/// (kind, name or percent) — plus a renewal shortly before its 15 s deadline, so a paused job does
+/// not expire off the island.
 fn publish_island_activity(jobs: &[JobRow]) {
-    static LAST: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None); // (signature without the deadline, deadline)
+    static LAST: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None); // (signature without the deadlines, deadline)
     let now = now_millis();
-    let line = island_activity_line(jobs, now + 15_000);
-    let sig = line.rsplit_once('|').map_or_else(String::new, |(s, _)| s.to_string());
+    let (ids, waiting, name) = PANEL.with_borrow(|p| match p {
+        Some(p) => (
+            p.backup_jobs.iter().map(|(id, _)| *id).collect::<Vec<u64>>(),
+            p.backup_queue.len() + p.backup_sent.len(),
+            p.backup_sent.front().or_else(|| p.backup_queue.front()).map_or_else(String::new, |f| f.name.clone()),
+        ),
+        None => (Vec::new(), 0, String::new()),
+    });
+    let line = island_activity_lines(jobs, &ids, waiting, &name, now + 15_000);
+    let sig = line.lines().map(|l| l.rsplit_once('|').map_or(l, |(s, _)| s)).collect::<Vec<_>>().join("\n");
     {
         let mut last = LAST.lock().unwrap();
         if let Some((old_sig, until)) = last.as_ref() {
@@ -1823,9 +1855,10 @@ unsafe fn on_response(win: HWND, kind: Kind, resp: Response) {
                             }
                         });
                     }
-                    publish_island_activity(&rows); // the Dynamic Island shows the top transfer
+                    publish_island_activity(&rows); // the Dynamic Island shows the top transfer and the backup
                     backup_finish_runs();
                     backup_feed(win);
+                    publish_island_activity(&rows); // feeding may have queued the next backup copies
                     if newly_done && signed_in() {
                         // A finished copy changes the listing; show it without making
                         // the user press Refresh (the saved list, no rescan).
@@ -3861,12 +3894,22 @@ mod layout_tests {
 
     #[test]
     fn island_activity_names_the_top_running_job_sanitised() {
-        assert_eq!(island_activity_line(&[], 2000), "");
-        assert_eq!(island_activity_line(&[job(true, "done", 5, 5, "a.zip"), job(false, "failed", 1, 5, "b.zip")], 2000), "");
+        assert_eq!(island_activity_lines(&[], &[], 0, "", 2000), "");
+        assert_eq!(island_activity_lines(&[job(true, "done", 5, 5, "a.zip"), job(false, "failed", 1, 5, "b.zip")], &[], 0, "", 2000), "");
         // the active job wins over an earlier queued one; separators and newlines leave the name
         let jobs = [job(true, "queued", 0, 10, "first.zip"), job(false, "active", 1, 4, "ho|liday\nfinal.mp4")];
-        assert_eq!(island_activity_line(&jobs, 2000), "download|ho liday final.mp4|25|2000");
-        assert_eq!(island_activity_line(&[job(true, "paused", 3, 4, "a.zip")], 2000), "upload|a.zip|75|2000");
+        assert_eq!(island_activity_lines(&jobs, &[], 0, "", 2000), "download|ho liday final.mp4|25|2000");
+        assert_eq!(island_activity_lines(&[job(true, "paused", 3, 4, "a.zip")], &[], 0, "", 2000), "upload|a.zip|75|2000");
+        // a backup copy is its own line, never also the transfer; waiting files have no percent yet
+        let mut copy = job(true, "active", 1, 2, "docs.zip");
+        copy.id = 7;
+        let lines = island_activity_lines(&[copy, job(false, "active", 1, 4, "film.mp4")], &[7], 3, "next.txt", 2000);
+        let mut it = lines.lines();
+        assert_eq!(it.next(), Some("download|film.mp4|25|2000"));
+        let backup = it.next().unwrap();
+        assert!(backup.starts_with("backup|") && backup.contains("docs.zip") && backup.contains('3') && backup.ends_with("|50|2000"), "{backup}");
+        let waiting = island_activity_lines(&[], &[], 2, "a.txt", 2000);
+        assert!(waiting.starts_with("backup|") && waiting.contains("a.txt") && waiting.ends_with("||2000"), "{waiting}");
     }
 
     /// No two toolbar buttons overlap and none runs past the main area, at the plan's

@@ -1,6 +1,11 @@
 //! Sound (Core Audio): volume and mute of the default playback device or microphone, the list of devices with choosing the
 //! default one, and the custom volume mixer: every app with a session on ANY active playback device (browser, Spotify,
-//! Discord, ...), its own slider, mute, level meter and output choice per app. Apps with their own output setting
+//! Discord, ...), its own slider, mute, level meter and output choice per app, plus every app that ever had a session
+//! (remembered by exe name in `%APPDATA%\WinRust\settings-sound.txt`, the same line-file style as settings-nav.txt):
+//! a silent app keeps its row so its output (and microphone, for apps seen using one) can be preset while it is
+//! running but not playing — the persisted-endpoint call needs a live pid, so a closed app's row says to open it
+//! first instead of pretending. Its volume slider stays disabled without a session: there is no session volume
+//! interface to set, and inventing one would be a fake switch. Apps with their own output setting
 //! (Discord) keep it; apps without one (a browser) are routed from here. Routing uses the same undocumented
 //! Windows.Media.Internal.AudioPolicyConfig factory Windows' own volume mixer and EarTrumpet use: there is no
 //! documented API to move another app's stream, and its interface GUID changed between Windows builds, so the
@@ -20,7 +25,7 @@ use std::sync::{
 use winrust_common::audio::{default_device, dev_id, dev_name};
 use windows::{
     Win32::{
-        Media::Audio::{DEVICE_STATE_ACTIVE, Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}, AudioSessionStateExpired, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eRender},
+        Media::Audio::{DEVICE_STATE_ACTIVE, Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}, AudioSessionStateActive, AudioSessionStateExpired, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eRender},
         System::{
             Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
             WinRT::{RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RoInitialize},
@@ -94,15 +99,19 @@ fn dev_hash(id: &str) -> u64 {
     h.finish()
 }
 
-/// Every active playback device: (id hash, device). No friendly name: reading
-/// one opens the property store, and the meter poll below runs several times
-/// a second while the Sound page is open.
-fn render_devices_raw() -> Vec<(u64, IMMDevice)> {
+/// Every active device of one flow: (id hash, device). No friendly name:
+/// reading one opens the property store, and the meter poll below runs
+/// several times a second while the Sound page is open.
+fn devices_raw(mic: bool) -> Vec<(u64, IMMDevice)> {
     unsafe {
         let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return vec![] };
-        let Ok(col) = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return vec![] };
+        let Ok(col) = e.EnumAudioEndpoints(if mic { eCapture } else { eRender }, DEVICE_STATE_ACTIVE) else { return vec![] };
         (0..col.GetCount().unwrap_or(0)).filter_map(|i| col.Item(i).ok()).filter_map(|d| dev_id(&d).map(|id| (dev_hash(&id), d))).collect()
     }
+}
+
+fn render_devices_raw() -> Vec<(u64, IMMDevice)> {
+    devices_raw(false)
 }
 
 /// Every active playback device with its friendly name. The mixer lists
@@ -120,8 +129,11 @@ fn sessions_on(dev: &IMMDevice) -> Vec<IAudioSessionControl2> {
     }
 }
 
-/// "chrome.exe" -> "chrome": the name of a process from its image path.
-fn proc_name(pid: u32) -> Option<String> {
+/// The image file name of a process ("chrome.exe"), from its image path.
+/// The exe name is an app's identity in the remembered-apps list below: a
+/// pid dies with the session, the exe name is what a later silent row (and
+/// the running-process lookup that presets it) matches on.
+fn proc_exe(pid: u32) -> Option<String> {
     use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -138,18 +150,34 @@ fn proc_name(pid: u32) -> Option<String> {
             return None;
         }
         let path = String::from_utf16_lossy(&buf[..n as usize]);
-        Some(path.rsplit('\\').next().unwrap_or(&path).trim_end_matches(".exe").to_string())
+        Some(path.rsplit('\\').next().unwrap_or(&path).to_string())
     }
 }
 
-/// One mixer row: an app's sessions on one output device.
+/// "chrome.exe" -> "chrome": the display name of an exe file.
+fn exe_stem(exe: &str) -> &str {
+    let lower = exe.to_lowercase();
+    if lower.ends_with(".exe") { &exe[..exe.len() - 4] } else { exe }
+}
+
+/// One mixer row: an app's sessions on one output device, or a remembered
+/// app with no session right now (`session` false, `dev` 0, no slider or
+/// mute: only its output/microphone preset, and only while it is running —
+/// `pid` 0 means it is not even running, so nothing can be preset yet).
 #[derive(Clone, PartialEq)]
 pub struct AppSess {
     pub pid: u32,
     pub dev: u64,
     pub name: String,
+    /// Image file name ("chrome.exe"); "" for system sounds or an app whose
+    /// process would not say. The remembered-apps identity.
+    pub exe: String,
     pub device: String,
     pub muted: Option<bool>,
+    /// A session is actively playing right now (the row says so).
+    pub live: bool,
+    /// The app has a session on `dev` (false: a remembered, silent row).
+    pub session: bool,
 }
 
 /// Everything the Sound page shows, as the background worker last read it.
@@ -168,13 +196,19 @@ pub struct SoundState {
     pub inputs: Vec<(String, String, bool)>,
     /// The persisted output per app pid (None: follows the default).
     pub routed: Vec<(u32, Option<String>)>,
+    /// The persisted microphone per app pid (None: follows the default).
+    pub routed_mic: Vec<(u32, Option<String>)>,
+    /// Apps seen using a microphone (pid, name), live or remembered and
+    /// running: the per-app microphone rows. A closed app is absent: the
+    /// persisted-endpoint call needs a live pid, like the output preset.
+    pub mic_apps: Vec<(u32, String)>,
     pub out_name: String,
     pub in_name: String,
     /// The default output's mix format as text, "" when Windows would not say.
     pub format: String,
 }
 
-static STATE: Mutex<SoundState> = Mutex::new(SoundState { known: false, apps: vec![], routing: false, routing_reason: String::new(), outputs: vec![], inputs: vec![], routed: vec![], out_name: String::new(), in_name: String::new(), format: String::new() });
+static STATE: Mutex<SoundState> = Mutex::new(SoundState { known: false, apps: vec![], routing: false, routing_reason: String::new(), outputs: vec![], inputs: vec![], routed: vec![], routed_mic: vec![], mic_apps: vec![], out_name: String::new(), in_name: String::new(), format: String::new() });
 
 pub fn state() -> SoundState {
     STATE.lock().map(|s| s.clone()).unwrap_or_default()
@@ -185,7 +219,8 @@ fn apps_inner() -> Vec<AppSess> {
     for (dev, device, d) in render_devices() {
         for s in sessions_on(&d) {
             // AudioSessionStateExpired == 2: the stream is gone, Windows' own mixer hides it too
-            if unsafe { s.GetState() }.map(|st| st == AudioSessionStateExpired).unwrap_or(false) {
+            let state = unsafe { s.GetState() }.ok();
+            if state == Some(AudioSessionStateExpired) {
                 continue;
             }
             let pid = unsafe { s.GetProcessId() }.unwrap_or(0);
@@ -194,13 +229,234 @@ fn apps_inner() -> Vec<AppSess> {
             if out.iter().any(|o| o.pid == pid && o.dev == dev) {
                 continue;
             }
-            let name = if pid == 0 { t!("Системные звуки", "System sounds", ja: "システム サウンド", pt: "Sons do sistema", zh: "系统声音", es: "Sonidos del sistema", de: "Systemklänge", fr: "Sons système", tr: "Sistem sesleri", tw: "系統音效", cs: "Systémové zvuky", ko: "시스템 소리").to_string() } else { proc_name(pid).unwrap_or_else(|| t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用", cs: "Aplikace", es: "App", de: "App", fr: "App", tr: "Uygulama", tw: "應用程式", ko: "앱").to_string()) };
+            let exe = if pid == 0 { String::new() } else { proc_exe(pid).unwrap_or_default() };
+            let name = if pid == 0 {
+                t!("Системные звуки", "System sounds", ja: "システム サウンド", pt: "Sons do sistema", zh: "系统声音", es: "Sonidos del sistema", de: "Systemklänge", fr: "Sons système", tr: "Sistem sesleri", tw: "系統音效", cs: "Systémové zvuky", ko: "시스템 소리").to_string()
+            } else if exe.is_empty() {
+                t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用", cs: "Aplikace", es: "App", de: "App", fr: "App", tr: "Uygulama", tw: "應用程式", ko: "앱").to_string()
+            } else {
+                exe_stem(&exe).to_string()
+            };
             let muted = s.cast::<ISimpleAudioVolume>().ok().and_then(|v| unsafe { v.GetMute() }.ok()).map(|m| m.as_bool());
-            out.push(AppSess { pid, dev, name, device: device.clone(), muted });
+            out.push(AppSess { pid, dev, name, exe, device: device.clone(), muted, live: state == Some(AudioSessionStateActive), session: true });
         }
     }
     out.sort_by(|a, b| a.device.to_lowercase().cmp(&b.device.to_lowercase()).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
+}
+
+/// Apps with a live microphone session: (pid, exe, name), one per pid.
+/// Full reads only: it enumerates every capture device, and the meter poll
+/// does not need it several times a second.
+fn mic_apps_inner() -> Vec<(u32, String, String)> {
+    let mut out: Vec<(u32, String, String)> = vec![];
+    for (_, d) in devices_raw(true) {
+        for s in sessions_on(&d) {
+            if unsafe { s.GetState() }.map(|st| st == AudioSessionStateExpired).unwrap_or(false) {
+                continue;
+            }
+            if unsafe { s.IsSystemSoundsSession() }.0 == 0 {
+                continue;
+            }
+            let pid = unsafe { s.GetProcessId() }.unwrap_or(0);
+            if pid == 0 || out.iter().any(|(p, _, _)| *p == pid) {
+                continue;
+            }
+            let exe = proc_exe(pid).unwrap_or_default();
+            if exe.is_empty() {
+                continue;
+            }
+            out.push((pid, exe.clone(), exe_stem(&exe).to_string()));
+        }
+    }
+    out
+}
+
+// ---- remembered apps: silent rows that can still be preset ----
+
+/// One remembered app: it had a session once, so it keeps a row (and its
+/// output/microphone preset) while silent. `mic`: seen using a microphone.
+#[derive(Clone, PartialEq, Debug)]
+struct KnownApp {
+    exe: String, // lower case file name, the identity
+    name: String,
+    mic: bool,
+}
+
+const KNOWN_CAP: usize = 24;
+
+fn known_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(r"WinRust\settings-sound.txt"))
+}
+
+/// "exe\tname\tmic" lines, the settings-nav.txt line-file style. Anything
+/// malformed is skipped, never trusted: the file is the user's own, but a
+/// hand edit must not turn into a row with a path or a control character.
+fn parse_known(text: &str) -> Vec<KnownApp> {
+    let mut out: Vec<KnownApp> = vec![];
+    for line in text.lines().take(KNOWN_CAP * 2) {
+        let mut parts = line.split('\t');
+        let (Some(exe), Some(name)) = (parts.next(), parts.next()) else { continue };
+        let exe = exe.trim().to_lowercase();
+        let name = name.trim();
+        if exe.len() > 64 || !exe.ends_with(".exe") || exe_stem(&exe).is_empty() || exe.contains(['\\', '/', '\t']) || name.is_empty() || name.chars().count() > 64 {
+            continue;
+        }
+        if out.iter().any(|k| k.exe == exe) {
+            continue;
+        }
+        out.push(KnownApp { exe, name: name.to_string(), mic: parts.next().is_some_and(|m| m.trim() == "1") });
+        if out.len() >= KNOWN_CAP {
+            break;
+        }
+    }
+    out
+}
+
+fn serialize_known(known: &[KnownApp]) -> String {
+    known.iter().map(|k| format!("{}\t{}\t{}\n", k.exe, k.name, k.mic as u8)).collect()
+}
+
+/// Folds apps seen with a session into the remembered list; true when it
+/// changed (and so is worth writing). The microphone flag only ever turns
+/// on: an app that used a mic once keeps its microphone row.
+fn merge_known(known: &mut Vec<KnownApp>, seen: &[(String, String, bool)]) -> bool {
+    let mut changed = false;
+    for (exe, name, mic) in seen {
+        let exe = exe.to_lowercase();
+        if exe.is_empty() || !exe.ends_with(".exe") {
+            continue;
+        }
+        match known.iter_mut().find(|k| k.exe == exe) {
+            Some(k) => {
+                if *mic && !k.mic {
+                    k.mic = true;
+                    changed = true;
+                }
+                if !name.is_empty() && k.name != *name {
+                    k.name = name.clone();
+                    changed = true;
+                }
+            }
+            None => {
+                known.push(KnownApp { exe, name: name.clone(), mic: *mic });
+                changed = true;
+            }
+        }
+    }
+    while known.len() > KNOWN_CAP {
+        known.remove(0); // the longest-remembered goes first
+        changed = true;
+    }
+    changed
+}
+
+static KNOWN: Mutex<Option<Vec<KnownApp>>> = Mutex::new(None);
+
+/// The remembered apps, read from disk once; `remember` keeps the cache and
+/// the file in step. Worker thread only (file IO off the window).
+fn known_apps() -> Vec<KnownApp> {
+    if let Ok(mut slot) = KNOWN.lock() {
+        if slot.is_none() {
+            *slot = Some(
+                known_file()
+                    .and_then(|p| {
+                        use std::io::Read;
+                        if std::fs::metadata(&p).map_or(true, |m| !m.is_file() || m.len() > 64 * 1024) {
+                            return None;
+                        }
+                        let mut text = String::new();
+                        std::fs::File::open(p).ok()?.take(64 * 1024).read_to_string(&mut text).ok()?;
+                        Some(parse_known(&text))
+                    })
+                    .unwrap_or_default(),
+            );
+        }
+        return slot.clone().unwrap_or_default();
+    }
+    vec![]
+}
+
+fn remember_apps(seen: &[(String, String, bool)]) {
+    use std::io::Write;
+    let mut known = known_apps();
+    if !merge_known(&mut known, seen) {
+        return;
+    }
+    if let Ok(mut slot) = KNOWN.lock() {
+        *slot = Some(known.clone());
+    }
+    // atomic like settings-nav.txt: a crash mid-write must not truncate it
+    let Some(path) = known_file() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).and_then(|mut f| {
+        f.write_all(serialize_known(&known).as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// The running pid of each wanted exe (lower case names), lowest pid first:
+/// for a multi-process app (a browser) the earliest process is the main
+/// one, and the persisted endpoint Windows stores is keyed by the app, so
+/// presetting through it is what the next session inherits. Full reads only.
+fn running_pids(wanted: &[String]) -> Vec<(String, u32)> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{Diagnostics::ToolHelp::*, Threading::GetCurrentProcessId},
+    };
+    if wanted.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<(String, u32)> = vec![];
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return vec![];
+        }
+        let own = GetCurrentProcessId();
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let exe = String::from_utf16_lossy(&e.szExeFile).trim_end_matches('\0').to_lowercase();
+            if e.th32ProcessID > 4 && e.th32ProcessID != own && wanted.contains(&exe) {
+                match out.iter_mut().find(|(x, _)| *x == exe) {
+                    Some((_, pid)) => *pid = (*pid).min(e.th32ProcessID),
+                    None => out.push((exe, e.th32ProcessID)),
+                }
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+/// Remembered apps with no session right now, as silent mixer rows after
+/// the live ones. `running` gives each its preset pid (0: not running).
+fn silent_rows(known: &[KnownApp], live_exes: &[String], running: &[(String, u32)]) -> Vec<AppSess> {
+    let mut rows: Vec<AppSess> = known
+        .iter()
+        .filter(|k| !live_exes.contains(&k.exe))
+        .map(|k| AppSess {
+            pid: running.iter().find(|(x, _)| *x == k.exe).map_or(0, |&(_, pid)| pid),
+            dev: 0,
+            name: k.name.clone(),
+            exe: k.exe.clone(),
+            device: String::new(),
+            muted: None,
+            live: false,
+            session: false,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    rows
 }
 
 fn app_sessions(pid: u32, dev: u64) -> Vec<IAudioSessionControl2> {
@@ -219,6 +475,9 @@ fn app_sessions(pid: u32, dev: u64) -> Vec<IAudioSessionControl2> {
 /// a drag or a mute click reuses them instead of enumerating every device
 /// and session again per pointer step.
 fn app_volumes(pid: u32, dev: u64) -> Vec<ISimpleAudioVolume> {
+    if dev == 0 {
+        return vec![]; // a remembered, silent row: no session, nothing to set
+    }
     if let Some(v) = APP_IFACE.with_borrow(|c| c.iter().find(|(k, _, at)| *k == (pid, dev) && at.elapsed() < IFACE_TTL).map(|(_, v, _)| v.clone())) {
         return v;
     }
@@ -235,6 +494,9 @@ pub fn app_muted(pid: u32, dev: u64) -> Option<bool> {
 }
 
 pub fn set_app_mute(pid: u32, dev: u64, m: bool) {
+    if dev == 0 {
+        return; // a remembered, silent row has no session to mute
+    }
     if let Ok(mut s) = STATE.lock() {
         for a in s.apps.iter_mut().filter(|a| a.pid == pid && a.dev == dev) {
             a.muted = Some(m);
@@ -401,35 +663,81 @@ fn worker(rx: mpsc::Receiver<bool>) {
 }
 
 /// One full read: sliders/meters and the app list every time; the device
-/// lists, names, format and routing answers at most every 4 s (they cost a
-/// helper process each), kept from the last read in between.
+/// lists, names, format, routing answers and the remembered/silent rows at
+/// most every 4 s (they cost helper processes and a process snapshot), kept
+/// from the last read in between. A forced read (the page opened, the retry
+/// button, a route just changed) also re-probes routing instead of trusting
+/// the minute-old cached answer: opening the page is the user asking again.
 fn read_all(force: bool) -> (Snap, SoundState) {
     let snap = read_snap();
-    let apps = apps_inner();
+    let mut apps = apps_inner();
     let full = force || LAST_FULL.lock().is_ok_and(|at| at.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(4)));
     let mut state = state();
     state.known = true;
-    state.apps = apps;
     if full {
         if let Ok(mut at) = LAST_FULL.lock() {
             *at = Some(std::time::Instant::now());
         }
+        let mic_live = mic_apps_inner();
+        // every app with a session now is remembered for when it goes silent
+        let mut seen: Vec<(String, String, bool)> = apps.iter().filter(|a| a.pid != 0 && !a.exe.is_empty()).map(|a| (a.exe.clone(), a.name.clone(), false)).collect();
+        seen.extend(mic_live.iter().map(|(_, exe, name)| (exe.clone(), name.clone(), true)));
+        remember_apps(&seen);
+        let known = known_apps();
+        let live_exes: Vec<String> = seen.iter().map(|(exe, _, _)| exe.to_lowercase()).collect();
+        let mic_exes: Vec<String> = mic_live.iter().map(|(_, exe, _)| exe.to_lowercase()).collect();
+        // running pids are wanted for silent rows, and for remembered
+        // microphone apps whose mic is quiet right now (even while the app
+        // itself is playing sound: its mic preset still needs a pid)
+        let wanted: Vec<String> = known.iter().filter(|k| !live_exes.contains(&k.exe) || (k.mic && !mic_exes.contains(&k.exe))).map(|k| k.exe.clone()).collect();
+        let running = running_pids(&wanted);
+        apps.extend(silent_rows(&known, &live_exes, &running));
+        // microphone rows: using one now, or remembered for it and running
+        let mut mic_apps: Vec<(u32, String)> = mic_live.iter().map(|(pid, _, name)| (*pid, name.clone())).collect();
+        for k in known.iter().filter(|k| k.mic && !mic_exes.contains(&k.exe)) {
+            let pid = running.iter().find(|(x, _)| *x == k.exe).map(|&(_, pid)| pid).or_else(|| apps.iter().find(|a| a.exe.to_lowercase() == k.exe && a.pid != 0).map(|a| a.pid));
+            if let Some(pid) = pid {
+                if !mic_apps.iter().any(|(p, _)| *p == pid) {
+                    mic_apps.push((pid, k.name.clone()));
+                }
+            }
+        }
+        mic_apps.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        state.mic_apps = mic_apps;
         let list = |mic: bool| winrust_common::audio::devices(mic).into_iter().map(|d| (d.id, d.name, d.default)).collect::<Vec<_>>();
         state.outputs = list(false);
         state.inputs = list(true);
         state.out_name = state.outputs.iter().find(|d| d.2).map_or_else(|| "\u{2014}".into(), |d| d.1.clone());
         state.in_name = state.inputs.iter().find(|d| d.2).map_or_else(|| "\u{2014}".into(), |d| d.1.clone());
         state.format = mix_format();
-        (state.routing, state.routing_reason) = routing_probe();
-        state.routed = if state.routing {
-            let mut pids: Vec<u32> = state.apps.iter().map(|a| a.pid).filter(|&pid| pid != 0).collect();
+        (state.routing, state.routing_reason) = routing_probe(force);
+        (state.routed, state.routed_mic) = if state.routing {
+            let mut pids: Vec<u32> = apps.iter().map(|a| a.pid).chain(state.mic_apps.iter().map(|(pid, _)| *pid)).filter(|&pid| pid != 0).collect();
             pids.sort_unstable();
             pids.dedup();
-            pids.into_iter().map(|pid| (pid, route_helper(&["get", &pid.to_string()]).filter(|id| !id.is_empty()))).collect()
+            // one helper per app answers both flows ("output\nmicrophone")
+            let answers: Vec<(u32, Option<String>, Option<String>)> = pids
+                .into_iter()
+                .map(|pid| {
+                    let answer = route_helper(&["get", &pid.to_string()]).unwrap_or_default();
+                    let mut lines = answer.lines();
+                    let out = lines.next().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string);
+                    let mic = lines.next().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string);
+                    (pid, out, mic)
+                })
+                .collect();
+            (answers.iter().map(|(pid, out, _)| (*pid, out.clone())).collect(), answers.into_iter().map(|(pid, _, mic)| (pid, mic)).collect())
         } else {
-            vec![]
+            (vec![], vec![])
         };
+    } else {
+        // meter reads keep the last silent rows, minus any app that just
+        // came back with a session of its own
+        let live_exes: Vec<String> = apps.iter().map(|a| a.exe.to_lowercase()).collect();
+        let silent: Vec<AppSess> = state.apps.iter().filter(|a| !a.session && !live_exes.contains(&a.exe)).cloned().collect();
+        apps.extend(silent);
     }
+    state.apps = apps;
     (snap, state)
 }
 
@@ -658,14 +966,17 @@ unsafe fn audioses_factory(name: &HSTRING) -> Option<*mut c_void> {
     }
 }
 
-/// The persisted form of a render endpoint id, which is what
+/// The persisted form of an endpoint id, which is what
 /// SetPersistedDefaultAudioEndpoint expects and Get returns: the raw
 /// MMDevice id ("{0.0.0.00000000}.{guid}") wrapped as a device-interface
-/// path. Handing over the raw id (the old code) is refused or ignored, so
-/// routing looked unavailable even where the factory answered.
-fn wrap_device(id: &str) -> String {
+/// path, with the render or capture interface class as its tail. Handing
+/// over the raw id (the old code) is refused or ignored, so routing looked
+/// unavailable even where the factory answered.
+fn wrap_device(id: &str, mic: bool) -> String {
     if id.is_empty() || id.starts_with(r"\\?\") {
         id.to_string()
+    } else if mic {
+        format!(r"\\?\SWD#MMDEVAPI#{id}#{{2eef81be-33fa-4800-9670-1cd474972c3f}}")
     } else {
         format!(r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}")
     }
@@ -690,19 +1001,25 @@ fn routing_available() -> Result<(), RouteErr> {
     Ok(())
 }
 
-/// The output device id Windows persisted for this app, as a raw MMDevice
-/// id (None: it follows the default, or routing is unavailable).
-/// Helper process only.
-fn app_output(pid: u32) -> Option<String> {
+/// Every role a per-app route is set for: eConsole, eMultimedia and
+/// eCommunications. Leaving communications out (the old code) meant a
+/// voice app could keep talking through the old device while its other
+/// sounds moved; Windows' own mixer sets all three.
+const ROUTE_ROLES: [i32; 3] = [0, 1, 2];
+
+/// The device id Windows persisted for this app on one flow and role, as a
+/// raw MMDevice id (None: it follows the default, or routing is
+/// unavailable). Helper process only.
+fn app_endpoint(pid: u32, mic: bool, role: i32) -> Option<String> {
     if pid == 0 {
         return None;
     }
     let f = policy_factory().ok()?;
     let out = unsafe {
-        // GetPersistedDefaultAudioEndpoint: vtable slot 26 (pid, flow eRender=0, role eConsole=0, &HSTRING)
+        // GetPersistedDefaultAudioEndpoint: vtable slot 26 (pid, flow eRender=0/eCapture=1, role, &HSTRING)
         let get: unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut *mut c_void) -> HRESULT = slot(f, 26);
         let mut hs: *mut c_void = std::ptr::null_mut();
-        let ok = get(f, pid, 0, 0, &mut hs).is_ok();
+        let ok = get(f, pid, mic as i32, role, &mut hs).is_ok();
         // taking ownership of the returned HSTRING frees it on drop, on the
         // failure path too (a failed call may still have filled it in)
         let text = (!hs.is_null()).then(|| std::mem::transmute::<*mut c_void, HSTRING>(hs).to_string());
@@ -712,11 +1029,15 @@ fn app_output(pid: u32) -> Option<String> {
     out
 }
 
-/// Routes one app to an output device id (empty id: back to the system
-/// default). Windows persists the choice per app and rebinds its stream;
-/// some apps only move on their next playback. The choice is read back
-/// before success is reported. Helper process only.
-fn set_app_output(pid: u32, device_id: &str) -> bool {
+/// Routes one app to a device id on one flow (empty id: back to the system
+/// default), for every role. Windows persists the choice per app and
+/// rebinds its stream; some apps only move on their next playback. The
+/// choice is read back on every role before success is reported — that
+/// read-back is also what keeps the microphone preset honest on a build
+/// whose factory takes the call but does not persist a capture route:
+/// it reports failure instead of showing a switch that did nothing.
+/// Helper process only.
+fn set_app_endpoint(pid: u32, device_id: &str, mic: bool) -> bool {
     if pid == 0 {
         return false;
     }
@@ -724,13 +1045,12 @@ fn set_app_output(pid: u32, device_id: &str) -> bool {
     let ok = unsafe {
         // SetPersistedDefaultAudioEndpoint: vtable slot 25 (pid, flow, role, HSTRING device id)
         let set: unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut c_void) -> HRESULT = slot(f, 25);
-        let hs = HSTRING::from(wrap_device(device_id));
-        // console + multimedia roles, like Windows' own mixer; communications stays the app's business
-        [0, 1].iter().all(|&role| set(f, pid, 0, role, std::mem::transmute_copy(&hs)).is_ok())
+        let hs = HSTRING::from(wrap_device(device_id, mic));
+        ROUTE_ROLES.iter().all(|&role| set(f, pid, mic as i32, role, std::mem::transmute_copy(&hs)).is_ok())
     };
     unsafe { release(f) };
     // read back: a call Windows accepted but did not persist is not success
-    ok && app_output(pid).as_deref().unwrap_or("") == device_id
+    ok && ROUTE_ROLES.iter().all(|&role| app_endpoint(pid, mic, role).as_deref().unwrap_or("") == device_id)
 }
 
 // ---- the routing helper process ----
@@ -775,12 +1095,15 @@ fn route_helper(args: &[&str]) -> Option<String> {
 static ROUTING_CACHE: Mutex<Option<((bool, String), std::time::Instant)>> = Mutex::new(None);
 
 /// Whether routing answers on this build, asked of the helper at most once
-/// a minute (the worker's full read). A dead helper is "not available".
-fn routing_probe() -> (bool, String) {
-    if let Ok(c) = ROUTING_CACHE.lock() {
-        if let Some((answer, at)) = &*c {
-            if at.elapsed() < std::time::Duration::from_secs(60) {
-                return answer.clone();
+/// a minute on the worker's own full reads. A forced read (page opened,
+/// retry pressed) always asks again. A dead helper is "not available".
+fn routing_probe(force: bool) -> (bool, String) {
+    if !force {
+        if let Ok(c) = ROUTING_CACHE.lock() {
+            if let Some((answer, at)) = &*c {
+                if at.elapsed() < std::time::Duration::from_secs(60) {
+                    return answer.clone();
+                }
             }
         }
     }
@@ -799,18 +1122,27 @@ fn routing_probe() -> (bool, String) {
 
 /// Routes one app from the window: the helper does the undocumented call in
 /// the background, the outcome is reported honestly, and the page re-reads.
-pub fn set_app_output_async(pid: u32, device_id: String) {
+/// Routes one app from the window (output, or microphone when `mic`): the
+/// helper does the undocumented call in the background, the outcome is
+/// reported honestly, and the page re-reads.
+pub fn set_app_route_async(pid: u32, device_id: String, mic: bool) {
     std::thread::spawn(move || {
-        let ok = route_helper(&["set", &pid.to_string(), &device_id]).is_some_and(|answer| answer == "ok");
+        let ok = route_helper(&[if mic { "set-mic" } else { "set" }, &pid.to_string(), &device_id]).is_some_and(|answer| answer == "ok");
         if !ok {
-            crate::note(t!("Не удалось изменить, где играет это приложение. Включите в нём звук и попробуйте ещё раз.", "Could not change where this app plays. Start playing sound in it, then try again.", ja: "このアプリの再生先を変更できませんでした。アプリで音を再生してから、もう一度お試しください。", pt: "Não foi possível mudar onde este app toca. Comece a tocar som nele e tente de novo.", zh: "无法更改此应用的播放位置。请先在应用中播放声音，然后重试。", es: "No se pudo cambiar dónde suena esta app. Reproduce sonido en ella y vuelve a intentarlo.", de: "Der Wiedergabeort dieser App konnte nicht geändert werden. Starten Sie darin Ton und versuchen Sie es erneut.", fr: "Impossible de changer où cette app joue. Lancez du son dedans, puis réessayez.", tr: "Bu uygulamanın nerede çalacağı değiştirilemedi. Uygulamada ses başlatıp yeniden deneyin.", tw: "無法變更此應用程式的播放位置。請先在其中播放聲音，再試一次。", cs: "Nepodařilo se změnit, kde tato aplikace hraje. Spusťte v ní zvuk a zkuste to znovu.", ko: "이 앱이 재생되는 위치를 바꾸지 못했습니다. 앱에서 소리를 재생한 뒤 다시 시도하세요.").to_string());
+            crate::note(if mic {
+                t!("Не удалось изменить микрофон этого приложения: Windows не сохранила выбор. Включите в нём микрофон и попробуйте ещё раз.", "Could not change this app's microphone: Windows did not keep the choice. Start using the microphone in it, then try again.", ja: "このアプリのマイクを変更できませんでした。Windows が選択を保持しませんでした。アプリでマイクを使い始めてから、もう一度お試しください。", pt: "Não foi possível mudar o microfone deste app: o Windows não manteve a escolha. Comece a usar o microfone nele e tente de novo.", zh: "无法更改此应用的麦克风：Windows 没有保留该选择。请先在应用中使用麦克风，然后重试。", es: "No se pudo cambiar el micrófono de esta app: Windows no conservó la elección. Empieza a usar el micrófono en ella y vuelve a intentarlo.", de: "Das Mikrofon dieser App konnte nicht geändert werden: Windows hat die Auswahl nicht behalten. Nutzen Sie darin das Mikrofon und versuchen Sie es erneut.", fr: "Impossible de changer le microphone de cette app : Windows n’a pas gardé le choix. Utilisez le microphone dedans, puis réessayez.", tr: "Bu uygulamanın mikrofonu değiştirilemedi: Windows seçimi korumadı. Uygulamada mikrofonu kullanmaya başlayıp yeniden deneyin.", tw: "無法變更此應用程式的麥克風：Windows 沒有保留該選擇。請先在其中使用麥克風，再試一次。", cs: "Nepodařilo se změnit mikrofon této aplikace: Windows volbu neuchovaly. Začněte v ní mikrofon používat a zkuste to znovu.", ko: "이 앱의 마이크를 바꾸지 못했습니다. Windows가 선택을 유지하지 않았습니다. 앱에서 마이크를 사용한 뒤 다시 시도하세요.").to_string()
+            } else {
+                t!("Не удалось изменить, где играет это приложение. Включите в нём звук и попробуйте ещё раз.", "Could not change where this app plays. Start playing sound in it, then try again.", ja: "このアプリの再生先を変更できませんでした。アプリで音を再生してから、もう一度お試しください。", pt: "Não foi possível mudar onde este app toca. Comece a tocar som nele e tente de novo.", zh: "无法更改此应用的播放位置。请先在应用中播放声音，然后重试。", es: "No se pudo cambiar dónde suena esta app. Reproduce sonido en ella y vuelve a intentarlo.", de: "Der Wiedergabeort dieser App konnte nicht geändert werden. Starten Sie darin Ton und versuchen Sie es erneut.", fr: "Impossible de changer où cette app joue. Lancez du son dedans, puis réessayez.", tr: "Bu uygulamanın nerede çalacağı değiştirilemedi. Uygulamada ses başlatıp yeniden deneyin.", tw: "無法變更此應用程式的播放位置。請先在其中播放聲音，再試一次。", cs: "Nepodařilo se změnit, kde tato aplikace hraje. Spusťte v ní zvuk a zkuste to znovu.", ko: "이 앱이 재생되는 위치를 바꾸지 못했습니다. 앱에서 소리를 재생한 뒤 다시 시도하세요.").to_string()
+            });
         }
         refresh_async(true);
     });
 }
 
-/// The helper itself (`rust-settings.exe --audio-route probe|get <pid>|set <pid> <device-id>`):
-/// the only place the undocumented factory is called. Prints one line.
+/// The helper itself (`rust-settings.exe --audio-route probe|get <pid>|set <pid> <device-id>|set-mic <pid> <device-id>`):
+/// the only place the undocumented factory is called. `get` prints two
+/// lines, the persisted output then the persisted microphone (either may
+/// be empty: the app follows the default there).
 pub fn run_route_helper(args: &[String]) -> i32 {
     init();
     match args {
@@ -823,15 +1155,16 @@ pub fn run_route_helper(args: &[String]) -> i32 {
         }
         [cmd, pid] if cmd == "get" => match pid.parse::<u32>() {
             Ok(pid) => {
-                println!("{}", app_output(pid).unwrap_or_default());
+                println!("{}", app_endpoint(pid, false, 0).unwrap_or_default());
+                println!("{}", app_endpoint(pid, true, 0).unwrap_or_default());
                 0
             }
             Err(_) => 2,
         },
-        [cmd, pid, id] if cmd == "set" => match pid.parse::<u32>() {
+        [cmd, pid, id] if cmd == "set" || cmd == "set-mic" => match pid.parse::<u32>() {
             Ok(pid) => {
                 // "-" is the empty id (back to the default) on a command line
-                println!("{}", if set_app_output(pid, if id == "-" { "" } else { id }) { "ok" } else { "no" });
+                println!("{}", if set_app_endpoint(pid, if id == "-" { "" } else { id }, cmd == "set-mic") { "ok" } else { "no" });
                 0
             }
             Err(_) => 2,
@@ -854,12 +1187,52 @@ mod tests {
     #[test]
     fn device_ids_wrap_and_unwrap() {
         let raw = "{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}";
-        let wrapped = wrap_device(raw);
+        let wrapped = wrap_device(raw, false);
         assert_eq!(wrapped, r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
         assert_eq!(unwrap_device(&wrapped), raw);
-        assert_eq!(wrap_device(""), "");
-        assert_eq!(wrap_device(&wrapped), wrapped); // already persisted form
+        // the microphone flow wraps with the capture interface class
+        let mic = wrap_device(raw, true);
+        assert_eq!(mic, r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}#{2eef81be-33fa-4800-9670-1cd474972c3f}");
+        assert_eq!(unwrap_device(&mic), raw);
+        assert_eq!(wrap_device("", false), "");
+        assert_eq!(wrap_device(&wrapped, false), wrapped); // already persisted form
         assert_eq!(unwrap_device(raw), raw);
+    }
+
+    #[test]
+    fn routing_sets_every_role_including_communications() {
+        assert_eq!(ROUTE_ROLES, [0, 1, 2]); // eConsole, eMultimedia, eCommunications
+    }
+
+    #[test]
+    fn remembered_apps_parse_merge_and_round_trip() {
+        let known = parse_known("chrome.exe\tchrome\t0\nDiscord.exe\tDiscord\t1\nnot-an-exe\tnope\t0\nC:\\evil\\x.exe\tx\t0\nchrome.exe\tdupe\t1\n");
+        assert_eq!(known.len(), 2);
+        assert_eq!(known[0].exe, "chrome.exe");
+        assert!(known[1].mic);
+        assert_eq!(parse_known(&serialize_known(&known)), known);
+        // seeing an app again only turns its microphone flag on; a new app appends
+        let mut known = known;
+        assert!(!merge_known(&mut known, &[("chrome.exe".into(), "chrome".into(), false)]));
+        assert!(merge_known(&mut known, &[("chrome.exe".into(), "chrome".into(), true), ("Spotify.exe".into(), "Spotify".into(), false)]));
+        assert!(known[0].mic);
+        assert_eq!(known[2].exe, "spotify.exe");
+        // the list is capped, longest-remembered first out
+        let seen: Vec<(String, String, bool)> = (0..KNOWN_CAP + 5).map(|i| (format!("app{i}.exe"), format!("app{i}"), false)).collect();
+        assert!(merge_known(&mut known, &seen));
+        assert_eq!(known.len(), KNOWN_CAP);
+    }
+
+    #[test]
+    fn silent_rows_skip_live_apps_and_carry_the_running_pid() {
+        let known = parse_known("chrome.exe\tchrome\t0\nspotify.exe\tSpotify\t0\ndiscord.exe\tDiscord\t1\n");
+        let rows = silent_rows(&known, &["chrome.exe".to_string()], &[("spotify.exe".to_string(), 4242)]);
+        assert_eq!(rows.len(), 2);
+        let spotify = rows.iter().find(|r| r.exe == "spotify.exe").unwrap();
+        assert_eq!(spotify.pid, 4242); // running but silent: presettable
+        assert!(!spotify.session && !spotify.live && spotify.muted.is_none());
+        let discord = rows.iter().find(|r| r.exe == "discord.exe").unwrap();
+        assert_eq!(discord.pid, 0); // not running: the row says to open it first
     }
 
     #[test]
@@ -867,5 +1240,6 @@ mod tests {
         assert_eq!(run_route_helper(&[]), 2);
         assert_eq!(run_route_helper(&["get".into(), "x".into()]), 2);
         assert_eq!(run_route_helper(&["set".into(), "1".into()]), 2);
+        assert_eq!(run_route_helper(&["set-mic".into(), "1".into()]), 2);
     }
 }

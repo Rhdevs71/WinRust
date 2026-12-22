@@ -729,7 +729,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 // flat explorer rows: a hairline between them, a soft rounded
                 // highlight under the pointer, no card around the group
                 let first = i == 0 || is_head(i - 1);
-                if !first && !matches!(row, Row::Styles(_) | Row::Themes(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::Preview(1..)) {
+                if !first && !matches!(row, Row::Styles(_) | Row::Themes(_) | Row::Templates(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::DockPreview(_) | Row::Note(_) | Row::Preview(1..)) {
                     shape(mem, RECT { left: r.left + p(12), top: r.top, right: r.right - p(12), bottom: r.top + 1 }, t.sep, 0);
                 }
                 if hover == Some(i) {
@@ -865,23 +865,35 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         picture(mem, RECT { left: mid - w / 2, top: top + p(10), right: mid - w / 2 + w, bottom: top + p(10) + h }, rd(12), shown.clone());
                         RestoreDC(mem, sv);
                     }
-                    Row::Styles(k) | Row::Themes(k) | Row::Swatches(k) | Row::ThemePreview(k) => {
+                    Row::Note(s) => {
+                        text(mem, small, s, RECT { left: inner.left, right: inner.right, top: r.top - p(14), bottom: r.bottom - p(14) }, t.dim, DT_LEFT);
+                    }
+                    Row::Styles(_) | Row::Themes(_) | Row::Templates(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::DockPreview(_) => {
                         // drawn whole in each of its two rows, clipped to it
-                        let top = r.top - p(ROW_H * (*k % 2) as i32);
+                        let k = match row {
+                            Row::Themes(k) => *k,
+                            Row::Styles(k) | Row::Templates(k) | Row::Swatches(k) | Row::ThemePreview(k) | Row::DockPreview(k) => *k as u16,
+                            _ => 0,
+                        };
+                        let top = r.top - p(ROW_H * (k % 2) as i32);
                         let sv = SaveDC(mem);
                         IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
                         if matches!(row, Row::Swatches(_)) {
                             look::swatches(mem, RECT { top, ..r }, small, &t, a.dpi);
                         } else if matches!(row, Row::ThemePreview(_)) {
                             look::theme_preview(mem, RECT { top, ..r }, small, &t, a.dpi);
+                        } else if matches!(row, Row::DockPreview(_)) {
+                            look::dock_preview(mem, RECT { top, ..r }, small, &t, a.dpi);
                         } else {
                             let w = (r.right - r.left) / look::GALLERY_COLS as i32;
                             for c in 0..look::GALLERY_COLS {
                                 let x = r.left + w * c as i32;
                                 let card_r = RECT { left: x, top, right: x + w, bottom: top + p(ROW_H * 2) };
-                                let idx = *k as usize / 2 * look::GALLERY_COLS + c;
+                                let idx = k as usize / 2 * look::GALLERY_COLS + c;
                                 if matches!(row, Row::Themes(_)) {
                                     look::theme_card(mem, card_r, idx, small, &t, a.dpi);
+                                } else if matches!(row, Row::Templates(_)) {
+                                    look::template_card(mem, card_r, idx, small, &t, a.dpi);
                                 } else {
                                     look::card(mem, card_r, idx, small, &t, a.dpi);
                                 }
@@ -973,6 +985,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     Prompt::WeatherPlace => t!("Город для погоды", "Weather city", ja: "天気の都市", pt: "Cidade do tempo", zh: "天气城市", cs: "Město pro počasí", es: "Ciudad del tiempo", de: "Stadt für Wetter", fr: "Ville météo", tr: "Hava durumu şehri", tw: "天氣城市", ko: "날씨 도시").into(),
                     Prompt::CountdownDate => t!("Дата события (ГГГГ-ММ-ДД)", "Event date (YYYY-MM-DD)", ja: "イベントの日付 (YYYY-MM-DD)", pt: "Data do evento (AAAA-MM-DD)", zh: "事件日期 (YYYY-MM-DD)", cs: "Datum události (RRRR-MM-DD)", es: "Fecha del evento (AAAA-MM-DD)", de: "Ereignisdatum (JJJJ-MM-TT)", fr: "Date de l'événement (AAAA-MM-JJ)", tr: "Etkinlik tarihi (YYYY-AA-GG)", tw: "事件日期 (YYYY-MM-DD)", ko: "이벤트 날짜 (YYYY-MM-DD)").into(),
                     Prompt::CountdownLabel => t!("Название события", "Event name", ja: "イベント名", pt: "Nome do evento", zh: "事件名称", cs: "Název události", es: "Nombre del evento", de: "Ereignisname", fr: "Nom de l'événement", tr: "Etkinlik adı", tw: "事件名稱", ko: "이벤트 이름").into(),
+                    Prompt::TemplateName => t!("Название шаблона", "Template name", ja: "テンプレート名", pt: "Nome do modelo", zh: "模板名称", cs: "Název šablony", es: "Nombre de la plantilla", de: "Name der Vorlage", fr: "Nom du modèle", tr: "Şablon adı", tw: "範本名稱", ko: "템플릿 이름").into(),
                     Prompt::ThemeName => t!("Название темы", "Theme name", ja: "テーマ名", pt: "Nome do tema", zh: "主题名称", cs: "Název motivu", es: "Nombre del tema", de: "Name des Designs", fr: "Nom du thème", tr: "Tema adı", tw: "佈景主題名稱", ko: "테마 이름").into(),
                     Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称", cs: "Název skryté sítě", es: "Nombre de la red oculta", de: "Name des ausgeblendeten Netzwerks", fr: "Nom du réseau masqué", tr: "Gizli ağ adı", tw: "隱藏網路名稱", ko: "숨겨진 네트워크 이름").into(),
                     Prompt::Proxy(false) => t!("Адрес прокси (пусто: убрать)", "Proxy address (empty: remove)", ja: "プロキシのアドレス（空欄で削除）", pt: "Endereço do proxy (vazio: remover)", zh: "代理地址（留空：移除）", cs: "Adresa proxy (prázdné: odebrat)", es: "Dirección del proxy (vacío: quitar)", de: "Proxy-Adresse (leer: entfernen)", fr: "Adresse du proxy (vide : supprimer)", tr: "Proxy adresi (boş bırak: kaldır)", tw: "Proxy 位址（留空：移除）", ko: "프록시 주소(비우면 제거)").into(),

@@ -14,24 +14,6 @@ pub(super) fn write_denied_note() {
     note(t!("Этот параметр пока закрыт для записи: обновите и перезапустите панель задач WinRust.", "This setting cannot be written yet: update and restart the WinRust taskbar.", ja: "この設定はまだ書き込めません。WinRust タスクバーを更新して再起動してください。", pt: "Ainda não é possível gravar: atualize e reinicie a barra WinRust.", zh: "暂时无法写入：请更新并重启 WinRust 任务栏。", es: "Aún no se puede guardar: actualiza y reinicia la barra de WinRust.", de: "Noch nicht beschreibbar: WinRust-Taskleiste aktualisieren und neu starten.", fr: "Écriture impossible : mettez à jour et relancez la barre WinRust.", tr: "Henüz yazılamıyor: WinRust çubuğunu güncelleyip yeniden başlatın.", tw: "暫時無法寫入：請更新並重新啟動 WinRust 工作列。", ko: "아직 쓸 수 없습니다. WinRust 작업 표시줄을 업데이트하고 다시 시작하세요.").to_string());
 }
 
-/// The icons' variant and the rows of the bar's settings, `Op::Look(N)`.
-pub(super) fn bar_rows() -> Vec<Row> {
-    fn row(label: &str, value: fn() -> String, id: u8) -> Row {
-        Row::Cycle(label.into(), value(), Op::Look(id))
-    }
-    vec![
-        row(t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标", es: "Iconos de las apps", de: "App-Symbole", fr: "Icônes des applications", tr: "Uygulama simgeleri", tw: "應用程式圖示", ko: "앱 아이콘"), value::<7>, 7),
-        Row::Header(t!("Панель задач WinRust", "WinRust taskbar", ja: "WinRust タスクバー", pt: "Barra de tarefas WinRust", zh: "WinRust 任务栏", es: "Barra de WinRust", de: "WinRust-Taskleiste", fr: "Barre WinRust", tr: "WinRust görev çubuğu", tw: "WinRust 工作列", ko: "WinRust 작업 표시줄").into()),
-        row(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置", es: "Posición", tr: "Konum", tw: "位置", ko: "위치"), value::<0>, 0),
-        row(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏", es: "Ocultar la barra hasta que haga falta", de: "Leiste ausblenden, bis sie gebraucht wird", fr: "Masquer la barre jusqu’à ce qu’elle soit nécessaire", tr: "Gerekene kadar çubuğu gizle", tw: "不使用時自動隱藏工作列", ko: "필요할 때까지 작업 표시줄 숨기기"), value::<1>, 1),
-        row(t!("Размер панели", "Bar size", ja: "バーのサイズ", pt: "Tamanho da barra", zh: "任务栏大小", es: "Tamaño de la barra", de: "Größe der Leiste", fr: "Taille de la barre", tr: "Çubuk boyutu", tw: "工作列大小", ko: "작업 표시줄 크기"), value::<2>, 2),
-        row(t!("Размер значков", "Icon size", ja: "アイコンのサイズ", pt: "Tamanho dos ícones", zh: "图标大小", es: "Tamaño de los iconos", de: "Symbolgröße", fr: "Taille des icônes", tr: "Simge boyutu", tw: "圖示大小", ko: "아이콘 크기"), value::<3>, 3),
-        row(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", es: "Opacidad de la barra", de: "Deckkraft der Leiste", fr: "Opacité de la barre", tr: "Çubuk opaklığı", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), value::<4>, 4),
-        row(t!("Кнопки программ", "App buttons", ja: "アプリのボタン", pt: "Botões dos aplicativos", zh: "应用按钮", es: "Botones de las apps", de: "App-Schaltflächen", fr: "Boutons des applications", tr: "Uygulama düğmeleri", tw: "應用程式按鈕", ko: "앱 버튼"), value::<5>, 5),
-        row(t!("Кнопка Пуск", "Start button", ja: "スタート ボタン", pt: "Botão Iniciar", zh: "开始按钮", es: "Botón Inicio", de: "Start-Schaltfläche", fr: "Bouton Démarrer", tr: "Başlat düğmesi", tw: "「開始」按鈕", ko: "시작 버튼"), value::<6>, 6),
-    ]
-}
-
 fn value<const N: u8>() -> String {
     let (mut list, cur) = choices(N);
     cur.filter(|&i| i < list.len()).map(|i| list.swap_remove(i)).unwrap_or_default()
@@ -211,6 +193,147 @@ pub(super) unsafe fn card(dc: HDC, r: RECT, i: usize, font: isize, t: &Theme, dp
     }
 }
 
+
+/// One Template Style card in `r`: a little screen in the template's own
+/// colours — its menu bar, island and dock or bar where it puts them — its
+/// name under it, and a ring only when the desktop is exactly it.
+pub(super) unsafe fn template_card(dc: HDC, r: RECT, i: usize, font: isize, t: &Theme, dpi: i32) {
+    let snap = snapshot();
+    let Some(card) = snap.as_ref().and_then(|s| s.templates.get(i)) else { return };
+    let pal = card.pal;
+    let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
+    let corner = |v: i32| if card.square { 0 } else { p(v) * 2 };
+    let inset = |r: RECT, d: i32| RECT { left: r.left + d, top: r.top + d, right: r.right - d, bottom: r.bottom - d };
+    let view = RECT { left: r.left + p(8), top: r.top + p(8), right: r.right - p(8), bottom: r.top + p(76) };
+    unsafe {
+        if card.active {
+            draw::shape(dc, inset(view, -p(3)), t.accent, corner(11));
+            draw::shape(dc, inset(view, -p(1)), t.card, corner(9));
+        }
+        draw::shape(dc, view, pal.bg, corner(8));
+        let w = view.right - view.left - p(20);
+        let line = |top: i32, w: i32, h: i32, c: u32| draw::shape(dc, RECT { left: view.left + p(10), top: view.top + p(top), right: view.left + p(10) + w, bottom: view.top + p(top + h) }, c, corner(2));
+        if card.menu_bar {
+            draw::shape(dc, RECT { left: view.left, top: view.top, right: view.right, bottom: view.top + p(8) }, pal.active, corner(4));
+            draw::shape(dc, RECT { left: view.left + p(5), top: view.top + p(3), right: view.left + p(13), bottom: view.top + p(5) }, pal.text, p(2));
+            draw::shape(dc, RECT { left: view.right - p(13), top: view.top + p(3), right: view.right - p(5), bottom: view.top + p(5) }, pal.dim, p(2));
+        }
+        if card.island {
+            let cx = (view.left + view.right) / 2;
+            draw::shape(dc, RECT { left: cx - p(16), top: view.top + p(4), right: cx + p(16), bottom: view.top + p(13) }, pal.text, p(9));
+            draw::shape(dc, RECT { left: cx - p(10), top: view.top + p(7), right: cx - p(4), bottom: view.top + p(10) }, pal.accent, p(3));
+        }
+        line(18, w * 2 / 3, 6, pal.text);
+        line(29, w / 2, 4, pal.dim);
+        // the dock floats as a pill; the plain bar hugs the bottom edge
+        let bar = if card.dock {
+            RECT { left: view.left + p(14), top: view.bottom - p(19), right: view.right - p(14), bottom: view.bottom - p(5) }
+        } else {
+            RECT { left: view.left, top: view.bottom - p(14), right: view.right, bottom: view.bottom }
+        };
+        draw::shape(dc, bar, pal.active, if card.dock { p(14) } else { corner(3) });
+        for (k, c) in [pal.accent, pal.text, pal.dim, pal.line].into_iter().enumerate() {
+            let x = (bar.left + bar.right) / 2 - p(22) + p(12) * k as i32;
+            draw::shape(dc, RECT { left: x, top: bar.top + p(3), right: x + p(7), bottom: bar.bottom - p(3) }, c, corner(3));
+        }
+        let name = RECT { left: r.left, top: view.bottom + p(4), right: r.right, bottom: r.bottom };
+        draw::text(dc, font, &card.name, name, if card.active { t.fg } else { t.dim }, DT_CENTER);
+    }
+}
+
+/// The live dock preview: a little screen whose bar or dock follows the
+/// settings below it — its edge, size, icons, magnification, folder stacks,
+/// running mark and hiding — drawn from the snapshot, never from disk.
+pub(super) unsafe fn dock_preview(dc: HDC, r: RECT, font: isize, t: &Theme, dpi: i32) {
+    let snap = snapshot();
+    let Some(d) = snap.as_ref().map(|s| &s.dock) else { return };
+    let pal = d.pal;
+    let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
+    let view = RECT { left: r.left + p(16), top: r.top + p(6), right: r.right - p(16), bottom: r.bottom - p(6) };
+    unsafe {
+        draw::shape(dc, view, pal.bg, p(16));
+        // a window on the desktop, so the bar reads against something
+        let win = RECT { left: view.left + p(36), top: view.top + p(18), right: view.right - p(36), bottom: view.bottom - p(34) };
+        draw::shape(dc, win, pal.hover, p(12));
+        draw::shape(dc, RECT { left: win.left + p(12), top: win.top + p(10), right: win.left + p(90), bottom: win.top + p(16) }, pal.dim, p(3));
+        draw::shape(dc, RECT { left: win.left + p(12), top: win.top + p(22), right: win.left + p(60), bottom: win.top + p(27) }, pal.line, p(3));
+        if d.menu_bar && d.side == st::Side::Bottom {
+            draw::shape(dc, RECT { left: view.left, top: view.top, right: view.right, bottom: view.top + p(11) }, pal.active, p(6));
+            draw::shape(dc, RECT { left: view.left + p(8), top: view.top + p(4), right: view.left + p(20), bottom: view.top + p(7) }, pal.text, p(2));
+            draw::shape(dc, RECT { left: view.right - p(20), top: view.top + p(4), right: view.right - p(8), bottom: view.top + p(7) }, pal.dim, p(2));
+        }
+        // the bar or dock itself, on its edge; a hiding one is a ghost with
+        // a small arrow toward the edge it returns from
+        let thick = p(14 + d.bar_size as i32 * 5);
+        let ghost = d.autohide != st::AutoHide::Off;
+        let bar_color = if ghost { pal.line } else { pal.active };
+        let icons = [pal.accent, pal.text, pal.dim, pal.accent, pal.text, pal.dim];
+        let icon = p(7 + (d.icon_size as i32 - 40) / 6);
+        let bar = match d.side {
+            st::Side::Bottom if d.dock || d.floating => {
+                let w = p(46) + icon * 7;
+                let cx = (view.left + view.right) / 2;
+                RECT { left: cx - w / 2, top: view.bottom - thick - p(6), right: cx + w / 2, bottom: view.bottom - p(6) }
+            }
+            st::Side::Bottom => RECT { left: view.left, top: view.bottom - thick, right: view.right, bottom: view.bottom },
+            st::Side::Top => RECT { left: view.left, top: view.top, right: view.right, bottom: view.top + thick },
+            st::Side::Left => RECT { left: view.left, top: view.top, right: view.left + thick, bottom: view.bottom },
+            st::Side::Right => RECT { left: view.right - thick, top: view.top, right: view.right, bottom: view.bottom },
+        };
+        draw::shape(dc, bar, bar_color, if d.dock || d.floating { thick } else { p(4) });
+        let vertical = matches!(d.side, st::Side::Left | st::Side::Right);
+        let span = if vertical { bar.bottom - bar.top } else { bar.right - bar.left };
+        let step = icon + p(7);
+        let total = step * icons.len() as i32;
+        let start = if d.align_left && !vertical && !d.dock { p(12) } else { (span - total) / 2 };
+        for (k, c) in icons.into_iter().enumerate() {
+            // magnification: the middle icon and its neighbours grow
+            let grow = if d.magnification {
+                match k { 2 => p(5), 1 | 3 => p(2), _ => 0 }
+            } else {
+                0
+            };
+            let size = icon + grow;
+            let along = start + step * k as i32 - grow / 2;
+            let across = (thick - size) / 2 - grow / 2;
+            let cell = if vertical {
+                RECT { left: bar.left + across, top: bar.top + along, right: bar.left + across + size, bottom: bar.top + along + size }
+            } else {
+                RECT { left: bar.left + along, top: bar.top + across, right: bar.left + along + size, bottom: bar.top + across + size }
+            };
+            draw::shape(dc, cell, c, p(5));
+            // the running mark under the first three, in its chosen shape
+            if k < 3 && d.indicator != 3 && !vertical {
+                let cx = (cell.left + cell.right) / 2;
+                let (w, h) = match d.indicator { 1 => (p(3), p(3)), 2 => (size, p(2)), _ => (p(9), p(3)) };
+                draw::shape(dc, RECT { left: cx - w / 2, top: bar.bottom - h - p(1), right: cx + w / 2, bottom: bar.bottom - p(1) }, pal.accent, h);
+            }
+        }
+        if d.stacks && !vertical {
+            // a folder stack at the dock's right end: three fanned cards
+            let x = bar.right - p(30);
+            for k in 0..3 {
+                let lift = p(k * 3);
+                draw::shape(dc, RECT { left: x + p(k * 4), top: bar.top + p(3) - lift, right: x + p(k * 4) + icon, bottom: bar.top + p(3) - lift + icon }, if k == 2 { pal.accent } else { pal.dim }, p(5));
+            }
+        }
+        if ghost {
+            // an arrow at the edge the bar returns from
+            let cx = (view.left + view.right) / 2;
+            let (x, y) = match d.side {
+                st::Side::Top => (cx, view.top + thick + p(4)),
+                st::Side::Left => (view.left + thick + p(4), (view.top + view.bottom) / 2),
+                st::Side::Right => (view.right - thick - p(10), (view.top + view.bottom) / 2),
+                st::Side::Bottom => (cx, view.bottom - thick - p(12)),
+            };
+            draw::shape(dc, RECT { left: x - p(7), top: y, right: x + p(7), bottom: y + p(3) }, pal.accent, p(3));
+            draw::shape(dc, RECT { left: x - p(2), top: y - p(4), right: x + p(2), bottom: y + p(7) }, pal.accent, p(3));
+        }
+        let _ = font;
+        let _ = t;
+    }
+}
+
 /// The colour circles, a ring around the user's own ones.
 pub(super) unsafe fn swatches(dc: HDC, r: RECT, font: isize, t: &Theme, dpi: i32) {
     let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
@@ -255,6 +378,8 @@ pub(super) struct Snapshot {
     preview_name: String,
     radius: u8,
     opacity: u8,
+    templates: Vec<personal::TemplateCard>,
+    dock: personal::DockPreview,
 }
 
 thread_local! {
@@ -278,6 +403,8 @@ pub(super) fn build_snapshot() -> Snapshot {
         preview_name: theme_file::active().map_or_else(|| st::style().title().to_string(), |th| th.name),
         radius: st::corner_radius(),
         opacity: st::bar_opacity(),
+        templates: personal::template_cards(),
+        dock: personal::dock_preview(),
         themes,
     }
 }
@@ -479,7 +606,9 @@ fn interval_text(secs: u32) -> String {
 }
 
 /// Cards the gallery shows at most; the list under it reaches the rest.
-pub(super) const THEME_GALLERY_MAX: usize = 24;
+/// Every theme gets a card (512 themes + the no-theme card): the gallery is
+/// the one theme picker, there is no second dropdown for a long collection.
+pub(super) const THEME_GALLERY_MAX: usize = 513;
 
 /// One theme card: a little screen in the theme's own colours, its name under it, a ring
 /// around the active one. Card 0 is "no theme" (the plain style).
@@ -529,7 +658,7 @@ pub(super) unsafe fn theme_card(dc: HDC, r: RECT, i: usize, font: isize, t: &The
 }
 
 /// A click on the theme gallery's row `slot`: apply that theme at once (card 0 clears it).
-pub(super) fn pick_theme(x: i32, left: i32, right: i32, slot: u8) {
+pub(super) fn pick_theme(x: i32, left: i32, right: i32, slot: u16) {
     let card = column(x, left, right, GALLERY_COLS).map(|c| slot as usize / 2 * GALLERY_COLS + c);
     let Some(i) = card.filter(|&i| i < THEME_GALLERY_MAX) else { return };
     forget_theme_cache();
@@ -558,31 +687,66 @@ pub(super) fn export_theme_downloads() {
     }
 }
 
-/// The theme section of Personalization: pick a theme, preview it, tune it, keep it.
+/// The theme gallery of the Theme page: pick a theme (card 0 is the plain
+/// style, "style only"), preview it, tune its corners and the bar's opacity.
+/// This is the one place a theme is chosen; there is no second dropdown.
 pub(super) fn theme_rows() -> Vec<Row> {
     fn cycle(label: &str, id: u8) -> Row {
         // the value is read live through choices(), like the bar rows
-        Row::Cycle(label.into(), match id { 8 => value::<8>(), 9 => value::<9>(), _ => value::<4>() }, Op::Look(id))
+        Row::Cycle(label.into(), match id { 9 => value::<9>(), _ => value::<4>() }, Op::Look(id))
     }
-    // the gallery: one card per theme (plus "no theme"), a click applies it at once; the list
-    // below stays for a long user collection the cards would flood
     let cards = (theme_file::all_themes().len().min(512) + 1).min(THEME_GALLERY_MAX);
     let mut rows = vec![
         Row::Header(t!("Темы", "Themes", ja: "テーマ", pt: "Temas", zh: "主题", cs: "Motivy", es: "Temas", de: "Designs", fr: "Thèmes", tr: "Temalar", tw: "佈景主題", ko: "테마").into()),
     ];
-    rows.extend((0..(cards.div_ceil(GALLERY_COLS) * 2) as u8).map(Row::Themes));
+    rows.extend((0..(cards.div_ceil(GALLERY_COLS) * 2) as u16).map(Row::Themes));
     rows.extend([
-        cycle(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", tw: "佈景主題", ko: "테마"), 8),
         Row::ThemePreview(0),
         Row::ThemePreview(1),
         cycle(t!("Скругление углов", "Corner rounding", ja: "角の丸み", pt: "Arredondamento dos cantos", zh: "圆角", cs: "Zaoblení rohů", es: "Redondeo de esquinas", de: "Eckenrundung", fr: "Arrondi des coins", tr: "Köşe yuvarlaklığı", tw: "圓角", ko: "모서리 둥글기"), 9),
         cycle(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", cs: "Neprůhlednost panelu", es: "Opacidad de la barra", de: "Deckkraft der Leiste", fr: "Opacité de la barre", tr: "Çubuk opaklığı", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), 4),
-        Row::Item(t!("Сохранить как свою тему…", "Save as my theme…", ja: "自分のテーマとして保存…", pt: "Salvar como meu tema…", zh: "另存为我的主题…", cs: "Uložit jako můj motiv…", es: "Guardar como mi tema…", de: "Als eigenes Design speichern …", fr: "Enregistrer comme mon thème…", tr: "Kendi temam olarak kaydet…", tw: "另存為我的佈景主題…", ko: "내 테마로 저장…").into(), String::new(), Cmd::SaveTheme),
-        Row::Item(t!("Экспортировать в «Загрузки»", "Export to Downloads", ja: "ダウンロードにエクスポート", pt: "Exportar para Downloads", zh: "导出到下载", cs: "Exportovat do Stažených", es: "Exportar a Descargas", de: "In Downloads exportieren", fr: "Exporter dans Téléchargements", tr: "İndirilenler klasörüne aktar", tw: "匯出到下載", ko: "다운로드로 내보내기").into(), ".wrtheme".into(), Cmd::ExportThemeDownloads),
-        Row::Item(t!("Экспортировать тему…", "Export theme…", ja: "テーマをエクスポート…", pt: "Exportar tema…", zh: "导出主题…", cs: "Exportovat motiv…", es: "Exportar tema…", de: "Design exportieren …", fr: "Exporter le thème…", tr: "Temayı aktar…", tw: "匯出佈景主題…", ko: "테마 내보내기…").into(), String::new(), Cmd::ExportTheme),
-        Row::Item(t!("Импортировать тему…", "Import theme…", ja: "テーマをインポート…", pt: "Importar tema…", zh: "导入主题…", cs: "Importovat motiv…", es: "Importar tema…", de: "Design importieren …", fr: "Importer un thème…", tr: "Tema aktar…", tw: "匯入佈景主題…", ko: "테마 가져오기…").into(), String::new(), Cmd::ImportTheme),
-        Row::Item(t!("Сбросить тему", "Reset theme", ja: "テーマをリセット", pt: "Redefinir tema", zh: "重置主题", cs: "Obnovit motiv", es: "Restablecer tema", de: "Design zurücksetzen", fr: "Réinitialiser le thème", tr: "Temayı sıfırla", tw: "重設佈景主題", ko: "테마 초기화").into(), String::new(), Cmd::ResetTheme),
     ]);
+    rows
+}
+
+thread_local! {
+    /// Whether the Theme page's rare rows are unfolded. The page is built on
+    /// a background thread, so the window hands its choice over before the
+    /// read starts (input::load_pers_async), like the display choices.
+    static THEME_ADVANCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_theme_advanced(on: bool) {
+    THEME_ADVANCED.set(on);
+}
+
+/// The Theme page's rare rows, folded under one "Advanced" row at the bottom:
+/// saving, exporting, importing and resetting a theme.
+pub(super) fn advanced_rows() -> Vec<Row> {
+    let open = THEME_ADVANCED.get();
+    let mut rows = vec![Row::Item(
+        t!("Дополнительно", "Advanced", ja: "詳細設定", pt: "Avançado", zh: "高级", cs: "Pokročilé", es: "Avanzado", de: "Erweitert", fr: "Avancé", tr: "Gelişmiş", tw: "進階", ko: "고급").into(),
+        if open {
+            t!("скрыть", "hide", ja: "非表示", pt: "ocultar", zh: "隐藏", cs: "skrýt", es: "ocultar", de: "ausblenden", fr: "masquer", tr: "gizle", tw: "隱藏", ko: "숨기기").into()
+        } else {
+            t!("показать", "show", ja: "表示", pt: "mostrar", zh: "显示", cs: "zobrazit", es: "mostrar", de: "anzeigen", fr: "afficher", tr: "göster", tw: "顯示", ko: "표시").into()
+        },
+        Cmd::ToggleThemeAdvanced,
+    )];
+    if open {
+        // fine tuning under the templates: one colour theme or one bar
+        // style on its own, for a desktop that is deliberately mixed
+        rows.extend(theme_rows());
+        rows.push(Row::Header(t!("Стиль WinRust", "WinRust style", ja: "WinRust のスタイル", pt: "Estilo WinRust", zh: "WinRust 风格", cs: "Styl WinRust", es: "Estilo WinRust", de: "WinRust-Stil", fr: "Style WinRust", tr: "WinRust stili", tw: "WinRust 風格", ko: "WinRust 스타일").into()));
+        rows.extend((0..GALLERY_SLOTS).map(Row::Styles));
+        rows.extend([
+            Row::Item(t!("Сохранить как свою тему…", "Save as my theme…", ja: "自分のテーマとして保存…", pt: "Salvar como meu tema…", zh: "另存为我的主题…", cs: "Uložit jako můj motiv…", es: "Guardar como mi tema…", de: "Als eigenes Design speichern …", fr: "Enregistrer comme mon thème…", tr: "Kendi temam olarak kaydet…", tw: "另存為我的佈景主題…", ko: "내 테마로 저장…").into(), String::new(), Cmd::SaveTheme),
+            Row::Item(t!("Экспортировать в «Загрузки»", "Export to Downloads", ja: "ダウンロードにエクスポート", pt: "Exportar para Downloads", zh: "导出到下载", cs: "Exportovat do Stažených", es: "Exportar a Descargas", de: "In Downloads exportieren", fr: "Exporter dans Téléchargements", tr: "İndirilenler klasörüne aktar", tw: "匯出到下載", ko: "다운로드로 내보내기").into(), ".wrtheme".into(), Cmd::ExportThemeDownloads),
+            Row::Item(t!("Экспортировать тему…", "Export theme…", ja: "テーマをエクスポート…", pt: "Exportar tema…", zh: "导出主题…", cs: "Exportovat motiv…", es: "Exportar tema…", de: "Design exportieren …", fr: "Exporter le thème…", tr: "Temayı aktar…", tw: "匯出佈景主題…", ko: "테마 내보내기…").into(), String::new(), Cmd::ExportTheme),
+            Row::Item(t!("Импортировать тему…", "Import theme…", ja: "テーマをインポート…", pt: "Importar tema…", zh: "导入主题…", cs: "Importovat motiv…", es: "Importar tema…", de: "Design importieren …", fr: "Importer un thème…", tr: "Tema aktar…", tw: "匯入佈景主題…", ko: "테마 가져오기…").into(), String::new(), Cmd::ImportTheme),
+            Row::Item(t!("Сбросить тему", "Reset theme", ja: "テーマをリセット", pt: "Redefinir tema", zh: "重置主题", cs: "Obnovit motiv", es: "Restablecer tema", de: "Design zurücksetzen", fr: "Réinitialiser le thème", tr: "Temayı sıfırla", tw: "重設佈景主題", ko: "테마 초기화").into(), String::new(), Cmd::ResetTheme),
+        ]);
+    }
     rows
 }
 

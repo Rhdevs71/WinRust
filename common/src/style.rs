@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, RegisterWindowMessageW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, HWND_BROADCAST, MSGFLT_ALLOW, PostMessageW, RegisterWindowMessageW};
 
 mod windows_looks;
 pub use windows_looks::{WindowsLooks, following_windows, refresh_windows_look, set_windows_looks, windows_looks};
@@ -313,6 +313,17 @@ pub fn broadcast() {
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }
 
+/// Lets an elevated window (the bar) receive the look broadcast from an
+/// unelevated one (Settings): UIPI drops posted messages across integrity
+/// levels unless the receiver allows this exact message, as the shortcuts
+/// broadcast already does. Without it a preset written by Settings only
+/// reached the bar through the slow polling fallbacks.
+pub fn allow_broadcast(hwnd: *mut core::ffi::c_void) {
+    if !hwnd.is_null() {
+        unsafe { ChangeWindowMessageFilterEx(hwnd as _, msg(), MSGFLT_ALLOW, std::ptr::null_mut()) };
+    }
+}
+
 /// The bar hides when the pointer is away and comes back at the screen edge: never, only while the window in front
 /// is in its way, or always (#458). autohide.txt holds 0, 2 or 1.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -353,8 +364,12 @@ pub fn floating() -> bool {
     FLOATING.get(|| false)
 }
 
+pub fn try_set_floating(on: bool) -> io::Result<()> {
+    FLOATING.set(on)
+}
+
 pub fn set_floating(on: bool) {
-    let _ = FLOATING.set(on);
+    let _ = try_set_floating(on);
 }
 
 static ALIGN_LEFT: Flag = Flag::new("align-left.txt");

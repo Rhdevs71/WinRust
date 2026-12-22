@@ -2,6 +2,9 @@
 //! ZIP packing (files compressed on all cores, by our own deflate) and unpacking ZIP / 7z. Progress shows in the status line (`status_text`),
 //! the end comes to the window as WM_JOB. Jobs run one at a time (the disk is the bottleneck, parallel jobs only
 //! thrash it); later jobs wait in a queue where each can be paused, resumed or cancelled on its own (Fase 6).
+//! The running (or first waiting) job is also published for the topbar's Dynamic Island
+//! (`%APPDATA%\WinRust\island-filejob.txt`, one `kind|title|pct|until_unix_ms` line, pct empty while
+//! the percent is not known yet), written only when it changes or its deadline nears.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -14,8 +17,31 @@ use std::{
 use winrust_common::{t, tf};
 use super::undo::UndoAction;
 
+/// What a job does, as the Dynamic Island names it. Delete covers the bin jobs too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobKind {
+    Copy,
+    Move,
+    Delete,
+    Pack,
+    Extract,
+}
+
+impl JobKind {
+    fn tag(self) -> &'static str {
+        match self {
+            JobKind::Copy => "copy",
+            JobKind::Move => "move",
+            JobKind::Delete => "delete",
+            JobKind::Pack => "pack",
+            JobKind::Extract => "extract",
+        }
+    }
+}
+
 pub struct Progress {
     pub id: u64,
+    pub kind: JobKind,
     pub what: String, // "Copying", "Packing x.zip"...
     pub current: Mutex<String>, // the file being worked on now
     pub files: Arc<AtomicU64>,
@@ -30,9 +56,9 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn new(id: u64, what: String) -> Arc<Progress> {
+    fn new(id: u64, kind: JobKind, what: String) -> Arc<Progress> {
         Arc::new(Progress {
-            id, what, current: Mutex::new(String::new()),
+            id, kind, what, current: Mutex::new(String::new()),
             files: Arc::new(0.into()), total_files: Arc::new(0.into()),
             bytes: 0.into(), total_bytes: 0.into(),
             cancel: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)),
@@ -81,6 +107,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 struct Queued {
     id: u64,
     h: isize,
+    kind: JobKind,
     what: String,
     paused: bool,
     f: Box<dyn FnOnce(&Progress) -> Result<JobProduct, JobError> + Send>,
@@ -189,6 +216,66 @@ pub fn progress() -> Option<Snapshot> {
     })
 }
 
+/// A job title as one field of the island activity line: no separators, no newlines, bounded.
+fn island_name(name: &str) -> String {
+    name.chars().map(|c| if matches!(c, '|' | '\r' | '\n') { ' ' } else { c }).take(160).collect::<String>().trim().to_string()
+}
+
+/// The island line for one job: `kind|title|pct|until_unix_ms`, the title naming the work and the
+/// file it is on, a pause and the queue behind it; pct empty while no percent is known yet (the
+/// island shows its loading segment then). Pure apart from the texts.
+fn island_line(kind: JobKind, what: &str, current: &str, pct: Option<u32>, paused: bool, queued: usize, until_unix_ms: u64) -> String {
+    let mut title = what.to_string();
+    if !current.is_empty() && !what.contains(current) {
+        title += &format!(" \u{00B7} {current}");
+    }
+    if paused {
+        title += &format!(" \u{00B7} {}", t!("пауза", "Paused", ja: "一時停止中", pt: "Pausado", zh: "已暂停", cs: "Pozastaveno", es: "En pausa", de: "Angehalten", fr: "En pause", tr: "Duraklatıldı", tw: "已暫停", ko: "일시 중지됨"));
+    }
+    if queued > 0 {
+        title += &format!(" \u{00B7} {}", tf!("в очереди: {}", "{} in queue", ja: "キューに {}", pt: "{} na fila", zh: "队列中 {} 个", cs: "{} ve frontě", es: "{} en cola", de: "{} in der Warteschlange", fr: "{} en file", tr: "kuyrukta {}", tw: "佇列中 {} 個", ko: "대기 중 {}개", queued));
+    }
+    let pct = pct.map_or_else(String::new, |p| p.min(100).to_string());
+    format!("{}|{}|{pct}|{until_unix_ms}", kind.tag(), island_name(&title))
+}
+
+/// Publishes the running job (else the first waiting one) for the Dynamic Island, or the empty line
+/// when nothing runs or waits. The ticker (and the progress dialog, for a paused queue with no
+/// ticker) calls this a few times a second, so the
+/// file is written only when the line itself changed (kind, title or percent) — plus a renewal
+/// shortly before its 15 s deadline, so a paused job does not expire off the island.
+pub(super) fn publish_island() {
+    static LAST: Mutex<Option<(String, u64)>> = Mutex::new(None); // (signature without the deadline, deadline)
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let queued = QUEUE.lock().unwrap().len();
+    let line = if let Some(p) = JOB.lock().unwrap().as_ref() {
+        let (b, tb, f, tf) = (p.bytes.load(Relaxed), p.total_bytes.load(Relaxed), p.files.load(Relaxed), p.total_files.load(Relaxed));
+        // no total yet (still walking the tree, unpacking a 7z): the percent is honestly unknown
+        let pct = if tb > 0 { Some((b * 100 / tb).min(100) as u32) } else if tf > 0 && f > 0 { Some((f * 100 / tf).min(100) as u32) } else { None };
+        let current = p.current.lock().ok().map(|s| s.clone()).unwrap_or_default();
+        island_line(p.kind, &p.what, &current, pct, p.is_paused(), queued, now + 15_000)
+    } else if let Some(q) = QUEUE.lock().unwrap().front() {
+        island_line(q.kind, &q.what, "", None, q.paused, queued - 1, now + 15_000)
+    } else {
+        String::new()
+    };
+    let sig = line.rsplit_once('|').map_or_else(String::new, |(s, _)| s.to_string());
+    {
+        let mut last = LAST.lock().unwrap();
+        if let Some((old_sig, until)) = last.as_ref() {
+            if *old_sig == sig && (sig.is_empty() || now + 5_000 < *until) {
+                return; // unchanged and nowhere near expiring: no write
+            }
+        }
+        *last = Some((sig, now + 15_000));
+    }
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let dir = PathBuf::from(appdata).join("WinRust");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("island-filejob.txt"), line);
+    }
+}
+
 /// Asks the running job to stop (copy/move, delete, pack, unpack). Half-made files or archives are cleaned up.
 /// With nothing running, the first waiting job is dropped from the queue instead.
 pub fn cancel() {
@@ -199,6 +286,7 @@ pub fn cancel() {
     if QUEUE.lock().unwrap().pop_front().is_some() {
         LAST_CANCELLED.store(true, Relaxed);
     }
+    publish_island();
 }
 
 /// Cancels one job by id: the running one stops at its next step, a waiting one leaves the queue.
@@ -212,6 +300,7 @@ pub fn cancel_job(id: u64) {
     if QUEUE.lock().unwrap().len() != before {
         LAST_CANCELLED.store(true, Relaxed);
     }
+    publish_island();
 }
 
 /// Whether the last finished job stopped because it was cancelled.
@@ -234,6 +323,8 @@ pub fn set_job_paused(id: u64, on: bool) {
                 p.paused_total_ms.fetch_add(elapsed.saturating_sub(at), Relaxed);
                 p.paused_at_ms.store(0, Relaxed);
             }
+            drop(j); // publish_island takes the job lock itself
+            publish_island();
             return;
         }
     }
@@ -243,6 +334,7 @@ pub fn set_job_paused(id: u64, on: bool) {
     if !on {
         pump();
     }
+    publish_island();
 }
 
 /// Flips pause on one job and returns its new state.
@@ -293,10 +385,11 @@ impl From<String> for JobError {
 /// Queues `f` as a job and starts it at once when nothing else runs. Its error and undo
 /// record are posted to `h` as WM_JOB (wp = Box<JobDone>) when it finishes. Always accepted:
 /// a second copy/delete/pack waits in the queue instead of being refused or racing the disk.
-fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<JobProduct, JobError> + Send + 'static) -> bool {
+fn spawn(h: isize, kind: JobKind, what: String, f: impl FnOnce(&Progress) -> Result<JobProduct, JobError> + Send + 'static) -> bool {
     let id = NEXT_ID.fetch_add(1, Relaxed);
-    QUEUE.lock().unwrap().push_back(Queued { id, h, what: what.clone(), paused: false, f: Box::new(f) });
+    QUEUE.lock().unwrap().push_back(Queued { id, h, kind, what: what.clone(), paused: false, f: Box::new(f) });
     unsafe { super::progress::show(&what); } // the progress dialog reads the queue on its own timer
+    publish_island();
     pump();
     true
 }
@@ -323,8 +416,8 @@ fn pump() {
 }
 
 fn start(job: Queued) {
-    let Queued { id, h, what, f, .. } = job;
-    let p = Progress::new(id, what);
+    let Queued { id, h, kind, what, f, .. } = job;
+    let p = Progress::new(id, kind, what);
     LAST_CANCELLED.store(false, Relaxed);
     *JOB.lock().unwrap() = Some(p.clone());
     let ticker = std::thread::spawn({
@@ -333,6 +426,7 @@ fn start(job: Queued) {
             // repaint the status line a few times a second while this job runs
             while JOB.lock().unwrap().as_ref().is_some_and(|j| j.id == p.id) {
                 unsafe { super::ui::status_dirty(h as _) };
+                publish_island(); // throttled inside: a write only on change or a nearing deadline
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             drop(p);
@@ -342,6 +436,7 @@ fn start(job: Queued) {
         let r = f(&p);
         LAST_CANCELLED.store(p.cancelled(), Relaxed);
         *JOB.lock().unwrap() = None;
+        publish_island(); // the island lets go of this job before the next one starts
         RUNNING.store(false, Relaxed);
         let _ = ticker.join();
         let (err, undo, invalidate_undo) = match r {
@@ -579,8 +674,8 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
 /// Copies `from` into `to` (names that exist there get " (2)"); `then_delete` = a move across drives: the sources go away
 /// only when every file arrived.
 pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, then_delete: bool) -> bool {
-    let what = if then_delete { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製") }.to_string();
-    spawn(h, what, move |p| {
+    let what = if then_delete { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动", cs: "Přesouvání", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", ko: "이동 중") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制", cs: "Kopírování", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製", ko: "복사 중") }.to_string();
+    spawn(h, if then_delete { JobKind::Move } else { JobKind::Copy }, what, move |p| {
         let pairs = match copy_now(&from, &to, then_delete, p).map_err(|(message, invalidate_undo)| JobError { message, invalidate_undo })? {
             Copied::Done(pairs) => pairs,
             Copied::Cancelled => return Ok(JobProduct::Invalidate), // the destination was rolled back, the list just refreshes
@@ -725,8 +820,8 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
 /// on several threads (big ones first), then the empty folders are removed deepest-first. Folder links are removed
 /// as links, never followed. Used for permanent deletes of large trees.
 pub fn delete(h: isize, from: Vec<PathBuf>) -> bool {
-    let what = t!("Удаление", "Deleting", ja: "削除中", pt: "Excluindo", zh: "正在删除", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除").to_string();
-    spawn(h, what, move |p| {
+    let what = t!("Удаление", "Deleting", ja: "削除中", pt: "Excluindo", zh: "正在删除", cs: "Mazání", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除", ko: "삭제 중").to_string();
+    spawn(h, JobKind::Delete, what, move |p| {
         let mut entries = vec![];
         for src in &from {
             if !p.wait() { return Ok(JobProduct::Invalidate); }
@@ -788,8 +883,8 @@ pub fn delete(h: isize, from: Vec<PathBuf>) -> bool {
 /// WM_JOB to the bin window when done so it reloads. A cancelled item keeps its `$I` file, so what
 /// is left stays listed and can be deleted again.
 pub fn purge_bin(h: isize, items: Vec<super::recycle::Item>, emptying: bool) -> bool {
-    let what = if emptying { t!("Очистка корзины", "Emptying the Recycle Bin", ja: "ごみ箱を空にしています", pt: "Esvaziando a Lixeira", zh: "正在清空回收站", es: "Vaciando la Papelera de reciclaje", de: "Papierkorb wird geleert", fr: "Vidage de la Corbeille", tr: "Geri Dönüşüm Kutusu boşaltılıyor", tw: "正在清理資源回收筒") } else { t!("Удаление", "Deleting", ja: "削除中", pt: "Excluindo", zh: "正在删除", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除") }.to_string();
-    spawn(h, what, move |p| {
+    let what = if emptying { t!("Очистка корзины", "Emptying the Recycle Bin", ja: "ごみ箱を空にしています", pt: "Esvaziando a Lixeira", zh: "正在清空回收站", cs: "Vysypávání koše", es: "Vaciando la Papelera de reciclaje", de: "Papierkorb wird geleert", fr: "Vidage de la Corbeille", tr: "Geri Dönüşüm Kutusu boşaltılıyor", tw: "正在清理資源回收筒", ko: "휴지통 비우는 중") } else { t!("Удаление", "Deleting", ja: "削除中", pt: "Excluindo", zh: "正在删除", cs: "Mazání", es: "Eliminando", de: "Löschen", fr: "Suppression", tr: "Siliniyor", tw: "正在刪除", ko: "삭제 중") }.to_string();
+    spawn(h, JobKind::Delete, what, move |p| {
         p.total_files.store(items.len() as u64, Relaxed);
         p.total_bytes.store(items.iter().map(|i| i.size).sum(), Relaxed);
         let mut errors: Vec<String> = vec![];
@@ -824,8 +919,8 @@ pub fn purge_bin(h: isize, items: Vec<super::recycle::Item>, emptying: bool) -> 
 /// Delete to the Recycle Bin on a background thread, so a huge folder never freezes the file manager. The shell's
 /// IFileOperation runs in its own apartment; the undo record is built from the items the shell reports.
 pub fn recycle_delete(h: isize, from: Vec<PathBuf>) -> bool {
-    let what = t!("Удаление в корзину", "Deleting to the Recycle Bin", ja: "ごみ箱へ削除中", pt: "Excluindo para a Lixeira", zh: "正在删除到回收站", es: "Eliminando a la Papelera de reciclaje", de: "In den Papierkorb löschen", fr: "Suppression vers la Corbeille", tr: "Geri Dönüşüm Kutusuna siliniyor", tw: "正在刪除至資源回收筒").to_string();
-    spawn(h, what, move |p| {
+    let what = t!("Удаление в корзину", "Deleting to the Recycle Bin", ja: "ごみ箱へ削除中", pt: "Excluindo para a Lixeira", zh: "正在删除到回收站", cs: "Mazání do koše", es: "Eliminando a la Papelera de reciclaje", de: "In den Papierkorb löschen", fr: "Suppression vers la Corbeille", tr: "Geri Dönüşüm Kutusuna siliniyor", tw: "正在刪除至資源回收筒", ko: "휴지통으로 삭제 중").to_string();
+    spawn(h, JobKind::Delete, what, move |p| {
         super::sh::init(); // the shell's file operation needs an STA of its own
         // the cancel / pause flags and item counters are shared with the shell's progress sink: Cancel returns E_ABORT
         // between items, Pause blocks the callback, and UpdateProgress feeds the dialog's item percentage
@@ -857,8 +952,8 @@ pub fn recycle_delete(h: isize, from: Vec<PathBuf>) -> bool {
 const PAR_MAX: u64 = 64 << 20;
 
 pub fn zip(h: isize, from: Vec<PathBuf>, dest: PathBuf) -> bool {
-    let what = tf!("Упаковка {}", "Packing {}", ja: "{} を圧縮中", pt: "Compactando {}", zh: "正在压缩 {}", es: "Comprimiendo {}", de: "{} wird gepackt", fr: "Création de l’archive {}", tr: "{} paketleniyor", tw: "正在壓縮 {}", dest.file_name().unwrap_or_default().to_string_lossy());
-    spawn(h, what, move |p| {
+    let what = tf!("Упаковка {}", "Packing {}", ja: "{} を圧縮中", pt: "Compactando {}", zh: "正在压缩 {}", cs: "Balení {}", es: "Comprimiendo {}", de: "{} wird gepackt", fr: "Création de l’archive {}", tr: "{} paketleniyor", tw: "正在壓縮 {}", ko: "{} 압축 중", dest.file_name().unwrap_or_default().to_string_lossy());
+    spawn(h, JobKind::Pack, what, move |p| {
         let r = zip_now(&from, &dest, p).inspect_err(|_| _ = fs::remove_file(&dest));
         if p.cancelled() { return Ok(JobProduct::None); }
         r.map(|_| JobProduct::Invalidate).map_err(Into::into)
@@ -937,8 +1032,8 @@ pub fn is_archive(p: &Path) -> bool {
 
 /// Unpacks each archive into a new folder named after it, next to it.
 pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
-    let what = tf!("Распаковка {}", "Extracting {}", ja: "{} を展開中", pt: "Extraindo {}", zh: "正在解压 {}", es: "Extrayendo {}", de: "{} wird entpackt", fr: "Extraction de {}", tr: "{} çıkarılıyor", tw: "正在解壓縮 {}", archives.iter().map(|a| a.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(", "));
-    spawn(h, what, move |p| {
+    let what = tf!("Распаковка {}", "Extracting {}", ja: "{} を展開中", pt: "Extraindo {}", zh: "正在解压 {}", cs: "Rozbalování {}", es: "Extrayendo {}", de: "{} wird entpackt", fr: "Extraction de {}", tr: "{} çıkarılıyor", tw: "正在解壓縮 {}", ko: "{} 압축 푸는 중", archives.iter().map(|a| a.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(", "));
+    spawn(h, JobKind::Extract, what, move |p| {
         p.total_files.store(archives.len() as u64, Relaxed);
         for a in &archives {
             if !p.wait() { return Ok(JobProduct::None); }
@@ -960,7 +1055,7 @@ pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
 /// Entry names that would land outside `out` are refused (zip-slip).
 #[cfg(test)]
 fn extract_one(archive: &Path, out: &Path) -> Result<(), String> {
-    extract_with(archive, out, &Progress::new(0, String::new()))
+    extract_with(archive, out, &Progress::new(0, JobKind::Copy, String::new()))
 }
 
 fn extract_with(archive: &Path, out: &Path, p: &Progress) -> Result<(), String> {
@@ -989,6 +1084,19 @@ mod tests {
         fs::write(root.join("src/one.txt"), "hello").unwrap();
         fs::write(root.join("src/a/two.bin"), vec![7u8; 300_000]).unwrap();
         fs::write(root.join("src/a/b/empty"), "").unwrap();
+    }
+
+    #[test]
+    fn island_line_names_the_work_and_its_percent() {
+        // the work and the file it is on; separators leave the title
+        assert_eq!(island_line(JobKind::Copy, "Copying", "big|iso", Some(42), false, 0, 2000), "copy|Copying \u{00B7} big iso|42|2000");
+        // a percent not known yet is an empty field, and the archive already named is not repeated
+        assert_eq!(island_line(JobKind::Extract, "Extracting a.zip", "a.zip", None, false, 0, 2000), "extract|Extracting a.zip||2000");
+        // a pause and the queue behind it are said; the percent is clamped, not trusted
+        let line = island_line(JobKind::Move, "Moving", "", Some(250), true, 2, 2000);
+        assert!(line.starts_with("move|Moving \u{00B7} ") && line.ends_with("|100|2000") && line.contains('2'), "{line}");
+        assert_eq!(island_line(JobKind::Pack, "Packing a.zip", "", Some(0), false, 0, 2000), "pack|Packing a.zip|0|2000");
+        assert_eq!(island_line(JobKind::Delete, "Deleting", "old.log", Some(7), false, 0, 2000), "delete|Deleting \u{00B7} old.log|7|2000");
     }
 
     #[test]
@@ -1050,7 +1158,7 @@ mod tests {
         fs::write(d.join("b.txt"), "y").unwrap();
         let from = vec![d.join("a.txt"), d.join("b.txt")];
         assert!(!clashes(&from, &d));
-        copy_now(&from, &d, false, &Progress::new(0, String::new())).unwrap();
+        copy_now(&from, &d, false, &Progress::new(0, JobKind::Copy, String::new())).unwrap();
         assert_eq!((fs::read_to_string(d.join("a.txt")).unwrap(), fs::read_to_string(d.join("b.txt")).unwrap()), ("x".into(), "y".into()));
         assert_eq!((fs::read_to_string(d.join("a (2).txt")).unwrap(), fs::read_to_string(d.join("b (2).txt")).unwrap()), ("x".into(), "y".into()));
         let _ = fs::remove_dir_all(&d);
@@ -1061,7 +1169,7 @@ mod tests {
         let d = tmp("copy");
         tree(&d);
         fs::create_dir(d.join("dst")).unwrap();
-        let p = Progress::new(0, String::new());
+        let p = Progress::new(0, JobKind::Copy, String::new());
         copy_now(&[d.join("src")], &d.join("dst"), false, &p).unwrap();
         assert_eq!(fs::read_to_string(d.join("dst/src/one.txt")).unwrap(), "hello");
         assert_eq!(fs::read(d.join("dst/src/a/two.bin")).unwrap().len(), 300_000);
@@ -1069,7 +1177,7 @@ mod tests {
         assert_eq!((p.files.load(Relaxed), p.total_files.load(Relaxed)), (3, 3));
         assert_eq!(p.bytes.load(Relaxed), p.total_bytes.load(Relaxed));
         // again: the existing name gets " (2)", and as a move the source goes away
-        copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(0, String::new())).unwrap();
+        copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(0, JobKind::Copy, String::new())).unwrap();
         assert!(d.join("dst/src (2)/a/two.bin").is_file() && !d.join("src").exists());
         assert!(!can_fast_copy(&[d.join("dst")], &d.join("dst/src")), "into itself");
         let _ = fs::remove_dir_all(&d);
@@ -1089,7 +1197,7 @@ mod tests {
         fs::write(dst.join("src1/a.txt"), "a").unwrap();
         fs::write(dst.join("src2/b.txt"), "b").unwrap();
         let tops = vec![(src1.clone(), dst.join("src1")), (src2.clone(), dst.join("src2"))];
-        let p = Progress::new(0, String::new());
+        let p = Progress::new(0, JobKind::Copy, String::new());
         // let the first item finish, then cancel before the second
         let mut calls = 0;
         let outcome = finish_move_with(&tops, &p, || { calls += 1; calls == 1 }).unwrap();
@@ -1107,7 +1215,7 @@ mod tests {
         fs::create_dir_all(dst.join("src1")).unwrap();
         fs::write(dst.join("src1/a.txt"), "a").unwrap();
         let tops = vec![(src1.clone(), dst.join("src1"))];
-        match finish_move_with(&tops, &Progress::new(0, String::new()), || false).unwrap() {
+        match finish_move_with(&tops, &Progress::new(0, JobKind::Copy, String::new()), || false).unwrap() {
             Copied::Cancelled => {}
             _ => panic!("expected a cancelled move"),
         }
@@ -1123,7 +1231,7 @@ mod tests {
         fs::create_dir_all(d.join("elsewhere")).unwrap();
         let ok = std::process::Command::new("cmd").creation_flags(0x0800_0000).args(["/c", "mklink", "/J"]).arg(d.join("src").join("a").join("link")).arg(d.join("elsewhere")).output().unwrap().status.success();
         assert!(ok, "mklink /J");
-        let failed = copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(0, String::new())).unwrap_err();
+        let failed = copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(0, JobKind::Copy, String::new())).unwrap_err();
         assert!(failed.1, "a partial copy must invalidate older undo entries");
         assert!(d.join("src/one.txt").is_file() && d.join("dst/src/one.txt").is_file());
         let _ = fs::remove_dir(d.join("src/a/link"));
@@ -1135,7 +1243,7 @@ mod tests {
         let d = tmp("zip");
         tree(&d);
         let z = d.join("out.zip");
-        zip_now(&[d.join("src")], &z, &Progress::new(0, String::new())).unwrap();
+        zip_now(&[d.join("src")], &z, &Progress::new(0, JobKind::Copy, String::new())).unwrap();
         extract_one(&z, &d.join("back")).unwrap();
         assert_eq!(fs::read_to_string(d.join("back/src/one.txt")).unwrap(), "hello");
         assert_eq!(fs::read(d.join("back/src/a/two.bin")).unwrap(), vec![7u8; 300_000]);
@@ -1151,7 +1259,7 @@ mod tests {
         let d = tmp("xzip");
         tree(&d);
         let z = d.join("ours.zip");
-        zip_now(&[d.join("src")], &z, &Progress::new(0, String::new())).unwrap();
+        zip_now(&[d.join("src")], &z, &Progress::new(0, JobKind::Copy, String::new())).unwrap();
         let mut a = zip::ZipArchive::new(fs::File::open(&z).unwrap()).unwrap();
         let mut two = vec![];
         a.by_name("src/a/two.bin").unwrap().read_to_end(&mut two).unwrap(); // the crate checks the CRC itself
@@ -1206,7 +1314,7 @@ mod tests {
         let d = tmp("live");
         let z = d.join("live.zip");
         let t = Instant::now();
-        zip_now(std::slice::from_ref(&src), &z, &Progress::new(0, String::new())).unwrap();
+        zip_now(std::slice::from_ref(&src), &z, &Progress::new(0, JobKind::Copy, String::new())).unwrap();
         let mut files = vec![];
         walk(&src, PathBuf::new(), &mut files).unwrap();
         let raw: u64 = files.iter().filter_map(|e| e.2).sum();
@@ -1277,12 +1385,12 @@ mod tests {
             assert!(matches!(super::super::sh::fileop(std::ptr::null_mut(), super::super::sh::Op::Copy, std::slice::from_ref(src), &dst_old), super::super::sh::Outcome::Done));
             let old = t.elapsed();
             let t = Instant::now();
-            copy_now(std::slice::from_ref(src), &dst_new, false, &Progress::new(0, String::new())).unwrap();
+            copy_now(std::slice::from_ref(src), &dst_new, false, &Progress::new(0, JobKind::Copy, String::new())).unwrap();
             let new = t.elapsed();
             println!("BENCH copy {}: IFileOperation {:.2} s, ours {:.2} s", src.file_name().unwrap().to_string_lossy(), old.as_secs_f64(), new.as_secs_f64());
         }
         let t = Instant::now();
-        zip_now(std::slice::from_ref(&small), &root.join("ours.zip"), &Progress::new(0, String::new())).unwrap();
+        zip_now(std::slice::from_ref(&small), &root.join("ours.zip"), &Progress::new(0, JobKind::Copy, String::new())).unwrap();
         println!("BENCH zip small: ours {:.2} s", t.elapsed().as_secs_f64());
     }
 

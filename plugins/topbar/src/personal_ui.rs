@@ -285,6 +285,7 @@ pub(super) unsafe fn tick(hwnd: HWND) {
     // which lands here: the island follows at once (and this 5 s tick is the safety net)
     if crate::reload_island_opts() {
         crate::island::update();
+        InvalidateRect(hwnd, null(), 0); // the indicator / fit choice may have moved with it
     }
     if reload() {
         // a Settings toggle lands now, not at the next repaint: the bar
@@ -394,4 +395,21 @@ pub(super) unsafe fn corner_tick(hwnd: HWND) {
             _ => {}
         }
     }
+}
+
+/// Whether the shared look files moved since the last check (style, edge,
+/// sizes, auto-hide, floating, alignment): the 1 s tick's safety net for a
+/// broadcast that could not reach this elevated bar. Each getter re-reads
+/// its file at most once a second, so this costs no extra disk work.
+pub(super) fn look_changed() -> bool {
+    use i18n::style as st;
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(st::Style, st::Side, u8, u8, st::AutoHide, bool, bool, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    let now = (st::style(), st::side(), st::bar_size(), st::icon_size(), st::autohide_mode(), st::floating(), st::align_left(), st::start_left());
+    LAST.with(|last| {
+        let changed = last.get().is_some_and(|was| was != now);
+        last.set(Some(now));
+        changed
+    })
 }

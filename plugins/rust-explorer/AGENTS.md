@@ -15,7 +15,7 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | `edits.rs` | the subclassed edit boxes. |
 | `finding.rs` | search, folder sizes and network drives. |
 | `handlers.rs` | the big arms of the window procedure |
-| `jobs.rs` | Background file jobs, faster than the shell's: copying (several files at once on SSDs, unbuffered I/O for big |
+| `jobs.rs` | Background file jobs, faster than the shell's: copying (several files at once on SSDs, unbuffered I/O for big files), move/delete, ZIP pack, ZIP/7z extract, one at a time with a pausable queue; the running job is published to `%APPDATA%\WinRust\island-filejob.txt` for the topbar's Dynamic Island (cloud.rs publishes the TeleDrive transfer + auto backup to `island-activity.txt` beside it) |
 | `listing.rs` | reading a folder into rows, sorting and grouping them. |
 | `menu.rs` | WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it without re |
 | `menus.rs` | the context menus and "open terminal here". |

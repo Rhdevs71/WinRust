@@ -11,7 +11,7 @@
 //! broadcast (and by mtime every 5 s) and the widget file once a second,
 //! so a change lands without a restart.
 use super::*;
-use winrust_common::personal::{classify_preset, macos_preset_pairs, windows_preset_pairs, BarEffect, HotCornerAction, PersonalConfig, ShellPreset};
+use winrust_common::personal::{BarEffect, HotCornerAction, PersonalConfig};
 use winrust_common::style::{self as st, Side, Style};
 
 /// The twenty desktop cards, in the topbar's own order: the twelve glass
@@ -332,82 +332,21 @@ fn switch_label(id: u8) -> &'static str {
     }
 }
 
-/// Which preset the desktop honestly is right now: the config package, the
-/// current style, the bar's edge and the island together.
-fn current_preset(cfg: &PersonalConfig) -> ShellPreset {
-    classify_preset(cfg, st::style() == Style::Mac, st::side() == Side::Bottom, island_on())
-}
-
-/// The package cards' own switches. A card shows while either its desk
-/// switch or its widget switch is on, so a preset has to move both or the
-/// Windows preset would leave the glass cards floating.
-fn set_package_desk(on: bool) -> bool {
-    let mut states = desk_states();
-    for name in ["clock", "calendar", "weather", "system", "music"] {
-        if let Some(i) = DESK_NAMES.iter().position(|n| *n == name) {
-            states[i].on = on;
-        }
-    }
-    write_desk(&states)
-}
-
-/// The whole macOS package in one click. The config pairs go first: when
-/// they cannot be written nothing else moves, so the desktop never ends up
-/// half-switched behind a note. Every later step is read back, and a step
-/// that did not keep is reported instead of letting the row flip.
-fn apply_macos_preset() {
-    if !write_personal(&macos_preset_pairs()) {
-        return;
-    }
-    let mut ok = st::try_set_style(Style::Mac).is_ok() && st::style() == Style::Mac;
-    ok = st::try_set_side(Side::Bottom).is_ok() && st::side() == Side::Bottom && ok;
-    ok = write_island_file(0, 1) && ok; // island on
-    ok = write_island_file(1, 0) && ok; // floating, not a notch
-    ok = write_island_file(2, 2) && ok; // the clock pill at rest
-    ok = write_island_file(3, 0) && ok; // changes are shown
-    ok = set_package_desk(true) && ok;
-    if ok {
-        look::refresh_snapshot();
-        st::broadcast();
-    } else {
-        look::write_denied_note();
-    }
-}
-
-/// Back to the plain Windows look in one click: the package switches, the
-/// material and the package widgets and cards off, the normal style, the
-/// island off.
-/// The bar's edge, the corner assignments and the island's shape stay as
-/// they are, so switching back loses nothing.
-fn apply_windows_preset() {
-    if !write_personal(&windows_preset_pairs()) {
-        return;
-    }
-    let mut ok = st::try_set_style(Style::Normal).is_ok() && st::style() == Style::Normal;
-    ok = write_island_file(0, 0) && ok;
-    ok = set_package_desk(false) && ok;
-    if ok {
-        look::refresh_snapshot();
-        st::broadcast();
-    } else {
-        look::write_denied_note();
-    }
+/// Puts personal.txt back exactly as it was (in place, synced, read back).
+fn restore_personal(text: &str) -> bool {
+    use std::io::Write;
+    let Some(path) = personal_path() else { return false };
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    written.is_ok() && read_bounded(&path) == text
 }
 
 pub(super) fn toggle(id: u8) {
     match id {
         60 | 61 => {
             toggle_desk_flag(id == 60);
-            return;
-        }
-        // the preset rows apply their whole package; clicking the one that
-        // is already on re-applies it and repairs any drift
-        70 => {
-            apply_macos_preset();
-            return;
-        }
-        71 => {
-            apply_windows_preset();
             return;
         }
         72 => {
@@ -421,6 +360,21 @@ pub(super) fn toggle(id: u8) {
         }
         94 | 95 => {
             toggle_target_flag(id == 94);
+            return;
+        }
+        // the ready-made docks; clicking the active one re-applies it
+        124..=127 => {
+            apply_dock_preset(&dock_presets()[(id - 124) as usize]);
+            return;
+        }
+        128 => {
+            let on = !st::floating();
+            if st::try_set_floating(on).is_err() || st::floating() != on {
+                look::write_denied_note();
+            } else {
+                look::refresh_snapshot();
+                st::broadcast();
+            }
             return;
         }
         // the island's face and which activities it may show: plain
@@ -786,6 +740,9 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
         ),
         113 => (island_maximized_names().iter().map(|s| s.to_string()).collect(), Some(cfg.island_maximized.min(2) as usize)),
         114 => (island_click_names().iter().map(|s| s.to_string()).collect(), Some(cfg.island_click.min(2) as usize)),
+        120 => (DOCK_SCALES.iter().map(|v| format!("{v} %")).collect(), DOCK_SCALES.iter().position(|v| *v == cfg.dock_max_scale_pct)),
+        121 => (DOCK_RADII.iter().map(|v| format!("{v} px")).collect(), DOCK_RADII.iter().position(|v| *v == cfg.dock_radius_px)),
+        122 => (indicator_names().iter().map(|s| s.to_string()).collect(), Some(indicator_value().min(3) as usize)),
         _ => return None,
     })
 }
@@ -878,6 +835,24 @@ pub(super) fn choose(id: u8, i: usize) {
             }
             write_desk(&states);
         }
+        120 => {
+            if let Some(v) = DOCK_SCALES.get(i) {
+                write_personal(&[("dock-max-scale", v.to_string())]);
+            }
+        }
+        121 => {
+            if let Some(v) = DOCK_RADII.get(i) {
+                write_personal(&[("dock-radius", v.to_string())]);
+            }
+        }
+        122 => {
+            if i <= 3 && write_indicator(i as u32) {
+                look::refresh_snapshot();
+                st::broadcast();
+            } else if i <= 3 {
+                look::write_denied_note();
+            }
+        }
         100..=104 | 111..=114 => {
             let (key, max) = match id {
                 100 => ("island-position", 2),
@@ -932,35 +907,102 @@ pub(super) fn set_countdown_label(label: &str) {
 
 // ---------------------------------------------------------------- rows
 
-pub(super) fn rows() -> Vec<Row> {
+/// The rows this module owns, split by the page each belongs on:
+/// (Taskbar & dock, Widgets, the Theme page's taskbar material). One read of
+/// the config files builds all three, in the background stage. No config key
+/// changed in the split: every switch and choice keeps its id, so choices
+/// made before it read back exactly.
+pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     let cfg = cfg();
     let states = desk_states();
     let targets = layout_targets(&cfg, &states);
     let head = |s: &str| Row::Header(s.into());
     let switch = |id: u8| Row::Switch(switch_label(id).into(), Some(switch_on(&cfg, id)), Op::Personal(id));
     let cycle = |label: &str, id: u8| Row::Cycle(label.into(), value(id), Op::Personal(id));
-    let preset = current_preset(&cfg);
-    let mut rows = vec![
-        head(t!("Стиль macOS", "macOS style", ja: "macOS スタイル", pt: "Estilo macOS", zh: "macOS 风格", cs: "Styl macOS", es: "Estilo macOS", de: "macOS-Stil", fr: "Style macOS", tr: "macOS stili", tw: "macOS 風格", ko: "macOS 스타일")),
+    let mut taskbar = dock_rows(&cfg);
+    taskbar.extend([
+        cycle(t!("Левый верхний угол", "Top-left corner", ja: "左上の角", pt: "Canto superior esquerdo", zh: "左上角", cs: "Levý horní roh", es: "Esquina superior izquierda", de: "Ecke oben links", fr: "Coin supérieur gauche", tr: "Sol üst köşe", tw: "左上角", ko: "왼쪽 위 모서리"), 50),
+        cycle(t!("Правый верхний угол", "Top-right corner", ja: "右上の角", pt: "Canto superior direito", zh: "右上角", cs: "Pravý horní roh", es: "Esquina superior derecha", de: "Ecke oben rechts", fr: "Coin supérieur droit", tr: "Sağ üst köşe", tw: "右上角", ko: "오른쪽 위 모서리"), 51),
+        cycle(t!("Левый нижний угол", "Bottom-left corner", ja: "左下の角", pt: "Canto inferior esquerdo", zh: "左下角", cs: "Levý dolní roh", es: "Esquina inferior izquierda", de: "Ecke unten links", fr: "Coin inférieur gauche", tr: "Sol alt köşe", tw: "左下角", ko: "왼쪽 아래 모서리"), 52),
+        cycle(t!("Правый нижний угол", "Bottom-right corner", ja: "右下の角", pt: "Canto inferior direito", zh: "右下角", cs: "Pravý dolní roh", es: "Esquina inferior derecha", de: "Ecke unten rechts", fr: "Coin inférieur droit", tr: "Sağ alt köşe", tw: "右下角", ko: "오른쪽 아래 모서리"), 53),
+    ]);
+    // Widgets: one list of every widget, then customising only the picked
+    // one, the all-widgets rows, and Dynamic Island as one group. The
+    // island's colour follows the theme unless a colour is picked for it
+    // (its first choice), like a widget's accent.
+    let mut widgets = vec![head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件", cs: "Widgety", es: "Widgets", de: "Widgets", fr: "Widgets", tr: "Widget'lar", tw: "小工具", ko: "위젯"))];
+    widgets.extend((20..=31).map(switch));
+    widgets.extend((80..=87).map(switch));
+    widgets.extend([
+        head(t!("Настроить виджет", "Customise a widget", ja: "ウィジェットをカスタマイズ", pt: "Personalizar um widget", zh: "自定义小组件", cs: "Přizpůsobit widget", es: "Personalizar un widget", de: "Widget anpassen", fr: "Personnaliser un widget", tr: "Widget'ı özelleştir", tw: "自訂小工具", ko: "위젯 사용자 지정")),
+        cycle(t!("Виджет", "Widget", ja: "ウィジェット", pt: "Widget", zh: "小组件", cs: "Widget", es: "Widget", de: "Widget", fr: "Widget", tr: "Widget", tw: "小工具", ko: "위젯"), 88),
+        cycle(t!("Цвет виджета", "Widget colour", ja: "ウィジェットの色", pt: "Cor do widget", zh: "小组件颜色", cs: "Barva widgetu", es: "Color del widget", de: "Widget-Farbe", fr: "Couleur du widget", tr: "Widget rengi", tw: "小工具顏色", ko: "위젯 색상"), 89),
+        cycle(t!("Форма виджета", "Widget shape", ja: "ウィジェットの形", pt: "Forma do widget", zh: "小组件形状", cs: "Tvar widgetu", es: "Forma del widget", de: "Widget-Form", fr: "Forme du widget", tr: "Widget şekli", tw: "小工具形狀", ko: "위젯 모양"), 90),
+        cycle(t!("Размер виджета", "Widget size", ja: "ウィジェットのサイズ", pt: "Tamanho do widget", zh: "小组件大小", cs: "Velikost widgetu", es: "Tamaño del widget", de: "Widget-Größe", fr: "Taille du widget", tr: "Widget boyutu", tw: "小工具大小", ko: "위젯 크기"), 91),
+        cycle(t!("Непрозрачность виджета", "Widget opacity", ja: "ウィジェットの不透明度", pt: "Opacidade do widget", zh: "小组件不透明度", cs: "Neprůhlednost widgetu", es: "Opacidad del widget", de: "Widget-Deckkraft", fr: "Opacité du widget", tr: "Widget opaklığı", tw: "小工具不透明度", ko: "위젯 불투명도"), 92),
+        cycle(t!("Положение виджета", "Widget position", ja: "ウィジェットの位置", pt: "Posição do widget", zh: "小组件位置", cs: "Poloha widgetu", es: "Posición del widget", de: "Widget-Position", fr: "Position du widget", tr: "Widget konumu", tw: "小工具位置", ko: "위젯 위치"), 93),
         Row::Switch(
-            t!("Стиль macOS", "macOS style", ja: "macOS スタイル", pt: "Estilo macOS", zh: "macOS 风格", cs: "Styl macOS", es: "Estilo macOS", de: "macOS-Stil", fr: "Style macOS", tr: "macOS stili", tw: "macOS 風格", ko: "macOS 스타일").into(),
-            Some(preset == ShellPreset::MacOs),
-            Op::Personal(70),
+            t!("Закрепить этот виджет", "Lock this widget", ja: "このウィジェットを固定", pt: "Bloquear este widget", zh: "锁定此小组件", cs: "Zamknout tento widget", es: "Bloquear este widget", de: "Dieses Widget sperren", fr: "Verrouiller ce widget", tr: "Bu widget'ı kilitle", tw: "鎖定此小工具", ko: "이 위젯 잠금").into(),
+            Some(states[target_index(&cfg)].locked),
+            Op::Personal(94),
         ),
         Row::Switch(
-            t!("Стиль Windows", "Windows style", ja: "Windows スタイル", pt: "Estilo Windows", zh: "Windows 风格", cs: "Styl Windows", es: "Estilo Windows", de: "Windows-Stil", fr: "Style Windows", tr: "Windows stili", tw: "Windows 風格", ko: "Windows 스타일").into(),
-            Some(preset == ShellPreset::Windows),
-            Op::Personal(71),
+            t!("Клики сквозь этот виджет", "Clicks through this widget", ja: "このウィジェットをクリック透過", pt: "Cliques através deste widget", zh: "点击穿透此小组件", cs: "Kliknutí skrz tento widget", es: "Clics a través de este widget", de: "Klicks durch dieses Widget", fr: "Clics à travers ce widget", tr: "Bu widget'tan tıklamalar geçer", tw: "點擊穿透此小工具", ko: "이 위젯을 통과하는 클릭").into(),
+            Some(states[target_index(&cfg)].click_through),
+            Op::Personal(95),
         ),
-    ];
-    if preset == ShellPreset::Mixed {
-        rows.push(Row::Info(
-            t!("Текущий стиль", "Current style", ja: "現在のスタイル", pt: "Estilo atual", zh: "当前风格", cs: "Aktuální styl", es: "Estilo actual", de: "Aktueller Stil", fr: "Style actuel", tr: "Geçerli stil", tw: "目前風格", ko: "현재 스타일").into(),
-            t!("Смешанный — части обоих", "Mixed — parts of both", ja: "混合 — 両方の要素", pt: "Misto — partes de ambos", zh: "混合 — 两者都有", cs: "Smíšený — části obou", es: "Mixto — partes de ambos", de: "Gemischt — Teile von beiden", fr: "Mixte — un peu des deux", tr: "Karışık — ikisinden de parçalar", tw: "混合 — 兩者都有", ko: "혼합 — 둘 다 일부").into(),
-        ));
+    ]);
+    // the picked widget's own extra rows, only while it is picked
+    match DESK_NAMES[target_index(&cfg)] {
+        "weather" => widgets.push(
+        Row::Item(
+            t!("Город для погоды…", "Weather city…", ja: "天気の都市…", pt: "Cidade do tempo…", zh: "天气城市…", cs: "Město pro počasí…", es: "Ciudad del tiempo…", de: "Stadt für Wetter…", fr: "Ville météo…", tr: "Hava durumu şehri…", tw: "天氣城市…", ko: "날씨 도시…").into(),
+            cfg.weather_place.clone(),
+            Cmd::WeatherPlace,
+        )
+        ),
+        "photo" => widgets.push(
+        Row::Item(
+            t!("Папка фото…", "Photo folder…", ja: "写真フォルダー…", pt: "Pasta de fotos…", zh: "照片文件夹…", cs: "Složka fotek…", es: "Carpeta de fotos…", de: "Fotoordner…", fr: "Dossier photos…", tr: "Fotoğraf klasörü…", tw: "照片資料夾…", ko: "사진 폴더…").into(),
+            widgets_path().map(|p| read_bounded(&p)).and_then(|text| text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "photos").map(|(_, v)| v.trim().to_string())).unwrap_or_default(),
+            Cmd::PhotoFolder,
+        )
+        ),
+        "countdown" => {
+            widgets.push(
+        Row::Item(
+            t!("Дата обратного отсчёта…", "Countdown date…", ja: "カウントダウンの日付…", pt: "Data da contagem…", zh: "倒计时日期…", cs: "Datum odpočtu…", es: "Fecha de la cuenta atrás…", de: "Countdown-Datum…", fr: "Date du compte à rebours…", tr: "Geri sayım tarihi…", tw: "倒數日期…", ko: "카운트다운 날짜…").into(),
+            cfg.countdown_date.clone(),
+            Cmd::CountdownDate,
+        )
+            );
+            widgets.push(
+        Row::Item(
+            t!("Название события…", "Event name…", ja: "イベント名…", pt: "Nome do evento…", zh: "事件名称…", cs: "Název události…", es: "Nombre del evento…", de: "Ereignisname…", fr: "Nom de l'événement…", tr: "Etkinlik adı…", tw: "事件名稱…", ko: "이벤트 이름…").into(),
+            cfg.countdown_label.clone(),
+            Cmd::CountdownLabel,
+        )
+            );
+        }
+        _ => {}
     }
-    rows.push(head("Dynamic Island"));
-    rows.extend([
+    widgets.push(head(t!("Все виджеты", "All widgets", ja: "すべてのウィジェット", pt: "Todos os widgets", zh: "所有小组件", cs: "Všechny widgety", es: "Todos los widgets", de: "Alle Widgets", fr: "Tous les widgets", tr: "Tüm widget'lar", tw: "所有小工具", ko: "모든 위젯")));
+    widgets.extend([
+        cycle(t!("Непрозрачность всех виджетов", "Opacity for all widgets", ja: "すべてのウィジェットの不透明度", pt: "Opacidade de todos os widgets", zh: "所有小组件的不透明度", cs: "Neprůhlednost všech widgetů", es: "Opacidad de todos los widgets", de: "Deckkraft aller Widgets", fr: "Opacité de tous les widgets", tr: "Tüm widget'ların opaklığı", tw: "所有小工具的不透明度", ko: "모든 위젯의 불투명도"), 45),
+        Row::Cycle(t!("Расположение всех виджетов", "Placement of all widgets", ja: "ウィジェットの配置", pt: "Posição dos widgets", zh: "小组件位置", cs: "Umístění widgetů", es: "Posición de los widgets", de: "Widget-Platzierung", fr: "Placement des widgets", tr: "Widget yerleşimi", tw: "小工具位置", ko: "위젯 배치").into(), String::new(), Op::Personal(46)),
+        Row::Switch(
+            t!("Закрепить все за значками", "Lock all behind the icons", ja: "アイコンの後ろに固定", pt: "Bloquear atrás dos ícones", zh: "锁定在图标后面", cs: "Zamknout za ikonami", es: "Bloquear tras los iconos", de: "Hinter den Symbolen sperren", fr: "Verrouiller derrière les icônes", tr: "Simgelerin arkasına kilitle", tw: "鎖定在圖示後面", ko: "아이콘 뒤에 잠금").into(),
+            Some(targets.iter().all(|&i| states[i].locked)),
+            Op::Personal(60),
+        ),
+        Row::Switch(
+            t!("Клики сквозь все виджеты", "Click through all widgets", ja: "すべてのウィジェットをクリック透過", pt: "Cliques atravessam", zh: "点击穿透", cs: "Kliknutí procházejí", es: "Los clics atraviesan", de: "Klicks durchlassen", fr: "Les clics traversent", tr: "Tıklamalar geçer", tw: "點擊穿透", ko: "클릭 통과").into(),
+            Some(targets.iter().all(|&i| states[i].click_through)),
+            Op::Personal(61),
+        ),
+    ]);
+    widgets.push(head("Dynamic Island"));
+    widgets.extend([
         Row::Switch(
             t!("Dynamic Island", "Dynamic Island", ja: "Dynamic Island", pt: "Dynamic Island", zh: "Dynamic Island", cs: "Dynamic Island", es: "Dynamic Island", de: "Dynamic Island", fr: "Dynamic Island", tr: "Dynamic Island", tw: "Dynamic Island", ko: "Dynamic Island").into(),
             Some(island_on()),
@@ -1013,82 +1055,1001 @@ pub(super) fn rows() -> Vec<Row> {
             Op::Personal(73),
         ),
     ]);
-    rows.extend((0..=10).map(switch));
-    rows.extend([
-        cycle(t!("Левый верхний угол", "Top-left corner", ja: "左上の角", pt: "Canto superior esquerdo", zh: "左上角", cs: "Levý horní roh", es: "Esquina superior izquierda", de: "Ecke oben links", fr: "Coin supérieur gauche", tr: "Sol üst köşe", tw: "左上角", ko: "왼쪽 위 모서리"), 50),
-        cycle(t!("Правый верхний угол", "Top-right corner", ja: "右上の角", pt: "Canto superior direito", zh: "右上角", cs: "Pravý horní roh", es: "Esquina superior derecha", de: "Ecke oben rechts", fr: "Coin supérieur droit", tr: "Sağ üst köşe", tw: "右上角", ko: "오른쪽 위 모서리"), 51),
-        cycle(t!("Левый нижний угол", "Bottom-left corner", ja: "左下の角", pt: "Canto inferior esquerdo", zh: "左下角", cs: "Levý dolní roh", es: "Esquina inferior izquierda", de: "Ecke unten links", fr: "Coin inférieur gauche", tr: "Sol alt köşe", tw: "左下角", ko: "왼쪽 아래 모서리"), 52),
-        cycle(t!("Правый нижний угол", "Bottom-right corner", ja: "右下の角", pt: "Canto inferior direito", zh: "右下角", cs: "Pravý dolní roh", es: "Esquina inferior derecha", de: "Ecke unten rechts", fr: "Coin inférieur droit", tr: "Sağ alt köşe", tw: "右下角", ko: "오른쪽 아래 모서리"), 53),
-        head(t!("Виджеты рабочего стола", "Desktop widgets", ja: "デスクトップ ウィジェット", pt: "Widgets da área de trabalho", zh: "桌面小组件", cs: "Widgety plochy", es: "Widgets del escritorio", de: "Desktop-Widgets", fr: "Widgets du bureau", tr: "Masaüstü widget'ları", tw: "桌面小工具", ko: "바탕 화면 위젯")),
-    ]);
-    rows.extend((20..=31).map(switch));
-    rows.extend([
-        Row::Item(
-            t!("Город для погоды…", "Weather city…", ja: "天気の都市…", pt: "Cidade do tempo…", zh: "天气城市…", cs: "Město pro počasí…", es: "Ciudad del tiempo…", de: "Stadt für Wetter…", fr: "Ville météo…", tr: "Hava durumu şehri…", tw: "天氣城市…", ko: "날씨 도시…").into(),
-            cfg.weather_place.clone(),
-            Cmd::WeatherPlace,
-        ),
-        Row::Item(
-            t!("Папка фото…", "Photo folder…", ja: "写真フォルダー…", pt: "Pasta de fotos…", zh: "照片文件夹…", cs: "Složka fotek…", es: "Carpeta de fotos…", de: "Fotoordner…", fr: "Dossier photos…", tr: "Fotoğraf klasörü…", tw: "照片資料夾…", ko: "사진 폴더…").into(),
-            widgets_path().map(|p| read_bounded(&p)).and_then(|text| text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "photos").map(|(_, v)| v.trim().to_string())).unwrap_or_default(),
-            Cmd::PhotoFolder,
-        ),
-        Row::Item(
-            t!("Дата обратного отсчёта…", "Countdown date…", ja: "カウントダウンの日付…", pt: "Data da contagem…", zh: "倒计时日期…", cs: "Datum odpočtu…", es: "Fecha de la cuenta atrás…", de: "Countdown-Datum…", fr: "Date du compte à rebours…", tr: "Geri sayım tarihi…", tw: "倒數日期…", ko: "카운트다운 날짜…").into(),
-            cfg.countdown_date.clone(),
-            Cmd::CountdownDate,
-        ),
-        Row::Item(
-            t!("Название события…", "Event name…", ja: "イベント名…", pt: "Nome do evento…", zh: "事件名称…", cs: "Název události…", es: "Nombre del evento…", de: "Ereignisname…", fr: "Nom de l'événement…", tr: "Etkinlik adı…", tw: "事件名稱…", ko: "이벤트 이름…").into(),
-            cfg.countdown_label.clone(),
-            Cmd::CountdownLabel,
-        ),
-        cycle(t!("Непрозрачность виджетов", "Widget opacity", ja: "ウィジェットの不透明度", pt: "Opacidade dos widgets", zh: "小组件不透明度", cs: "Neprůhlednost widgetů", es: "Opacidad de los widgets", de: "Widget-Deckkraft", fr: "Opacité des widgets", tr: "Widget opaklığı", tw: "小工具不透明度", ko: "위젯 불투명도"), 45),
-        Row::Cycle(t!("Расположение виджетов", "Widget placement", ja: "ウィジェットの配置", pt: "Posição dos widgets", zh: "小组件位置", cs: "Umístění widgetů", es: "Posición de los widgets", de: "Widget-Platzierung", fr: "Placement des widgets", tr: "Widget yerleşimi", tw: "小工具位置", ko: "위젯 배치").into(), String::new(), Op::Personal(46)),
-        Row::Switch(
-            t!("Закрепить за значками", "Lock behind the icons", ja: "アイコンの後ろに固定", pt: "Bloquear atrás dos ícones", zh: "锁定在图标后面", cs: "Zamknout za ikonami", es: "Bloquear tras los iconos", de: "Hinter den Symbolen sperren", fr: "Verrouiller derrière les icônes", tr: "Simgelerin arkasına kilitle", tw: "鎖定在圖示後面", ko: "아이콘 뒤에 잠금").into(),
-            Some(targets.iter().all(|&i| states[i].locked)),
-            Op::Personal(60),
-        ),
-        Row::Switch(
-            t!("Пропускать клики", "Click through", ja: "クリックを透過", pt: "Cliques atravessam", zh: "点击穿透", cs: "Kliknutí procházejí", es: "Los clics atraviesan", de: "Klicks durchlassen", fr: "Les clics traversent", tr: "Tıklamalar geçer", tw: "點擊穿透", ko: "클릭 통과").into(),
-            Some(targets.iter().all(|&i| states[i].click_through)),
-            Op::Personal(61),
-        ),
-        head(t!("Творческие виджеты", "Creative widgets", ja: "クリエイティブ ウィジェット", pt: "Widgets criativos", zh: "创意小组件", cs: "Kreativní widgety", es: "Widgets creativos", de: "Kreative Widgets", fr: "Widgets créatifs", tr: "Yaratıcı widget'lar", tw: "創意小工具", ko: "크리에이티브 위젯")),
-    ]);
-    rows.extend((80..=87).map(switch));
-    rows.extend([
-        head(t!("Настроить виджет", "Customise a widget", ja: "ウィジェットをカスタマイズ", pt: "Personalizar um widget", zh: "自定义小组件", cs: "Přizpůsobit widget", es: "Personalizar un widget", de: "Widget anpassen", fr: "Personnaliser un widget", tr: "Widget'ı özelleştir", tw: "自訂小工具", ko: "위젯 사용자 지정")),
-        cycle(t!("Виджет", "Widget", ja: "ウィジェット", pt: "Widget", zh: "小组件", cs: "Widget", es: "Widget", de: "Widget", fr: "Widget", tr: "Widget", tw: "小工具", ko: "위젯"), 88),
-        cycle(t!("Цвет виджета", "Widget colour", ja: "ウィジェットの色", pt: "Cor do widget", zh: "小组件颜色", cs: "Barva widgetu", es: "Color del widget", de: "Widget-Farbe", fr: "Couleur du widget", tr: "Widget rengi", tw: "小工具顏色", ko: "위젯 색상"), 89),
-        cycle(t!("Форма виджета", "Widget shape", ja: "ウィジェットの形", pt: "Forma do widget", zh: "小组件形状", cs: "Tvar widgetu", es: "Forma del widget", de: "Widget-Form", fr: "Forme du widget", tr: "Widget şekli", tw: "小工具形狀", ko: "위젯 모양"), 90),
-        cycle(t!("Размер виджета", "Widget size", ja: "ウィジェットのサイズ", pt: "Tamanho do widget", zh: "小组件大小", cs: "Velikost widgetu", es: "Tamaño del widget", de: "Widget-Größe", fr: "Taille du widget", tr: "Widget boyutu", tw: "小工具大小", ko: "위젯 크기"), 91),
-        cycle(t!("Непрозрачность виджета", "Widget opacity", ja: "ウィジェットの不透明度", pt: "Opacidade do widget", zh: "小组件不透明度", cs: "Neprůhlednost widgetu", es: "Opacidad del widget", de: "Widget-Deckkraft", fr: "Opacité du widget", tr: "Widget opaklığı", tw: "小工具不透明度", ko: "위젯 불투명도"), 92),
-        cycle(t!("Положение виджета", "Widget position", ja: "ウィジェットの位置", pt: "Posição do widget", zh: "小组件位置", cs: "Poloha widgetu", es: "Posición del widget", de: "Widget-Position", fr: "Position du widget", tr: "Widget konumu", tw: "小工具位置", ko: "위젯 위치"), 93),
-        Row::Switch(
-            t!("Закрепить этот виджет", "Lock this widget", ja: "このウィジェットを固定", pt: "Bloquear este widget", zh: "锁定此小组件", cs: "Zamknout tento widget", es: "Bloquear este widget", de: "Dieses Widget sperren", fr: "Verrouiller ce widget", tr: "Bu widget'ı kilitle", tw: "鎖定此小工具", ko: "이 위젯 잠금").into(),
-            Some(states[target_index(&cfg)].locked),
-            Op::Personal(94),
-        ),
-        Row::Switch(
-            t!("Клики сквозь этот виджет", "Clicks through this widget", ja: "このウィジェットをクリック透過", pt: "Cliques através deste widget", zh: "点击穿透此小组件", cs: "Kliknutí skrz tento widget", es: "Clics a través de este widget", de: "Klicks durch dieses Widget", fr: "Clics à travers ce widget", tr: "Bu widget'tan tıklamalar geçer", tw: "點擊穿透此小工具", ko: "이 위젯을 통과하는 클릭").into(),
-            Some(states[target_index(&cfg)].click_through),
-            Op::Personal(95),
-        ),
+    let material = vec![
         head(t!("Материал панели задач", "Taskbar material", ja: "タスクバーの素材", pt: "Material da barra de tarefas", zh: "任务栏材质", cs: "Materiál hlavního panelu", es: "Material de la barra de tareas", de: "Taskleisten-Material", fr: "Matériau de la barre des tâches", tr: "Görev çubuğu malzemesi", tw: "工作列材質", ko: "작업 표시줄 재질")),
         cycle(t!("На рабочем столе", "On the desktop", ja: "デスクトップでは", pt: "Na área de trabalho", zh: "在桌面时", cs: "Na ploše", es: "En el escritorio", de: "Auf dem Desktop", fr: "Sur le bureau", tr: "Masaüstünde", tw: "在桌面時", ko: "바탕 화면에서"), 40),
         cycle(t!("С открытым окном", "With a window open", ja: "ウィンドウが開いている時", pt: "Com uma janela aberta", zh: "有窗口打开时", cs: "S otevřeným oknem", es: "Con una ventana abierta", de: "Mit offenem Fenster", fr: "Avec une fenêtre ouverte", tr: "Pencere açıkken", tw: "有視窗開啟時", ko: "창이 열려 있을 때"), 41),
         cycle(t!("С открытым Пуском", "With Start open", ja: "スタートが開いている時", pt: "Com o Iniciar aberto", zh: "开始菜单打开时", cs: "S otevřeným Startem", es: "Con Inicio abierto", de: "Mit offenem Start", fr: "Avec Démarrer ouvert", tr: "Başlat açıkken", tw: "開始功能表開啟時", ko: "시작이 열려 있을 때"), 42),
         cycle(t!("Непрозрачность эффекта", "Effect opacity", ja: "効果の不透明度", pt: "Opacidade do efeito", zh: "效果不透明度", cs: "Neprůhlednost efektu", es: "Opacidad del efecto", de: "Effekt-Deckkraft", fr: "Opacité de l'effet", tr: "Efekt opaklığı", tw: "效果不透明度", ko: "효과 불투명도"), 43),
         cycle(t!("Сила оттенка", "Tint strength", ja: "色の強さ", pt: "Intensidade da cor", zh: "着色强度", cs: "Síla tónu", es: "Intensidad del tinte", de: "Tönungsstärke", fr: "Force de la teinte", tr: "Renk gücü", tw: "著色強度", ko: "틴트 강도"), 44),
+    ];
+    (taskbar, widgets, material)
+}
+
+
+// ---------------------------------------------------------------- templates
+
+/// One whole look, applied in one click from the Template Style gallery:
+/// the colour theme, the bar style and edge, the dock, the Dynamic Island,
+/// the package widgets and the taskbar material together. Every field is a
+/// value in a file the topbar already reads; a template is only shown as
+/// active when every field it controls still matches exactly, anything
+/// else is the honest mixed state.
+struct Tpl {
+    name: String,
+    theme: Option<String>,
+    style: Style,
+    side: Side,
+    bar_size: u8,
+    icon_size: u8,
+    align_left: bool,
+    start_left: bool,
+    autohide: st::AutoHide,
+    floating: bool,
+    radius: u8,
+    opacity: u8,
+    icon_variant: u8,
+    island: [u32; 4],
+    indicator: u32,
+    /// The personal.txt keys this template controls, with their values.
+    pairs: Vec<(String, String)>,
+    /// Which desk cards are on: the five package cards, or all twenty for
+    /// a template the user saved from their own desktop.
+    desk_on: [bool; 20],
+    full_desk: bool,
+    /// The user's own colours: all unset for a built-in template.
+    colors: [u32; 7],
+}
+
+/// The personal.txt keys a template controls, with the plain-desktop
+/// values. A template that wants something else overrides its keys, so
+/// applying one never leaves half of the previous template behind.
+fn tpl_pairs() -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = [
+        "macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar", "macos-frosted-glass",
+        "macos-mission-control", "macos-launchpad", "macos-spotlight", "macos-stage-manager",
+        "macos-genie", "macos-rounded-icons", "hot-corners",
+        "widget-clock", "widget-calendar", "widget-weather", "widget-system", "widget-music",
+        "island-expression",
+    ].iter().map(|k| (k.to_string(), "0".to_string())).collect();
+    for (k, v) in [
+        ("hot-corner-top-left", "desktop"), ("hot-corner-top-right", "settings"),
+        ("hot-corner-bottom-left", "start"), ("hot-corner-bottom-right", "desktop"),
+        ("bar-effect-desktop", "off"), ("bar-effect-window", "off"), ("bar-effect-start", "off"),
+        ("bar-effect-opacity", "55"), ("bar-tint", "35"),
+        ("dock-max-scale", "160"), ("dock-radius", "90"),
+        ("island-position", "0"), ("island-size-pct", "100"), ("island-material", "0"),
+        ("island-color", "0"), ("island-animation", "0"),
+        ("island-show-transfer", "1"), ("island-show-music", "1"), ("island-show-timer", "1"),
+        ("island-show-notes", "1"), ("island-show-system", "1"),
+        ("island-priority", "0"), ("island-fullscreen", "0"), ("island-maximized", "0"), ("island-click", "0"),
+    ] {
+        pairs.push((k.to_string(), v.to_string()));
+    }
+    pairs
+}
+
+fn tpl_set(tpl: &mut Tpl, key: &str, value: &str) {
+    if let Some(pair) = tpl.pairs.iter_mut().find(|(k, _)| k == key) {
+        pair.1 = value.to_string();
+    } else {
+        tpl.pairs.push((key.to_string(), value.to_string()));
+    }
+}
+
+fn tpl_on(tpl: &mut Tpl, keys: &[&str]) {
+    for key in keys {
+        tpl_set(tpl, key, "1");
+    }
+}
+
+/// The plain desktop every template starts from before its own choices.
+fn tpl_base(name: String) -> Tpl {
+    Tpl {
+        name,
+        theme: None,
+        style: Style::Normal,
+        side: Side::Bottom,
+        bar_size: 1,
+        icon_size: 60,
+        align_left: false,
+        start_left: false,
+        autohide: st::AutoHide::Off,
+        floating: false,
+        radius: 8,
+        opacity: 100,
+        icon_variant: 2,
+        island: [0, 0, 0, 0],
+        indicator: 0,
+        pairs: tpl_pairs(),
+        desk_on: [false; 20],
+        full_desk: false,
+        colors: [u32::MAX; 7],
+    }
+}
+
+fn tpl_widgets(tpl: &mut Tpl, names: &[&str]) {
+    for name in names {
+        tpl_set(tpl, &format!("widget-{name}"), "1");
+        if let Some(i) = DESK_NAMES.iter().position(|n| n == name) {
+            tpl.desk_on[i] = true;
+        }
+    }
+}
+
+/// The eight built-in templates. A template with a colour theme carries
+/// that theme's own style, radius, opacity and icons, so what the gallery
+/// shows is exactly what applying it leaves behind.
+fn builtin_templates() -> Vec<Tpl> {
+    let mut out = Vec::new();
+    // Windows: the plain taskbar, centred, nothing floating
+    out.push(tpl_base("Windows".into()));
+    // macOS: the whole package, dock and menu bar and island together
+    let mut t = tpl_base("macOS".into());
+    t.style = Style::Mac;
+    t.radius = 16;
+    t.opacity = 85;
+    t.icon_variant = 1;
+    t.icon_size = 70;
+    t.indicator = 1;
+    t.island = [1, 0, 2, 0];
+    tpl_on(&mut t, &[
+        "macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar", "macos-frosted-glass",
+        "macos-mission-control", "macos-launchpad", "macos-spotlight", "macos-stage-manager",
+        "macos-genie", "macos-rounded-icons", "hot-corners", "island-expression",
     ]);
+    tpl_set(&mut t, "hot-corner-top-left", "mission-control");
+    tpl_set(&mut t, "hot-corner-top-right", "spotlight");
+    tpl_set(&mut t, "hot-corner-bottom-left", "launchpad");
+    tpl_set(&mut t, "bar-effect-desktop", "acrylic");
+    tpl_set(&mut t, "bar-effect-window", "blur");
+    tpl_set(&mut t, "bar-effect-start", "acrylic");
+    tpl_set(&mut t, "island-material", "1");
+    tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
+    out.push(t);
+    // Terminal: square, amber on black, no island, no widgets
+    let mut t = tpl_base(t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", cs: "Terminál", es: "Terminal", de: "Terminal", fr: "Terminal", tr: "Terminal", tw: "終端機", ko: "터미널").into());
+    t.theme = Some("builtin:amber-terminal".into());
+    t.style = Style::Terminal;
+    t.radius = 0;
+    t.align_left = true;
+    t.start_left = true;
+    t.indicator = 2;
+    out.push(t);
+    // Kopi: warm and calm, the island and the everyday widgets
+    let mut t = tpl_base(t!("Кофе", "Coffee", ja: "コーヒー", pt: "Café", zh: "咖啡", cs: "Káva", es: "Café", de: "Kaffee", fr: "Café", tr: "Kahve", tw: "咖啡", ko: "커피").into());
+    t.theme = Some("builtin:kopi-susu".into());
+    t.radius = 12;
+    t.opacity = 95;
+    t.icon_variant = 0;
+    t.indicator = 1;
+    t.island = [1, 0, 2, 0];
+    tpl_on(&mut t, &["island-expression"]);
+    tpl_set(&mut t, "island-material", "2");
+    tpl_set(&mut t, "island-color", "4");
+    tpl_set(&mut t, "bar-effect-desktop", "tinted");
+    tpl_set(&mut t, "bar-effect-window", "tinted");
+    tpl_set(&mut t, "bar-effect-start", "tinted");
+    tpl_set(&mut t, "bar-tint", "55");
+    tpl_widgets(&mut t, &["clock", "calendar", "weather"]);
+    out.push(t);
+    // Focus: the bar steps aside, the island stays quiet, no widgets
+    let mut t = tpl_base(t!("Фокус", "Focus", ja: "集中", pt: "Foco", zh: "专注", cs: "Soustředění", es: "Concentración", de: "Fokus", fr: "Concentration", tr: "Odak", tw: "專注", ko: "집중").into());
+    t.theme = Some("builtin:grafit-biru".into());
+    t.opacity = 94;
+    t.icon_variant = 0;
+    t.autohide = st::AutoHide::Smart;
+    t.indicator = 1;
+    t.island = [1, 0, 1, 1];
+    tpl_set(&mut t, "bar-effect-desktop", "blur");
+    tpl_set(&mut t, "bar-effect-window", "blur");
+    tpl_set(&mut t, "bar-effect-start", "blur");
+    tpl_set(&mut t, "island-show-notes", "0");
+    tpl_set(&mut t, "island-fullscreen", "0");
+    out.push(t);
+    // Game: a floating dock that hides, system and music at hand
+    let mut t = tpl_base(t!("Игра", "Game", ja: "ゲーム", pt: "Jogo", zh: "游戏", cs: "Hra", es: "Juego", de: "Spiel", fr: "Jeu", tr: "Oyun", tw: "遊戲", ko: "게임").into());
+    t.theme = Some("builtin:cyberpunk-neon".into());
+    t.style = Style::Dock;
+    t.radius = 6;
+    t.opacity = 88;
+    t.icon_variant = 1;
+    t.autohide = st::AutoHide::Always;
+    t.island = [1, 0, 0, 0];
+    tpl_on(&mut t, &["macos-dock-magnification", "island-expression"]);
+    tpl_set(&mut t, "dock-max-scale", "140");
+    tpl_set(&mut t, "bar-effect-desktop", "acrylic");
+    tpl_set(&mut t, "bar-effect-window", "acrylic");
+    tpl_set(&mut t, "bar-effect-start", "acrylic");
+    tpl_set(&mut t, "island-color", "2");
+    tpl_widgets(&mut t, &["system", "music"]);
+    out.push(t);
+    // Glass: light frosted surfaces, menu bar and island in glass
+    let mut t = tpl_base(t!("Стекло", "Glass", ja: "ガラス", pt: "Vidro", zh: "玻璃", cs: "Sklo", es: "Cristal", de: "Glas", fr: "Verre", tr: "Cam", tw: "玻璃", ko: "유리").into());
+    t.theme = Some("builtin:glass-terang".into());
+    t.style = Style::Mac;
+    t.radius = 16;
+    t.opacity = 80;
+    t.icon_variant = 1;
+    t.icon_size = 70;
+    t.indicator = 1;
+    t.island = [1, 0, 2, 0];
+    tpl_on(&mut t, &["macos-dock-magnification", "macos-menu-bar", "macos-frosted-glass", "macos-rounded-icons", "island-expression"]);
+    tpl_set(&mut t, "bar-effect-desktop", "acrylic");
+    tpl_set(&mut t, "bar-effect-window", "acrylic");
+    tpl_set(&mut t, "bar-effect-start", "acrylic");
+    tpl_set(&mut t, "bar-effect-opacity", "45");
+    tpl_set(&mut t, "island-material", "1");
+    tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
+    out.push(t);
+    // Minimal: small, quiet, almost nothing on screen
+    let mut t = tpl_base(t!("Минимализм", "Minimal", ja: "ミニマル", pt: "Mínimo", zh: "极简", cs: "Minimalistický", es: "Mínimo", de: "Minimal", fr: "Minimal", tr: "Sade", tw: "極簡", ko: "미니멀").into());
+    t.bar_size = 0;
+    t.icon_size = 50;
+    t.autohide = st::AutoHide::Smart;
+    t.radius = 20;
+    t.opacity = 70;
+    t.icon_variant = 0;
+    t.indicator = 3;
+    tpl_set(&mut t, "bar-effect-desktop", "transparent");
+    tpl_set(&mut t, "bar-effect-window", "transparent");
+    tpl_set(&mut t, "bar-effect-start", "transparent");
+    tpl_set(&mut t, "bar-effect-opacity", "15");
+    out.push(t);
+    out
+}
+
+/// The user's own templates: one small text file each in
+/// %APPDATA%\WinRust\templates, the same key=value shape as everything
+/// else here, read tolerantly and bounded.
+fn templates_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(r"WinRust\templates"))
+}
+
+fn saved_templates() -> Vec<Tpl> {
+    let Some(dir) = templates_dir() else { return Vec::new() };
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().take(256).flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")))
+        .collect();
+    files.sort();
+    files.into_iter().take(32).filter_map(|p| {
+        if std::fs::metadata(&p).map_or(true, |m| !m.is_file() || m.len() > 64 * 1024) {
+            return None;
+        }
+        let stem = p.file_stem()?.to_string_lossy().into_owned();
+        Some(tpl_parse(&read_bounded(&p), &stem))
+    }).collect()
+}
+
+fn tpl_parse(text: &str, stem: &str) -> Tpl {
+    let mut tpl = tpl_base(stem.to_string());
+    tpl.full_desk = true;
+    // a saved template also controls every widget switch, not just the five
+    for (i, name) in DESK_NAMES.iter().enumerate() {
+        let key = format!("widget-{name}");
+        if !tpl.pairs.iter().any(|(k, _)| *k == key) {
+            tpl.pairs.push((key, "0".into()));
+        }
+        let _ = i;
+    }
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "tpl-name" => tpl.name = v.chars().take(48).collect(),
+            "tpl-theme" => tpl.theme = (!v.is_empty()).then(|| v.to_string()),
+            "tpl-style" => tpl.style = Style::parse(v),
+            "tpl-side" => tpl.side = Side::parse(v),
+            "tpl-bar-size" => tpl.bar_size = v.parse().unwrap_or(1).min(2),
+            "tpl-icon-size" => tpl.icon_size = v.parse().unwrap_or(60),
+            "tpl-align-left" => tpl.align_left = v == "1",
+            "tpl-start-left" => tpl.start_left = v == "1",
+            "tpl-autohide" => tpl.autohide = match v { "1" => st::AutoHide::Always, "2" => st::AutoHide::Smart, _ => st::AutoHide::Off },
+            "tpl-floating" => tpl.floating = v == "1",
+            "tpl-radius" => tpl.radius = v.parse().unwrap_or(8).min(24),
+            "tpl-opacity" => tpl.opacity = v.parse().unwrap_or(100).clamp(30, 100),
+            "tpl-icons" => tpl.icon_variant = v.parse().unwrap_or(2).min(2),
+            "tpl-indicator" => tpl.indicator = v.parse().unwrap_or(0).min(3),
+            "tpl-island" => {
+                for (i, part) in v.split(',').take(4).enumerate() {
+                    tpl.island[i] = part.trim().parse().unwrap_or(0);
+                }
+            }
+            "tpl-desk" => {
+                for name in v.split(',') {
+                    if let Some(i) = DESK_NAMES.iter().position(|n| *n == name.trim()) {
+                        tpl.desk_on[i] = true;
+                    }
+                }
+            }
+            "tpl-colors" => {
+                for (i, part) in v.split(',').take(7).enumerate() {
+                    if let Ok(n) = u32::from_str_radix(part.trim(), 16) {
+                        tpl.colors[i] = n;
+                    }
+                }
+            }
+            _ => tpl_set(&mut tpl, k, v),
+        }
+    }
+    if tpl.name.is_empty() {
+        tpl.name = stem.to_string();
+    }
+    tpl
+}
+
+fn tpl_text(tpl: &Tpl) -> String {
+    let mut s = String::from("# WinRust template - key=value, unknown keys are ignored\n");
+    let mut put = |k: &str, v: String| s.push_str(&format!("{k}={v}\n"));
+    put("tpl-name", tpl.name.clone());
+    put("tpl-theme", tpl.theme.clone().unwrap_or_default());
+    put("tpl-style", tpl.style.name().into());
+    put("tpl-side", tpl.side.name().into());
+    put("tpl-bar-size", tpl.bar_size.to_string());
+    put("tpl-icon-size", tpl.icon_size.to_string());
+    put("tpl-align-left", (tpl.align_left as u8).to_string());
+    put("tpl-start-left", (tpl.start_left as u8).to_string());
+    put("tpl-autohide", (tpl.autohide as u8).to_string());
+    put("tpl-floating", (tpl.floating as u8).to_string());
+    put("tpl-radius", tpl.radius.to_string());
+    put("tpl-opacity", tpl.opacity.to_string());
+    put("tpl-icons", tpl.icon_variant.to_string());
+    put("tpl-indicator", tpl.indicator.to_string());
+    put("tpl-island", tpl.island.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    put("tpl-desk", DESK_NAMES.iter().zip(tpl.desk_on).filter(|(_, on)| *on).map(|(n, _)| *n).collect::<Vec<_>>().join(","));
+    put("tpl-colors", tpl.colors.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(","));
+    for (k, v) in &tpl.pairs {
+        put(k, v.clone());
+    }
+    s
+}
+
+fn all_templates() -> Vec<Tpl> {
+    let mut out = builtin_templates();
+    out.extend(saved_templates());
+    out
+}
+
+/// The current value of a controlled personal.txt key, as the text a
+/// template stores for it. None for a key no template controls.
+fn pair_value(cfg: &PersonalConfig, key: &str) -> Option<String> {
+    let flag = |on: bool| if on { "1".to_string() } else { "0".to_string() };
+    Some(match key {
+        "macos-dock-magnification" => flag(cfg.macos_dock_magnification),
+        "macos-dock-stacks" => flag(cfg.macos_dock_stacks),
+        "macos-menu-bar" => flag(cfg.macos_menu_bar),
+        "macos-frosted-glass" => flag(cfg.macos_frosted_glass),
+        "macos-mission-control" => flag(cfg.macos_mission_control),
+        "macos-launchpad" => flag(cfg.macos_launchpad),
+        "macos-spotlight" => flag(cfg.macos_spotlight),
+        "macos-stage-manager" => flag(cfg.macos_stage_manager),
+        "macos-genie" => flag(cfg.macos_genie),
+        "macos-rounded-icons" => flag(cfg.macos_rounded_icons),
+        "hot-corners" => flag(cfg.hot_corners),
+        "hot-corner-top-left" => cfg.hot_corner_top_left.as_str().to_string(),
+        "hot-corner-top-right" => cfg.hot_corner_top_right.as_str().to_string(),
+        "hot-corner-bottom-left" => cfg.hot_corner_bottom_left.as_str().to_string(),
+        "hot-corner-bottom-right" => cfg.hot_corner_bottom_right.as_str().to_string(),
+        "bar-effect-desktop" => cfg.bar_effect_desktop.as_str().to_string(),
+        "bar-effect-window" => cfg.bar_effect_window.as_str().to_string(),
+        "bar-effect-start" => cfg.bar_effect_start.as_str().to_string(),
+        "bar-effect-opacity" => cfg.bar_effect_opacity_pct.to_string(),
+        "bar-tint" => cfg.bar_tint_pct.to_string(),
+        "dock-max-scale" => cfg.dock_max_scale_pct.to_string(),
+        "dock-radius" => cfg.dock_radius_px.to_string(),
+        "island-position" => cfg.island_position.to_string(),
+        "island-size-pct" => cfg.island_size_pct.to_string(),
+        "island-material" => cfg.island_material.to_string(),
+        "island-color" => cfg.island_color.to_string(),
+        "island-animation" => cfg.island_animation.to_string(),
+        "island-expression" => flag(cfg.island_expression),
+        "island-show-transfer" => flag(cfg.island_show_transfer),
+        "island-show-music" => flag(cfg.island_show_music),
+        "island-show-timer" => flag(cfg.island_show_timer),
+        "island-show-notes" => flag(cfg.island_show_notes),
+        "island-show-system" => flag(cfg.island_show_system),
+        "island-priority" => cfg.island_priority.to_string(),
+        "island-fullscreen" => cfg.island_fullscreen.to_string(),
+        "island-maximized" => cfg.island_maximized.to_string(),
+        "island-click" => cfg.island_click.to_string(),
+        _ => {
+            let name = key.strip_prefix("widget-")?;
+            let i = DESK_NAMES.iter().position(|n| *n == name)?;
+            flag(switch_on(cfg, DESK_SWITCH_IDS[i]))
+        }
+    })
+}
+
+/// The running-app indicator choice, from the file the topbar reads
+/// (%APPDATA%\topbar-indicator-style.txt, 0 pill, 1 dot, 2 line, 3 none).
+fn indicator_value() -> u32 {
+    std::env::var_os("APPDATA")
+        .map(|a| read_bounded(&std::path::PathBuf::from(a).join("topbar-indicator-style.txt")))
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Writes the indicator choice (0 deletes the file, the topbar's way) and
+/// the macOS dock's dots with it, then reads both back.
+fn write_indicator(v: u32) -> bool {
+    use std::io::Write;
+    let Some(appdata) = std::env::var_os("APPDATA") else { return false };
+    let path = std::path::PathBuf::from(appdata).join("topbar-indicator-style.txt");
+    let done = if v == 0 {
+        match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    } else {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path)
+            .and_then(|mut f| f.write_all(v.to_string().as_bytes()).and_then(|()| f.sync_all()))
+            .is_ok()
+    };
+    if !done || indicator_value() != v {
+        return false;
+    }
+    // the macOS dock draws its own dots from glass.txt; keep the two in step
+    let mut glass = st::glass_cfg();
+    if glass.dots != (v != 3) {
+        glass.dots = v != 3;
+        if let Some(file) = st::glass_file() {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let text = st::glass_text(&glass);
+            let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&file)
+                .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+                .is_ok();
+            if !written || st::parse_glass(&read_bounded(&file)).dots != glass.dots {
+                return st::style() != Style::Mac; // only the macOS dock needs the dots file
+            }
+        }
+    }
+    true
+}
+
+/// Whether the desktop is exactly this template right now, field by field.
+fn tpl_active(tpl: &Tpl, cfg: &PersonalConfig, desk: &[DeskState; 20]) -> bool {
+    let desk_ok = if tpl.full_desk {
+        (0..20).all(|i| desk[i].on == tpl.desk_on[i])
+    } else {
+        ["clock", "calendar", "weather", "system", "music"].iter().all(|name| {
+            DESK_NAMES.iter().position(|n| n == name).is_some_and(|i| desk[i].on == tpl.desk_on[i])
+        })
+    };
+    st::style() == tpl.style
+        && st::side() == tpl.side
+        && st::bar_size() == tpl.bar_size
+        && st::icon_size() == tpl.icon_size
+        && st::align_left() == tpl.align_left
+        && st::start_left() == tpl.start_left
+        && st::autohide_mode() == tpl.autohide
+        && st::floating() == tpl.floating
+        && winrust_common::theme_file::active_id() == tpl.theme
+        && st::corner_radius() == tpl.radius
+        && st::bar_opacity() == tpl.opacity
+        && winrust_common::icons::variant() == tpl.icon_variant
+        && [island_value(0), island_value(1), island_rest(), island_value(3)] == tpl.island
+        && indicator_value() == tpl.indicator
+        && st::custom_colors().unwrap_or([u32::MAX; 7]) == tpl.colors
+        && tpl.pairs.iter().all(|(k, v)| pair_value(cfg, k).as_deref() == Some(v.as_str()))
+        && desk_ok
+}
+
+/// Everything a template or dock preset may move, captured for rollback.
+struct LookBefore {
+    style: Style,
+    side: Side,
+    bar_size: u8,
+    icon_size: u8,
+    align_left: bool,
+    start_left: bool,
+    autohide: st::AutoHide,
+    floating: bool,
+    radius: u8,
+    opacity: u8,
+    icon_variant: u8,
+    theme: Option<String>,
+    colors: [u32; 7],
+    personal: String,
+    island: [u32; 4],
+    indicator: u32,
+    desk: [DeskState; 20],
+}
+
+fn look_before() -> LookBefore {
+    LookBefore {
+        style: st::style(),
+        side: st::side(),
+        bar_size: st::bar_size(),
+        icon_size: st::icon_size(),
+        align_left: st::align_left(),
+        start_left: st::start_left(),
+        autohide: st::autohide_mode(),
+        floating: st::floating(),
+        radius: st::corner_radius(),
+        opacity: st::bar_opacity(),
+        icon_variant: winrust_common::icons::variant(),
+        theme: winrust_common::theme_file::active_id(),
+        colors: st::custom_colors().unwrap_or([u32::MAX; 7]),
+        personal: personal_path().map(|p| read_bounded(&p)).unwrap_or_default(),
+        island: [island_value(0), island_value(1), island_rest(), island_value(3)],
+        indicator: indicator_value(),
+        desk: desk_states(),
+    }
+}
+
+fn look_rollback(before: &LookBefore) {
+    let _ = restore_personal(&before.personal);
+    match &before.theme {
+        Some(id) => {
+            if let Some(t) = winrust_common::theme_file::by_id(id) {
+                let _ = winrust_common::theme_file::apply(id, &t);
+            }
+        }
+        None => {
+            let _ = winrust_common::theme_file::clear_active();
+        }
+    }
+    let _ = st::try_set_style(before.style);
+    let _ = st::try_set_side(before.side);
+    let _ = st::try_set_bar_size(before.bar_size);
+    let _ = st::try_set_icon_size(before.icon_size);
+    let _ = st::try_set_align_left(before.align_left);
+    let _ = st::try_set_start_left(before.start_left);
+    let _ = st::try_set_autohide_mode(before.autohide);
+    let _ = st::try_set_floating(before.floating);
+    let _ = st::try_set_corner_radius(before.radius);
+    let _ = st::try_set_bar_opacity(before.opacity);
+    let _ = winrust_common::icons::try_set_variant(before.icon_variant);
+    for (i, c) in before.colors.into_iter().enumerate() {
+        let _ = st::try_set_custom_color(i, (c != u32::MAX).then_some(c));
+    }
+    for (i, v) in before.island.into_iter().enumerate() {
+        let _ = write_island_file(i, v);
+    }
+    let _ = write_indicator(before.indicator);
+    let _ = write_desk(&before.desk);
+    look::refresh_snapshot();
+    st::broadcast();
+}
+
+/// Applies a whole template. The shared look files go first (the steps an
+/// unelevated Settings may be refused), every step is read back, and any
+/// refusal rolls the whole desktop back instead of leaving it half in the
+/// new template behind a note.
+fn apply_template(tpl: &Tpl) -> bool {
+    let before = look_before();
+    let theme_ok = match &tpl.theme {
+        Some(id) => winrust_common::theme_file::by_id(id)
+            .is_some_and(|t| winrust_common::theme_file::apply(id, &t).is_ok()),
+        None => winrust_common::theme_file::clear_active().is_ok(),
+    };
+    let mut ok = theme_ok && winrust_common::theme_file::active_id() == tpl.theme;
+    ok = ok && st::try_set_style(tpl.style).is_ok() && st::style() == tpl.style;
+    ok = ok && st::try_set_side(tpl.side).is_ok() && st::side() == tpl.side;
+    ok = ok && st::try_set_bar_size(tpl.bar_size).is_ok() && st::bar_size() == tpl.bar_size;
+    ok = ok && st::try_set_icon_size(tpl.icon_size).is_ok() && st::icon_size() == tpl.icon_size;
+    ok = ok && st::try_set_align_left(tpl.align_left).is_ok() && st::align_left() == tpl.align_left;
+    ok = ok && st::try_set_start_left(tpl.start_left).is_ok() && st::start_left() == tpl.start_left;
+    ok = ok && st::try_set_autohide_mode(tpl.autohide).is_ok() && st::autohide_mode() == tpl.autohide;
+    ok = ok && st::try_set_floating(tpl.floating).is_ok() && st::floating() == tpl.floating;
+    ok = ok && winrust_common::icons::try_set_variant(tpl.icon_variant).is_ok()
+        && winrust_common::icons::variant() == tpl.icon_variant;
+    // the user's own colours: the template's, or none for a built-in
+    if ok {
+        for (i, c) in tpl.colors.into_iter().enumerate() {
+            ok = ok && st::try_set_custom_color(i, (c != u32::MAX).then_some(c)).is_ok();
+        }
+        ok = ok && st::custom_colors().unwrap_or([u32::MAX; 7]) == tpl.colors;
+    }
+    // radius and opacity last of the shared files: a theme carries its own,
+    // and these read back as the effective values either way
+    ok = ok && st::try_set_corner_radius(tpl.radius).is_ok() && st::corner_radius() == tpl.radius;
+    ok = ok && st::try_set_bar_opacity(tpl.opacity).is_ok() && st::bar_opacity() == tpl.opacity;
+    if ok {
+        let pairs: Vec<(&str, String)> = tpl.pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        ok = write_personal(&pairs);
+    }
+    if ok {
+        for (i, v) in tpl.island.into_iter().enumerate() {
+            ok = ok && write_island_file(i, v);
+        }
+    }
+    if ok {
+        let mut states = desk_states();
+        if tpl.full_desk {
+            for i in 0..20 {
+                states[i].on = tpl.desk_on[i];
+            }
+        } else {
+            for name in ["clock", "calendar", "weather", "system", "music"] {
+                if let Some(i) = DESK_NAMES.iter().position(|n| *n == name) {
+                    states[i].on = tpl.desk_on[i];
+                }
+            }
+        }
+        ok = write_desk(&states);
+    }
+    ok = ok && write_indicator(tpl.indicator);
+    if ok && tpl_active(tpl, &cfg(), &desk_states()) {
+        look::refresh_snapshot();
+        st::broadcast();
+        true
+    } else {
+        look_rollback(&before);
+        look::write_denied_note();
+        false
+    }
+}
+
+/// A click on the Template Style gallery's row `slot`.
+pub(super) fn pick_template(x: i32, left: i32, right: i32, slot: u8) {
+    let card = look::column(x, left, right, look::GALLERY_COLS).map(|c| slot as usize / 2 * look::GALLERY_COLS + c);
+    if let Some(tpl) = card.and_then(|i| all_templates().into_iter().nth(i)) {
+        apply_template(&tpl);
+    }
+}
+
+/// Saves the desktop exactly as it is now as the user's own template, so
+/// it can be applied again in one click from the same gallery.
+pub(super) fn save_current_template(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let cfg = cfg();
+    let desk = desk_states();
+    let mut tpl = tpl_base(name.chars().take(48).collect());
+    tpl.theme = winrust_common::theme_file::active_id();
+    tpl.style = st::style();
+    tpl.side = st::side();
+    tpl.bar_size = st::bar_size();
+    tpl.icon_size = st::icon_size();
+    tpl.align_left = st::align_left();
+    tpl.start_left = st::start_left();
+    tpl.autohide = st::autohide_mode();
+    tpl.floating = st::floating();
+    tpl.radius = st::corner_radius();
+    tpl.opacity = st::bar_opacity();
+    tpl.icon_variant = winrust_common::icons::variant();
+    tpl.island = [island_value(0), island_value(1), island_rest(), island_value(3)];
+    tpl.indicator = indicator_value();
+    tpl.colors = st::custom_colors().unwrap_or([u32::MAX; 7]);
+    tpl.full_desk = true;
+    for i in 0..20 {
+        tpl.desk_on[i] = desk[i].on;
+        tpl_set(&mut tpl, &format!("widget-{}", DESK_NAMES[i]), if switch_on(&cfg, DESK_SWITCH_IDS[i]) { "1" } else { "0" });
+    }
+    let keys: Vec<String> = tpl.pairs.iter().map(|(k, _)| k.clone()).collect();
+    for key in keys {
+        if let Some(v) = pair_value(&cfg, &key) {
+            tpl_set(&mut tpl, &key, &v);
+        }
+    }
+    let Some(dir) = templates_dir() else { return false };
+    if std::fs::create_dir_all(&dir).is_err() {
+        look::write_denied_note();
+        return false;
+    }
+    let base = winrust_common::theme_file::slug(name);
+    let mut stem = base.clone();
+    let mut n = 2;
+    while dir.join(format!("{stem}.txt")).exists() {
+        stem = format!("{base}-{n}");
+        n += 1;
+    }
+    let path = dir.join(format!("{stem}.txt"));
+    let text = tpl_text(&tpl);
+    let written = std::fs::write(&path, &text).is_ok() && read_bounded(&path) == text;
+    if written {
+        look::refresh_snapshot();
+        true
+    } else {
+        look::write_denied_note();
+        false
+    }
+}
+
+/// One card of the Template Style gallery, for paint: its name, its colours,
+/// and whether the desktop is exactly it right now.
+pub(super) struct TemplateCard {
+    pub name: String,
+    pub pal: st::Pal,
+    pub square: bool,
+    pub active: bool,
+    pub dock: bool,
+    pub menu_bar: bool,
+    pub island: bool,
+}
+
+pub(super) fn template_cards() -> Vec<TemplateCard> {
+    let cfg = cfg();
+    let desk = desk_states();
+    all_templates().iter().map(|tpl| {
+        let base = st::PALS[st::ALL.iter().position(|s| *s == tpl.style).unwrap_or(0)];
+        let pal = tpl.theme.as_deref().and_then(winrust_common::theme_file::by_id)
+            .map_or(base, |t| t.pal(&base));
+        TemplateCard {
+            name: tpl.name.clone(),
+            pal,
+            square: tpl.style.square(),
+            active: tpl_active(tpl, &cfg, &desk),
+            dock: matches!(tpl.style, Style::Mac | Style::Dock) || tpl.floating,
+            menu_bar: tpl.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"),
+            island: tpl.island[0] != 0,
+        }
+    }).collect()
+}
+
+/// The Template Style gallery rows for the Theme page: the cards, the
+/// honest current state, and saving the current desktop as a template.
+pub(super) fn template_rows() -> Vec<Row> {
+    let cards = template_cards();
+    let active = cards.iter().find(|c| c.active).map(|c| c.name.clone());
+    let mut rows = vec![
+        Row::Header(t!("Шаблон стиля", "Template Style", ja: "スタイル テンプレート", pt: "Modelo de estilo", zh: "样式模板", cs: "Šablona stylu", es: "Plantilla de estilo", de: "Stilvorlage", fr: "Modèle de style", tr: "Stil şablonu", tw: "樣式範本", ko: "스타일 템플릿").into()),
+        Row::Note(t!("Один клик меняет цвета, панель, док, остров, виджеты и материал вместе.", "One click changes the colours, bar, dock, island, widgets and material together.", ja: "ワンクリックで色、バー、Dock、アイランド、ウィジェット、素材をまとめて変更します。", pt: "Um clique muda cores, barra, dock, ilha, widgets e material juntos.", zh: "一键同时更改颜色、任务栏、Dock、灵动岛、小组件和材质。", cs: "Jedno kliknutí změní barvy, panel, dock, ostrov, widgety i materiál najednou.", es: "Un clic cambia colores, barra, dock, isla, widgets y material a la vez.", de: "Ein Klick ändert Farben, Leiste, Dock, Insel, Widgets und Material zusammen.", fr: "Un clic change couleurs, barre, dock, île, widgets et matériau ensemble.", tr: "Tek tık renkleri, çubuğu, dock'u, adayı, widget'ları ve malzemeyi birlikte değiştirir.", tw: "一鍵同時變更色彩、工作列、Dock、靈動島、小工具與材質。", ko: "한 번의 클릭으로 색상, 작업 표시줄, Dock, 아일랜드, 위젯, 재질을 함께 바꿉니다.").into()),
+    ];
+    rows.extend((0..(cards.len().div_ceil(look::GALLERY_COLS) * 2) as u8).map(Row::Templates));
+    rows.push(Row::Info(
+        t!("Текущий шаблон", "Current template", ja: "現在のテンプレート", pt: "Modelo atual", zh: "当前模板", cs: "Aktuální šablona", es: "Plantilla actual", de: "Aktuelle Vorlage", fr: "Modèle actuel", tr: "Geçerli şablon", tw: "目前範本", ko: "현재 템플릿").into(),
+        active.unwrap_or_else(|| t!("Смешанный — изменён вручную", "Mixed — changed by hand", ja: "混合 — 手動で変更済み", pt: "Misto — alterado à mão", zh: "混合 — 已手动更改", cs: "Smíšený — upraveno ručně", es: "Mixto — cambiado a mano", de: "Gemischt — von Hand geändert", fr: "Mixte — modifié à la main", tr: "Karışık — elle değiştirilmiş", tw: "混合 — 已手動變更", ko: "혼합 — 직접 변경됨").into()),
+    ));
+    rows.push(Row::Item(
+        t!("Сохранить текущий вид как шаблон…", "Save the current look as a template…", ja: "現在の見た目をテンプレートとして保存…", pt: "Salvar a aparência atual como modelo…", zh: "将当前外观另存为模板…", cs: "Uložit aktuální vzhled jako šablonu…", es: "Guardar el aspecto actual como plantilla…", de: "Aktuelles Aussehen als Vorlage speichern …", fr: "Enregistrer l’apparence actuelle comme modèle…", tr: "Geçerli görünümü şablon olarak kaydet…", tw: "將目前外觀另存為範本…", ko: "현재 모양을 템플릿으로 저장…").into(),
+        String::new(),
+        Cmd::SaveTemplate,
+    ));
+    rows
+}
+
+// ---------------------------------------------------------------- dock
+
+/// The dock as paint needs it for the live preview: read with the page,
+/// never in paint.
+pub(super) struct DockPreview {
+    pub pal: st::Pal,
+    pub side: Side,
+    pub bar_size: u8,
+    pub icon_size: u8,
+    pub align_left: bool,
+    pub magnification: bool,
+    pub stacks: bool,
+    pub indicator: u32,
+    pub autohide: st::AutoHide,
+    pub floating: bool,
+    pub dock: bool,
+    pub menu_bar: bool,
+}
+
+pub(super) fn dock_preview() -> DockPreview {
+    let cfg = cfg();
+    DockPreview {
+        pal: *st::pal(),
+        side: st::side(),
+        bar_size: st::bar_size(),
+        icon_size: st::icon_size(),
+        align_left: st::align_left(),
+        magnification: cfg.macos_dock_magnification,
+        stacks: cfg.macos_dock_stacks,
+        indicator: indicator_value(),
+        autohide: st::autohide_mode(),
+        floating: st::floating(),
+        dock: matches!(st::style(), Style::Mac | Style::Dock),
+        menu_bar: cfg.macos_menu_bar,
+    }
+}
+
+/// A ready-made dock: every field the dock surface controls, in one click.
+struct DockPreset {
+    style: Style,
+    side: Side,
+    bar_size: u8,
+    icon_size: u8,
+    align_left: bool,
+    start_left: bool,
+    autohide: st::AutoHide,
+    floating: bool,
+    magnification: bool,
+    stacks: bool,
+    scale: u32,
+    radius: i32,
+    indicator: u32,
+}
+
+fn dock_presets() -> [DockPreset; 4] {
+    [
+        // Classic: the plain taskbar, buttons at the left
+        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 1, icon_size: 60, align_left: true, start_left: true, autohide: st::AutoHide::Off, floating: false, magnification: false, stacks: false, scale: 160, radius: 90, indicator: 0 },
+        // macOS: the glass dock, magnifying, with folder stacks and dots
+        DockPreset { style: Style::Mac, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Off, floating: false, magnification: true, stacks: true, scale: 160, radius: 90, indicator: 1 },
+        // Minimal: small and quiet, hides until needed
+        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 0, icon_size: 50, align_left: false, start_left: false, autohide: st::AutoHide::Smart, floating: false, magnification: false, stacks: false, scale: 140, radius: 70, indicator: 3 },
+        // Floating: a pill above the bottom edge that hides away
+        DockPreset { style: Style::Dock, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Always, floating: true, magnification: true, stacks: false, scale: 140, radius: 90, indicator: 1 },
+    ]
+}
+
+fn dock_preset_active(p: &DockPreset, cfg: &PersonalConfig) -> bool {
+    st::style() == p.style
+        && st::side() == p.side
+        && st::bar_size() == p.bar_size
+        && st::icon_size() == p.icon_size
+        && st::align_left() == p.align_left
+        && st::start_left() == p.start_left
+        && st::autohide_mode() == p.autohide
+        && st::floating() == p.floating
+        && cfg.macos_dock_magnification == p.magnification
+        && cfg.macos_dock_stacks == p.stacks
+        && cfg.dock_max_scale_pct == p.scale
+        && cfg.dock_radius_px == p.radius
+        && indicator_value() == p.indicator
+}
+
+fn apply_dock_preset(p: &DockPreset) {
+    let before = look_before();
+    let mut ok = st::try_set_style(p.style).is_ok() && st::style() == p.style;
+    ok = ok && st::try_set_side(p.side).is_ok() && st::side() == p.side;
+    ok = ok && st::try_set_bar_size(p.bar_size).is_ok() && st::bar_size() == p.bar_size;
+    ok = ok && st::try_set_icon_size(p.icon_size).is_ok() && st::icon_size() == p.icon_size;
+    ok = ok && st::try_set_align_left(p.align_left).is_ok() && st::align_left() == p.align_left;
+    ok = ok && st::try_set_start_left(p.start_left).is_ok() && st::start_left() == p.start_left;
+    ok = ok && st::try_set_autohide_mode(p.autohide).is_ok() && st::autohide_mode() == p.autohide;
+    ok = ok && st::try_set_floating(p.floating).is_ok() && st::floating() == p.floating;
+    if ok {
+        ok = write_personal(&[
+            ("macos-dock-magnification", if p.magnification { "1".into() } else { "0".into() }),
+            ("macos-dock-stacks", if p.stacks { "1".into() } else { "0".into() }),
+            ("dock-max-scale", p.scale.to_string()),
+            ("dock-radius", p.radius.to_string()),
+        ]);
+    }
+    ok = ok && write_indicator(p.indicator);
+    if ok && dock_preset_active(p, &cfg()) {
+        look::refresh_snapshot();
+        st::broadcast();
+    } else {
+        look_rollback(&before);
+        look::write_denied_note();
+    }
+}
+
+const DOCK_SCALES: [u32; 5] = [120, 140, 160, 185, 210];
+const DOCK_RADII: [i32; 5] = [50, 70, 90, 120, 160];
+
+fn indicator_names() -> [&'static str; 4] {
+    [
+        t!("Полоска", "Pill", ja: "ピル", pt: "Pílula", zh: "胶囊", cs: "Pilulka", es: "Píldora", de: "Pille", fr: "Pilule", tr: "Hap", tw: "藥丸", ko: "알약"),
+        t!("Точка", "Dot", ja: "ドット", pt: "Ponto", zh: "圆点", cs: "Tečka", es: "Punto", de: "Punkt", fr: "Point", tr: "Nokta", tw: "圓點", ko: "점"),
+        t!("Линия", "Line", ja: "ライン", pt: "Linha", zh: "线条", cs: "Čára", es: "Línea", de: "Linie", fr: "Ligne", tr: "Çizgi", tw: "線條", ko: "선"),
+        t!("Без отметки", "No mark", ja: "印なし", pt: "Sem marca", zh: "无标记", cs: "Bez značky", es: "Sin marca", de: "Ohne Markierung", fr: "Sans marque", tr: "İşaretsiz", tw: "無標記", ko: "표시 없음"),
+    ]
+}
+
+fn look_cycle(label: &str, id: u8) -> Row {
+    let (list, cur) = look::choices(id);
+    Row::Cycle(label.into(), cur.and_then(|i| list.into_iter().nth(i)).unwrap_or_default(), Op::Look(id))
+}
+
+/// The dock surface of the Taskbar & dock page: the live preview, the
+/// ready-made docks, then every dock setting with a short explanation.
+/// Each row writes the file the topbar reads for it.
+fn dock_rows(cfg: &PersonalConfig) -> Vec<Row> {
+    let head = |s: &str| Row::Header(s.into());
+    let note = |s: &str| Row::Note(s.into());
+    let presets = dock_presets();
+    let mut rows = vec![
+        head(t!("Док", "Dock", ja: "Dock", pt: "Dock", zh: "Dock", cs: "Dock", es: "Dock", de: "Dock", fr: "Dock", tr: "Dock", tw: "Dock", ko: "Dock")),
+        Row::DockPreview(0),
+        Row::DockPreview(1),
+        head(t!("Готовый док", "Ready-made dock", ja: "既製の Dock", pt: "Dock pronto", zh: "现成的 Dock", cs: "Hotový dock", es: "Dock listo", de: "Fertiges Dock", fr: "Dock prêt à l’emploi", tr: "Hazır dock", tw: "現成的 Dock", ko: "준비된 Dock")),
+        Row::Switch(t!("Классический", "Classic", ja: "クラシック", pt: "Clássico", zh: "经典", cs: "Klasický", es: "Clásico", de: "Klassisch", fr: "Classique", tr: "Klasik", tw: "經典", ko: "클래식").into(), Some(dock_preset_active(&presets[0], cfg)), Op::Personal(124)),
+        Row::Switch("macOS".into(), Some(dock_preset_active(&presets[1], cfg)), Op::Personal(125)),
+        Row::Switch(t!("Минимальный", "Minimal", ja: "ミニマル", pt: "Mínimo", zh: "极简", cs: "Minimalistický", es: "Mínimo", de: "Minimal", fr: "Minimal", tr: "Sade", tw: "極簡", ko: "미니멀").into(), Some(dock_preset_active(&presets[2], cfg)), Op::Personal(126)),
+        Row::Switch(t!("Парящий", "Floating", ja: "フローティング", pt: "Flutuante", zh: "悬浮", cs: "Plovoucí", es: "Flotante", de: "Schwebend", fr: "Flottant", tr: "Yüzen", tw: "懸浮", ko: "떠 있음").into(), Some(dock_preset_active(&presets[3], cfg)), Op::Personal(127)),
+        head(t!("Настройки дока", "Dock settings", ja: "Dock の設定", pt: "Configurações do dock", zh: "Dock 设置", cs: "Nastavení docku", es: "Ajustes del dock", de: "Dock-Einstellungen", fr: "Réglages du dock", tr: "Dock ayarları", tw: "Dock 設定", ko: "Dock 설정")),
+        look_cycle(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置", cs: "Poloha", es: "Posición", de: "Position", fr: "Position", tr: "Konum", tw: "位置", ko: "위치"), 0),
+        note(t!("К какому краю экрана прижата панель или док.", "Which screen edge the bar or dock sits on.", ja: "バーや Dock が付く画面の端です。", pt: "Em qual borda da tela a barra ou o dock fica.", zh: "任务栏或 Dock 所在的屏幕边缘。", cs: "U které hrany obrazovky panel nebo dock je.", es: "En qué borde de la pantalla está la barra o el dock.", de: "An welcher Bildschirmkante Leiste oder Dock sitzt.", fr: "Sur quel bord de l’écran se trouve la barre ou le dock.", tr: "Çubuğun veya dock'un durduğu ekran kenarı.", tw: "工作列或 Dock 所在的螢幕邊緣。", ko: "작업 표시줄이나 Dock이 있는 화면 가장자리입니다.")),
+        look_cycle(t!("Размер панели", "Bar size", ja: "バーのサイズ", pt: "Tamanho da barra", zh: "任务栏大小", cs: "Velikost panelu", es: "Tamaño de la barra", de: "Größe der Leiste", fr: "Taille de la barre", tr: "Çubuk boyutu", tw: "工作列大小", ko: "작업 표시줄 크기"), 2),
+        look_cycle(t!("Размер значков", "Icon size", ja: "アイコンのサイズ", pt: "Tamanho dos ícones", zh: "图标大小", cs: "Velikost ikon", es: "Tamaño de los iconos", de: "Symbolgröße", fr: "Taille des icônes", tr: "Simge boyutu", tw: "圖示大小", ko: "아이콘 크기"), 3),
+        note(t!("Высота панели и размер значков на ней.", "The bar's height and the size of its icons.", ja: "バーの高さとアイコンの大きさです。", pt: "A altura da barra e o tamanho dos ícones.", zh: "任务栏高度和图标大小。", cs: "Výška panelu a velikost jeho ikon.", es: "La altura de la barra y el tamaño de sus iconos.", de: "Höhe der Leiste und Größe ihrer Symbole.", fr: "La hauteur de la barre et la taille de ses icônes.", tr: "Çubuğun yüksekliği ve simgelerinin boyutu.", tw: "工作列高度與圖示大小。", ko: "작업 표시줄 높이와 아이콘 크기입니다.")),
+        Row::Switch(switch_label(0).into(), Some(cfg.macos_dock_magnification), Op::Personal(0)),
+        note(t!("Значки растут под указателем, как в macOS.", "Icons grow under the pointer, as on macOS.", ja: "macOS のようにアイコンがポインターの下で大きくなります。", pt: "Os ícones crescem sob o ponteiro, como no macOS.", zh: "图标会在指针下放大，如同 macOS。", cs: "Ikony rostou pod ukazatelem jako v macOS.", es: "Los iconos crecen bajo el puntero, como en macOS.", de: "Symbole wachsen unter dem Zeiger, wie bei macOS.", fr: "Les icônes grandissent sous le pointeur, comme sur macOS.", tr: "Simgeler macOS'taki gibi işaretçinin altında büyür.", tw: "圖示會在指標下放大，如同 macOS。", ko: "macOS처럼 아이콘이 포인터 아래에서 커집니다.")),
+        Row::Cycle(t!("Сила увеличения", "Magnification strength", ja: "拡大の強さ", pt: "Força da ampliação", zh: "放大强度", cs: "Síla zvětšení", es: "Fuerza de ampliación", de: "Stärke der Vergrößerung", fr: "Force du grossissement", tr: "Büyütme gücü", tw: "放大強度", ko: "확대 강도").into(), value(120), Op::Personal(120)),
+        Row::Cycle(t!("Дальность увеличения", "Magnification reach", ja: "拡大の範囲", pt: "Alcance da ampliação", zh: "放大范围", cs: "Dosah zvětšení", es: "Alcance de la ampliación", de: "Reichweite der Vergrößerung", fr: "Portée du grossissement", tr: "Büyütme menzili", tw: "放大範圍", ko: "확대 범위").into(), value(121), Op::Personal(121)),
+        Row::Switch(switch_label(1).into(), Some(cfg.macos_dock_stacks), Op::Personal(1)),
+        note(t!("Папки в доке раскрываются веером файлов.", "Folders in the dock fan out into their files.", ja: "Dock のフォルダーがファイルの扇に開きます。", pt: "Pastas no dock se abrem em leque de arquivos.", zh: "Dock 中的文件夹会展开成文件扇。", cs: "Složky v docku se rozvinou do vějíře souborů.", es: "Las carpetas del dock se abren en abanico de archivos.", de: "Ordner im Dock fächern ihre Dateien auf.", fr: "Les dossiers du dock s’ouvrent en éventail de fichiers.", tr: "Dock'taki klasörler dosya yelpazesi gibi açılır.", tw: "Dock 中的資料夾會展開成檔案扇。", ko: "Dock의 폴더가 파일 부채꼴로 펼쳐집니다.")),
+        Row::Cycle(t!("Отметка запущенных", "Running-app mark", ja: "実行中の印", pt: "Marca de execução", zh: "运行标记", cs: "Značka spuštěných", es: "Marca de ejecución", de: "Markierung laufender Apps", fr: "Marque des applications en cours", tr: "Çalışan uygulama işareti", tw: "執行標記", ko: "실행 표시").into(), value(122), Op::Personal(122)),
+        note(t!("Отметка под запущенными программами.", "The mark under apps that are running.", ja: "実行中のアプリの下の印です。", pt: "A marca sob os aplicativos em execução.", zh: "正在运行的应用下方的标记。", cs: "Značka pod spuštěnými aplikacemi.", es: "La marca bajo las apps en ejecución.", de: "Die Markierung unter laufenden Apps.", fr: "La marque sous les applications en cours.", tr: "Çalışan uygulamaların altındaki işaret.", tw: "執行中應用程式下方的標記。", ko: "실행 중인 앱 아래의 표시입니다.")),
+        look_cycle(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏", cs: "Skrývat panel, dokud není potřeba", es: "Ocultar la barra hasta que haga falta", de: "Leiste ausblenden, bis sie gebraucht wird", fr: "Masquer la barre jusqu’à ce qu’elle soit nécessaire", tr: "Gerekene kadar çubuğu gizle", tw: "不使用時自動隱藏工作列", ko: "필요할 때까지 작업 표시줄 숨기기"), 1),
+        note(t!("Панель прячется и возвращается у края экрана.", "The bar hides and returns at the screen edge.", ja: "バーが隠れて画面の端で戻ります。", pt: "A barra se esconde e volta na borda da tela.", zh: "任务栏会隐藏，并在屏幕边缘返回。", cs: "Panel se schová a vrátí se u hrany obrazovky.", es: "La barra se oculta y vuelve en el borde de la pantalla.", de: "Die Leiste versteckt sich und kehrt am Bildschirmrand zurück.", fr: "La barre se masque et revient au bord de l’écran.", tr: "Çubuk gizlenir ve ekran kenarında geri gelir.", tw: "工作列會隱藏，並在螢幕邊緣返回。", ko: "작업 표시줄이 숨겨졌다가 화면 가장자리에서 돌아옵니다.")),
+        Row::Switch(t!("Парящая панель", "Floating bar", ja: "フローティングバー", pt: "Barra flutuante", zh: "悬浮任务栏", cs: "Plovoucí panel", es: "Barra flotante", de: "Schwebende Leiste", fr: "Barre flottante", tr: "Yüzen çubuk", tw: "懸浮工作列", ko: "떠 있는 작업 표시줄").into(), Some(st::floating()), Op::Personal(128)),
+        note(t!("Панель парит над нижним краем, а не прижата к нему.", "The bar floats above the bottom edge instead of hugging it.", ja: "バーが下端に張り付かず、その上に浮きます。", pt: "A barra flutua acima da borda inferior em vez de colar nela.", zh: "任务栏悬浮在底部边缘上方，而不是贴紧它。", cs: "Panel se vznáší nad dolní hranou, místo aby k ní přiléhal.", es: "La barra flota sobre el borde inferior en vez de pegarse a él.", de: "Die Leiste schwebt über der Unterkante, statt an ihr zu kleben.", fr: "La barre flotte au-dessus du bord inférieur au lieu de s’y coller.", tr: "Çubuk alt kenara yapışmak yerine üzerinde yüzer.", tw: "工作列懸浮在底部邊緣上方，而不是貼緊它。", ko: "작업 표시줄이 아래쪽 가장자리에 붙지 않고 그 위에 떠 있습니다.")),
+        look_cycle(t!("Кнопки программ", "App buttons", ja: "アプリのボタン", pt: "Botões dos aplicativos", zh: "应用按钮", cs: "Tlačítka aplikací", es: "Botones de las apps", de: "App-Schaltflächen", fr: "Boutons des applications", tr: "Uygulama düğmeleri", tw: "應用程式按鈕", ko: "앱 버튼"), 5),
+        look_cycle(t!("Кнопка Пуск", "Start button", ja: "スタート ボタン", pt: "Botão Iniciar", zh: "开始按钮", cs: "Tlačítko Start", es: "Botón Inicio", de: "Start-Schaltfläche", fr: "Bouton Démarrer", tr: "Başlat düğmesi", tw: "「開始」按鈕", ko: "시작 버튼"), 6),
+        look_cycle(t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标", cs: "Ikony aplikací", es: "Iconos de las apps", de: "App-Symbole", fr: "Icônes des applications", tr: "Uygulama simgeleri", tw: "應用程式圖示", ko: "앱 아이콘"), 7),
+        head(t!("Поверхности macOS", "macOS surfaces", ja: "macOS の画面", pt: "Superfícies do macOS", zh: "macOS 界面", cs: "Plochy macOS", es: "Superficies de macOS", de: "macOS-Oberflächen", fr: "Surfaces macOS", tr: "macOS yüzeyleri", tw: "macOS 介面", ko: "macOS 화면")),
+    ];
+    rows.extend((2..=10).map(|id| Row::Switch(switch_label(id).into(), Some(switch_on(cfg, id)), Op::Personal(id))));
     rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn builtin_templates_are_eight_whole_looks() {
+        let all = builtin_templates();
+        assert_eq!(all.len(), 8);
+        let mut names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 8);
+        // macOS is the whole package, not a lone switch
+        let mac = &all[1];
+        assert_eq!(mac.style, Style::Mac);
+        assert_eq!(mac.side, Side::Bottom);
+        assert_eq!(mac.island[0], 1);
+        for key in ["macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar"] {
+            assert!(mac.pairs.iter().any(|(k, v)| k == key && v == "1"), "{key}");
+        }
+        // every template controls the same keys, so none leaves half of
+        // the previous one behind
+        let keys: Vec<&str> = all[0].pairs.iter().map(|(k, _)| k.as_str()).collect();
+        for tpl in &all {
+            assert_eq!(tpl.pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), keys, "{}", tpl.name);
+        }
+    }
+
+    #[test]
+    fn a_saved_template_round_trips() {
+        let mut tpl = tpl_base("Mine".into());
+        tpl.style = Style::Dock;
+        tpl.theme = Some("builtin:kopi-susu".into());
+        tpl.autohide = st::AutoHide::Smart;
+        tpl.island = [1, 0, 2, 1];
+        tpl.indicator = 2;
+        tpl.colors[4] = 0x0011_2233;
+        tpl.desk_on[0] = true;
+        tpl_set(&mut tpl, "macos-menu-bar", "1");
+        tpl_set(&mut tpl, "widget-vinyl", "1");
+        let back = tpl_parse(&tpl_text(&tpl), "mine");
+        assert_eq!(back.name, "Mine");
+        assert_eq!(back.style, Style::Dock);
+        assert_eq!(back.theme.as_deref(), Some("builtin:kopi-susu"));
+        assert_eq!(back.autohide, st::AutoHide::Smart);
+        assert_eq!(back.island, [1, 0, 2, 1]);
+        assert_eq!(back.indicator, 2);
+        assert_eq!(back.colors[4], 0x0011_2233);
+        assert!(back.desk_on[0] && back.full_desk);
+        assert!(back.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"));
+        assert!(back.pairs.iter().any(|(k, v)| k == "widget-vinyl" && v == "1"));
+    }
+
+    #[test]
+    fn template_pair_values_match_the_plain_desktop() {
+        // the base template's pairs are the config defaults, so a desktop
+        // that never touched them still counts as exactly Windows
+        let cfg = PersonalConfig::default();
+        for (k, v) in tpl_pairs() {
+            assert_eq!(pair_value(&cfg, &k).as_deref(), Some(v.as_str()), "{k}");
+        }
+    }
+
+    #[test]
+    fn dock_presets_are_four_distinct_docks() {
+        let presets = dock_presets();
+        assert_eq!(presets[0].style, Style::Normal);
+        assert_eq!(presets[1].style, Style::Mac);
+        assert!(presets[1].magnification && presets[1].stacks);
+        assert_eq!(presets[3].style, Style::Dock);
+        assert!(presets[3].floating);
+        assert!(presets.iter().all(|p| p.side == Side::Bottom));
+    }
 
     #[test]
     fn line_edits_keep_unknown_keys_and_drop_duplicates() {

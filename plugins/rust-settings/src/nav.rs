@@ -301,7 +301,7 @@ mod tests {
     use super::*;
 
     fn titles() -> Vec<String> {
-        (0..19).map(|i| format!("Page {i}")).collect()
+        (0..22).map(|i| format!("Page {i}")).collect()
     }
 
     fn pages_of(items: &[SideItem]) -> Vec<usize> {
@@ -318,9 +318,9 @@ mod tests {
     fn every_page_sits_in_the_sidebar_once_under_a_group_label() {
         let items = sidebar_items(&titles(), &PageHistory::default());
         let mut pages = pages_of(&items);
-        assert_eq!(pages.len(), 19);
+        assert_eq!(pages.len(), 22);
         pages.sort_unstable();
-        assert_eq!(pages, (0..19).collect::<Vec<_>>());
+        assert_eq!(pages, (0..22).collect::<Vec<_>>());
         // a group label comes before its pages, never a page first
         assert!(matches!(items.first(), Some(SideItem::Group(_))));
         assert_eq!(items.iter().filter(|i| matches!(i, SideItem::Group(_))).count(), Category::ALL.len());
@@ -363,9 +363,9 @@ mod tests {
         // the last page starts below a short window: scrolling to it brings it in
         let (cw, ch, dpi) = (940, 620, 96);
         assert!(side_max_scroll(&items, cw, ch, dpi) > 0);
-        let scroll = side_scroll_for(&items, cw, ch, dpi, 0, 18);
+        let scroll = side_scroll_for(&items, cw, ch, dpi, 0, 21);
         let rects = side_layout(&items, cw, dpi);
-        let last = items.iter().rposition(|i| matches!(i, SideItem::Page { page: 18, .. })).unwrap();
+        let last = items.iter().rposition(|i| matches!(i, SideItem::Page { page: 21, .. })).unwrap();
         assert!(rects[last].bottom - scroll <= ch && rects[last].top - scroll >= SIDE_TOP);
         // a page already in view does not move the pane
         assert_eq!(side_scroll_for(&items, cw, ch, dpi, 0, 0), 0);

@@ -2783,6 +2783,18 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "pet-roam" => flag(winrust_common::pet::PetConfig::from_personal_text(text).roam),
         "pet-home" => flag(winrust_common::pet::PetConfig::from_personal_text(text).home),
         "pet-weather" => winrust_common::pet::PetConfig::from_personal_text(text).weather.as_str().to_string(),
+        "dock-countdown" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).countdown_on),
+        "dock-habit" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).habit_on),
+        "dock-glow" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).glow_on),
+        "dock-glow-style" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).glow_style.as_str().to_string(),
+        "dock-glow-intensity" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).glow_intensity.to_string(),
+        "dock-pill-size" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).pill_size.as_str().to_string(),
+        "dock-display" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).display.as_str().to_string(),
+        "dock-morph" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).morph_on),
+        "dock-morph-corner" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).morph_corner.as_str().to_string(),
+        "dock-morph-toggle" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).morph_toggle.as_str().to_string(),
+        "dock-profile-sel" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).profile_sel.to_string(),
+        "dock-clock-dot" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).clock_dot),
         _ if key == "retro" || key.starts_with("retro-") => text
             .lines()
             .filter_map(|l| l.split_once('='))

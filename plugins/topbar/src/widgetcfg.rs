@@ -64,9 +64,10 @@ pub(crate) enum DeskWidget {
     Aquarium,
     Rocket,
     LivingWeather,
+    Pet,
 }
 
-pub(crate) const DESK_ALL: [DeskWidget; 20] = [
+pub(crate) const DESK_ALL: [DeskWidget; 21] = [
     DeskWidget::Clock,
     DeskWidget::Calendar,
     DeskWidget::Weather,
@@ -87,6 +88,7 @@ pub(crate) const DESK_ALL: [DeskWidget; 20] = [
     DeskWidget::Aquarium,
     DeskWidget::Rocket,
     DeskWidget::LivingWeather,
+    DeskWidget::Pet,
 ];
 
 impl DeskWidget {
@@ -112,6 +114,7 @@ impl DeskWidget {
             DeskWidget::Aquarium => "aquarium",
             DeskWidget::Rocket => "rocket",
             DeskWidget::LivingWeather => "living-weather",
+            DeskWidget::Pet => "pet",
         }
     }
     /// Logical size of the card.
@@ -137,6 +140,7 @@ impl DeskWidget {
             DeskWidget::Aquarium => (300, 200),
             DeskWidget::Rocket => (220, 300),
             DeskWidget::LivingWeather => (300, 220),
+            DeskWidget::Pet => (300, 310),
         }
     }
 }
@@ -167,6 +171,7 @@ impl DeskState {
             0..=7 => (1000, (40 + i as i32 * 150).min(900)),
             8..=11 => (0, 40 + (i as i32 - 8) * 220),
             12..=15 => (333, 40 + (i as i32 - 12) * 220),
+            20 => (1000, 1000), // the pet sits in the bottom-right corner
             _ => (666, 40 + (i as i32 - 16) * 220),
         };
         DeskState { on: false, locked: true, click_through: false, monitor: 0, rx, ry, opacity: 92, scale: 100, shape: 0, accent: 0 }
@@ -179,7 +184,7 @@ pub(crate) struct Cfg {
     /// the caller seeds it from the older per-widget option files.
     pub bar: Vec<BarWidget>,
     pub bar_chosen: bool,
-    pub desk: [DeskState; 20],
+    pub desk: [DeskState; 21],
     /// Manual weather place: a city name, or "lat,lon". Empty = no weather is fetched at all,
     /// unless `weather_auto` is on.
     pub weather_loc: String,
@@ -680,16 +685,16 @@ mod tests {
     }
 
     #[test]
-    fn desk_widgets_twenty_and_old_lines_still_parse() {
-        assert_eq!(DESK_ALL.len(), 20);
+    fn desk_widgets_twenty_one_and_old_lines_still_parse() {
+        assert_eq!(DESK_ALL.len(), 21);
         let names: Vec<&str> = DESK_ALL.iter().map(|w| w.name()).collect();
-        for name in ["sun-moon", "vinyl", "orbit", "polaroid", "plant", "aquarium", "rocket", "living-weather"] {
+        for name in ["sun-moon", "vinyl", "orbit", "polaroid", "plant", "aquarium", "rocket", "living-weather", "pet"] {
             assert!(names.contains(&name), "{name}");
         }
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 20, "no name twice");
+        assert_eq!(sorted.len(), 21, "no name twice");
         for w in DESK_ALL {
             let (w_px, h_px) = w.size();
             assert!(w_px >= 200 && h_px >= 100, "{} size {w_px}x{h_px}", w.name());

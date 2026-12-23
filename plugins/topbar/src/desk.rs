@@ -9,6 +9,7 @@
 //! (theme/blue/pink/green/amber/violet/mono) are per card.
 use super::*;
 use crate::widgetcfg::{Cfg, DESK_ALL, DeskState, DeskWidget, abs_to_rel, calendar_grid, next_photo, photo_files, rel_to_abs};
+use winrust_common::pet::{Accessory, Drink, Food, Mood, PetConfig, PetState, Pose, Species};
 
 const CLASS: &str = "WinRustDeskWidget";
 static WORKERW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -21,6 +22,7 @@ struct Card {
     photo: usize,
     photos: Vec<String>,
     photo_dir: String,
+    slow: bool, // the pet's animation timer stretched while hidden/fullscreen
 }
 
 thread_local! {
@@ -56,6 +58,9 @@ fn personal_on(kind: DeskWidget) -> bool {
         DeskWidget::Aquarium => cfg.widget_aquarium,
         DeskWidget::Rocket => cfg.widget_rocket,
         DeskWidget::LivingWeather => cfg.widget_living_weather,
+        // the pet's switch is its own pet-* keys in the same file; the
+        // PersonalConfig model does not carry them, desk reads them itself
+        DeskWidget::Pet => pet_cfg().enabled,
     }
 }
 
@@ -188,8 +193,8 @@ fn seen_key(c: &Cfg) -> String {
         cfg.frost_intensity_pct,
         cfg.countdown_label,
         cfg.countdown_date,
-        cfg.weather_place
-    )
+        cfg.weather_place,
+    ) + &pet_cfg().key() + &pet_focus_cfg().key()
 }
 
 /// Builds, removes and re-places the cards to match the choices. Called at start and after every
@@ -264,7 +269,7 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
     } else {
         null_mut()
     };
-    CARDS.with_borrow_mut(|v| v.push(Card { kind, hwnd, edit, last: String::new(), photo: 0, photos: Vec::new(), photo_dir: String::new() }));
+    CARDS.with_borrow_mut(|v| v.push(Card { kind, hwnd, edit, last: String::new(), photo: 0, photos: Vec::new(), photo_dir: String::new(), slow: false }));
     // each card wakes only as often as its content can change; the note never (typing drives it)
     // animated scenes wake every second or two (and still repaint only when
     // their content string moved); the still ones once a minute
@@ -273,6 +278,10 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
         DeskWidget::System | DeskWidget::Network | DeskWidget::Music | DeskWidget::Orbit | DeskWidget::LivingWeather => 2000,
         DeskWidget::Calendar | DeskWidget::Weather | DeskWidget::Agenda | DeskWidget::Disk | DeskWidget::Countdown | DeskWidget::SunMoon | DeskWidget::Plant | DeskWidget::Rocket => 60_000,
         DeskWidget::Photo | DeskWidget::Polaroid => 30_000,
+        // the pet breathes, blinks and wags: 10 fps while it is on screen,
+        // stretched to 1 s by its timer while hidden or fullscreen, and no
+        // window (so no timer at all) while it is switched off
+        DeskWidget::Pet => 100,
         DeskWidget::Note => 0,
     };
     if every > 0 {
@@ -465,6 +474,10 @@ fn content(kind: DeskWidget, c: &Cfg) -> String {
         DeskWidget::Plant => format!("{}-{}-{}", t.wYear, t.wMonth, t.wDay), // it grows by the day
         DeskWidget::Aquarium => format!("{}", crate::quick::wall_ms() / 1000), // fish and bubbles step each second
         DeskWidget::Rocket => format!("{}|{:02}:{:02}", countdown_text(), t.wHour, t.wMinute),
+        DeskWidget::Pet => {
+            let st = pet_state();
+            format!("{}|{:.0}|{:.0}|{:.0}|{:.0}|{}", st.asleep, st.needs.satiety, st.needs.energy, st.needs.happiness, st.needs.cleanliness, pet_cfg().key())
+        }
         DeskWidget::LivingWeather => {
             if let Some(key) = weather_key(c) { crate::weather::ensure_fresh(&key); }
             let sky = match crate::weather::current() {
@@ -678,6 +691,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER => {
+            if kind == DeskWidget::Pet {
+                pet_timer(hwnd);
+                return 0;
+            }
             let c = crate::widgets::cfg();
             if kind == DeskWidget::Photo || kind == DeskWidget::Polaroid {
                 advance_photo(hwnd, kind);
@@ -698,6 +715,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 HTTRANSPARENT as LRESULT
             } else if st.locked {
                 HTCLIENT as LRESULT // locked: no drag
+            } else if kind == DeskWidget::Pet {
+                // the scene and the buttons take clicks (petting, feeding);
+                // the rest of an unlocked card still drags it
+                let mut r: RECT = zeroed();
+                GetWindowRect(hwnd, &mut r);
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32 - r.left, (lp >> 16) as i16 as i32 - r.top);
+                if st.locked || pet_hit(hwnd, x, y) { HTCLIENT as LRESULT } else { HTCAPTION as LRESULT }
             } else if kind == DeskWidget::Note {
                 // the title strip drags the note; the EDIT below it keeps its clicks
                 let mut r: RECT = zeroed();
@@ -707,6 +731,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             } else {
                 HTCAPTION as LRESULT // the whole card is its own handle
             }
+        }
+        WM_LBUTTONUP if kind == DeskWidget::Pet => {
+            let st = *crate::widgets::cfg().desk(kind);
+            if !st.click_through {
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                pet_click(hwnd, x, y);
+            }
+            0
         }
         WM_LBUTTONUP if kind == DeskWidget::Music || kind == DeskWidget::Vinyl => {
             // unlocked card: left third previous, middle play/pause, right third next
@@ -761,6 +793,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_DESTROY => {
+            if kind == DeskWidget::Pet {
+                pet_save();
+            }
             KillTimer(hwnd, 1);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -779,6 +814,29 @@ unsafe fn menu(hwnd: HWND, kind: DeskWidget) {
     let item = |id: usize, label: &str, on: bool| {
         AppendMenuW(m, MF_STRING | if on { MF_CHECKED } else { 0 }, id, wide(label).as_ptr());
     };
+    if kind == DeskWidget::Pet {
+        // feed and drink menus differ by species; the same choices the
+        // card's buttons open, for a locked card behind the icons
+        let cfg = pet_cfg();
+        let feed = CreatePopupMenu();
+        for (i, food) in winrust_common::pet::food_menu(cfg.species).iter().enumerate() {
+            AppendMenuW(feed, MF_STRING, 100 + i, wide(food_label(*food)).as_ptr());
+        }
+        AppendMenuW(m, MF_STRING | MF_POPUP, feed as usize, wide(feed_label()).as_ptr());
+        let drink = CreatePopupMenu();
+        for (i, d) in winrust_common::pet::drink_menu(cfg.species).iter().enumerate() {
+            AppendMenuW(drink, MF_STRING, 110 + i, wide(drink_label(*d)).as_ptr());
+        }
+        AppendMenuW(m, MF_STRING | MF_POPUP, drink as usize, wide(drink_word()).as_ptr());
+        item(120, play_label(), false);
+        item(121, bath_label(), false);
+        item(123, comb_label(), false);
+        item(122, if pet_state().asleep { wake_label() } else { sleep_label() }, false);
+        if !PET_LAST_DISTRACTION.with_borrow(|v| v.is_empty()) {
+            item(124, allow_label(), false);
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+    }
     item(1, t!("Закрепить (за значками)", "Lock (behind the icons)", ja: "固定（アイコンの後ろ）", pt: "Bloquear (atrás dos ícones)", zh: "锁定（图标后面）", cs: "Zamknout (za ikonami)", es: "Bloquear (detrás de los iconos)", de: "Sperren (hinter den Symbolen)", fr: "Verrouiller (derrière les icônes)", tr: "Kilitle (simgelerin arkasında)", tw: "鎖定（圖示後面）", ko: "잠금(아이콘 뒤)"), st.locked);
     item(2, t!("Пропускать клики", "Click through", ja: "クリックを透過", pt: "Cliques atravessam", zh: "点击穿透", cs: "Kliknutí procházejí", es: "Los clics atraviesan", de: "Klicks durchlassen", fr: "Les clics traversent", tr: "Tıklamalar geçer", tw: "點擊穿透", ko: "클릭 통과"), st.click_through);
     item(3, t!("Прозрачнее", "More transparent", ja: "もっと透明に", pt: "Mais transparente", zh: "更透明", cs: "Průhlednější", es: "Más transparente", de: "Transparenter", fr: "Plus transparent", tr: "Daha saydam", tw: "更透明", ko: "더 투명하게"), false);
@@ -793,6 +851,10 @@ unsafe fn menu(hwnd: HWND, kind: DeskWidget) {
     if id == 0 {
         return;
     }
+    if kind == DeskWidget::Pet && pet_menu_action(id as usize) {
+        InvalidateRect(hwnd, null(), 0);
+        return;
+    }
     let mut c = crate::widgets::cfg();
     let st = c.desk_mut(kind);
     match id {
@@ -802,6 +864,9 @@ unsafe fn menu(hwnd: HWND, kind: DeskWidget) {
         4 => st.opacity = (st.opacity + 10).min(100),
         5 => {
             st.on = false;
+            if kind == DeskWidget::Pet {
+                pet_set_enabled(false); // its own switch, else it stays
+            }
             crate::personal_ui::hide_widget(kind); // the personal switch too, else it stays
         }
         _ => return,
@@ -913,6 +978,7 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
         DeskWidget::Aquarium => t!("Аквариум", "Aquarium", ja: "水槽", pt: "Aquário", zh: "鱼缸", cs: "Akvárium", es: "Acuario", de: "Aquarium", fr: "Aquarium", tr: "Akvaryum", tw: "魚缸", ko: "어항"),
         DeskWidget::Rocket => t!("Ракета", "Rocket", ja: "ロケット", pt: "Foguete", zh: "火箭", cs: "Raketa", es: "Cohete", de: "Rakete", fr: "Fusée", tr: "Roket", tw: "火箭", ko: "로켓"),
         DeskWidget::LivingWeather => t!("Живая погода", "Living weather", ja: "ライブ天気", pt: "Tempo vivo", zh: "动态天气", cs: "Živé počasí", es: "Tiempo vivo", de: "Lebendiges Wetter", fr: "Météo vivante", tr: "Canlı hava", tw: "動態天氣", ko: "살아있는 날씨"),
+        DeskWidget::Pet => t!("Питомец", "Pet", ja: "ペット", pt: "Animal de estimação", zh: "宠物", cs: "Mazlíček", es: "Mascota", de: "Haustier", fr: "Animal", tr: "Evcil hayvan", tw: "寵物", ko: "반려동물"),
     };
     let title_c = if st.accent == 0 { p.dim } else { mix(acc, p.text, 0.2) };
     line(dc, title, RECT { top: cr.top + s(18), bottom: cr.top + s(40), ..inner }, title_c, 12, 600, DT_LEFT);
@@ -1061,6 +1127,7 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
         DeskWidget::Aquarium => paint_aquarium(dc, body, acc),
         DeskWidget::Rocket => paint_rocket(dc, body, &t, acc),
         DeskWidget::LivingWeather => paint_living_weather(dc, body, acc),
+        DeskWidget::Pet => paint_pet(dc, hwnd, body, acc),
     }
     EndPaint(hwnd, &ps);
 }
@@ -1801,4 +1868,853 @@ unsafe fn paint_living_weather(dc: HDC, body: RECT, acc: u32) {
             line(dc, msg, RECT { left: scene.right + s(8), right: body.right, top: body.top + s(30), bottom: body.top + s(80) }, p.dim, 13, 400, DT_LEFT);
         }
     }
+}
+
+// ---------- the pet ----------
+//
+// One cat or dog on a desktop card: who it is comes from the pet-* keys in
+// personal.txt (Settings writes them), how it feels from its own state
+// file beside the other widget files. The animation timer runs at 10 fps
+// only while the card exists and is on screen; hidden or fullscreen it
+// stretches to a second, and switched off there is no window and no timer.
+// Focus mode polls the foreground program once a second, only while a
+// focus session is actually running.
+
+thread_local! {
+    static PET_CFG: RefCell<Option<(Option<(std::time::SystemTime, u64)>, PetConfig, winrust_common::pet::FocusConfig)>> = const { RefCell::new(None) };
+    static PET_STATE: RefCell<Option<PetState>> = const { RefCell::new(None) };
+    static PET_REACT: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) }; // eat, petted, play until (wall ms)
+    static PET_SAVED_MS: Cell<u64> = const { Cell::new(0) };
+    static PET_WATCH: RefCell<winrust_common::pet::FocusWatch> = RefCell::new(winrust_common::pet::FocusWatch::default());
+    static PET_BUBBLE: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // text, until wall ms
+    static PET_LAST_FG_MS: Cell<u64> = const { Cell::new(0) };
+    static PET_ALERT_UNTIL: Cell<u64> = const { Cell::new(0) };
+    static PET_LAST_DISTRACTION: RefCell<String> = const { RefCell::new(String::new()) }; // exe to allow from the menu
+    static PET_VOICE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) }; // WAVs being played, kept alive
+}
+
+/// The pet-* keys, re-read only when personal.txt itself changed (the
+/// once-a-second card sync asks every second; the file rarely moves).
+fn pet_cfgs() -> (PetConfig, winrust_common::pet::FocusConfig) {
+    let path = winrust_common::style::data_file("personal.txt");
+    let stamp = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+    PET_CFG.with_borrow_mut(|slot| {
+        if let Some((was, cfg, focus)) = slot.as_ref() {
+            if *was == stamp {
+                return (cfg.clone(), focus.clone());
+            }
+        }
+        let text = path.as_ref().map(|p| std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default();
+        let cfg = PetConfig::from_personal_text(&text);
+        let focus = winrust_common::pet::FocusConfig::from_personal_text(&text);
+        *slot = Some((stamp, cfg.clone(), focus.clone()));
+        (cfg, focus)
+    })
+}
+
+fn pet_cfg() -> PetConfig {
+    pet_cfgs().0
+}
+
+fn pet_focus_cfg() -> winrust_common::pet::FocusConfig {
+    pet_cfgs().1
+}
+
+/// Replaces the given keys in personal.txt in place, leaving every other
+/// line (other features, comments, hand edits) exactly as it was.
+fn pet_write_personal(pairs: &[(&str, String)]) -> bool {
+    use std::io::Write;
+    let Some(path) = winrust_common::style::data_file("personal.txt") else { return false };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut done: Vec<&str> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let key = line.split_once('=').map(|(k, _)| k.trim().to_ascii_lowercase());
+        match key.as_deref().and_then(|k| pairs.iter().find(|(pk, _)| *pk == k)) {
+            Some((pk, value)) => {
+                if !done.contains(pk) {
+                    out.push(format!("{pk}={value}"));
+                    done.push(pk);
+                }
+            }
+            None => out.push(line.to_string()),
+        }
+    }
+    for (pk, value) in pairs {
+        if !done.contains(pk) {
+            out.push(format!("{pk}={value}"));
+        }
+    }
+    let body = out.join("\n") + "\n";
+    let ok = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path).and_then(|mut f| {
+        f.write_all(body.as_bytes())?;
+        f.sync_all()
+    }).is_ok();
+    if ok {
+        PET_CFG.with_borrow_mut(|slot| *slot = None);
+        winrust_common::style::broadcast();
+    }
+    ok
+}
+
+fn pet_set_enabled(on: bool) {
+    let mut cfg = pet_cfg();
+    cfg.enabled = on;
+    pet_write_personal(&cfg.to_pairs());
+}
+
+fn pet_state_file() -> PathBuf {
+    appdata_file("topbar-pet.txt")
+}
+
+fn pet_now_unix() -> u64 {
+    crate::quick::wall_ms() / 1000
+}
+
+/// The felt state, loaded once and decayed to now on every ask (decay is
+/// arithmetic on the elapsed time, so asking often costs nothing).
+fn pet_state() -> PetState {
+    PET_STATE.with_borrow_mut(|slot| {
+        let st = slot.get_or_insert_with(|| {
+            let text = std::fs::read_to_string(pet_state_file()).unwrap_or_default();
+            PetState::from_text(&text)
+        });
+        st.decay(pet_now_unix());
+        *st
+    })
+}
+
+fn pet_save() {
+    let st = pet_state();
+    let path = pet_state_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, st.to_text()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        PET_SAVED_MS.with(|v| v.set(crate::quick::wall_ms()));
+    }
+}
+
+/// One care action: decay to now, apply, save at once (a crash or a
+/// restart right after feeding must not un-feed the pet).
+fn pet_care(f: impl FnOnce(&mut PetState)) {
+    PET_STATE.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(pet_state());
+        }
+        if let Some(st) = slot.as_mut() {
+            st.decay(pet_now_unix());
+            f(st);
+        }
+    });
+    pet_save();
+}
+
+fn pet_react(eat: bool, petted: bool, play: bool) {
+    let now = crate::quick::wall_ms();
+    PET_REACT.with(|v| {
+        let (e, p, pl) = v.get();
+        v.set((
+            if eat { now + 2_600 } else { e },
+            if petted { now + 1_600 } else { p },
+            if play { now + 3_200 } else { pl },
+        ));
+    });
+}
+
+fn pet_bubble(text: String, ms: u64) {
+    PET_BUBBLE.with_borrow_mut(|b| *b = Some((text, crate::quick::wall_ms() + ms)));
+}
+
+/// The synthesised voice, played from memory at its own quiet level. The
+/// bytes stay in PET_VOICE until the next sound, long after this one ends
+/// (the scold cooldown alone is ninety seconds).
+unsafe fn pet_voice(wav: Vec<u8>) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    PET_VOICE.with_borrow_mut(|slot| {
+        slot.push(wav);
+        if slot.len() > 4 {
+            slot.remove(0); // long finished: sounds are a cooldown apart
+        }
+        let bytes = slot.last().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        let _ = PlaySoundW(windows::core::PCWSTR(bytes as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    });
+}
+
+/// The card body the paint uses, recomputed for hit testing: the same pad
+/// and title strip, so a button is exactly where it is drawn.
+unsafe fn pet_body(hwnd: HWND) -> RECT {
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let st = *crate::widgets::cfg().desk(DeskWidget::Pet);
+    PAINT_PCT.with(|v| v.set(card_pct(&st)));
+    let pad = if matches!(st.shape, 1 | 3) { s(26) } else { s(14) };
+    RECT {
+        left: cr.left + pad,
+        right: cr.right - pad,
+        top: cr.top + s(42),
+        bottom: cr.bottom - if matches!(st.shape, 1 | 3) { s(24) } else { s(10) },
+    }
+}
+
+/// The four care buttons along the card's foot, in paint order.
+fn pet_buttons(body: RECT) -> [RECT; 4] {
+    let top = body.bottom - s(38);
+    let w = (body.right - body.left - s(18)) / 4;
+    std::array::from_fn(|i| RECT {
+        left: body.left + i as i32 * (w + s(6)),
+        right: body.left + i as i32 * (w + s(6)) + w,
+        top,
+        bottom: body.bottom - s(2),
+    })
+}
+
+/// Is this client point on the scene or a button (a click), rather than
+/// the card's drag handle?
+unsafe fn pet_hit(hwnd: HWND, x: i32, y: i32) -> bool {
+    let body = pet_body(hwnd);
+    x >= body.left && x < body.right && y >= body.top && y < body.bottom
+}
+
+unsafe fn pet_click(hwnd: HWND, x: i32, y: i32) {
+    let body = pet_body(hwnd);
+    let buttons = pet_buttons(body);
+    let at = buttons.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+    match at {
+        Some(0) => pet_food_menu(hwnd, true),
+        Some(1) => pet_food_menu(hwnd, false),
+        Some(2) => {
+            pet_care(|st| st.play());
+            pet_react(false, false, true);
+        }
+        Some(3) => {
+            let species = pet_cfg().species;
+            pet_care(|st| st.bath(species));
+            pet_react(false, true, false);
+        }
+        _ => {
+            // a click on the pet itself is a stroke
+            pet_care(|st| st.pet());
+            pet_react(false, true, false);
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// The feed or drink menu at the pointer, the species' own list.
+unsafe fn pet_food_menu(hwnd: HWND, food: bool) {
+    let cfg = pet_cfg();
+    let m = CreatePopupMenu();
+    if m.is_null() {
+        return;
+    }
+    if food {
+        for (i, f) in winrust_common::pet::food_menu(cfg.species).iter().enumerate() {
+            AppendMenuW(m, MF_STRING, 100 + i, wide(food_label(*f)).as_ptr());
+        }
+    } else {
+        for (i, d) in winrust_common::pet::drink_menu(cfg.species).iter().enumerate() {
+            AppendMenuW(m, MF_STRING, 110 + i, wide(drink_label(*d)).as_ptr());
+        }
+    }
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, null_mut());
+    DestroyMenu(m);
+    if id != 0 {
+        pet_menu_action(id as usize);
+    }
+}
+
+/// Menu ids 100..: feed, drink, play, bath, comb, sleep/wake, allow the
+/// scolded program. True when the id was the pet's.
+fn pet_menu_action(id: usize) -> bool {
+    let cfg = pet_cfg();
+    match id {
+        100..=109 => {
+            let Some(food) = winrust_common::pet::food_menu(cfg.species).get(id - 100) else { return true };
+            let food = *food;
+            pet_care(|st| st.feed(food));
+            pet_react(true, false, false);
+        }
+        110..=119 => {
+            let Some(drink) = winrust_common::pet::drink_menu(cfg.species).get(id - 110) else { return true };
+            let drink = *drink;
+            pet_care(|st| st.drink(drink));
+            pet_react(true, false, false);
+        }
+        120 => {
+            pet_care(|st| st.play());
+            pet_react(false, false, true);
+        }
+        121 => {
+            pet_care(|st| st.bath(cfg.species));
+            pet_react(false, true, false);
+        }
+        122 => pet_care(|st| st.toggle_sleep()),
+        123 => {
+            pet_care(|st| st.comb());
+            pet_react(false, true, false);
+        }
+        124 => {
+            // allow the program the pet last scolded for, by name, in the
+            // same personal.txt list Settings shows
+            let exe = PET_LAST_DISTRACTION.with_borrow(|v| v.clone());
+            if !exe.is_empty() {
+                let mut focus = pet_focus_cfg();
+                focus.allow = focus.allow_more(&exe);
+                pet_write_personal(&focus.to_pairs());
+                pet_bubble(calm_label().to_string(), 4_000);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The pet's 100 ms timer: animation while on screen, a one-second idle
+/// while hidden or fullscreen, focus watching only inside a session, and
+/// the state saved once a minute (actions save at once on their own).
+unsafe fn pet_timer(hwnd: HWND) {
+    let now = crate::quick::wall_ms();
+    let hidden = IsWindowVisible(hwnd) == 0 || crate::fullscreen::quns_fullscreen();
+    let slow = CARDS.with_borrow(|v| v.iter().find(|k| k.kind == DeskWidget::Pet).map(|k| k.slow).unwrap_or(false));
+    if hidden != slow {
+        CARDS.with_borrow_mut(|v| {
+            if let Some(k) = v.iter_mut().find(|k| k.kind == DeskWidget::Pet) {
+                k.slow = hidden;
+            }
+        });
+        SetTimer(hwnd, 1, if hidden { 1000 } else { 100 }, None);
+    }
+    // a scolding brings the card in front for a few seconds; afterwards
+    // it goes back behind the icons exactly as its saved state says
+    let alert = PET_ALERT_UNTIL.with(|v| v.get());
+    if alert != 0 && now >= alert {
+        PET_ALERT_UNTIL.with(|v| v.set(0));
+        let st = *crate::widgets::cfg().desk(DeskWidget::Pet);
+        apply(DeskWidget::Pet, &st);
+    }
+    if hidden {
+        // no scolding over a fullscreen game or a hidden card; the watch
+        // keeps its memory and resumes when the pet can be seen again
+        return;
+    }
+    pet_focus_poll(hwnd, now);
+    let _ = pet_state(); // decay to now, so the bars move honestly
+    if now.saturating_sub(PET_SAVED_MS.with(|v| v.get())) >= 60_000 {
+        pet_save();
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// Once a second, and only while a focus session runs: who is in front,
+/// and what the pet does about it. Outside a session this returns before
+/// looking at any window at all.
+unsafe fn pet_focus_poll(hwnd: HWND, now_ms: u64) {
+    let focus = pet_focus_cfg();
+    let mut t: SYSTEMTIME = zeroed();
+    GetLocalTime(&mut t);
+    let minute = t.wHour * 60 + t.wMinute;
+    let active = focus.active_at(pet_now_unix(), minute);
+    if !active {
+        if !focus.enabled {
+            PET_WATCH.with_borrow_mut(|w| w.reset());
+            return;
+        }
+        // one last observe, so a session that just ended earns its praise
+        let event = PET_WATCH.with_borrow_mut(|w| w.observe(now_ms, false, &winrust_common::pet::FocusVerdict::Neutral));
+        if event == winrust_common::pet::FocusEvent::Praise {
+            pet_care(|st| {
+                st.needs.happiness = (st.needs.happiness + 8.0).min(100.0);
+            });
+            pet_react(false, true, false);
+            pet_bubble(praise_label().to_string(), 6_000);
+            if focus.sound {
+                pet_voice(winrust_common::pet::praise_wav());
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        return;
+    }
+    if now_ms.saturating_sub(PET_LAST_FG_MS.with(|v| v.get())) < 1_000 {
+        return;
+    }
+    PET_LAST_FG_MS.with(|v| v.set(now_ms));
+    let fg = GetForegroundWindow();
+    let (exe, title) = if fg.is_null() || fg == hwnd {
+        (String::new(), String::new())
+    } else {
+        let exe = crate::apps::exe_raw(fg);
+        let mut b = [0u16; 256];
+        let n = GetWindowTextW(fg, b.as_mut_ptr(), b.len() as i32).max(0) as usize;
+        (exe, String::from_utf16_lossy(&b[..n]))
+    };
+    let verdict = winrust_common::pet::classify(&focus, &exe, &title);
+    if let winrust_common::pet::FocusVerdict::Distraction(_) = verdict {
+        PET_LAST_DISTRACTION.with_borrow_mut(|v| *v = exe.clone());
+    }
+    let event = PET_WATCH.with_borrow_mut(|w| w.observe(now_ms, true, &verdict));
+    match event {
+        winrust_common::pet::FocusEvent::Scold(variant) => {
+            let what = match &verdict {
+                winrust_common::pet::FocusVerdict::Distraction(w) => w.clone(),
+                _ => String::new(),
+            };
+            pet_bubble(scold_label(variant, &what), 8_000);
+            if focus.sound {
+                pet_voice(winrust_common::pet::scold_wav(pet_cfg().species));
+            }
+            // in front, where it can be seen, until it calms or the alert ends
+            PET_ALERT_UNTIL.with(|v| v.set(now_ms + 8_000));
+            if !GetParent(hwnd).is_null() {
+                let mut r: RECT = zeroed();
+                GetWindowRect(hwnd, &mut r);
+                SetParent(hwnd, null_mut());
+                SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+            } else {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        winrust_common::pet::FocusEvent::Calm => {
+            pet_bubble(calm_label().to_string(), 4_000);
+            PET_ALERT_UNTIL.with(|v| v.set(now_ms)); // back behind the icons at once
+            InvalidateRect(hwnd, null(), 0);
+        }
+        _ => {}
+    }
+}
+
+fn feed_label() -> &'static str {
+    t!("Покормить", "Feed", ja: "ごはんをあげる", pt: "Alimentar", zh: "喂食", cs: "Nakrmit", es: "Alimentar", de: "Füttern", fr: "Nourrir", tr: "Besle", tw: "餵食", ko: "먹이 주기")
+}
+fn drink_word() -> &'static str {
+    t!("Напоить", "Give a drink", ja: "飲み物をあげる", pt: "Dar de beber", zh: "喂水", cs: "Dát napít", es: "Dar de beber", de: "Zu trinken geben", fr: "Donner à boire", tr: "Su ver", tw: "餵水", ko: "물 주기")
+}
+fn play_label() -> &'static str {
+    t!("Играть", "Play", ja: "遊ぶ", pt: "Brincar", zh: "玩耍", cs: "Hrát si", es: "Jugar", de: "Spielen", fr: "Jouer", tr: "Oyna", tw: "玩耍", ko: "놀기")
+}
+fn bath_label() -> &'static str {
+    t!("Купать", "Bathe", ja: "お風呂に入れる", pt: "Dar banho", zh: "洗澡", cs: "Vykoupat", es: "Bañar", de: "Baden", fr: "Baigner", tr: "Yıka", tw: "洗澡", ko: "목욕시키기")
+}
+fn comb_label() -> &'static str {
+    t!("Причесать", "Comb", ja: "ブラッシング", pt: "Pentear", zh: "梳毛", cs: "Učesat", es: "Peinar", de: "Kämmen", fr: "Brosser", tr: "Tara", tw: "梳毛", ko: "빗질하기")
+}
+fn sleep_label() -> &'static str {
+    t!("Уложить спать", "Put to sleep", ja: "寝かせる", pt: "Pôr para dormir", zh: "让它睡觉", cs: "Uložit ke spánku", es: "Acostar", de: "Schlafen legen", fr: "Coucher", tr: "Uyut", tw: "讓牠睡覺", ko: "재우기")
+}
+fn wake_label() -> &'static str {
+    t!("Разбудить", "Wake up", ja: "起こす", pt: "Acordar", zh: "叫醒", cs: "Vzbudit", es: "Despertar", de: "Aufwecken", fr: "Réveiller", tr: "Uyandır", tw: "叫醒", ko: "깨우기")
+}
+fn allow_label() -> &'static str {
+    t!("Разрешить эту программу при фокусе", "Allow this program during focus", ja: "集中中はこのプログラムを許可", pt: "Permitir este programa no foco", zh: "专注时允许此程序", cs: "Povolit tento program při soustředění", es: "Permitir este programa en concentración", de: "Dieses Programm bei Fokus erlauben", fr: "Autoriser ce programme en concentration", tr: "Odak sırasında bu programa izin ver", tw: "專注時允許此程式", ko: "집중 중 이 프로그램 허용")
+}
+fn species_label(species: Species) -> &'static str {
+    match species {
+        Species::Cat => t!("Кошка", "Cat", ja: "猫", pt: "Gato", zh: "猫", cs: "Kočka", es: "Gato", de: "Katze", fr: "Chat", tr: "Kedi", tw: "貓", ko: "고양이"),
+        Species::Dog => t!("Собака", "Dog", ja: "犬", pt: "Cachorro", zh: "狗", cs: "Pes", es: "Perro", de: "Hund", fr: "Chien", tr: "Köpek", tw: "狗", ko: "강아지"),
+    }
+}
+fn mood_label(mood: Mood) -> &'static str {
+    match mood {
+        Mood::Sleeping => t!("спит", "sleeping", ja: "寝ています", pt: "dormindo", zh: "正在睡觉", cs: "spí", es: "durmiendo", de: "schläft", fr: "dort", tr: "uyuyor", tw: "正在睡覺", ko: "자고 있어요"),
+        Mood::Hungry => t!("голодный", "hungry", ja: "お腹が空いています", pt: "com fome", zh: "饿了", cs: "má hlad", es: "con hambre", de: "hungrig", fr: "a faim", tr: "aç", tw: "餓了", ko: "배고파요"),
+        Mood::Sleepy => t!("сонный", "sleepy", ja: "眠そうです", pt: "com sono", zh: "困了", cs: "ospalý", es: "con sueño", de: "müde", fr: "somnolent", tr: "uykulu", tw: "睏了", ko: "졸려요"),
+        Mood::Dirty => t!("грязный", "dirty", ja: "汚れています", pt: "sujo", zh: "脏了", cs: "špinavý", es: "sucio", de: "schmutzig", fr: "sale", tr: "kirli", tw: "髒了", ko: "더러워요"),
+        Mood::Bored => t!("скучает", "bored", ja: "退屈しています", pt: "entediado", zh: "无聊", cs: "nudí se", es: "aburrido", de: "gelangweilt", fr: "s'ennuie", tr: "sıkılıyor", tw: "無聊", ko: "심심해요"),
+        Mood::Content => t!("довольный", "content", ja: "満足しています", pt: "contente", zh: "满足", cs: "spokojený", es: "contento", de: "zufrieden", fr: "content", tr: "memnun", tw: "滿足", ko: "만족해요"),
+        Mood::Happy => t!("счастливый", "happy", ja: "幸せです", pt: "feliz", zh: "开心", cs: "šťastný", es: "feliz", de: "glücklich", fr: "heureux", tr: "mutlu", tw: "開心", ko: "행복해요"),
+    }
+}
+fn food_label(food: Food) -> &'static str {
+    match food {
+        Food::Fish => t!("Рыба", "Fish", ja: "魚", pt: "Peixe", zh: "鱼", cs: "Ryba", es: "Pescado", de: "Fisch", fr: "Poisson", tr: "Balık", tw: "魚", ko: "생선"),
+        Food::Chicken => t!("Курица", "Chicken", ja: "鶏肉", pt: "Frango", zh: "鸡肉", cs: "Kuře", es: "Pollo", de: "Huhn", fr: "Poulet", tr: "Tavuk", tw: "雞肉", ko: "닭고기"),
+        Food::CatTreat => t!("Лакомство", "Treat", ja: "おやつ", pt: "Petisco", zh: "零食", cs: "Pamlsek", es: "Premio", de: "Leckerli", fr: "Friandise", tr: "Ödül maması", tw: "零食", ko: "간식"),
+        Food::Meat => t!("Мясо", "Meat", ja: "肉", pt: "Carne", zh: "肉", cs: "Maso", es: "Carne", de: "Fleisch", fr: "Viande", tr: "Et", tw: "肉", ko: "고기"),
+        Food::Chew => t!("Жевательная косточка", "Chew stick", ja: "噛むおやつ", pt: "Osso de roer", zh: "咬胶", cs: "Žvýkací tyčinka", es: "Hueso para morder", de: "Kaustange", fr: "Bâton à mâcher", tr: "Çiğneme çubuğu", tw: "咬膠", ko: "개껌"),
+        Food::Carrot => t!("Морковь", "Carrot", ja: "にんじん", pt: "Cenoura", zh: "胡萝卜", cs: "Mrkev", es: "Zanahoria", de: "Karotte", fr: "Carotte", tr: "Havuç", tw: "胡蘿蔔", ko: "당근"),
+        Food::Kibble => t!("Сухой корм", "Kibble", ja: "ドライフード", pt: "Ração", zh: "干粮", cs: "Granule", es: "Croquetas", de: "Trockenfutter", fr: "Croquettes", tr: "Kuru mama", tw: "乾糧", ko: "사료"),
+    }
+}
+fn drink_label(drink: Drink) -> &'static str {
+    match drink {
+        Drink::Water => t!("Вода", "Water", ja: "水", pt: "Água", zh: "水", cs: "Voda", es: "Agua", de: "Wasser", fr: "Eau", tr: "Su", tw: "水", ko: "물"),
+        Drink::Milk => t!("Молоко", "Milk", ja: "ミルク", pt: "Leite", zh: "牛奶", cs: "Mléko", es: "Leche", de: "Milch", fr: "Lait", tr: "Süt", tw: "牛奶", ko: "우유"),
+        Drink::Broth => t!("Бульон", "Broth", ja: "スープ", pt: "Caldo", zh: "肉汤", cs: "Vývar", es: "Caldo", de: "Brühe", fr: "Bouillon", tr: "Et suyu", tw: "肉湯", ko: "육수"),
+    }
+}
+fn calm_label() -> &'static str {
+    t!("Вот так. Продолжаем работу.", "That's better. Back to work.", ja: "その調子。仕事に戻りましょう。", pt: "Assim está melhor. De volta ao trabalho.", zh: "这样就好。继续工作吧。", cs: "Tak je to lepší. Zpátky k práci.", es: "Así está mejor. De vuelta al trabajo.", de: "So ist es besser. Weiter geht's.", fr: "C'est mieux. Au travail.", tr: "Böyle daha iyi. İşe dönelim.", tw: "這樣就好。繼續工作吧。", ko: "좋아요. 다시 일해요.")
+}
+fn praise_label() -> &'static str {
+    t!("Сессия завершена. Отличная работа!", "Session complete. Great work!", ja: "セッション完了。よく頑張りました！", pt: "Sessão concluída. Ótimo trabalho!", zh: "专注完成。做得很好！", cs: "Relace hotová. Skvělá práce!", es: "Sesión completa. ¡Gran trabajo!", de: "Sitzung geschafft. Starke Arbeit!", fr: "Session terminée. Beau travail !", tr: "Oturum tamamlandı. Harika iş!", tw: "專注完成。做得很好！", ko: "세션 완료. 수고했어요!")
+}
+fn scold_label(variant: u32, what: &str) -> String {
+    let what = if what.is_empty() { "…" } else { what };
+    match variant % 4 {
+        0 => tf!("Эй! Сейчас время фокуса, а не {what}.", "Hey! It's focus time, not {what} time.", ja: "ねえ！今は集中の時間、{what} の時間じゃないよ。", pt: "Ei! É hora de foco, não de {what}.", zh: "嘿！现在是专注时间，不是 {what} 时间。", cs: "Hej! Teď je čas soustředění, ne {what}.", es: "¡Oye! Es hora de concentrarse, no de {what}.", de: "Hey! Jetzt ist Fokuszeit, nicht {what}-Zeit.", fr: "Hé ! C'est l'heure de se concentrer, pas de {what}.", tr: "Hey! Şimdi odak zamanı, {what} zamanı değil.", tw: "嘿！現在是專注時間，不是 {what} 時間。", ko: "어이! 지금은 집중할 시간, {what} 시간이 아니에요."),
+        1 => tf!("{what} подождёт. Вернёмся к делу?", "{what} can wait. Back to the task?", ja: "{what} は待てるよ。作業に戻ろう？", pt: "{what} pode esperar. Voltamos à tarefa?", zh: "{what} 可以等。回到任务上吧？", cs: "{what} počká. Zpátky k úkolu?", es: "{what} puede esperar. ¿Volvemos a la tarea?", de: "{what} kann warten. Zurück zur Aufgabe?", fr: "{what} peut attendre. On reprend la tâche ?", tr: "{what} bekleyebilir. Göreve dönelim mi?", tw: "{what} 可以等。回到任務上吧？", ko: "{what}은(는) 기다릴 수 있어요. 작업으로 돌아갈까요?"),
+        2 => tf!("Я всё вижу. {what} — после сессии.", "I can see that. {what} comes after the session.", ja: "見えてるよ。{what} はセッションの後でね。", pt: "Estou vendo. {what} fica para depois da sessão.", zh: "我都看见了。{what} 等专注结束再说。", cs: "Vidím to. {what} až po relaci.", es: "Lo estoy viendo. {what} después de la sesión.", de: "Ich sehe das. {what} gibt es nach der Sitzung.", fr: "Je vois tout. {what}, ce sera après la session.", tr: "Görüyorum. {what} oturumdan sonra.", tw: "我都看見了。{what} 等專注結束再說。", ko: "다 보여요. {what}은(는) 세션 끝나고요."),
+        _ => tf!("Ещё немного фокуса — и {what} твой.", "A little more focus, then {what} is yours.", ja: "あと少し集中したら {what} は自由だよ。", pt: "Só mais um pouco de foco e {what} é seu.", zh: "再专注一会儿，{what} 就归你了。", cs: "Ještě chvíli soustředění a {what} je tvůj.", es: "Un poco más de concentración y {what} es tuyo.", de: "Noch ein bisschen Fokus, dann gehört {what} dir.", fr: "Encore un peu de concentration et {what} est à toi.", tr: "Biraz daha odak, sonra {what} senin.", tw: "再專注一會兒，{what} 就歸你了。", ko: "조금만 더 집중하면 {what}은(는) 당신 거예요."),
+    }
+}
+
+/// The pet card: a vector-drawn cat or dog that breathes, blinks, wags,
+/// stretches, yawns, curls up asleep, eats from a bowl, chases a ball,
+/// leans into a stroke and glares when focus is broken — over its name,
+/// mood, four need bars and the care buttons. No image, no glyph icon:
+/// every shape is an oval, arc, segment or polygon in the fur's colours.
+unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
+    let p = pal();
+    let cfg = pet_cfg();
+    let st = pet_state();
+    let now = crate::quick::wall_ms();
+    let (eat_until, petted_until, play_until) = PET_REACT.with(|v| v.get());
+    let scolding = PET_WATCH.with_borrow(|w| w.scolding());
+    let angry_until = if scolding { now + 1 } else { 0 };
+    let pose = winrust_common::pet::pose_at(
+        now,
+        st.asleep,
+        st.needs.energy < 35.0,
+        winrust_common::pet::Reactions { eat_until_ms: eat_until, petted_until_ms: petted_until, play_until_ms: play_until, angry_until_ms: angry_until },
+    );
+    let (fr, fg, fb) = cfg.fur.rgb();
+    let fur = rgb(fr, fg, fb);
+    let dark = mix(fur, rgb(0, 0, 0), 0.28);
+    let light = mix(fur, rgb(255, 255, 255), 0.42);
+    let belly = mix(fur, rgb(255, 255, 255), 0.62);
+    let ink = if fr as u32 + fg as u32 + fb as u32 > 420 { rgb(43, 36, 32) } else { rgb(245, 240, 235) };
+    let pink = rgb(244, 150, 165);
+
+    let scene = RECT { bottom: body.bottom - s(104), ..body };
+    let cx = (scene.left + scene.right) / 2;
+    let ground = scene.bottom - s(10);
+    // the rug the pet sits on, and its soft shadow
+    oval(dc, RECT { left: cx - s(92), right: cx + s(92), top: ground - s(12), bottom: ground + s(8) }, mix(acc, p.bg, 0.72));
+    oval(dc, RECT { left: cx - s(58), right: cx + s(58), top: ground - s(8), bottom: ground + s(4) }, mix(p.bg, p.text, 0.18));
+
+    let breath = winrust_common::pet::breath(now, st.asleep);
+    let sway = winrust_common::pet::tail_sway(now, cfg.species, st.needs.happiness, st.asleep);
+    // play: the ball arcs across and the pet hops after it
+    let (mut hop, mut shift) = (0i32, 0i32);
+    if pose == Pose::Play {
+        let t = 1.0 - (play_until.saturating_sub(now) as f32 / 3_200.0).clamp(0.0, 1.0);
+        shift = ((t * std::f32::consts::TAU).sin() * s(34) as f32) as i32;
+        hop = -((t * std::f32::consts::TAU * 2.0).sin().abs() * s(20) as f32) as i32;
+        let bx = cx + ((t * std::f32::consts::TAU).cos() * s(78) as f32) as i32;
+        let by = ground - s(16) - ((t * std::f32::consts::PI * 4.0).sin().abs() * s(42) as f32) as i32;
+        disc(dc, bx, by, s(11), acc);
+        arc(dc, bx, by, s(11), s(11), 200.0, 140.0, on_color(acc), s(3).max(2));
+        if cfg.species == Species::Cat {
+            // a yarn tail trailing the ball
+            seg(dc, bx - s(10), by + s(6), bx - s(30), by + s(16), acc, s(3).max(2));
+            seg(dc, bx - s(30), by + s(16), bx - s(44), by + s(8), acc, s(3).max(2));
+        }
+    }
+    let shake = if pose == Pose::Angry { ((now / 60) % 2) as i32 * s(3) - s(1) } else { 0 };
+    let px = cx + shift + shake;
+    let py = ground + hop;
+
+    // pupils follow the pointer while awake, when the user allows it
+    let (mut look_x, mut look_y) = (0.0f32, 0.0f32);
+    if cfg.eyes_follow && !st.asleep {
+        let mut pt: POINT = zeroed();
+        let mut wr: RECT = zeroed();
+        GetCursorPos(&mut pt);
+        GetWindowRect(hwnd, &mut wr);
+        let (dx, dy) = winrust_common::pet::eye_offset(pt.x - (wr.left + (wr.right - wr.left) / 2), pt.y - (wr.top + s(110)));
+        look_x = dx;
+        look_y = dy;
+    }
+
+    match pose {
+        Pose::Sleep => {
+            // curled into a comma: wide body, head resting on the paws,
+            // tail wrapped round the front, breath slow and deep
+            let rise = (breath * s(3) as f32) as i32;
+            oval(dc, RECT { left: px - s(66), right: px + s(66), top: py - s(52) - rise, bottom: py }, fur);
+            oval(dc, RECT { left: px - s(40), right: px + s(52), top: py - s(34) - rise, bottom: py - s(4) }, light);
+            arc(dc, px, py - s(18), s(62), s(20), 15.0, 150.0, dark, s(9));
+            let (hx, hy) = (px - s(40), py - s(34) - rise);
+            disc(dc, hx, hy, s(27), fur);
+            pet_ear(dc, cfg.species, hx - s(16), hy - s(18), -1, fur, dark, pink, true);
+            pet_ear(dc, cfg.species, hx + s(14), hy - s(20), 1, fur, dark, pink, true);
+            arc(dc, hx - s(4), hy + s(2), s(8), s(6), 20.0, 140.0, ink, s(3).max(2)); // closed eye
+            disc(dc, hx - s(20), hy + s(8), s(4), pink);
+            oval(dc, RECT { left: px - s(58), right: px - s(24), top: py - s(12), bottom: py }, light); // front paws
+            pet_accessory(dc, cfg.accessory, hx, hy + s(22), s(24), acc, ink);
+            // rising Z letters, drawn as segments like everything else
+            for i in 0..3u64 {
+                let t = ((now / 700 + i) % 3) as i32;
+                let (zx, zy, zs) = (hx + s(30) + t * s(12), hy - s(34) - t * s(16), s(6) + t * s(3));
+                let c = mix(p.dim, p.bg, t as f32 * 0.3);
+                seg(dc, zx - zs, zy - zs, zx + zs, zy - zs, c, s(3).max(2));
+                seg(dc, zx + zs, zy - zs, zx - zs, zy + zs, c, s(3).max(2));
+                seg(dc, zx - zs, zy + zs, zx + zs, zy + zs, c, s(3).max(2));
+            }
+        }
+        Pose::Stretch => {
+            // front down, back up, tail high: the whole body lengthens
+            oval(dc, RECT { left: px - s(70), right: px + s(34), top: py - s(58), bottom: py - s(8) }, fur);
+            seg(dc, px - s(52), py - s(24), px - s(86), py - s(4), fur, s(15));
+            seg(dc, px - s(36), py - s(20), px - s(70), py - s(2), dark, s(13));
+            oval(dc, RECT { left: px - s(96), right: px - s(70), top: py - s(12), bottom: py }, light);
+            seg(dc, px + s(26), py - s(30), px + s(30), py - s(2), fur, s(15));
+            let wag = (sway * s(10) as f32) as i32;
+            seg(dc, px + s(30), py - s(52), px + s(58) + wag, py - s(96), dark, s(11));
+            seg(dc, px + s(58) + wag, py - s(96), px + s(48) + wag, py - s(112), dark, s(9));
+            let (hx, hy) = (px - s(66), py - s(34));
+            disc(dc, hx, hy, s(26), fur);
+            pet_ear(dc, cfg.species, hx - s(14), hy - s(18), -1, fur, dark, pink, true);
+            pet_ear(dc, cfg.species, hx + s(14), hy - s(18), 1, fur, dark, pink, true);
+            arc(dc, hx - s(10), hy, s(7), s(5), 200.0, 140.0, ink, s(3).max(2));
+            arc(dc, hx + s(12), hy, s(7), s(5), 200.0, 140.0, ink, s(3).max(2));
+            disc(dc, hx - s(2), hy + s(10), s(4), pink);
+            pet_accessory(dc, cfg.accessory, hx, hy + s(20), s(22), acc, ink);
+        }
+        _ => {
+            // sitting upright: tail, body, belly, paws, head. The eat pose
+            // bobs the head to the bowl; anger puffs the tail and shakes.
+            let bob = if pose == Pose::Eat { ((now as f32 / 140.0).sin() * s(5) as f32) as i32 } else { 0 };
+            let wag = (sway * if pose == Pose::Angry { s(16) } else { s(10) } as f32) as i32;
+            let tail_w = if pose == Pose::Angry { s(17) } else { s(12) };
+            seg(dc, px + s(38), py - s(14), px + s(72), py - s(30) + wag / 2, dark, tail_w);
+            seg(dc, px + s(72), py - s(30) + wag / 2, px + s(78) + wag, py - s(64), dark, tail_w - s(3));
+            let rise = (breath * s(2) as f32) as i32;
+            oval(dc, RECT { left: px - s(44), right: px + s(44), top: py - s(86) - rise, bottom: py }, fur);
+            oval(dc, RECT { left: px - s(26), right: px + s(26), top: py - s(62) - rise, bottom: py - s(6) }, belly);
+            if cfg.species == Species::Cat {
+                for i in 0..3 {
+                    arc(dc, px, py - s(70) + i * s(16), s(40), s(12), 30.0, 55.0, dark, s(4).max(2));
+                    arc(dc, px, py - s(70) + i * s(16), s(40), s(12), 95.0, 55.0, dark, s(4).max(2));
+                }
+            } else {
+                disc(dc, px - s(28), py - s(58), s(12), dark); // the dog's patch
+            }
+            seg(dc, px - s(18), py - s(34), px - s(18), py - s(6), fur, s(15));
+            seg(dc, px + s(18), py - s(34), px + s(18), py - s(6), fur, s(15));
+            oval(dc, RECT { left: px - s(30), right: px - s(6), top: py - s(12), bottom: py }, light);
+            oval(dc, RECT { left: px + s(6), right: px + s(30), top: py - s(12), bottom: py }, light);
+            if st.needs.cleanliness < 35.0 {
+                let dirt = mix(fur, rgb(96, 78, 58), 0.55);
+                disc(dc, px - s(30), py - s(44), s(7), dirt);
+                disc(dc, px + s(24), py - s(70), s(6), dirt);
+                disc(dc, px + s(8), py - s(26), s(5), dirt);
+            }
+            let (hx, hy) = (px, py - s(104) - rise + bob);
+            // ears first, behind the head; they twitch now and then, and
+            // flatten back when the pet is cross
+            let twitch = if (now + 1_700) % 5_300 < 220 { s(4) } else { 0 };
+            let flat = pose == Pose::Angry;
+            pet_ear(dc, cfg.species, hx - s(24), hy - s(22) + twitch, -1, fur, dark, pink, flat);
+            pet_ear(dc, cfg.species, hx + s(24), hy - s(22), 1, fur, dark, pink, flat);
+            disc(dc, hx, hy, s(34), fur);
+            if cfg.species == Species::Dog {
+                disc(dc, hx + s(16), hy - s(8), s(15), dark); // patch over one eye
+            } else {
+                for i in -1..=1 {
+                    seg(dc, hx + i * s(10), hy - s(32), hx + i * s(10), hy - s(22), dark, s(4).max(2));
+                }
+            }
+            oval(dc, RECT { left: hx - s(17), right: hx + s(17), top: hy + s(8), bottom: hy + s(30) }, belly);
+            // eyes: shut for a blink, a stroke or a yawn; wide and angled
+            // when cross; otherwise pupils on the pointer
+            let shut = pose == Pose::Petted || pose == Pose::Yawn || winrust_common::pet::blinking(now);
+            for side in [-1i32, 1] {
+                let ex = hx + side * s(14);
+                let ey = hy - s(4);
+                if shut {
+                    arc(dc, ex, ey, s(7), s(5), 200.0, 140.0, ink, s(3).max(2));
+                } else {
+                    oval(dc, RECT { left: ex - s(7), right: ex + s(7), top: ey - s(8), bottom: ey + s(8) }, rgb(255, 255, 255));
+                    let (ox, oy) = ((look_x * s(3) as f32) as i32, (look_y * s(3) as f32) as i32);
+                    disc(dc, ex + ox, ey + oy, s(4), rgb(32, 28, 26));
+                    disc(dc, ex + ox + s(1), ey + oy - s(2), s(1).max(1), rgb(255, 255, 255));
+                }
+                if pose == Pose::Angry {
+                    seg(dc, ex - side * s(9), ey - s(16), ex + side * s(7), ey - s(10), ink, s(4).max(2)); // brow down
+                }
+            }
+            // nose and mouth, by mood
+            if cfg.species == Species::Cat {
+                poly(dc, &[(hx - s(5), hy + s(13)), (hx + s(5), hy + s(13)), (hx, hy + s(19))], pink);
+                for side in [-1i32, 1] {
+                    for i in 0..3 {
+                        seg(dc, hx + side * s(14), hy + s(14) + i * s(4), hx + side * s(38), hy + s(10) + i * s(6), mix(ink, fur, 0.45), 1);
+                    }
+                }
+            } else {
+                oval(dc, RECT { left: hx - s(7), right: hx + s(7), top: hy + s(11), bottom: hy + s(20) }, rgb(52, 42, 40));
+            }
+            match pose {
+                Pose::Angry => {
+                    oval(dc, RECT { left: hx - s(8), right: hx + s(8), top: hy + s(20), bottom: hy + s(32) }, rgb(120, 52, 52));
+                    poly(dc, &[(hx - s(6), hy + s(21)), (hx - s(2), hy + s(21)), (hx - s(4), hy + s(27))], rgb(255, 255, 255));
+                    poly(dc, &[(hx + s(2), hy + s(21)), (hx + s(6), hy + s(21)), (hx + s(4), hy + s(27))], rgb(255, 255, 255));
+                    // the anger vein, and steam at both ears
+                    let (vx, vy) = (hx + s(34), hy - s(30));
+                    for (dx, dy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                        arc(dc, vx + dx * s(5), vy + dy * s(5), s(5), s(5), 0.0, 360.0, rgb(232, 72, 72), s(3).max(2));
+                    }
+                    for side in [-1i32, 1] {
+                        let puff = ((now / 300) % 2) as i32;
+                        disc(dc, hx + side * (s(40) + puff * s(4)), hy - s(26) - puff * s(5), s(6), mix(p.bg, p.text, 0.25));
+                    }
+                }
+                Pose::Yawn => {
+                    let open = ((now % 1_800) as f32 / 1_800.0 * std::f32::consts::PI).sin();
+                    let h = (open * s(12) as f32) as i32;
+                    oval(dc, RECT { left: hx - s(7), right: hx + s(7), top: hy + s(19), bottom: hy + s(21) + h }, rgb(140, 70, 70));
+                    oval(dc, RECT { left: hx - s(5), right: hx + s(5), top: hy + s(19) + h / 2, bottom: hy + s(21) + h }, pink);
+                }
+                Pose::Eat => {
+                    oval(dc, RECT { left: hx - s(6), right: hx + s(6), top: hy + s(20), bottom: hy + s(28) }, rgb(140, 70, 70));
+                }
+                _ => {
+                    if st.mood() == Mood::Hungry || st.mood() == Mood::Bored {
+                        seg(dc, hx - s(7), hy + s(26), hx + s(7), hy + s(26), ink, s(3).max(2));
+                    } else {
+                        arc(dc, hx - s(6), hy + s(18), s(6), s(6), 20.0, 120.0, ink, s(3).max(2));
+                        arc(dc, hx + s(6), hy + s(18), s(6), s(6), 40.0, 120.0, ink, s(3).max(2));
+                    }
+                }
+            }
+            pet_accessory(dc, cfg.accessory, hx, hy + s(30), s(26), acc, ink);
+            if pose == Pose::Eat {
+                // the bowl, with dinner in it and crumbs escaping
+                poly(dc, &[(px - s(30), py - s(16)), (px + s(30), py - s(16)), (px + s(20), py), (px - s(20), py)], acc);
+                oval(dc, RECT { left: px - s(30), right: px + s(30), top: py - s(22), bottom: py - s(12) }, mix(acc, rgb(255, 255, 255), 0.25));
+                for i in 0..5 {
+                    disc(dc, px - s(18) + i * s(9), py - s(18), s(4), rgb(196, 132, 74));
+                }
+                disc(dc, px - s(38), py - s(4), s(3), rgb(196, 132, 74));
+                disc(dc, px + s(40), py - s(3), s(3), rgb(196, 132, 74));
+            }
+            if pose == Pose::Petted {
+                for i in 0..3u64 {
+                    let t = ((now / 450 + i) % 3) as i32;
+                    pet_heart(dc, hx - s(34) + i as i32 * s(34), hy - s(44) - t * s(12), s(7) - t, rgb(236, 72, 110));
+                }
+            }
+            if st.mood() == Mood::Hungry && pose == Pose::Idle {
+                // a thought bubble with dinner in it
+                disc(dc, hx + s(42), hy - s(38), s(5), mix(p.bg, p.text, 0.3));
+                disc(dc, hx + s(54), hy - s(52), s(9), mix(p.bg, p.text, 0.3));
+                oval(dc, RECT { left: hx + s(38), right: hx + s(86), top: hy - s(84), bottom: hy - s(52) }, mix(p.bg, p.text, 0.14));
+                if cfg.species == Species::Cat {
+                    oval(dc, RECT { left: hx + s(48), right: hx + s(72), top: hy - s(74), bottom: hy - s(62) }, rgb(110, 170, 220));
+                    poly(dc, &[(hx + s(70), hy - s(68)), (hx + s(80), hy - s(76)), (hx + s(80), hy - s(60))], rgb(110, 170, 220));
+                    disc(dc, hx + s(54), hy - s(69), s(2), rgb(255, 255, 255));
+                } else {
+                    seg(dc, hx + s(50), hy - s(62), hx + s(74), hy - s(74), rgb(240, 230, 210), s(7));
+                    disc(dc, hx + s(48), hy - s(66), s(5), rgb(240, 230, 210));
+                    disc(dc, hx + s(48), hy - s(58), s(5), rgb(240, 230, 210));
+                    disc(dc, hx + s(76), hy - s(78), s(5), rgb(240, 230, 210));
+                    disc(dc, hx + s(76), hy - s(70), s(5), rgb(240, 230, 210));
+                }
+            }
+        }
+    }
+
+    // the speech bubble, while the pet has something to say
+    let bubble = PET_BUBBLE.with_borrow(|b| b.clone().filter(|(_, until)| now < *until));
+    if let Some((text, _)) = bubble {
+        let r = RECT { left: body.left + s(4), right: body.right - s(4), top: scene.top, bottom: scene.top + s(44) };
+        fill_card(dc, r, mix(p.bg, acc, 0.22), s(18));
+        poly(dc, &[(cx - s(8), r.bottom - s(2)), (cx + s(8), r.bottom - s(2)), (cx, r.bottom + s(10))], mix(p.bg, acc, 0.22));
+        line(dc, &text, RECT { left: r.left + s(10), right: r.right - s(10), ..r }, p.text, 12, 600, DT_CENTER);
+    }
+
+    // name and mood, then the four needs as bars
+    let name = if cfg.name.trim().is_empty() { species_label(cfg.species).to_string() } else { cfg.name.clone() };
+    line(
+        dc,
+        &format!("{name} · {}", mood_label(st.mood())),
+        RECT { left: body.left, right: body.right, top: scene.bottom + s(2), bottom: scene.bottom + s(24) },
+        p.text,
+        14,
+        600,
+        DT_CENTER,
+    );
+    let needs = [
+        (t!("Сытость", "Fullness", ja: "満腹", pt: "Saciedade", zh: "饱腹", cs: "Sytost", es: "Saciedad", de: "Sättigung", fr: "Satiété", tr: "Tokluk", tw: "飽腹", ko: "포만감"), st.needs.satiety),
+        (t!("Энергия", "Energy", ja: "元気", pt: "Energia", zh: "精力", cs: "Energie", es: "Energía", de: "Energie", fr: "Énergie", tr: "Enerji", tw: "精力", ko: "에너지"), st.needs.energy),
+        (t!("Радость", "Happiness", ja: "喜び", pt: "Felicidade", zh: "快乐", cs: "Radost", es: "Felicidad", de: "Freude", fr: "Bonheur", tr: "Mutluluk", tw: "快樂", ko: "행복"), st.needs.happiness),
+        (t!("Чистота", "Cleanliness", ja: "清潔", pt: "Limpeza", zh: "清洁", cs: "Čistota", es: "Limpieza", de: "Sauberkeit", fr: "Propreté", tr: "Temizlik", tw: "清潔", ko: "청결"), st.needs.cleanliness),
+    ];
+    let col_w = (body.right - body.left - s(12)) / 2;
+    for (i, (label, value)) in needs.iter().enumerate() {
+        let x = body.left + (i % 2) as i32 * (col_w + s(12));
+        let y = scene.bottom + s(28) + (i / 2) as i32 * s(20);
+        line(dc, label, RECT { left: x, right: x + col_w, top: y, bottom: y + s(14) }, p.dim, 10, 500, DT_LEFT);
+        let bar = RECT { left: x, right: x + col_w, top: y + s(14), bottom: y + s(19) };
+        fill(dc, bar, mix(p.bg, p.text, 0.16), s(3));
+        let fill_c = if *value < 30.0 { rgb(240, 160, 60) } else { acc };
+        fill(dc, RECT { right: bar.left + (bar.right - bar.left) * (*value as i32).clamp(0, 100) / 100, ..bar }, fill_c, s(3));
+    }
+
+    // the care buttons: feed, drink, play, bathe
+    let labels = [feed_label(), drink_word(), play_label(), bath_label()];
+    for (r, label) in pet_buttons(body).into_iter().zip(labels) {
+        fill_card(dc, r, mix(p.bg, p.hover, 0.65), s(14));
+        line(dc, label, r, p.text, 11, 600, DT_CENTER);
+    }
+}
+
+/// One ear: a cat's triangle with a pink inside, a dog's floppy oval.
+/// `flat` lays it back (sleep, stretch, anger).
+unsafe fn pet_ear(dc: HDC, species: Species, x: i32, y: i32, side: i32, fur: u32, dark: u32, pink: u32, flat: bool) {
+    match species {
+        Species::Cat => {
+            let tip_y = if flat { y + s(6) } else { y - s(20) };
+            poly(dc, &[(x - s(13), y + s(10)), (x + s(13), y + s(10)), (x + side * s(4), tip_y)], fur);
+            poly(dc, &[(x - s(6), y + s(7)), (x + s(6), y + s(7)), (x + side * s(2), tip_y + s(9))], pink);
+        }
+        Species::Dog => {
+            let drop = if flat { s(10) } else { s(24) };
+            oval(dc, RECT { left: x - s(11), right: x + s(11), top: y - s(8), bottom: y + drop }, dark);
+        }
+    }
+}
+
+unsafe fn pet_accessory(dc: HDC, accessory: Accessory, hx: i32, neck_y: i32, r: i32, acc: u32, ink: u32) {
+    match accessory {
+        Accessory::None => {}
+        Accessory::Bow => {
+            let (bx, by) = (hx + r - s(4), neck_y - s(46));
+            poly(dc, &[(bx, by), (bx - s(16), by - s(9)), (bx - s(16), by + s(9))], rgb(236, 72, 110));
+            poly(dc, &[(bx, by), (bx + s(16), by - s(9)), (bx + s(16), by + s(9))], rgb(236, 72, 110));
+            disc(dc, bx, by, s(5), rgb(200, 40, 84));
+        }
+        Accessory::Collar => {
+            arc(dc, hx, neck_y - s(14), r, s(16), 25.0, 130.0, rgb(220, 60, 60), s(7));
+            disc(dc, hx, neck_y + s(4), s(6), rgb(245, 190, 60));
+            disc(dc, hx, neck_y + s(4), s(2), rgb(180, 130, 30));
+        }
+        Accessory::Scarf => {
+            oval(dc, RECT { left: hx - r, right: hx + r, top: neck_y - s(10), bottom: neck_y + s(6) }, acc);
+            fill(dc, RECT { left: hx + r - s(16), right: hx + r - s(2), top: neck_y, bottom: neck_y + s(30) }, acc, s(5));
+            seg(dc, hx + r - s(16), neck_y + s(24), hx + r - s(2), neck_y + s(24), mix(acc, rgb(255, 255, 255), 0.4), s(3).max(2));
+        }
+        Accessory::Glasses => {
+            let ey = neck_y - s(34);
+            ring(dc, hx - s(14), ey, s(12), s(12), ink, s(3).max(2));
+            ring(dc, hx + s(14), ey, s(12), s(12), ink, s(3).max(2));
+            seg(dc, hx - s(2), ey - s(3), hx + s(2), ey - s(3), ink, s(3).max(2));
+        }
+    }
+}
+
+/// A small vector heart: two lobes over a point.
+unsafe fn pet_heart(dc: HDC, x: i32, y: i32, r: i32, c: u32) {
+    disc(dc, x - r / 2, y - r / 3, (r * 2 / 3).max(2), c);
+    disc(dc, x + r / 2, y - r / 3, (r * 2 / 3).max(2), c);
+    poly(dc, &[(x - r, y - r / 4), (x + r, y - r / 4), (x, y + r)], c);
 }

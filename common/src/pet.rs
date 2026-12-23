@@ -1,0 +1,1121 @@
+//! The desktop pet (cat or dog): pure model, no Windows calls, host-tested.
+//! One pet is active; who it is (species, name, fur, accessory, whether its
+//! eyes follow the pointer) lives in `personal.txt` as `pet-*` keys beside
+//! the other personalisation switches, and how it feels (satiety, energy,
+//! happiness, cleanliness, asleep, when it was last seen) in its own small
+//! state file the bar owns. Needs fall slowly and stop at a floor: the pet
+//! asks for care, it never gets sick, punishes an absence or dies. Off by
+//! default, and off means no window and no timer anywhere.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Species {
+    #[default]
+    Cat,
+    Dog,
+}
+
+impl Species {
+    pub const ALL: [Species; 2] = [Species::Cat, Species::Dog];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Species::Cat => "cat",
+            Species::Dog => "dog",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Species> {
+        Species::ALL.into_iter().find(|v| v.as_str() == s.trim().to_ascii_lowercase())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Fur {
+    #[default]
+    Ginger,
+    Grey,
+    Black,
+    Cream,
+    Brown,
+    White,
+}
+
+impl Fur {
+    pub const ALL: [Fur; 6] = [Fur::Ginger, Fur::Grey, Fur::Black, Fur::Cream, Fur::Brown, Fur::White];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Fur::Ginger => "ginger",
+            Fur::Grey => "grey",
+            Fur::Black => "black",
+            Fur::Cream => "cream",
+            Fur::Brown => "brown",
+            Fur::White => "white",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Fur> {
+        Fur::ALL.into_iter().find(|v| v.as_str() == s.trim().to_ascii_lowercase())
+    }
+    /// The coat colour as plain RGB; the painter derives shade and belly
+    /// from it, so a new coat is one row here and nothing else.
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Fur::Ginger => (232, 145, 62),
+            Fur::Grey => (148, 156, 168),
+            Fur::Black => (58, 58, 66),
+            Fur::Cream => (240, 219, 178),
+            Fur::Brown => (146, 96, 62),
+            Fur::White => (242, 242, 240),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Accessory {
+    #[default]
+    None,
+    Bow,
+    Collar,
+    Scarf,
+    Glasses,
+}
+
+impl Accessory {
+    pub const ALL: [Accessory; 5] = [Accessory::None, Accessory::Bow, Accessory::Collar, Accessory::Scarf, Accessory::Glasses];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Accessory::None => "none",
+            Accessory::Bow => "bow",
+            Accessory::Collar => "collar",
+            Accessory::Scarf => "scarf",
+            Accessory::Glasses => "glasses",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Accessory> {
+        Accessory::ALL.into_iter().find(|v| v.as_str() == s.trim().to_ascii_lowercase())
+    }
+}
+
+/// Who the pet is. `name` empty means the caller shows the species word;
+/// a hand-edited `pet-name` is honoured exactly like a picked one.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PetConfig {
+    pub enabled: bool,
+    pub species: Species,
+    pub name: String,
+    pub fur: Fur,
+    pub accessory: Accessory,
+    /// Eyes follow the pointer. On unless switched off; it costs nothing
+    /// while the pet itself is off, because then nothing paints at all.
+    pub eyes_follow: bool,
+}
+
+impl Default for PetConfig {
+    fn default() -> PetConfig {
+        PetConfig { enabled: false, species: Species::Cat, name: String::new(), fur: Fur::Ginger, accessory: Accessory::None, eyes_follow: true }
+    }
+}
+
+/// The personal.txt escaping for a free-text value (the same one the rest of
+/// the file uses): backslash first, then the separators.
+fn esc(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ',' => out.push_str("\\,"),
+            '|' => out.push_str("\\|"),
+            '>' => out.push_str("\\>"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn unesc(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A name that can sit on one card line: no controls, capped, trimmed.
+fn clean_name(v: &str) -> String {
+    unesc(v.trim()).chars().filter(|c| !c.is_control()).take(24).collect::<String>().trim().to_string()
+}
+
+impl PetConfig {
+    /// The `pet-*` keys out of a whole personal.txt. Tolerant like the rest
+    /// of the file: unknown keys and broken values keep the defaults, the
+    /// last value of a key wins.
+    pub fn from_personal_text(text: &str) -> PetConfig {
+        let mut c = PetConfig::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "pet-enabled" => c.enabled = v.trim() == "1",
+                "pet-species" => {
+                    if let Some(s) = Species::parse(v) {
+                        c.species = s;
+                    }
+                }
+                "pet-name" => c.name = clean_name(v),
+                "pet-fur" => {
+                    if let Some(f) = Fur::parse(v) {
+                        c.fur = f;
+                    }
+                }
+                "pet-accessory" => {
+                    if let Some(a) = Accessory::parse(v) {
+                        c.accessory = a;
+                    }
+                }
+                "pet-eyes-follow" => c.eyes_follow = v.trim() != "0",
+                _ => {}
+            }
+        }
+        c
+    }
+
+    /// Every `pet-*` key with its value, for a line editor that replaces
+    /// these keys in personal.txt and leaves the rest of the file alone.
+    pub fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("pet-enabled", if self.enabled { "1".into() } else { "0".into() }),
+            ("pet-species", self.species.as_str().into()),
+            ("pet-name", esc(&self.name)),
+            ("pet-fur", self.fur.as_str().into()),
+            ("pet-accessory", self.accessory.as_str().into()),
+            ("pet-eyes-follow", if self.eyes_follow { "1".into() } else { "0".into() }),
+        ]
+    }
+
+    /// One string naming the whole choice, for change detection.
+    pub fn key(&self) -> String {
+        self.to_pairs().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// How the pet feels, 0..=100 each. Satiety is "how full", so every bar
+/// reads the same way: more is better.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Needs {
+    pub satiety: f32,
+    pub energy: f32,
+    pub happiness: f32,
+    pub cleanliness: f32,
+}
+
+/// Needs never fall below this by themselves: an ignored pet is hungry and
+/// grubby and asks, it is never at zero and never ill.
+pub const NEED_FLOOR: f32 = 10.0;
+/// A longer absence than this decays no further, so coming back from a
+/// holiday is the same as coming back tomorrow.
+pub const DECAY_CAP_HOURS: f32 = 24.0;
+
+impl Default for Needs {
+    fn default() -> Needs {
+        Needs { satiety: 80.0, energy: 80.0, happiness: 75.0, cleanliness: 85.0 }
+    }
+}
+
+impl Needs {
+    fn clamp(&mut self) {
+        for v in [&mut self.satiety, &mut self.energy, &mut self.happiness, &mut self.cleanliness] {
+            *v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 50.0 };
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mood {
+    Sleeping,
+    Hungry,
+    Sleepy,
+    Dirty,
+    Bored,
+    Content,
+    Happy,
+}
+
+/// What is on the menu. Cats and dogs get different food and drink; the
+/// shared bowl (kibble, water) is the only overlap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Food {
+    Fish,
+    Chicken,
+    CatTreat,
+    Meat,
+    Chew,
+    Carrot,
+    Kibble,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Drink {
+    Water,
+    Milk,
+    Broth,
+}
+
+pub fn food_menu(species: Species) -> &'static [Food] {
+    match species {
+        Species::Cat => &[Food::Fish, Food::Chicken, Food::Kibble, Food::CatTreat],
+        Species::Dog => &[Food::Meat, Food::Chew, Food::Kibble, Food::Carrot],
+    }
+}
+
+pub fn drink_menu(species: Species) -> &'static [Drink] {
+    match species {
+        Species::Cat => &[Drink::Water, Drink::Milk],
+        Species::Dog => &[Drink::Water, Drink::Broth],
+    }
+}
+
+/// (satiety, happiness, cleanliness) one serving gives. A treat is mostly
+/// joy, a carrot is a dog's idea of a joke that still fills a little.
+fn food_effect(food: Food) -> (f32, f32, f32) {
+    match food {
+        Food::Fish => (34.0, 10.0, -3.0),
+        Food::Chicken => (30.0, 8.0, -2.0),
+        Food::CatTreat => (10.0, 16.0, 0.0),
+        Food::Meat => (36.0, 10.0, -4.0),
+        Food::Chew => (18.0, 14.0, -2.0),
+        Food::Carrot => (14.0, 4.0, 2.0),
+        Food::Kibble => (28.0, 4.0, -1.0),
+    }
+}
+
+fn drink_effect(drink: Drink) -> (f32, f32) {
+    match drink {
+        Drink::Water => (6.0, 4.0),
+        Drink::Milk => (14.0, 10.0),
+        Drink::Broth => (16.0, 8.0),
+    }
+}
+
+/// The pet's felt state, persisted between restarts.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct PetState {
+    pub needs: Needs,
+    pub asleep: bool,
+    /// Unix seconds the needs were last advanced to; 0 = never seen, so a
+    /// fresh pet starts from the defaults with no decay owed.
+    pub seen_unix: u64,
+}
+
+impl PetState {
+    /// Advance the needs to `now_unix`. Slow on purpose: satiety empties
+    /// over about a day and a half awake, energy over a day, and sleep
+    /// refills energy in about eight hours. A pet left alone falls asleep
+    /// when tired and wakes rested, so energy alone never strands it.
+    pub fn decay(&mut self, now_unix: u64) {
+        if self.seen_unix == 0 || now_unix <= self.seen_unix {
+            self.seen_unix = now_unix.max(self.seen_unix);
+            return;
+        }
+        let hours = ((now_unix - self.seen_unix) as f32 / 3600.0).min(DECAY_CAP_HOURS);
+        self.seen_unix = now_unix;
+        let n = &mut self.needs;
+        n.satiety = (n.satiety - 2.6 * hours).max(NEED_FLOOR.min(n.satiety));
+        n.happiness = (n.happiness - 1.6 * hours).max(NEED_FLOOR.min(n.happiness));
+        n.cleanliness = (n.cleanliness - 1.1 * hours).max(NEED_FLOOR.min(n.cleanliness));
+        // energy in two phases: a pet that tires mid-absence sleeps for
+        // the rest of it (and one that wakes rested spends the remainder
+        // awake), instead of draining to the floor in one step
+        if self.asleep {
+            let to_rested = ((95.0 - n.energy) / 12.0).max(0.0);
+            if hours <= to_rested {
+                n.energy = (n.energy + 12.0 * hours).min(100.0);
+            } else {
+                self.asleep = false;
+                n.energy = 95.0 - 3.0 * (hours - to_rested);
+            }
+        } else {
+            let to_tired = ((n.energy - 15.0) / 3.0).max(0.0);
+            if hours <= to_tired {
+                n.energy -= 3.0 * hours;
+            } else {
+                n.energy = (15.0 + 12.0 * (hours - to_tired)).min(100.0);
+                self.asleep = n.energy < 95.0;
+            }
+            n.energy = n.energy.max(NEED_FLOOR.min(n.energy));
+        }
+        n.clamp();
+    }
+
+    pub fn mood(&self) -> Mood {
+        let n = &self.needs;
+        if self.asleep {
+            Mood::Sleeping
+        } else if n.satiety < 30.0 {
+            Mood::Hungry
+        } else if n.energy < 30.0 {
+            Mood::Sleepy
+        } else if n.cleanliness < 30.0 {
+            Mood::Dirty
+        } else if n.happiness < 30.0 {
+            Mood::Bored
+        } else if n.happiness >= 70.0 && n.satiety >= 50.0 {
+            Mood::Happy
+        } else {
+            Mood::Content
+        }
+    }
+
+    /// Eating wakes the pet: nobody sleeps through dinner being served.
+    pub fn feed(&mut self, food: Food) {
+        let (satiety, happiness, cleanliness) = food_effect(food);
+        self.asleep = false;
+        self.needs.satiety += satiety;
+        self.needs.happiness += happiness;
+        self.needs.cleanliness += cleanliness;
+        self.needs.clamp();
+    }
+
+    pub fn drink(&mut self, drink: Drink) {
+        let (satiety, happiness) = drink_effect(drink);
+        self.asleep = false;
+        self.needs.satiety += satiety;
+        self.needs.happiness += happiness;
+        self.needs.clamp();
+    }
+
+    /// A click on the pet: a small, repeatable lift, no cost.
+    pub fn pet(&mut self) {
+        if !self.asleep {
+            self.needs.happiness += 3.0;
+            self.needs.clamp();
+        }
+    }
+
+    /// Yarn for a cat, a ball for a dog: joy now, a little tired and grubby.
+    pub fn play(&mut self) {
+        self.asleep = false;
+        self.needs.happiness += 12.0;
+        self.needs.energy -= 6.0;
+        self.needs.satiety -= 3.0;
+        self.needs.cleanliness -= 4.0;
+        self.needs.clamp();
+    }
+
+    /// Cats endure a bath, dogs enjoy it; both come out clean.
+    pub fn bath(&mut self, species: Species) {
+        self.asleep = false;
+        self.needs.cleanliness = 100.0;
+        self.needs.happiness += match species {
+            Species::Cat => -3.0,
+            Species::Dog => 6.0,
+        };
+        self.needs.clamp();
+    }
+
+    /// Sisir: a comb-through, most of a bath's cleanliness and all of the
+    /// affection, whichever species.
+    pub fn comb(&mut self) {
+        self.asleep = false;
+        self.needs.cleanliness = (self.needs.cleanliness + 30.0).min(100.0);
+        self.needs.happiness += 6.0;
+        self.needs.clamp();
+    }
+
+    pub fn toggle_sleep(&mut self) {
+        self.asleep = !self.asleep;
+    }
+
+    pub fn to_text(&self) -> String {
+        format!(
+            "satiety={:.2}\nenergy={:.2}\nhappiness={:.2}\ncleanliness={:.2}\nasleep={}\nseen={}\n",
+            self.needs.satiety,
+            self.needs.energy,
+            self.needs.happiness,
+            self.needs.cleanliness,
+            self.asleep as u8,
+            self.seen_unix
+        )
+    }
+
+    /// Tolerant like every other file here: junk keeps the default for that
+    /// field, out-of-range values clamp, unknown keys are ignored.
+    pub fn from_text(text: &str) -> PetState {
+        let mut s = PetState::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "satiety" => {
+                    if let Ok(n) = v.parse() {
+                        s.needs.satiety = n;
+                    }
+                }
+                "energy" => {
+                    if let Ok(n) = v.parse() {
+                        s.needs.energy = n;
+                    }
+                }
+                "happiness" => {
+                    if let Ok(n) = v.parse() {
+                        s.needs.happiness = n;
+                    }
+                }
+                "cleanliness" => {
+                    if let Ok(n) = v.parse() {
+                        s.needs.cleanliness = n;
+                    }
+                }
+                "asleep" => s.asleep = v == "1",
+                "seen" => {
+                    if let Ok(n) = v.parse() {
+                        s.seen_unix = n;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.needs.clamp();
+        s
+    }
+}
+
+/// What the painter draws this frame. Reactions (eating, being petted) are
+/// short windows the caller opens; the rest is the pet's own rhythm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pose {
+    Idle,
+    Stretch,
+    Sleep,
+    Eat,
+    Petted,
+    Play,
+    Angry,
+    Yawn,
+}
+
+/// A stretch every 45 seconds for two and a half, offset so it never lands
+/// on the same beat as the blink.
+/// Reaction windows the caller opens, all in the same millisecond clock.
+#[derive(Clone, Copy, Default)]
+pub struct Reactions {
+    pub eat_until_ms: u64,
+    pub petted_until_ms: u64,
+    pub play_until_ms: u64,
+    pub angry_until_ms: u64,
+}
+
+pub fn pose_at(now_ms: u64, asleep: bool, sleepy: bool, r: Reactions) -> Pose {
+    if asleep {
+        Pose::Sleep
+    } else if now_ms < r.angry_until_ms {
+        Pose::Angry
+    } else if now_ms < r.eat_until_ms {
+        Pose::Eat
+    } else if now_ms < r.play_until_ms {
+        Pose::Play
+    } else if now_ms < r.petted_until_ms {
+        Pose::Petted
+    } else if sleepy && (now_ms + 9_000) % 21_000 < 1_800 {
+        Pose::Yawn
+    } else if (now_ms + 20_000) % 45_000 < 2_500 {
+        Pose::Stretch
+    } else {
+        Pose::Idle
+    }
+}
+
+/// Eyes shut for a blink: 140 ms every 3.8 s. A sleeping or stretching pet
+/// has its eyes shut anyway; the painter asks only while awake and idle.
+pub fn blinking(now_ms: u64) -> bool {
+    now_ms % 3_800 < 140
+}
+
+/// Breathing: -1..=1 over a 3.2 s breath, slower asleep (5 s). The painter
+/// scales the body's rise by it; nothing here knows pixels.
+pub fn breath(now_ms: u64, asleep: bool) -> f32 {
+    let period = if asleep { 5_000.0 } else { 3_200.0 };
+    ((now_ms as f32 % period) / period * std::f32::consts::TAU).sin()
+}
+
+/// Tail sway -1..=1; a happy dog wags fast, a sleepy cat barely moves.
+/// `happiness` is 0..=100, `asleep` stills it to a slow drift.
+pub fn tail_sway(now_ms: u64, species: Species, happiness: f32, asleep: bool) -> f32 {
+    if asleep {
+        return ((now_ms as f32 % 6_000.0) / 6_000.0 * std::f32::consts::TAU).sin() * 0.25;
+    }
+    let period = match species {
+        Species::Dog => 900.0 - happiness.clamp(0.0, 100.0) * 4.0, // 900 ms glum, 500 ms delighted
+        Species::Cat => 2_600.0 - happiness.clamp(0.0, 100.0) * 8.0,
+    };
+    ((now_ms as f32 % period) / period * std::f32::consts::TAU).sin()
+}
+
+/// Where the pupils look for a pointer at (`dx`, `dy`) from the pet's face,
+/// in card pixels: a soft pull toward it, clamped so the eyes stay in the
+/// head however far away the pointer is.
+pub fn eye_offset(dx: i32, dy: i32) -> (f32, f32) {
+    let pull = |d: i32| (d as f32 / 90.0).clamp(-1.0, 1.0);
+    (pull(dx), pull(dy))
+}
+
+
+// ---------- focus mode ----------
+//
+// The pet guards a work session: during the focus hours (or a timed
+// session started by hand) it watches which program is in front. Only the
+// caller polls, and only while a session is actually running; off, or
+// outside the hours, nothing is looked at at all. A known distraction in
+// the window title (a video site in a browser counts, whatever browser)
+// or a program outside the user's own allowed list earns a scolding after
+// a short grace, at most once per cooldown; coming back earns calm, and a
+// finished session earns praise. Everything here is pure: the caller
+// supplies the foreground program's file name and window title.
+
+/// Title words that are a distraction in any program. The user can replace
+/// the list (`pet-focus-block`); an empty value turns this half off.
+pub const DEFAULT_BLOCK: &str = "youtube,netflix,twitch,tiktok,instagram,facebook,reddit,steam";
+
+/// Programs that are the desktop itself, never a distraction and never
+/// outside the list: the shell, our own windows, the lock screen.
+const SHELL_EXES: [&str; 10] = [
+    "explorer.exe", "topbar.exe", "rust-settings.exe", "searchhost.exe", "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe", "lockapp.exe", "textinputhost.exe", "applicationframehost.exe", "dwm.exe",
+];
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct FocusConfig {
+    pub enabled: bool,
+    /// Daily window in minutes of the day; end before start wraps midnight,
+    /// start == end means the whole day.
+    pub start_min: u16,
+    pub end_min: u16,
+    /// A timed session started by hand runs until this unix second,
+    /// whatever the daily window says. 0 = none.
+    pub until_unix: u64,
+    /// Allowed programs: file-name or title fragments, comma separated.
+    /// Empty = everything is allowed except the block list.
+    pub allow: String,
+    pub block: String,
+    pub sound: bool,
+}
+
+impl Default for FocusConfig {
+    fn default() -> FocusConfig {
+        FocusConfig {
+            enabled: false,
+            start_min: 9 * 60,
+            end_min: 17 * 60,
+            until_unix: 0,
+            allow: String::new(),
+            block: DEFAULT_BLOCK.into(),
+            sound: true,
+        }
+    }
+}
+
+/// "09:30" -> minutes of the day; junk keeps the default the caller passes.
+pub fn parse_hhmm(v: &str) -> Option<u16> {
+    let (h, m) = v.trim().split_once(':')?;
+    let (h, m): (u16, u16) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+pub fn hhmm(min: u16) -> String {
+    format!("{:02}:{:02}", (min / 60) % 24, min % 60)
+}
+
+impl FocusConfig {
+    pub fn from_personal_text(text: &str) -> FocusConfig {
+        let mut c = FocusConfig::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "pet-focus-enabled" => c.enabled = v == "1",
+                "pet-focus-start" => {
+                    if let Some(m) = parse_hhmm(v) {
+                        c.start_min = m;
+                    }
+                }
+                "pet-focus-end" => {
+                    if let Some(m) = parse_hhmm(v) {
+                        c.end_min = m;
+                    }
+                }
+                "pet-focus-until" => {
+                    if let Ok(n) = v.parse() {
+                        c.until_unix = n;
+                    }
+                }
+                "pet-focus-apps" => c.allow = v.chars().take(300).collect(),
+                "pet-focus-block" => c.block = v.chars().take(300).collect(),
+                "pet-focus-sound" => c.sound = v != "0",
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("pet-focus-enabled", if self.enabled { "1".into() } else { "0".into() }),
+            ("pet-focus-start", hhmm(self.start_min)),
+            ("pet-focus-end", hhmm(self.end_min)),
+            ("pet-focus-until", self.until_unix.to_string()),
+            ("pet-focus-apps", self.allow.clone()),
+            ("pet-focus-block", self.block.clone()),
+            ("pet-focus-sound", if self.sound { "1".into() } else { "0".into() }),
+        ]
+    }
+
+    pub fn key(&self) -> String {
+        self.to_pairs().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Is a session running at this moment? The daily window, or a timed
+    /// session still in its minutes. Disabled is never running, so the
+    /// caller polls nothing at all then.
+    pub fn active_at(&self, now_unix: u64, minute_of_day: u16) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if now_unix < self.until_unix {
+            return true;
+        }
+        let (s, e, m) = (self.start_min % 1440, self.end_min % 1440, minute_of_day % 1440);
+        if s == e {
+            true
+        } else if s < e {
+            m >= s && m < e
+        } else {
+            m >= s || m < e // wraps midnight: 22:00-06:00
+        }
+    }
+
+    /// The allowed list with one more program on it (the pet card's
+    /// "allow this program" while it is being scolded for it).
+    pub fn allow_more(&self, exe: &str) -> String {
+        let base = exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim().to_ascii_lowercase();
+        if base.is_empty() || self.allow.split(',').any(|a| a.trim().eq_ignore_ascii_case(&base)) {
+            return self.allow.clone();
+        }
+        if self.allow.trim().is_empty() {
+            base
+        } else {
+            format!("{},{}", self.allow.trim().trim_end_matches(','), base)
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FocusVerdict {
+    /// An allowed program, or nothing to judge.
+    Focused,
+    /// The desktop itself or an untitled window: no opinion either way.
+    Neutral,
+    /// A distraction; the string is what matched, for the scolding text.
+    Distraction(String),
+}
+
+fn fragments(list: &str) -> impl Iterator<Item = String> + '_ {
+    list.split(',').map(|a| a.trim().to_ascii_lowercase()).filter(|a| !a.is_empty())
+}
+
+/// Judge the foreground program. The block list is checked against the
+/// title first, so a video site scolds even in an allowed browser; then
+/// the allowed list, when the user wrote one, is the whole law.
+pub fn classify(cfg: &FocusConfig, exe: &str, title: &str) -> FocusVerdict {
+    let base = exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim().to_ascii_lowercase();
+    if base.is_empty() || SHELL_EXES.contains(&base.as_str()) {
+        return FocusVerdict::Neutral;
+    }
+    let title_l = title.to_ascii_lowercase();
+    for word in fragments(&cfg.block) {
+        if title_l.contains(&word) || base.contains(&word) {
+            return FocusVerdict::Distraction(word);
+        }
+    }
+    let mut any_allow = false;
+    for word in fragments(&cfg.allow) {
+        any_allow = true;
+        if base.contains(&word) || title_l.contains(&word) {
+            return FocusVerdict::Focused;
+        }
+    }
+    if any_allow {
+        FocusVerdict::Distraction(base.trim_end_matches(".exe").to_string())
+    } else {
+        FocusVerdict::Focused
+    }
+}
+
+/// A distraction must stay in front this long before the pet speaks, so
+/// passing over a window while switching never earns a scolding.
+pub const SCOLD_GRACE_MS: u64 = 4_000;
+/// And at most one scolding per this long, however long the video runs.
+pub const SCOLD_COOLDOWN_MS: u64 = 90_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FocusEvent {
+    None,
+    /// Speak now; the number picks the wording, rotating so it varies.
+    Scold(u32),
+    /// Back at work after a scolding: settle down, say so once.
+    Calm,
+    /// The session ended while it was being kept: praise and a reward.
+    Praise,
+}
+
+/// The watcher's memory across polls. Pure: the caller feeds it the
+/// verdict and the clock, it answers what the pet should do.
+#[derive(Clone, Default)]
+pub struct FocusWatch {
+    was_active: bool,
+    distracted_since_ms: Option<u64>,
+    last_scold_ms: Option<u64>,
+    scolding: bool,
+    scolds: u32,
+}
+
+impl FocusWatch {
+    pub fn observe(&mut self, now_ms: u64, active: bool, verdict: &FocusVerdict) -> FocusEvent {
+        if !active {
+            let praise = self.was_active;
+            *self = FocusWatch::default();
+            return if praise { FocusEvent::Praise } else { FocusEvent::None };
+        }
+        self.was_active = true;
+        match verdict {
+            FocusVerdict::Distraction(_) => {
+                let since = *self.distracted_since_ms.get_or_insert(now_ms);
+                let cooled = self.last_scold_ms.is_none_or(|t| now_ms.saturating_sub(t) >= SCOLD_COOLDOWN_MS);
+                if now_ms.saturating_sub(since) >= SCOLD_GRACE_MS && cooled {
+                    self.last_scold_ms = Some(now_ms);
+                    self.scolding = true;
+                    self.scolds += 1;
+                    return FocusEvent::Scold(self.scolds - 1);
+                }
+                FocusEvent::None
+            }
+            FocusVerdict::Focused => {
+                self.distracted_since_ms = None;
+                if self.scolding {
+                    self.scolding = false;
+                    return FocusEvent::Calm;
+                }
+                FocusEvent::None
+            }
+            FocusVerdict::Neutral => FocusEvent::None,
+        }
+    }
+
+    /// Forget the session without praise (the user switched focus off
+    /// by hand; a session that ends on its own is praised via observe).
+    pub fn reset(&mut self) {
+        *self = FocusWatch::default();
+    }
+
+    /// Still cross (the angry pose and bubble stay while it lasts).
+    pub fn scolding(&self) -> bool {
+        self.scolding
+    }
+}
+
+// ---------- the pet's voice, synthesised ----------
+//
+// No audio assets: a short WAV is computed from sine partials, quiet on
+// purpose (peak under a fifth of full scale). A cat scolds with a falling
+// mew, a dog with two short barks; praise is a soft rising chirp either
+// way. The caller plays the bytes and can switch the whole voice off.
+
+fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    let data_len = (samples.len() * 2) as u32;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// One enveloped tone gliding from `from` to `to` Hz, with a soft second
+/// partial; `peak` is a share of full scale, kept polite by the callers.
+fn tone(rate: u32, ms: u32, from: f32, to: f32, peak: f32, out: &mut Vec<i16>) {
+    let n = (rate * ms / 1000) as usize;
+    let mut phase = 0.0f32;
+    for i in 0..n {
+        let t = i as f32 / n.max(1) as f32;
+        let freq = from + (to - from) * t;
+        phase += std::f32::consts::TAU * freq / rate as f32;
+        let env = (t * std::f32::consts::PI).sin().powf(1.5); // swell and fade, no clicks
+        let v = (phase.sin() + 0.35 * (phase * 2.0).sin()) / 1.35;
+        out.push((v * env * peak * i16::MAX as f32) as i16);
+    }
+}
+
+fn silence(rate: u32, ms: u32, out: &mut Vec<i16>) {
+    out.resize(out.len() + (rate * ms / 1000) as usize, 0);
+}
+
+pub fn scold_wav(species: Species) -> Vec<u8> {
+    let rate = 22_050;
+    let mut s = Vec::new();
+    match species {
+        Species::Cat => {
+            tone(rate, 420, 760.0, 430.0, 0.16, &mut s); // a falling mew
+            silence(rate, 90, &mut s);
+            tone(rate, 300, 680.0, 460.0, 0.13, &mut s);
+        }
+        Species::Dog => {
+            tone(rate, 150, 240.0, 150.0, 0.18, &mut s); // two short barks
+            silence(rate, 110, &mut s);
+            tone(rate, 170, 260.0, 160.0, 0.18, &mut s);
+        }
+    }
+    wav(&s, rate)
+}
+
+pub fn praise_wav() -> Vec<u8> {
+    let rate = 22_050;
+    let mut s = Vec::new();
+    tone(rate, 180, 620.0, 830.0, 0.12, &mut s);
+    silence(rate, 60, &mut s);
+    tone(rate, 240, 830.0, 1_100.0, 0.12, &mut s);
+    wav(&s, rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_is_off_by_default_and_round_trips() {
+        let c = PetConfig::default();
+        assert!(!c.enabled && c.eyes_follow && c.species == Species::Cat);
+        let mine = PetConfig {
+            enabled: true,
+            species: Species::Dog,
+            name: "Rex, the |great|".into(),
+            fur: Fur::Brown,
+            accessory: Accessory::Scarf,
+            eyes_follow: false,
+        };
+        let text = mine.key();
+        assert_eq!(PetConfig::from_personal_text(&text), mine);
+        // inside a whole personal.txt, among other features' keys
+        let whole = format!("widget-clock=1\n{text}\nmacos-dock-stacks=1\n");
+        assert_eq!(PetConfig::from_personal_text(&whole), mine);
+        // junk values keep defaults, a broken line is skipped, last key wins
+        let messy = PetConfig::from_personal_text("pet-enabled=yes\npet-species=fish\npet-fur=purple\nbroken\npet-enabled=1\npet-name=  Mochi  \n");
+        assert!(messy.enabled && messy.species == Species::Cat && messy.fur == Fur::Ginger && messy.name == "Mochi");
+        // a name is one short line whatever the file says
+        let long = PetConfig::from_personal_text(&format!("pet-name={}\n", "x".repeat(80)));
+        assert_eq!(long.name.chars().count(), 24);
+    }
+
+    #[test]
+    fn decay_is_slow_floored_and_capped() {
+        let mut s = PetState { seen_unix: 1_000_000, ..PetState::default() };
+        s.decay(1_000_000 + 3600); // one hour awake
+        assert!((s.needs.satiety - 77.4).abs() < 0.01, "{}", s.needs.satiety);
+        assert!((s.needs.energy - 77.0).abs() < 0.01);
+        assert!(!s.asleep);
+        // a week away decays like a day, and nothing reaches zero
+        let mut away = PetState { seen_unix: 1_000_000, ..PetState::default() };
+        away.decay(1_000_000 + 7 * 24 * 3600);
+        for v in [away.needs.satiety, away.needs.energy, away.needs.happiness, away.needs.cleanliness] {
+            assert!(v >= NEED_FLOOR, "{v}");
+        }
+        assert!(away.asleep, "a tired pet left alone sleeps instead of draining");
+        // a fresh pet owes no decay, and time never runs backwards
+        let mut fresh = PetState::default();
+        fresh.decay(2_000_000);
+        assert_eq!(fresh.needs, Needs::default());
+        fresh.decay(1_000_000);
+        assert_eq!(fresh.needs, Needs::default());
+    }
+
+    #[test]
+    fn sleep_restores_and_wakes_rested() {
+        let mut s = PetState { needs: Needs { energy: 20.0, ..Needs::default() }, asleep: true, seen_unix: 1_000_000 };
+        s.decay(1_000_000 + 4 * 3600);
+        assert!((s.needs.energy - 68.0).abs() < 0.01 && s.asleep);
+        s.decay(1_000_000 + 10 * 3600);
+        assert!(!s.asleep, "rested pets wake by themselves");
+        assert!(s.needs.energy > 80.0, "{}", s.needs.energy);
+    }
+
+    #[test]
+    fn menus_differ_by_species_and_feeding_clamps() {
+        assert!(food_menu(Species::Cat).contains(&Food::Fish));
+        assert!(!food_menu(Species::Cat).contains(&Food::Meat));
+        assert!(food_menu(Species::Dog).contains(&Food::Meat));
+        assert!(!food_menu(Species::Dog).contains(&Food::Fish));
+        assert!(drink_menu(Species::Cat).contains(&Drink::Milk));
+        assert!(drink_menu(Species::Dog).contains(&Drink::Broth));
+        let mut s = PetState { needs: Needs { satiety: 20.0, happiness: 95.0, ..Needs::default() }, asleep: true, seen_unix: 0 };
+        s.feed(Food::Fish);
+        assert!(!s.asleep && (s.needs.satiety - 54.0).abs() < 0.01 && s.needs.happiness == 100.0);
+        s.drink(Drink::Water);
+        assert!((s.needs.satiety - 60.0).abs() < 0.01);
+        // care actions: petting is free, play costs a little, baths differ
+        let before = s.needs;
+        s.pet();
+        assert!(s.needs.happiness >= before.happiness);
+        s.play();
+        assert!(s.needs.energy < before.energy && s.needs.cleanliness < before.cleanliness);
+        let mut cat = PetState::default();
+        cat.bath(Species::Cat);
+        assert_eq!(cat.needs.cleanliness, 100.0);
+        assert!(cat.needs.happiness < Needs::default().happiness);
+        let mut dog = PetState::default();
+        dog.bath(Species::Dog);
+        assert!(dog.needs.happiness > Needs::default().happiness);
+    }
+
+    #[test]
+    fn mood_names_the_loudest_need() {
+        let mood = |n: Needs, asleep: bool| PetState { needs: n, asleep, seen_unix: 0 }.mood();
+        assert_eq!(mood(Needs::default(), true), Mood::Sleeping);
+        assert_eq!(mood(Needs { satiety: 20.0, energy: 20.0, ..Needs::default() }, false), Mood::Hungry);
+        assert_eq!(mood(Needs { energy: 20.0, cleanliness: 20.0, ..Needs::default() }, false), Mood::Sleepy);
+        assert_eq!(mood(Needs { cleanliness: 20.0, happiness: 20.0, ..Needs::default() }, false), Mood::Dirty);
+        assert_eq!(mood(Needs { happiness: 20.0, ..Needs::default() }, false), Mood::Bored);
+        assert_eq!(mood(Needs::default(), false), Mood::Happy);
+        assert_eq!(mood(Needs { happiness: 50.0, ..Needs::default() }, false), Mood::Content);
+    }
+
+    #[test]
+    fn state_round_trips_and_junk_defaults() {
+        let s = PetState { needs: Needs { satiety: 41.5, energy: 62.0, happiness: 73.25, cleanliness: 88.0 }, asleep: true, seen_unix: 1_700_000_000 };
+        assert_eq!(PetState::from_text(&s.to_text()), s);
+        let messy = PetState::from_text("satiety=999\nenergy=abc\nhappiness=-5\nwhat=ever\nseen=42\n");
+        assert_eq!(messy.needs.satiety, 100.0);
+        assert_eq!(messy.needs.energy, Needs::default().energy);
+        assert_eq!(messy.needs.happiness, 0.0);
+        assert_eq!(messy.seen_unix, 42);
+        assert_eq!(PetState::from_text(""), PetState::default());
+    }
+
+    #[test]
+    fn pose_blink_breath_and_eyes_stay_in_bounds() {
+        let r = Reactions { eat_until_ms: 2000, petted_until_ms: 2000, play_until_ms: 2000, angry_until_ms: 2000 };
+        assert_eq!(pose_at(1000, true, false, r), Pose::Sleep);
+        assert_eq!(pose_at(1000, false, false, r), Pose::Angry); // anger outranks dinner
+        assert_eq!(pose_at(1000, false, false, Reactions { eat_until_ms: 2000, ..Reactions::default() }), Pose::Eat);
+        assert_eq!(pose_at(1000, false, false, Reactions { play_until_ms: 2000, ..Reactions::default() }), Pose::Play);
+        assert_eq!(pose_at(1000, false, false, Reactions { petted_until_ms: 2000, ..Reactions::default() }), Pose::Petted);
+        assert_eq!(pose_at(12_000, false, true, Reactions::default()), Pose::Yawn); // (12000+9000) % 21000 == 0
+        assert_eq!(pose_at(25_000, false, false, Reactions::default()), Pose::Stretch); // (25000+20000) % 45000 == 0
+        assert_eq!(pose_at(30_000, false, false, Reactions::default()), Pose::Idle);
+        assert!(blinking(0) && blinking(139) && !blinking(140) && blinking(3800));
+        for t in [0, 400, 800, 1600, 123_456] {
+            assert!((-1.0..=1.0).contains(&breath(t, false)));
+            assert!((-1.0..=1.0).contains(&tail_sway(t, Species::Dog, 100.0, false)));
+            assert!(tail_sway(t, Species::Cat, 0.0, true).abs() <= 0.25);
+        }
+        assert_eq!(eye_offset(0, 0), (0.0, 0.0));
+        assert_eq!(eye_offset(10_000, -10_000), (1.0, -1.0));
+        let (x, y) = eye_offset(45, -45);
+        assert!((x - 0.5).abs() < 0.001 && (y + 0.5).abs() < 0.001);
+    }
+    #[test]
+    fn focus_window_and_session_gate_the_watch() {
+        let mut c = FocusConfig { enabled: true, ..FocusConfig::default() }; // 09:00-17:00
+        assert!(c.active_at(0, 9 * 60) && c.active_at(0, 16 * 60 + 59));
+        assert!(!c.active_at(0, 8 * 60 + 59) && !c.active_at(0, 17 * 60));
+        c.enabled = false;
+        assert!(!c.active_at(0, 12 * 60), "off is off, whatever the clock");
+        // a timed session runs outside the hours, then stops
+        c.enabled = true;
+        c.until_unix = 2_000_000;
+        assert!(c.active_at(1_999_999, 3 * 60));
+        assert!(!c.active_at(2_000_000, 3 * 60));
+        // a night window wraps midnight; equal ends mean all day
+        let night = FocusConfig { enabled: true, start_min: 22 * 60, end_min: 6 * 60, ..FocusConfig::default() };
+        assert!(night.active_at(0, 23 * 60) && night.active_at(0, 5 * 60) && !night.active_at(0, 12 * 60));
+        let all = FocusConfig { enabled: true, start_min: 600, end_min: 600, ..FocusConfig::default() };
+        assert!(all.active_at(0, 0) && all.active_at(0, 1439));
+        assert_eq!(parse_hhmm("09:30"), Some(570));
+        assert_eq!(parse_hhmm("25:00"), None);
+        assert_eq!(hhmm(570), "09:30");
+    }
+
+    #[test]
+    fn focus_classifies_browser_video_and_allowlist() {
+        let mut c = FocusConfig::default();
+        // a video site in a browser scolds by title, browser or not
+        assert_eq!(classify(&c, r"C:\Program Files\Chrome\chrome.exe", "Funny cats - YouTube"), FocusVerdict::Distraction("youtube".into()));
+        assert_eq!(classify(&c, "code.exe", "pet.rs - Visual Studio Code"), FocusVerdict::Focused);
+        // the desktop itself is never judged
+        assert_eq!(classify(&c, "explorer.exe", "YouTube"), FocusVerdict::Neutral);
+        assert_eq!(classify(&c, "", "YouTube"), FocusVerdict::Neutral);
+        // with an allowed list written, outside it scolds by program name,
+        // but the block list still wins inside an allowed browser
+        c.allow = "code.exe, chrome".into();
+        assert_eq!(classify(&c, "chrome.exe", "docs - Rust"), FocusVerdict::Focused);
+        assert_eq!(classify(&c, "chrome.exe", "x - YouTube"), FocusVerdict::Distraction("youtube".into()));
+        assert_eq!(classify(&c, "spotify.exe", "Lo-fi beats"), FocusVerdict::Distraction("spotify".into()));
+        // allowing the scolded program adds it once
+        assert_eq!(c.allow_more(r"C:\Apps\Spotify.exe"), "code.exe, chrome,spotify.exe");
+        assert_eq!(c.allow_more("code.exe"), c.allow);
+        // config round-trips through personal.txt keys
+        let mine = FocusConfig { enabled: true, allow: "code.exe".into(), ..FocusConfig::default() };
+        assert_eq!(FocusConfig::from_personal_text(&mine.key()), mine);
+        assert!(!FocusConfig::default().enabled, "focus is off until switched on");
+    }
+
+    #[test]
+    fn scolding_waits_cools_down_calms_and_praises() {
+        let mut w = FocusWatch::default();
+        let bad = FocusVerdict::Distraction("youtube".into());
+        let good = FocusVerdict::Focused;
+        // passing over the window earns nothing; staying earns one scolding
+        assert_eq!(w.observe(0, true, &bad), FocusEvent::None);
+        assert_eq!(w.observe(2_000, true, &good), FocusEvent::None);
+        assert_eq!(w.observe(3_000, true, &bad), FocusEvent::None);
+        assert_eq!(w.observe(3_000 + SCOLD_GRACE_MS, true, &bad), FocusEvent::Scold(0));
+        assert!(w.scolding());
+        // no spam while the video keeps running, then a varied second one
+        assert_eq!(w.observe(30_000, true, &bad), FocusEvent::None);
+        assert_eq!(w.observe(3_000 + SCOLD_GRACE_MS + SCOLD_COOLDOWN_MS, true, &bad), FocusEvent::Scold(1));
+        // back to work: calm once, then quiet
+        assert_eq!(w.observe(200_000, true, &good), FocusEvent::Calm);
+        assert_eq!(w.observe(201_000, true, &good), FocusEvent::None);
+        // the session ending is praised once; idle time is silent
+        assert_eq!(w.observe(300_000, false, &good), FocusEvent::Praise);
+        assert_eq!(w.observe(301_000, false, &bad), FocusEvent::None);
+    }
+
+    #[test]
+    fn voice_is_a_quiet_synthesised_wav() {
+        for bytes in [scold_wav(Species::Cat), scold_wav(Species::Dog), praise_wav()] {
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(&bytes[8..12], b"WAVE");
+            let samples: Vec<i16> = bytes[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            assert!(samples.len() > 5_000 && samples.len() < 30_000, "a short sound, {} samples", samples.len());
+            let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak > 1_000 && peak < (i16::MAX as u16) / 4, "audible but polite, peak {peak}");
+        }
+    }
+
+}

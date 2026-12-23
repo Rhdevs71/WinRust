@@ -344,6 +344,10 @@ fn restore_personal(text: &str) -> bool {
 }
 
 pub(super) fn toggle(id: u8) {
+    if matches!(id, 130 | 135 | 140 | 144) {
+        pet_toggle(id);
+        return;
+    }
     match id {
         60 | 61 => {
             toggle_desk_flag(id == 60);
@@ -676,6 +680,9 @@ fn position_names() -> [&'static str; 4] {
 }
 
 pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
+    if matches!(id, 131..=134 | 141..=143 | 145) {
+        return pet_choices(id);
+    }
     let cfg = cfg();
     let pct = |v: &[u8]| v.iter().map(|v| format!("{v} %")).collect::<Vec<_>>();
     Some(match id {
@@ -748,6 +755,10 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
 }
 
 pub(super) fn choose(id: u8, i: usize) {
+    if matches!(id, 131..=134 | 141..=143 | 145) {
+        pet_choose(id, i);
+        return;
+    }
     match id {
         40..=42 => {
             let Some(e) = BarEffect::ALL.get(i) else { return };
@@ -905,6 +916,282 @@ pub(super) fn set_countdown_label(label: &str) {
     write_personal(&[("countdown-label", esc_value(label.trim()))]);
 }
 
+
+// ---------------------------------------------------------------- the pet
+//
+// Who the pet is and how it guards focus live in personal.txt as pet-*
+// keys (common::pet owns the model); the topbar card reads them itself,
+// so these rows write the same file the same line-editing way and read
+// back before a row is allowed to flip. The pet is off by default, focus
+// is off by default, and the foreground program is only ever looked at
+// while a focus session runs.
+
+fn pet_cfg() -> winrust_common::pet::PetConfig {
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
+    winrust_common::pet::PetConfig::from_personal_text(&text)
+}
+
+fn pet_focus_cfg() -> winrust_common::pet::FocusConfig {
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
+    winrust_common::pet::FocusConfig::from_personal_text(&text)
+}
+
+fn write_pet(cfg: &winrust_common::pet::PetConfig) -> bool {
+    write_personal(&cfg.to_pairs())
+}
+
+fn write_pet_focus(cfg: &winrust_common::pet::FocusConfig) -> bool {
+    write_personal(&cfg.to_pairs())
+}
+
+fn pet_species_names() -> [&'static str; 2] {
+    [
+        t!("Кошка", "Cat", ja: "猫", pt: "Gato", zh: "猫", cs: "Kočka", es: "Gato", de: "Katze", fr: "Chat", tr: "Kedi", tw: "貓", ko: "고양이"),
+        t!("Собака", "Dog", ja: "犬", pt: "Cachorro", zh: "狗", cs: "Pes", es: "Perro", de: "Hund", fr: "Chien", tr: "Köpek", tw: "狗", ko: "강아지"),
+    ]
+}
+
+fn pet_fur_names() -> [&'static str; 6] {
+    [
+        t!("Рыжая", "Ginger", ja: "茶トラ", pt: "Laranja", zh: "橘色", cs: "Zrzavá", es: "Pelirrojo", de: "Rot", fr: "Roux", tr: "Kızıl", tw: "橘色", ko: "치즈"),
+        t!("Серая", "Grey", ja: "グレー", pt: "Cinza", zh: "灰色", cs: "Šedá", es: "Gris", de: "Grau", fr: "Gris", tr: "Gri", tw: "灰色", ko: "회색"),
+        t!("Чёрная", "Black", ja: "黒", pt: "Preto", zh: "黑色", cs: "Černá", es: "Negro", de: "Schwarz", fr: "Noir", tr: "Siyah", tw: "黑色", ko: "검정"),
+        t!("Кремовая", "Cream", ja: "クリーム", pt: "Creme", zh: "奶油色", cs: "Krémová", es: "Crema", de: "Creme", fr: "Crème", tr: "Krem", tw: "奶油色", ko: "크림"),
+        t!("Коричневая", "Brown", ja: "茶色", pt: "Marrom", zh: "棕色", cs: "Hnědá", es: "Marrón", de: "Braun", fr: "Marron", tr: "Kahverengi", tw: "棕色", ko: "갈색"),
+        t!("Белая", "White", ja: "白", pt: "Branco", zh: "白色", cs: "Bílá", es: "Blanco", de: "Weiß", fr: "Blanc", tr: "Beyaz", tw: "白色", ko: "흰색"),
+    ]
+}
+
+fn pet_accessory_names() -> [&'static str; 5] {
+    [
+        t!("Без аксессуара", "No accessory", ja: "アクセサリーなし", pt: "Sem acessório", zh: "无配饰", cs: "Bez doplňku", es: "Sin accesorio", de: "Kein Accessoire", fr: "Aucun accessoire", tr: "Aksesuar yok", tw: "無配飾", ko: "액세서리 없음"),
+        t!("Бантик", "Bow", ja: "リボン", pt: "Laço", zh: "蝴蝶结", cs: "Mašle", es: "Lazo", de: "Schleife", fr: "Nœud", tr: "Fiyonk", tw: "蝴蝶結", ko: "리본"),
+        t!("Ошейник", "Collar", ja: "首輪", pt: "Coleira", zh: "项圈", cs: "Obojek", es: "Collar", de: "Halsband", fr: "Collier", tr: "Tasma", tw: "項圈", ko: "목줄"),
+        t!("Шарф", "Scarf", ja: "マフラー", pt: "Cachecol", zh: "围巾", cs: "Šála", es: "Bufanda", de: "Schal", fr: "Écharpe", tr: "Atkı", tw: "圍巾", ko: "목도리"),
+        t!("Очки", "Glasses", ja: "眼鏡", pt: "Óculos", zh: "眼镜", cs: "Brýle", es: "Gafas", de: "Brille", fr: "Lunettes", tr: "Gözlük", tw: "眼鏡", ko: "안경"),
+    ]
+}
+
+/// Ready names per species; a name written into personal.txt by hand is
+/// kept as its own first choice instead of being silently replaced.
+fn pet_name_choices(cfg: &winrust_common::pet::PetConfig) -> Vec<String> {
+    let presets: &[&str] = match cfg.species {
+        winrust_common::pet::Species::Cat => &["Mochi", "Barsik", "Murka", "Simba"],
+        winrust_common::pet::Species::Dog => &["Rex", "Buddy", "Sharik", "Max"],
+    };
+    let mut names: Vec<String> = presets.iter().map(|s| s.to_string()).collect();
+    if !cfg.name.trim().is_empty() && !names.contains(&cfg.name) {
+        names.insert(0, cfg.name.clone());
+    }
+    names
+}
+
+/// Allowed-program presets for focus. The list itself is plain text in
+/// personal.txt (`pet-focus-apps`), and the pet card can add the program
+/// it just scolded for; a hand-written list shows as no preset picked.
+const PET_ALLOW_PRESETS: [&str; 4] = [
+    "",
+    "code.exe,winword.exe,excel.exe,powerpnt.exe,notion.exe,obsidian.exe",
+    "code.exe,devenv.exe,idea64.exe,windowsterminal.exe",
+    "winword.exe,excel.exe,powerpnt.exe,acrobat.exe,notion.exe,obsidian.exe,anki.exe",
+];
+
+fn pet_allow_names() -> [&'static str; 4] {
+    [
+        t!("Только отвлекающие сайты", "Only distracting sites", ja: "気が散るサイトだけ", pt: "Só sites que distraem", zh: "仅拦截分心网站", cs: "Jen rušivé weby", es: "Solo sitios que distraen", de: "Nur ablenkende Seiten", fr: "Seulement les sites distrayants", tr: "Yalnızca dikkat dağıtan siteler", tw: "僅攔截分心網站", ko: "주의 산만 사이트만"),
+        t!("Код и офис", "Code and office", ja: "コードとオフィス", pt: "Código e escritório", zh: "代码与办公", cs: "Kód a kancelář", es: "Código y oficina", de: "Code und Büro", fr: "Code et bureau", tr: "Kod ve ofis", tw: "程式碼與辦公", ko: "코드와 오피스"),
+        t!("Только код", "Code only", ja: "コードだけ", pt: "Só código", zh: "仅代码", cs: "Jen kód", es: "Solo código", de: "Nur Code", fr: "Code seulement", tr: "Yalnızca kod", tw: "僅程式碼", ko: "코드만"),
+        t!("Учёба и документы", "Study and documents", ja: "勉強と文書", pt: "Estudo e documentos", zh: "学习与文档", cs: "Studium a dokumenty", es: "Estudio y documentos", de: "Lernen und Dokumente", fr: "Étude et documents", tr: "Çalışma ve belgeler", tw: "學習與文件", ko: "공부와 문서"),
+    ]
+}
+
+fn pet_toggle(id: u8) {
+    match id {
+        130 => {
+            let mut cfg = pet_cfg();
+            cfg.enabled = !cfg.enabled;
+            write_pet(&cfg);
+        }
+        135 => {
+            let mut cfg = pet_cfg();
+            cfg.eyes_follow = !cfg.eyes_follow;
+            write_pet(&cfg);
+        }
+        140 => {
+            let mut focus = pet_focus_cfg();
+            focus.enabled = !focus.enabled;
+            if focus.enabled && !pet_cfg().enabled {
+                // a guard nobody can see guards nothing: the pet comes too
+                let mut cfg = pet_cfg();
+                cfg.enabled = true;
+                write_pet(&cfg);
+            }
+            write_pet_focus(&focus);
+        }
+        144 => {
+            let mut focus = pet_focus_cfg();
+            focus.sound = !focus.sound;
+            write_pet_focus(&focus);
+        }
+        _ => {}
+    }
+}
+
+fn pet_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
+    let cfg = pet_cfg();
+    let focus = pet_focus_cfg();
+    Some(match id {
+        131 => (
+            pet_species_names().iter().map(|s| s.to_string()).collect(),
+            winrust_common::pet::Species::ALL.iter().position(|s| *s == cfg.species),
+        ),
+        132 => {
+            let names = pet_name_choices(&cfg);
+            let cur = names.iter().position(|n| *n == cfg.name);
+            (names, cur)
+        }
+        133 => (
+            pet_fur_names().iter().map(|s| s.to_string()).collect(),
+            winrust_common::pet::Fur::ALL.iter().position(|f| *f == cfg.fur),
+        ),
+        134 => (
+            pet_accessory_names().iter().map(|s| s.to_string()).collect(),
+            winrust_common::pet::Accessory::ALL.iter().position(|a| *a == cfg.accessory),
+        ),
+        141 | 142 => {
+            let cur = if id == 141 { focus.start_min } else { focus.end_min };
+            ((0..24).map(|h| winrust_common::pet::hhmm(h * 60)).collect(), Some((cur / 60) as usize))
+        }
+        143 => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let left = focus.until_unix.saturating_sub(now);
+            let cur = if left == 0 {
+                Some(0)
+            } else if left <= 25 * 60 {
+                Some(1)
+            } else if left <= 50 * 60 {
+                Some(2)
+            } else {
+                Some(3)
+            };
+            (
+                vec![
+                    t!("Выключена", "Off", ja: "オフ", pt: "Desligada", zh: "关闭", cs: "Vypnuta", es: "Apagada", de: "Aus", fr: "Désactivée", tr: "Kapalı", tw: "關閉", ko: "꺼짐").to_string(),
+                    tf!("{} мин", "{} min", ja: "{} 分", pt: "{} min", zh: "{} 分钟", cs: "{} min", es: "{} min", de: "{} Min.", fr: "{} min", tr: "{} dk", tw: "{} 分鐘", ko: "{}분", 25),
+                    tf!("{} мин", "{} min", ja: "{} 分", pt: "{} min", zh: "{} 分钟", cs: "{} min", es: "{} min", de: "{} Min.", fr: "{} min", tr: "{} dk", tw: "{} 分鐘", ko: "{}분", 50),
+                    tf!("{} мин", "{} min", ja: "{} 分", pt: "{} min", zh: "{} 分钟", cs: "{} min", es: "{} min", de: "{} Min.", fr: "{} min", tr: "{} dk", tw: "{} 分鐘", ko: "{}분", 90),
+                ],
+                cur,
+            )
+        }
+        145 => (
+            pet_allow_names().iter().map(|s| s.to_string()).collect(),
+            PET_ALLOW_PRESETS.iter().position(|p| *p == focus.allow.trim()),
+        ),
+        _ => return None,
+    })
+}
+
+fn pet_choose(id: u8, i: usize) {
+    let mut cfg = pet_cfg();
+    let mut focus = pet_focus_cfg();
+    match id {
+        131 => {
+            if let Some(s) = winrust_common::pet::Species::ALL.get(i) {
+                cfg.species = *s;
+                write_pet(&cfg);
+            }
+        }
+        132 => {
+            if let Some(name) = pet_name_choices(&cfg).get(i) {
+                cfg.name = name.clone();
+                write_pet(&cfg);
+            }
+        }
+        133 => {
+            if let Some(f) = winrust_common::pet::Fur::ALL.get(i) {
+                cfg.fur = *f;
+                write_pet(&cfg);
+            }
+        }
+        134 => {
+            if let Some(a) = winrust_common::pet::Accessory::ALL.get(i) {
+                cfg.accessory = *a;
+                write_pet(&cfg);
+            }
+        }
+        141 | 142 => {
+            if i < 24 {
+                if id == 141 {
+                    focus.start_min = i as u16 * 60;
+                } else {
+                    focus.end_min = i as u16 * 60;
+                }
+                write_pet_focus(&focus);
+            }
+        }
+        143 => {
+            let mins = [0u64, 25, 50, 90].get(i).copied().unwrap_or(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            focus.until_unix = if mins == 0 { 0 } else { now + mins * 60 };
+            if mins > 0 {
+                focus.enabled = true;
+                if !cfg.enabled {
+                    cfg.enabled = true;
+                    write_pet(&cfg);
+                }
+            }
+            write_pet_focus(&focus);
+        }
+        145 => {
+            if let Some(preset) = PET_ALLOW_PRESETS.get(i) {
+                focus.allow = preset.to_string();
+                write_pet_focus(&focus);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The pet and focus rows for the Widgets page, in one group each.
+fn pet_rows() -> Vec<Row> {
+    let cfg = pet_cfg();
+    let focus = pet_focus_cfg();
+    let cycle = |label: &str, id: u8| Row::Cycle(label.into(), pet_choices(id).and_then(|(list, cur)| cur.and_then(|i| list.into_iter().nth(i))).unwrap_or_default(), Op::Personal(id));
+    vec![
+        Row::Header(t!("Питомец", "Pet", ja: "ペット", pt: "Animal de estimação", zh: "宠物", cs: "Mazlíček", es: "Mascota", de: "Haustier", fr: "Animal", tr: "Evcil hayvan", tw: "寵物", ko: "반려동물").into()),
+        Row::Switch(
+            t!("Питомец на рабочем столе", "Pet on the desktop", ja: "デスクトップのペット", pt: "Animal na área de trabalho", zh: "桌面宠物", cs: "Mazlíček na ploše", es: "Mascota en el escritorio", de: "Haustier auf dem Desktop", fr: "Animal sur le bureau", tr: "Masaüstünde evcil hayvan", tw: "桌面寵物", ko: "바탕 화면 반려동물").into(),
+            Some(cfg.enabled),
+            Op::Personal(130),
+        ),
+        cycle(t!("Кто это", "Species", ja: "種類", pt: "Espécie", zh: "种类", cs: "Druh", es: "Especie", de: "Art", fr: "Espèce", tr: "Tür", tw: "種類", ko: "종류"), 131),
+        cycle(t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名字", cs: "Jméno", es: "Nombre", de: "Name", fr: "Nom", tr: "İsim", tw: "名字", ko: "이름"), 132),
+        cycle(t!("Цвет шерсти", "Fur colour", ja: "毛の色", pt: "Cor do pelo", zh: "毛色", cs: "Barva srsti", es: "Color del pelaje", de: "Fellfarbe", fr: "Couleur du pelage", tr: "Tüy rengi", tw: "毛色", ko: "털 색상"), 133),
+        cycle(t!("Аксессуар", "Accessory", ja: "アクセサリー", pt: "Acessório", zh: "配饰", cs: "Doplněk", es: "Accesorio", de: "Accessoire", fr: "Accessoire", tr: "Aksesuar", tw: "配飾", ko: "액세서리"), 134),
+        Row::Switch(
+            t!("Глаза следят за курсором", "Eyes follow the pointer", ja: "目がポインターを追う", pt: "Olhos seguem o ponteiro", zh: "眼睛跟随指针", cs: "Oči sledují ukazatel", es: "Los ojos siguen el puntero", de: "Augen folgen dem Zeiger", fr: "Les yeux suivent le pointeur", tr: "Gözler işaretçiyi izler", tw: "眼睛跟隨指標", ko: "눈이 포인터를 따라감").into(),
+            Some(cfg.eyes_follow),
+            Op::Personal(135),
+        ),
+        Row::Header(t!("Фокус", "Focus", ja: "集中", pt: "Foco", zh: "专注", cs: "Soustředění", es: "Concentración", de: "Fokus", fr: "Concentration", tr: "Odak", tw: "專注", ko: "집중").into()),
+        Row::Switch(
+            t!("Питомец охраняет фокус", "Pet guards my focus", ja: "ペットが集中を見守る", pt: "O animal guarda meu foco", zh: "宠物守护专注", cs: "Mazlíček hlídá soustředění", es: "La mascota cuida mi concentración", de: "Haustier bewacht meinen Fokus", fr: "L'animal veille sur ma concentration", tr: "Evcil hayvan odağımı korur", tw: "寵物守護專注", ko: "반려동물이 집중을 지켜줌").into(),
+            Some(focus.enabled),
+            Op::Personal(140),
+        ),
+        cycle(t!("Фокус с", "Focus from", ja: "集中の開始", pt: "Foco a partir de", zh: "专注开始", cs: "Soustředění od", es: "Concentración desde", de: "Fokus ab", fr: "Concentration dès", tr: "Odak başlangıcı", tw: "專注開始", ko: "집중 시작"), 141),
+        cycle(t!("Фокус до", "Focus until", ja: "集中の終了", pt: "Foco até", zh: "专注结束", cs: "Soustředění do", es: "Concentración hasta", de: "Fokus bis", fr: "Concentration jusqu'à", tr: "Odak bitişi", tw: "專注結束", ko: "집중 종료"), 142),
+        cycle(t!("Сессия сейчас", "Session now", ja: "今すぐセッション", pt: "Sessão agora", zh: "立即专注", cs: "Relace teď", es: "Sesión ahora", de: "Sitzung jetzt", fr: "Session maintenant", tr: "Şimdi oturum", tw: "立即專注", ko: "지금 세션"), 143),
+        cycle(t!("Разрешённые программы", "Allowed programs", ja: "許可するプログラム", pt: "Programas permitidos", zh: "允许的程序", cs: "Povolené programy", es: "Programas permitidos", de: "Erlaubte Programme", fr: "Programmes autorisés", tr: "İzin verilen programlar", tw: "允許的程式", ko: "허용된 프로그램"), 145),
+        Row::Switch(
+            t!("Голос питомца", "Pet voice", ja: "ペットの声", pt: "Voz do animal", zh: "宠物声音", cs: "Hlas mazlíčka", es: "Voz de la mascota", de: "Stimme des Haustiers", fr: "Voix de l'animal", tr: "Evcil hayvan sesi", tw: "寵物聲音", ko: "반려동물 소리").into(),
+            Some(focus.sound),
+            Op::Personal(144),
+        ),
+    ]
+}
+
 // ---------------------------------------------------------------- rows
 
 /// The rows this module owns, split by the page each belongs on:
@@ -933,6 +1220,7 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     let mut widgets = vec![head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件", cs: "Widgety", es: "Widgets", de: "Widgets", fr: "Widgets", tr: "Widget'lar", tw: "小工具", ko: "위젯"))];
     widgets.extend((20..=31).map(switch));
     widgets.extend((80..=87).map(switch));
+    widgets.extend(pet_rows());
     widgets.extend([
         head(t!("Настроить виджет", "Customise a widget", ja: "ウィジェットをカスタマイズ", pt: "Personalizar um widget", zh: "自定义小组件", cs: "Přizpůsobit widget", es: "Personalizar un widget", de: "Widget anpassen", fr: "Personnaliser un widget", tr: "Widget'ı özelleştir", tw: "自訂小工具", ko: "위젯 사용자 지정")),
         cycle(t!("Виджет", "Widget", ja: "ウィジェット", pt: "Widget", zh: "小组件", cs: "Widget", es: "Widget", de: "Widget", fr: "Widget", tr: "Widget", tw: "小工具", ko: "위젯"), 88),

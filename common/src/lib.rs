@@ -32,6 +32,7 @@ pub mod mft;
 pub mod mft_runs;
 pub mod mods;
 pub mod personal;
+pub mod pet;
 pub mod place;
 pub mod power;
 pub mod proc;

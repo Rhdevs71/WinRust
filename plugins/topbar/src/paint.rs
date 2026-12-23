@@ -354,8 +354,11 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
         fill(dc, cr, 0, 0);
         return dc;
     }
-    // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
-    let lit = mix(base, pal().text, 0.045);
+    // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in;
+    // the mixes and the hairline width are the shared glass tokens
+    let tokens = i18n::style::glass_tokens();
+    let bw = tokens.border_width as i32;
+    let lit = mix(base, pal().text, tokens.hover_mix);
     if vert() {
         fill(dc, cr, base, 0);
     } else {
@@ -366,15 +369,15 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
     if vert() {
         // the hairline faces the windows
-        let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
-        fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
+        let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - bw } else { 0 };
+        fill(dc, RECT { left: x, top: 0, right: x + bw, bottom: h }, pal().line, 0);
     }
-    let edge = if at_top() { h - 1 } else { 0 }; // the hairline faces the windows
+    let edge = if at_top() { h - bw } else { 0 }; // the hairline faces the windows
     if !vert() {
-        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + bw }, pal().line, 0);
     }
     if !at_top() && !vert() {
-        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
+        fill(dc, RECT { left: 0, top: bw, right: cr.right, bottom: 2 * bw }, mix(pal().bg, pal().text, tokens.highlight_mix), 0);
     }
     dc
 }
@@ -482,36 +485,32 @@ pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: 
     UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0
 }
 
-/// The background's alpha for the chosen bar opacity.
-pub(crate) fn bar_alpha() -> u8 {
-    (255 * i18n::style::bar_opacity() as u32 / 100) as u8
-}
-
 /// The material in force for this paint: (background alpha, tint percent for
 /// the background layer). Off keeps the bar opacity setting; an effect's own
 /// opacity rules while it is on. The DWM blur/acrylic accent is applied here
 /// too, only when it actually changes.
 pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
     use winrust_common::personal::BarEffect;
-    if style().glass() {
-        return (bar_alpha(), 0); // Liquid Glass draws its own material; effects do not fight it
+    let tokens = i18n::style::glass_tokens();
+    if tokens.enabled {
+        return (tokens.surface_alpha, 0); // Liquid Glass draws its own material; effects do not fight it
     }
     let window_open = BTNS.with_borrow(|btns| btns.iter().any(|b| b.wins.iter().any(|&w| IsIconic(w) == 0)));
     let (effect, opacity, tint) = crate::personal_ui::bar_effect(fly::is_open(fly::Kind::Start), window_open);
+    let effect_alpha = i18n::style::alpha_for_opacity(opacity);
     let (state, alpha, tint_pct) = match effect {
-        BarEffect::Off => (0, bar_alpha(), 0),
-        BarEffect::Transparent => (0, (255 * opacity as u32 / 100) as u8, 0),
-        BarEffect::Blur => (3, (255 * opacity as u32 / 100) as u8, 0),
-        BarEffect::Acrylic => (4, (255 * opacity as u32 / 100) as u8, 0),
-        BarEffect::Tinted => (0, (255 * opacity as u32 / 100) as u8, tint),
+        BarEffect::Off => (0, tokens.surface_alpha, 0),
+        BarEffect::Transparent => (0, effect_alpha, 0),
+        BarEffect::Blur => (3, effect_alpha, 0),
+        BarEffect::Acrylic => (4, effect_alpha, 0),
+        BarEffect::Tinted => (0, effect_alpha, tint),
     };
     // the accent call only on a change: paint runs at the display's rate
     thread_local! { static LAST: Cell<(isize, u32, u32, u8)> = const { Cell::new((0, u32::MAX, 0, 0)) } }
-    let tint_color = mix(pal().bg, pal().accent, 0.35);
-    let want = (hwnd as isize, state, tint_color, alpha);
+    let want = (hwnd as isize, state, tokens.tint, alpha);
     if LAST.get() != want {
         LAST.set(want);
-        i18n::style::set_bar_material(hwnd, state, tint_color, if state == 4 { 120 } else { 0 });
+        i18n::style::set_bar_material(hwnd, state, tokens.tint, if state == 4 { tokens.acrylic_alpha } else { tokens.blur_alpha });
     }
     (alpha, tint_pct)
 }

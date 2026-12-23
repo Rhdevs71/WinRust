@@ -1294,31 +1294,15 @@ fn ink_on(accent: u32) -> u32 {
 /// background goes see-through). Solid + theme is the identity. Pure.
 fn look(p: Prefs, bg: u32, line: u32, accent: u32, white: u32, dim: u32) -> (u32, u32, u32, u8) {
     let accent = color_accent(p.color, white, dim).unwrap_or(accent);
-    // how far the background is pulled toward the accent: a chosen colour tints even the solid
-    // pill a little (else it would only show in tiny accents), tinted is the strong version
-    let tint = match p.material {
-        1 => 0.10, // glass
-        2 => 0.38, // tinted
-        3 => 0.06, // clear
-        _ => if p.color == 0 { 0.0 } else { 0.16 },
-    };
-    let mut bg = mix(bg, accent, tint);
+    // the material's tint, border and background alpha are the shared glass
+    // tokens (common::style::glass); the pill's own colours stay local, so
+    // the macOS style's near-black pill and mono keep their exact shades
+    let surface = i18n::style::glass_surface(i18n::style::GlassMaterial::from_index(p.material), p.color != 0, line, white, accent);
+    let mut bg = mix(bg, accent, surface.tint_mix);
     if p.color == 6 {
         bg = mix(bg, rgb(24, 24, 28), 0.45); // mono: a neutral dark pill whatever the theme
     }
-    let line = match p.material {
-        1 => mix(line, white, 0.35),  // glass catches the light on its edge
-        2 => mix(line, accent, 0.45),
-        3 => mix(line, white, 0.55),  // clear needs its outline to read as a shape at all
-        _ => if p.color == 0 { line } else { mix(line, accent, 0.30) },
-    };
-    let bg_alpha = match p.material {
-        1 => 184, // glass, ~72 %
-        2 => 224, // tinted, ~88 %
-        3 => 115, // clear, ~45 %
-        _ => 255, // solid
-    };
-    (bg, line, accent, bg_alpha)
+    (bg, surface.border, accent, surface.alpha)
 }
 
 /// What the little face is doing, from the activity it sits beside. Pure.

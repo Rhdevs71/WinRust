@@ -31,7 +31,9 @@ pub(super) fn theme() -> Theme {
     let up = |t: f32| mix(p.bg, p.text, t);
     let card = winrust_common::style::card();
     let style = winrust_common::style::style();
-    let t = Theme { bg: p.bg, side: up(0.03), card, sep: up(0.1), hover: mix(card, p.text, 0.045), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), square: style.square(), light: style.light(), plain: !matches!(style, Style::Road | Style::Ruby | Style::Win98) };
+    // the surface mixes and the separator are the shared glass tokens
+    let g = winrust_common::style::glass_tokens();
+    let t = Theme { bg: p.bg, side: up(g.side_mix), card, sep: g.border, hover: mix(card, p.text, g.hover_mix), accent: p.accent, fg: p.text, dim: p.dim, off: up(g.off_mix), square: style.square(), light: style.light(), plain: !matches!(style, Style::Road | Style::Ruby | Style::Win98) };
     THEME_SNAP.set(Some((std::time::Instant::now(), t)));
     t
 }
@@ -1008,15 +1010,20 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             }
             // the open drop-down list: unfolds away from its row, items fade in, the current value has a check mark
             if let (Some((pr, n, down)), Some(pk)) = (pick_geom(a, cw, ch), a.pick.as_ref()) {
-                let k = (pk.t0.elapsed().as_secs_f32() / 0.18).min(1.0);
+                // motion, radius, shadow and border width are the shared glass
+                // tokens; at the default radius they are the old constants
+                let g = winrust_common::style::glass_tokens();
+                let k = (pk.t0.elapsed().as_secs_f32() / (g.motion_ms as f32 / 1000.0)).min(1.0);
                 let k = k * k * (3.0 - 2.0 * k);
                 let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
                 let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
-                let rad = rd(12) * 2;
-                let light = t.light;
-                shape(mem, RECT { left: r.left - p(2), top: r.top + p(4), right: r.right + p(2), bottom: r.bottom + p(10) }, mix(t.bg, 0, if light { 0.08 } else { 0.35 }), rad + p(8));
+                let rad = rd(g.radius_large as i32) * 2;
+                // the shadow mixes are tokens; the colour follows the paint
+                // snapshot's own background and light/dark, as before
+                let shadow = mix(t.bg, 0, if t.light { g.shadow_mix_light } else { g.shadow_mix_dark });
+                shape(mem, RECT { left: r.left - p(g.shadow_spread_x), top: r.top + p(g.shadow_top), right: r.right + p(g.shadow_spread_x), bottom: r.bottom + p(g.shadow_bottom) }, shadow, rad + p(8));
                 shape(mem, r, t.sep, rad);
-                shape(mem, inset(r, 1), t.card, rad);
+                shape(mem, inset(r, g.border_width as i32), t.card, rad);
                 let saved = SaveDC(mem);
                 IntersectClipRect(mem, r.left, r.top + p(2), r.right, r.bottom - p(2));
                 let off = if down { 0 } else { r.top - pr.top }; // unfolding upward: the items ride with the top edge
@@ -1025,7 +1032,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     let ir = RECT { left: pr.left + p(6), top: pr.top + off + p(6 + PICK_ROW * j as i32), right: pr.right - p(6), bottom: pr.top + off + p(6 + PICK_ROW * (j as i32 + 1)) };
                     let ink = |c: u32| mix(t.card, c, k);
                     if pk.hover == Some(idx) {
-                        shape(mem, ir, ink(t.hover), rd(8) * 2);
+                        shape(mem, ir, ink(t.hover), rd(g.radius as i32) * 2);
                     }
                     let sel = pk.cur == Some(idx);
                     text(mem, body, pk.items.get(idx).map_or("", String::as_str), RECT { left: ir.left + p(12), right: ir.right - p(36), ..ir }, ink(if sel { t.accent } else { t.fg }), DT_LEFT);

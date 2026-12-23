@@ -33,7 +33,11 @@ pub(super) fn theme() -> Theme {
     let style = winrust_common::style::style();
     // the surface mixes and the separator are the shared glass tokens
     let g = winrust_common::style::glass_tokens();
-    let t = Theme { bg: p.bg, side: up(g.side_mix), card, sep: g.border, hover: mix(card, p.text, g.hover_mix), accent: p.accent, fg: p.text, dim: p.dim, off: up(g.off_mix), square: style.square(), light: style.light(), plain: !matches!(style, Style::Road | Style::Ruby | Style::Win98) };
+    // cartoon: one cream identity across settings/search/widgets pages
+    let t = match winrust_common::style::cartoon_tokens() {
+        Some(tk) => Theme { bg: tk.pal.bg, side: mix(tk.surface, tk.paw_soft, 0.55), card: tk.surface, sep: tk.outline, hover: tk.paw_soft, accent: tk.paw, fg: tk.pal.text, dim: tk.pal.dim, off: mix(tk.surface, tk.pal.dim, 0.35), square: false, light: true, plain: true },
+        None => Theme { bg: p.bg, side: up(g.side_mix), card, sep: g.border, hover: mix(card, p.text, g.hover_mix), accent: p.accent, fg: p.text, dim: p.dim, off: up(g.off_mix), square: style.square(), light: style.light(), plain: !matches!(style, Style::Road | Style::Ruby | Style::Win98) },
+    };
     THEME_SNAP.set(Some((std::time::Instant::now(), t)));
     t
 }
@@ -1102,22 +1106,19 @@ unsafe fn paint_sidebar(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, dirty: R
         let side = nav::side_width(cw, a.dpi);
         shape(mem, RECT { left: 0, top: 0, right: side, bottom: ch }, t.side, 0);
         shape(mem, RECT { left: side - 1, top: 0, right: side, bottom: ch }, t.sep, 0);
-        // the search box: a pill with the vector magnifier, the field inside it
-        let (box_r, _ed) = nav::search_rect(cw, a.dpi);
-        if dirty.top < box_r.bottom {
-            shape(mem, box_r, t.sep, rd(12) * 2);
-            shape(mem, RECT { left: box_r.left + 1, top: box_r.top + 1, right: box_r.right - 1, bottom: box_r.bottom - 1 }, t.card, rd(11) * 2);
-            home::mark(mem, glyphs::SEARCH, false, (box_r.left + p(18)) as f32, ((box_r.top + box_r.bottom) / 2) as f32, p(17) as f32, t.dim);
-        }
         let searching = !a.nav_query.trim().is_empty();
         let scroll = p(a.side_scroll);
         let layout = nav::side_layout(&a.side_items, cw, a.dpi);
+        // the lines scroll in the viewport below the reserved search band
+        // only: clipped at its top, so no row ever paints under the search
+        // box or sits half-covered by it
+        let viewport_top = nav::side_viewport_top(a.dpi);
         let saved = SaveDC(mem);
-        IntersectClipRect(mem, 0, p(nav::SIDE_TOP - 8), side, ch);
+        IntersectClipRect(mem, 0, viewport_top, side, ch);
         IntersectClipRect(mem, dirty.left, dirty.top, dirty.right, dirty.bottom);
         for (i, (item, r)) in a.side_items.iter().zip(layout.iter()).enumerate() {
             let r = RECT { top: r.top - scroll, bottom: r.bottom - scroll, ..*r };
-            if r.bottom < p(nav::SIDE_TOP - 8) || r.top > ch || r.bottom <= dirty.top || r.top >= dirty.bottom {
+            if r.bottom <= viewport_top || r.top > ch || r.bottom <= dirty.top || r.top >= dirty.bottom {
                 continue;
             }
             match item {
@@ -1143,11 +1144,21 @@ unsafe fn paint_sidebar(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32, dirty: R
             }
         }
         RestoreDC(mem, saved);
+        // the reserved search band, painted over the viewport's top edge:
+        // the pill with the vector magnifier, the field inside it
+        let (box_r, _ed) = nav::search_rect(cw, a.dpi);
+        if dirty.top < viewport_top {
+            shape(mem, RECT { left: 0, top: 0, right: side, bottom: viewport_top }, t.side, 0);
+            shape(mem, RECT { left: side - 1, top: 0, right: side, bottom: viewport_top }, t.sep, 0);
+            shape(mem, box_r, t.sep, rd(12) * 2);
+            shape(mem, RECT { left: box_r.left + 1, top: box_r.top + 1, right: box_r.right - 1, bottom: box_r.bottom - 1 }, t.card, rd(11) * 2);
+            home::mark(mem, glyphs::SEARCH, false, (box_r.left + p(18)) as f32, ((box_r.top + box_r.bottom) / 2) as f32, p(17) as f32, t.dim);
+        }
         // a thin scroll thumb while the pane can scroll
         let end = layout.last().map_or(0, |r| r.bottom);
         let max = ((end + 16 * a.dpi / 96 - ch) * 96 / a.dpi.max(1)).max(0);
         if max > 0 {
-            let (top, h) = (p(nav::SIDE_TOP), ch - p(nav::SIDE_TOP + 12));
+            let (top, h) = (viewport_top, ch - viewport_top - p(12));
             let total = max + (ch * 96 / a.dpi.max(1));
             let (y0, y1) = (top + h * a.side_scroll / total.max(1), top + h * (a.side_scroll + ch * 96 / a.dpi.max(1)) / total.max(1));
             shape(mem, RECT { left: side - p(6), top: y0, right: side - p(3), bottom: y1.max(y0 + p(24)) }, mix(t.side, t.dim, 0.55), rd(3));

@@ -614,6 +614,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             let mut sh = winrust_common::live_wallpaper::Slideshow::load();
                             if sh.active() { sh.folder.clear(); let _ = sh.save(); }
                             winrust_common::live_wallpaper::off();
+                            personal::note_manual_wallpaper();
                             say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", es: "Fondo de pantalla cambiado", de: "Hintergrundbild geändert", fr: "Fond d’écran modifié", tr: "Duvar kâğıdı değiştirildi", tw: "桌布已變更").into());
                         }
                     }

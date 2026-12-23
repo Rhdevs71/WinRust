@@ -946,7 +946,10 @@ mod tests {
         let mut ledger = Ownership::new();
         let changes = plan_apply(&mut ledger, &snap(Some(r"C:\mine.jpg")), r"C:\theme.png");
         assert!(changes.iter().any(|c| c.key == "wallpaper" && c.value.as_deref() == Some(r"C:\theme.png")));
-        let changes = plan_restore(&mut ledger, &snap(Some(r"C:\theme.png")));
+        // after apply the live fit is the theme's "fill", not the pre-theme "fit"
+        let mut live = snap(Some(r"C:\theme.png"));
+        live.insert("wallpaper-fit".into(), "fill".into());
+        let changes = plan_restore(&mut ledger, &live);
         assert!(changes.iter().any(|c| c.key == "wallpaper" && c.value.as_deref() == Some(r"C:\mine.jpg")), "pre-theme wallpaper returns");
         assert!(changes.iter().any(|c| c.key == "wallpaper-fit" && c.value.as_deref() == Some("fit")));
         // a hand pick while the theme is on becomes user-owned: reapplying

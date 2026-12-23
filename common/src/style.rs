@@ -1007,11 +1007,12 @@ impl PetGlassTheme {
     }
 }
 
-/// Kucing Glass (warm cream glass, ginger accent) and Anjing Glass (cool
-/// blue-grey glass, warm brown accent): one glass language, two mascots.
+/// Senja Oren (warm cream, ginger accent — dusk over a ginger cat) and
+/// Gerimis Cokelat (cool blue-grey, warm brown accent — drizzle over a
+/// brown dog): one glass language, two mascots, Indonesian names.
 pub const PET_GLASS_THEMES: [PetGlassTheme; 2] = [
     PetGlassTheme {
-        id: "kucing-glass",
+        id: "senja-oren",
         species: crate::pet::Species::Cat,
         pal: Pal { bg: rgb(252, 244, 232), line: rgb(238, 220, 196), hover: rgb(248, 234, 214), active: rgb(244, 224, 196), accent: rgb(232, 145, 62), text: rgb(62, 42, 28), dim: rgb(150, 122, 96) },
         opacity: 82,
@@ -1019,7 +1020,7 @@ pub const PET_GLASS_THEMES: [PetGlassTheme; 2] = [
         preview_pet: true,
     },
     PetGlassTheme {
-        id: "anjing-glass",
+        id: "gerimis-cokelat",
         species: crate::pet::Species::Dog,
         pal: Pal { bg: rgb(30, 38, 48), line: rgb(54, 66, 82), hover: rgb(40, 50, 64), active: rgb(48, 60, 76), accent: rgb(201, 139, 94), text: rgb(240, 236, 228), dim: rgb(156, 166, 180) },
         opacity: 85,
@@ -1029,7 +1030,13 @@ pub const PET_GLASS_THEMES: [PetGlassTheme; 2] = [
 ];
 
 pub fn pet_glass_theme(id: &str) -> Option<&'static PetGlassTheme> {
-    PET_GLASS_THEMES.iter().find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+    // the pre-rename ids keep resolving, so a saved theme choice survives
+    let id = match id.trim().to_ascii_lowercase().as_str() {
+        "kucing-glass" => "senja-oren",
+        "anjing-glass" => "gerimis-cokelat",
+        _ => id.trim(),
+    };
+    PET_GLASS_THEMES.iter().find(|t| t.id.eq_ignore_ascii_case(id))
 }
 
 /// Which pet theme a palette belongs to, by its accent and species: the
@@ -1440,8 +1447,8 @@ mod tests {
     #[test]
     fn pet_glass_themes_carry_their_mascot() {
         assert_eq!(PET_GLASS_THEMES.len(), 2);
-        let cat = pet_glass_theme("KUCING-GLASS").unwrap();
-        let dog = pet_glass_theme("anjing-glass").unwrap();
+        let cat = pet_glass_theme("SENJA-OREN").unwrap();
+        let dog = pet_glass_theme("gerimis-cokelat").unwrap();
         assert_eq!(cat.species, crate::pet::Species::Cat);
         assert_eq!(dog.species, crate::pet::Species::Dog);
         assert!(cat.preview_pet && dog.preview_pet, "the preview must draw the mascot");
@@ -1459,7 +1466,10 @@ mod tests {
         let cfg = crate::pet::PetConfig::from_personal_text(&text);
         assert!(cfg.enabled && cfg.dock && cfg.roam && cfg.home && cfg.species == crate::pet::Species::Dog);
         // classify by accent+species; a mismatch is not a pet theme
-        assert_eq!(classify_pet_glass(cat.pal.accent, crate::pet::Species::Cat).map(|t| t.id), Some("kucing-glass"));
+        assert_eq!(classify_pet_glass(cat.pal.accent, crate::pet::Species::Cat).map(|t| t.id), Some("senja-oren"));
+        // the old names still resolve to the renamed themes
+        assert_eq!(pet_glass_theme("kucing-glass").map(|t| t.id), Some("senja-oren"));
+        assert_eq!(pet_glass_theme("Anjing-Glass").map(|t| t.id), Some("gerimis-cokelat"));
         assert!(classify_pet_glass(cat.pal.accent, crate::pet::Species::Dog).is_none());
         assert!(classify_pet_glass(rgb(1, 2, 3), crate::pet::Species::Cat).is_none());
         assert!(pet_glass_theme("sakura").is_none());

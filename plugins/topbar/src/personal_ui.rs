@@ -275,6 +275,30 @@ unsafe fn wallpaper_accent() {
     }
 }
 
+thread_local! {
+    static GLOW_CACHE: RefCell<Option<((PathBuf, Option<SystemTime>), Option<u32>)>> = const { RefCell::new(None) };
+}
+
+/// The wallpaper's dominant colour as a COLORREF, sampled only when the
+/// wallpaper file (path or mtime) changed. Called only while the dock
+/// glow is on, so off means zero sampling.
+pub(super) fn wallpaper_dominant() -> Option<u32> {
+    let path = unsafe { wallpaper_path() }?;
+    let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+    GLOW_CACHE.with_borrow_mut(|slot| {
+        if let Some((was, col)) = slot.as_ref() {
+            if *was == key {
+                return *col;
+            }
+        }
+        let col = unsafe { sample_pixels(&path) }
+            .and_then(|px| personal::accent_from_pixels(&px, 4))
+            .map(|rgb| rgb.to_colorref());
+        *slot = Some((key, col));
+        col
+    })
+}
+
 /// Starts the personalisation timers and applies whatever is switched on right away.
 pub(super) unsafe fn init(hwnd: HWND) {
     tick(hwnd);
@@ -331,6 +355,7 @@ pub(super) unsafe fn tick(hwnd: HWND) {
     desk::sync_if_changed();
     crate::widgetfree_ui::sync_if_changed();
     crate::pet_roam::sync();
+    crate::morphbar::sync();
 }
 
 /// The 200 ms corner watch, running only while hot corners or the panic button are on.

@@ -557,6 +557,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             let _c = liquid::Span::new("  bar-content");
             mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
             let pw = crate::pet_roam::dock_pet_width();
+            let dw = crate::dock_widgets::dock_widgets_width(true);
+            if dw > 0 {
+                crate::dock_widgets::paint_dock_widgets(hwnd, true, dc, RECT { left: cr.right - dw - pw - sc(6), top: cr.bottom - mac::bar_height() + sc(4), right: cr.right - pw - sc(6), bottom: cr.bottom - sc(4) }, crate::quick::wall_ms());
+            }
             if pw > 0 {
                 crate::pet_roam::paint_dock_pet(dc, RECT { left: cr.right - pw - sc(6), top: cr.bottom - mac::bar_height(), right: cr.right - sc(6), bottom: cr.bottom }, crate::quick::wall_ms());
             }
@@ -676,8 +680,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
     });
 
-    // the dock pet sits just left of the tray hairline when enabled
+    // the dock widgets and pet sit just left of the tray hairline when enabled
     let pw = crate::pet_roam::dock_pet_width();
+    let dw = crate::dock_widgets::dock_widgets_width(true);
+    if dw > 0 {
+        crate::dock_widgets::paint_dock_widgets(hwnd, true, dc, RECT { left: l.apps.0 - sc(5) - pw - dw, top, right: l.apps.0 - sc(5) - pw, bottom: bot }, crate::quick::wall_ms());
+    }
     if pw > 0 {
         crate::pet_roam::paint_dock_pet(dc, RECT { left: l.apps.0 - sc(5) - pw, top, right: l.apps.0 - sc(5), bottom: bot }, crate::quick::wall_ms());
     }

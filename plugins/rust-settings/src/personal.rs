@@ -497,6 +497,10 @@ pub(super) fn toggle(id: u8) {
         tab_toggle(id);
         return;
     }
+    if matches!(id, 170 | 175 | 179 | 184) {
+        dock_widget_toggle(id);
+        return;
+    }
     match id {
         60 | 61 => {
             toggle_desk_flag(id == 60);
@@ -832,6 +836,9 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
     if matches!(id, 131..=134 | 141..=143 | 145 | 149 | 156 | 157) {
         return pet_choices(id);
     }
+    if matches!(id, 171..=174 | 176..=178 | 180..=195) {
+        return dock_widget_choices(id);
+    }
     if id == 155 {
         let order = tab_order_text(&tab_cfg().order);
         return Some((
@@ -913,6 +920,10 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
 pub(super) fn choose(id: u8, i: usize) {
     if matches!(id, 131..=134 | 141..=143 | 145 | 149 | 156 | 157) {
         pet_choose(id, i);
+        return;
+    }
+    if matches!(id, 171..=174 | 176..=178 | 180..=195) {
+        dock_widget_choose(id, i);
         return;
     }
     if id == 155 {
@@ -1576,6 +1587,401 @@ fn ask_text(title: &str, initial: &str) -> Option<String> {
     }
 }
 
+
+// ---------------------------------------------------------------- dock widgets
+
+fn dock_cfg() -> winrust_common::dock_widgets::DockWidgets {
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
+    winrust_common::dock_widgets::DockWidgets::from_personal_text(&text)
+}
+
+fn write_dock(cfg: &winrust_common::dock_widgets::DockWidgets) {
+    write_personal(&cfg.to_pairs());
+}
+
+fn today_days() -> i64 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    secs.div_euclid(86400)
+}
+
+fn dock_widget_toggle(id: u8) {
+    let mut cfg = dock_cfg();
+    match id {
+        170 => {
+            cfg.countdown_on = !cfg.countdown_on;
+            if cfg.countdown_on && cfg.countdowns.is_empty() {
+                cfg.countdowns.push(winrust_common::dock_widgets::Countdown {
+                    label: t!("Событие", "Event", ja: "イベント", pt: "Evento", zh: "事件", cs: "Událost", es: "Evento", de: "Ereignis", fr: "Événement", tr: "Etkinlik", tw: "事件", ko: "이벤트").into(),
+                    target: today_days() + 30,
+                    start: today_days(),
+                });
+            }
+        }
+        175 => {
+            cfg.habit_on = !cfg.habit_on;
+            if cfg.habit_on && cfg.habit_names.is_empty() {
+                cfg.habit_names.push(t!("Читать", "Read", ja: "読書", pt: "Ler", zh: "阅读", cs: "Číst", es: "Leer", de: "Lesen", fr: "Lire", tr: "Oku", tw: "閱讀", ko: "읽기").into());
+            }
+        }
+        184 => cfg.morph_on = !cfg.morph_on,
+        _ => cfg.glow_on = !cfg.glow_on,
+    }
+    write_dock(&cfg);
+}
+
+fn glow_style_names() -> [&'static str; 3] {
+    [
+        t!("Ореол", "Halo", ja: "ハロー", pt: "Halo", zh: "光晕", cs: "Záře", es: "Halo", de: "Halo", fr: "Halo", tr: "Hale", tw: "光暈", ko: "헤일로"),
+        t!("Линия по краю", "Edge line", ja: "エッジライン", pt: "Linha na borda", zh: "边缘线", cs: "Linka na okraji", es: "Línea en el borde", de: "Randlinie", fr: "Ligne de bord", tr: "Kenar çizgisi", tw: "邊緣線", ko: "가장자리 선"),
+        t!("Оттенок плашек", "Pill tint", ja: "ピルの色合い", pt: "Tom das pílulas", zh: "胶囊色调", cs: "Odstín pilulek", es: "Tono de las píldoras", de: "Pillen-Tönung", fr: "Teinte des pilules", tr: "Hap tonu", tw: "膠囊色調", ko: "알약 색조"),
+    ]
+}
+
+const GLOW_INTENSITIES: [u8; 5] = [25, 40, 55, 75, 100];
+
+fn pill_size_names() -> [&'static str; 3] {
+    [
+        t!("Маленькие", "Small", ja: "小", pt: "Pequeno", zh: "小", cs: "Malé", es: "Pequeño", de: "Klein", fr: "Petit", tr: "Küçük", tw: "小", ko: "작게"),
+        t!("Средние", "Medium", ja: "中", pt: "Médio", zh: "中", cs: "Střední", es: "Mediano", de: "Mittel", fr: "Moyen", tr: "Orta", tw: "中", ko: "보통"),
+        t!("Большие", "Large", ja: "大", pt: "Grande", zh: "大", cs: "Velké", es: "Grande", de: "Groß", fr: "Grand", tr: "Büyük", tw: "大", ko: "크게"),
+    ]
+}
+
+fn display_mode_names() -> [&'static str; 3] {
+    [
+        t!("Все экраны", "All displays", ja: "すべての画面", pt: "Todas as telas", zh: "所有显示器", cs: "Všechny obrazovky", es: "Todas las pantallas", de: "Alle Bildschirme", fr: "Tous les écrans", tr: "Tüm ekranlar", tw: "所有顯示器", ko: "모든 디스플레이"),
+        t!("Только основной", "Primary only", ja: "メインのみ", pt: "Só a principal", zh: "仅主显示器", cs: "Jen hlavní", es: "Solo la principal", de: "Nur Hauptbildschirm", fr: "Écran principal seulement", tr: "Yalnızca ana ekran", tw: "僅主顯示器", ko: "주 디스플레이만"),
+        t!("Только остальные", "Other displays only", ja: "他の画面のみ", pt: "Só as outras", zh: "仅其他显示器", cs: "Jen ostatní", es: "Solo las demás", de: "Nur andere Bildschirme", fr: "Autres écrans seulement", tr: "Yalnızca diğer ekranlar", tw: "僅其他顯示器", ko: "다른 디스플레이만"),
+    ]
+}
+
+fn edit_choice() -> (Vec<String>, Option<usize>) {
+    (vec![t!("Изменить…", "Edit…", ja: "編集…", pt: "Editar…", zh: "编辑…", cs: "Upravit…", es: "Editar…", de: "Bearbeiten…", fr: "Modifier…", tr: "Düzenle…", tw: "編輯…", ko: "편집…").to_string()], Some(0))
+}
+
+const DRINK_MINS: [u32; 6] = [10, 15, 20, 30, 45, 60];
+
+fn corner_names() -> [&'static str; 4] {
+    [
+        t!("Снизу справа", "Bottom right", ja: "右下", pt: "Inferior direito", zh: "右下", cs: "Vpravo dole", es: "Abajo a la derecha", de: "Unten rechts", fr: "En bas à droite", tr: "Sağ alt", tw: "右下", ko: "오른쪽 아래"),
+        t!("Снизу слева", "Bottom left", ja: "左下", pt: "Inferior esquerdo", zh: "左下", cs: "Vlevo dole", es: "Abajo a la izquierda", de: "Unten links", fr: "En bas à gauche", tr: "Sol alt", tw: "左下", ko: "왼쪽 아래"),
+        t!("Сверху справа", "Top right", ja: "右上", pt: "Superior direito", zh: "右上", cs: "Vpravo nahoře", es: "Arriba a la derecha", de: "Oben rechts", fr: "En haut à droite", tr: "Sağ üst", tw: "右上", ko: "오른쪽 위"),
+        t!("Сверху слева", "Top left", ja: "左上", pt: "Superior esquerdo", zh: "左上", cs: "Vlevo nahoře", es: "Arriba a la izquierda", de: "Oben links", fr: "En haut à gauche", tr: "Sol üst", tw: "左上", ko: "왼쪽 위"),
+    ]
+}
+
+fn morph_toggle_names() -> [&'static str; 2] {
+    [
+        t!("По клику", "On click", ja: "クリックで", pt: "Ao clicar", zh: "点击展开", cs: "Kliknutím", es: "Al hacer clic", de: "Beim Klicken", fr: "Au clic", tr: "Tıklayınca", tw: "點擊展開", ko: "클릭 시"),
+        t!("При наведении", "On hover", ja: "ホバーで", pt: "Ao passar o mouse", zh: "悬停展开", cs: "Najetím", es: "Al pasar el ratón", de: "Beim Darüberfahren", fr: "Au survol", tr: "Üzerine gelince", tw: "懸停展開", ko: "호버 시"),
+    ]
+}
+
+fn dock_widget_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
+    let cfg = dock_cfg();
+    Some(match id {
+        171 => (cfg.countdowns.iter().map(|c| c.label.clone()).collect(), Some(cfg.countdown_sel)),
+        176 => (cfg.habit_names.clone(), Some(cfg.habit_sel)),
+        174 | 178 => (
+            vec![
+                t!("Добавить", "Add", ja: "追加", pt: "Adicionar", zh: "添加", cs: "Přidat", es: "Añadir", de: "Hinzufügen", fr: "Ajouter", tr: "Ekle", tw: "新增", ko: "추가").to_string(),
+                t!("Убрать выбранное", "Remove selected", ja: "選択を削除", pt: "Remover selecionado", zh: "删除所选", cs: "Odebrat vybrané", es: "Quitar seleccionado", de: "Ausgewähltes entfernen", fr: "Retirer la sélection", tr: "Seçiliyi kaldır", tw: "刪除所選", ko: "선택 삭제").to_string(),
+            ],
+            None,
+        ),
+        180 => (glow_style_names().iter().map(|s| s.to_string()).collect(),
+            winrust_common::dock_widgets::GlowStyle::ALL.iter().position(|g| *g == cfg.glow_style)),
+        181 => (GLOW_INTENSITIES.iter().map(|v| format!("{v} %")).collect(),
+            GLOW_INTENSITIES.iter().position(|v| *v == cfg.glow_intensity)),
+        182 => (pill_size_names().iter().map(|v| v.to_string()).collect(),
+            winrust_common::dock_widgets::PillSize::ALL.iter().position(|v| *v == cfg.pill_size)),
+        183 => (display_mode_names().iter().map(|v| v.to_string()).collect(),
+            winrust_common::dock_widgets::DisplayMode::ALL.iter().position(|v| *v == cfg.display)),
+        185 => (corner_names().iter().map(|v| v.to_string()).collect(),
+            winrust_common::dock_widgets::Corner::ALL.iter().position(|v| *v == cfg.morph_corner)),
+        186 => (morph_toggle_names().iter().map(|v| v.to_string()).collect(),
+            winrust_common::dock_widgets::MorphToggle::ALL.iter().position(|v| *v == cfg.morph_toggle)),
+        187 => (cfg.profiles.iter().map(|p| p.name.clone()).collect(), Some(cfg.profile_sel)),
+        189 => (DRINK_MINS.iter().map(|v| format!("{v}")).collect(),
+            DRINK_MINS.iter().position(|v| *v == cfg.drink_mins)),
+        192 => (vec![
+            t!("Точки", "Dot-matrix", ja: "ドット", pt: "Pontos", zh: "点阵", cs: "Tečky", es: "Puntos", de: "Punkte", fr: "Points", tr: "Noktalar", tw: "點陣", ko: "도트").to_string(),
+            t!("Цифры", "Digits", ja: "数字", pt: "Dígitos", zh: "数字", cs: "Číslice", es: "Dígitos", de: "Ziffern", fr: "Chiffres", tr: "Rakamlar", tw: "數字", ko: "숫자").to_string(),
+        ], Some(if cfg.clock_dot { 0 } else { 1 })),
+        _ => edit_choice(),
+    })
+}
+
+fn dock_widget_choose(id: u8, i: usize) {
+    use winrust_common::dock_widgets as dw;
+    let mut cfg = dock_cfg();
+    match id {
+        171 => cfg.countdown_sel = i.min(cfg.countdowns.len().saturating_sub(1)),
+        176 => cfg.habit_sel = i.min(cfg.habit_names.len().saturating_sub(1)),
+        172 => {
+            if let Some(cd) = cfg.countdowns.get(cfg.countdown_sel).cloned() {
+                let title = t!("Название события", "Event name", ja: "イベント名", pt: "Nome do evento", zh: "事件名称", cs: "Název události", es: "Nombre del evento", de: "Ereignisname", fr: "Nom de l'événement", tr: "Etkinlik adı", tw: "事件名稱", ko: "이벤트 이름");
+                if let Some(v) = ask_text(title, &cd.label) {
+                    let v = dw::sanitize(&v);
+                    if !v.is_empty() {
+                        cfg.countdowns[cfg.countdown_sel].label = v;
+                    }
+                }
+            }
+        }
+        173 => {
+            if let Some(cd) = cfg.countdowns.get(cfg.countdown_sel).cloned() {
+                let title = t!("Дата, ГГГГ-ММ-ДД", "Date, YYYY-MM-DD", ja: "日付 YYYY-MM-DD", pt: "Data, AAAA-MM-DD", zh: "日期 YYYY-MM-DD", cs: "Datum RRRR-MM-DD", es: "Fecha, AAAA-MM-DD", de: "Datum, JJJJ-MM-TT", fr: "Date, AAAA-MM-JJ", tr: "Tarih, YYYY-AA-GG", tw: "日期 YYYY-MM-DD", ko: "날짜 YYYY-MM-DD");
+                if let Some(v) = ask_text(title, &dw::format_date(cd.target)) {
+                    if let Some(days) = dw::parse_date(&v) {
+                        cfg.countdowns[cfg.countdown_sel].target = days;
+                        cfg.countdowns[cfg.countdown_sel].start = today_days().min(days);
+                    }
+                }
+            }
+        }
+        174 => {
+            if i == 0 && cfg.countdowns.len() < 12 {
+                cfg.countdowns.push(dw::Countdown {
+                    label: t!("Событие", "Event", ja: "イベント", pt: "Evento", zh: "事件", cs: "Událost", es: "Evento", de: "Ereignis", fr: "Événement", tr: "Etkinlik", tw: "事件", ko: "이벤트").into(),
+                    target: today_days() + 30,
+                    start: today_days(),
+                });
+                cfg.countdown_sel = cfg.countdowns.len() - 1;
+                cfg.countdown_on = true;
+            } else if i == 1 && cfg.countdown_sel < cfg.countdowns.len() {
+                cfg.countdowns.remove(cfg.countdown_sel);
+                cfg.countdown_sel = 0;
+            }
+        }
+        177 => {
+            if let Some(name) = cfg.habit_names.get(cfg.habit_sel).cloned() {
+                let title = t!("Название привычки", "Habit name", ja: "習慣の名前", pt: "Nome do hábito", zh: "习惯名称", cs: "Název návyku", es: "Nombre del hábito", de: "Name der Gewohnheit", fr: "Nom de l'habitude", tr: "Alışkanlık adı", tw: "習慣名稱", ko: "습관 이름");
+                if let Some(v) = ask_text(title, &name) {
+                    let v = dw::sanitize(&v);
+                    if !v.is_empty() {
+                        cfg.habit_names[cfg.habit_sel] = v;
+                    }
+                }
+            }
+        }
+        178 => {
+            if i == 0 && cfg.habit_names.len() < 12 {
+                cfg.habit_names.push(t!("Новая привычка", "New habit", ja: "新しい習慣", pt: "Novo hábito", zh: "新习惯", cs: "Nový návyk", es: "Nuevo hábito", de: "Neue Gewohnheit", fr: "Nouvelle habitude", tr: "Yeni alışkanlık", tw: "新習慣", ko: "새 습관").into());
+                cfg.habit_sel = cfg.habit_names.len() - 1;
+                cfg.habit_on = true;
+            } else if i == 1 && cfg.habit_sel < cfg.habit_names.len() {
+                cfg.habit_names.remove(cfg.habit_sel);
+                cfg.habit_sel = 0;
+            }
+        }
+        180 => {
+            if let Some(g) = dw::GlowStyle::ALL.get(i) {
+                cfg.glow_style = *g;
+                cfg.glow_on = true;
+            }
+        }
+        181 => {
+            if let Some(v) = GLOW_INTENSITIES.get(i) {
+                cfg.glow_intensity = *v;
+                cfg.glow_on = true;
+            }
+        }
+        182 => {
+            if let Some(v) = dw::PillSize::ALL.get(i) {
+                cfg.pill_size = *v;
+            }
+        }
+        183 => {
+            if let Some(v) = dw::DisplayMode::ALL.get(i) {
+                cfg.display = *v;
+            }
+        }
+        185 => {
+            if let Some(v) = dw::Corner::ALL.get(i) {
+                cfg.morph_corner = *v;
+                cfg.morph_on = true;
+            }
+        }
+        186 => {
+            if let Some(v) = dw::MorphToggle::ALL.get(i) {
+                cfg.morph_toggle = *v;
+                cfg.morph_on = true;
+            }
+        }
+        187 => cfg.profile_sel = i.min(cfg.profiles.len().saturating_sub(1)),
+        188 => {
+            let title = t!("Название профиля", "Profile name", ja: "プロファイル名", pt: "Nome do perfil", zh: "配置文件名称", cs: "Název profilu", es: "Nombre del perfil", de: "Profilname", fr: "Nom du profil", tr: "Profil adı", tw: "設定檔名稱", ko: "프로필 이름");
+            let cur = cfg.profiles.get(cfg.profile_sel).map(|p| p.name.clone()).unwrap_or_default();
+            if let Some(v) = ask_text(title, &cur) {
+                let v = dw::sanitize(&v);
+                if !v.is_empty() {
+                    if let Some(p) = cfg.profiles.get_mut(cfg.profile_sel) { p.name = v; }
+                }
+            }
+        }
+        189 => {
+            if let Some(v) = DRINK_MINS.get(i) {
+                cfg.drink_mins = *v;
+            }
+        }
+        190 => {
+            let title = t!("Название счётчика", "Counter name", ja: "カウンター名", pt: "Nome do contador", zh: "计数器名称", cs: "Název počítadla", es: "Nombre del contador", de: "Zählername", fr: "Nom du compteur", tr: "Sayaç adı", tw: "計數器名稱", ko: "카운터 이름");
+            if let Some(v) = ask_text(title, &cfg.counter_label) {
+                cfg.counter_label = dw::sanitize(&v);
+            }
+        }
+        191 => {
+            let title = t!("Значение счётчика", "Counter value", ja: "カウンターの値", pt: "Valor do contador", zh: "计数器值", cs: "Hodnota počítadla", es: "Valor del contador", de: "Zählerwert", fr: "Valeur du compteur", tr: "Sayaç değeri", tw: "計數器值", ko: "카운터 값");
+            if let Some(v) = ask_text(title, &cfg.counter_value.to_string()) {
+                if let Ok(n) = v.trim().parse::<i64>() {
+                    cfg.counter_value = n.clamp(-999_999, 999_999);
+                }
+            }
+        }
+        192 => cfg.clock_dot = i == 0,
+        193 => {
+            let title = t!("Папка с обоями", "Wallpapers folder", ja: "壁紙フォルダー", pt: "Pasta de papéis de parede", zh: "壁纸文件夹", cs: "Složka tapet", es: "Carpeta de fondos", de: "Hintergrundordner", fr: "Dossier de fonds d'écran", tr: "Duvar kağıdı klasörü", tw: "桌布資料夾", ko: "배경화면 폴더");
+            if let Some(v) = ask_text(title, &cfg.wallpaper_dir) {
+                cfg.wallpaper_dir = v.trim().chars().take(260).collect();
+            }
+        }
+        _ => return,
+    }
+    write_dock(&cfg);
+    ping();
+}
+
+/// Countdown, habit and wallpaper-glow rows for the Widgets page.
+fn dock_widget_rows() -> Vec<Row> {
+    let cfg = dock_cfg();
+    let cd = cfg.countdowns.get(cfg.countdown_sel);
+    vec![
+        Row::Header(t!("Виджеты дока", "Dock widgets", ja: "Dock ウィジェット", pt: "Widgets do dock", zh: "Dock 小组件", cs: "Widgety docku", es: "Widgets del dock", de: "Dock-Widgets", fr: "Widgets du dock", tr: "Dock widget'ları", tw: "Dock 小工具", ko: "Dock 위젯").into()),
+        Row::Switch(
+            t!("Обратный отсчёт в доке", "Countdown in the dock", ja: "Dock のカウントダウン", pt: "Contagem no dock", zh: "Dock 中的倒计时", cs: "Odpočet v docku", es: "Cuenta atrás en el dock", de: "Countdown im Dock", fr: "Compte à rebours dans le dock", tr: "Dock'ta geri sayım", tw: "Dock 中的倒數", ko: "Dock 카운트다운").into(),
+            Some(cfg.countdown_on),
+            Op::Personal(170),
+        ),
+        Row::Cycle(
+            t!("Событие", "Event", ja: "イベント", pt: "Evento", zh: "事件", cs: "Událost", es: "Evento", de: "Ereignis", fr: "Événement", tr: "Etkinlik", tw: "事件", ko: "이벤트").into(),
+            cd.map(|c| c.label.clone()).unwrap_or_default(),
+            Op::Personal(171),
+        ),
+        Row::Cycle(
+            t!("Название события…", "Event name…", ja: "イベント名…", pt: "Nome do evento…", zh: "事件名称…", cs: "Název události…", es: "Nombre del evento…", de: "Ereignisname…", fr: "Nom de l'événement…", tr: "Etkinlik adı…", tw: "事件名稱…", ko: "이벤트 이름…").into(),
+            cd.map(|c| c.label.clone()).unwrap_or_default(),
+            Op::Personal(172),
+        ),
+        Row::Cycle(
+            t!("Дата события…", "Event date…", ja: "イベントの日付…", pt: "Data do evento…", zh: "事件日期…", cs: "Datum události…", es: "Fecha del evento…", de: "Ereignisdatum…", fr: "Date de l'événement…", tr: "Etkinlik tarihi…", tw: "事件日期…", ko: "이벤트 날짜…").into(),
+            cd.map(|c| winrust_common::dock_widgets::format_date(c.target)).unwrap_or_default(),
+            Op::Personal(173),
+        ),
+        Row::Cycle(
+            t!("События", "Events", ja: "イベント一覧", pt: "Eventos", zh: "事件列表", cs: "Události", es: "Eventos", de: "Ereignisse", fr: "Événements", tr: "Etkinlikler", tw: "事件列表", ko: "이벤트 목록").into(),
+            String::new(),
+            Op::Personal(174),
+        ),
+        Row::Switch(
+            t!("Привычка в доке", "Habit in the dock", ja: "Dock の習慣", pt: "Hábito no dock", zh: "Dock 中的习惯", cs: "Návyk v docku", es: "Hábito en el dock", de: "Gewohnheit im Dock", fr: "Habitude dans le dock", tr: "Dock'ta alışkanlık", tw: "Dock 中的習慣", ko: "Dock 습관").into(),
+            Some(cfg.habit_on),
+            Op::Personal(175),
+        ),
+        Row::Cycle(
+            t!("Привычка", "Habit", ja: "習慣", pt: "Hábito", zh: "习惯", cs: "Návyk", es: "Hábito", de: "Gewohnheit", fr: "Habitude", tr: "Alışkanlık", tw: "習慣", ko: "습관").into(),
+            cfg.habit_names.get(cfg.habit_sel).cloned().unwrap_or_default(),
+            Op::Personal(176),
+        ),
+        Row::Cycle(
+            t!("Название привычки…", "Habit name…", ja: "習慣の名前…", pt: "Nome do hábito…", zh: "习惯名称…", cs: "Název návyku…", es: "Nombre del hábito…", de: "Name der Gewohnheit…", fr: "Nom de l'habitude…", tr: "Alışkanlık adı…", tw: "習慣名稱…", ko: "습관 이름…").into(),
+            cfg.habit_names.get(cfg.habit_sel).cloned().unwrap_or_default(),
+            Op::Personal(177),
+        ),
+        Row::Cycle(
+            t!("Привычки", "Habits", ja: "習慣一覧", pt: "Hábitos", zh: "习惯列表", cs: "Návyky", es: "Hábitos", de: "Gewohnheiten", fr: "Habitudes", tr: "Alışkanlıklar", tw: "習慣列表", ko: "습관 목록").into(),
+            String::new(),
+            Op::Personal(178),
+        ),
+        Row::Switch(
+            t!("Свечение от обоев", "Glow from the wallpaper", ja: "壁紙のグロー", pt: "Brilho do papel de parede", zh: "壁纸辉光", cs: "Záře z tapety", es: "Brillo del fondo", de: "Leuchten vom Hintergrund", fr: "Lueur du fond d'écran", tr: "Duvar kağıdı parıltısı", tw: "桌布輝光", ko: "배경화면 글로우").into(),
+            Some(cfg.glow_on),
+            Op::Personal(179),
+        ),
+        Row::Cycle(
+            t!("Стиль свечения", "Glow style", ja: "グロースタイル", pt: "Estilo do brilho", zh: "辉光样式", cs: "Styl záře", es: "Estilo del brillo", de: "Leuchtstil", fr: "Style de lueur", tr: "Parıltı stili", tw: "輝光樣式", ko: "글로우 스타일").into(),
+            glow_style_names()[winrust_common::dock_widgets::GlowStyle::ALL.iter().position(|g| *g == cfg.glow_style).unwrap_or(0)].into(),
+            Op::Personal(180),
+        ),
+        Row::Cycle(
+            t!("Сила свечения", "Glow strength", ja: "グローの強さ", pt: "Força do brilho", zh: "辉光强度", cs: "Síla záře", es: "Fuerza del brillo", de: "Leuchtstärke", fr: "Force de la lueur", tr: "Parıltı gücü", tw: "輝光強度", ko: "글로우 강도").into(),
+            format!("{} %", cfg.glow_intensity),
+            Op::Personal(181),
+        ),
+        Row::Cycle(
+            t!("Размер плашек", "Pill size", ja: "ピルのサイズ", pt: "Tamanho das pílulas", zh: "胶囊大小", cs: "Velikost pilulek", es: "Tamaño de las píldoras", de: "Pillengröße", fr: "Taille des pilules", tr: "Hap boyutu", tw: "膠囊大小", ko: "알약 크기").into(),
+            pill_size_names()[winrust_common::dock_widgets::PillSize::ALL.iter().position(|v| *v == cfg.pill_size).unwrap_or(1)].into(),
+            Op::Personal(182),
+        ),
+        Row::Cycle(
+            t!("На каких экранах", "On which displays", ja: "表示する画面", pt: "Em quais telas", zh: "在哪些显示器上", cs: "Na kterých obrazovkách", es: "En qué pantallas", de: "Auf welchen Bildschirmen", fr: "Sur quels écrans", tr: "Hangi ekranlarda", tw: "在哪個顯示器上", ko: "어느 디스플레이에").into(),
+            display_mode_names()[winrust_common::dock_widgets::DisplayMode::ALL.iter().position(|v| *v == cfg.display).unwrap_or(0)].into(),
+            Op::Personal(183),
+        ),
+        Row::Header(t!("Раскрывающаяся панель", "Morphing widget bar", ja: "モーフィングバー", pt: "Barra expansível", zh: "展开式小组件栏", cs: "Rozbalovací panel", es: "Barra expansible", de: "Aufklappbare Leiste", fr: "Barre dépliante", tr: "Açılır çubuk", tw: "展開式小工具列", ko: "펼쳐지는 위젯 바").into()),
+        Row::Switch(
+            t!("Панель виджетов в углу", "Widget bar in the corner", ja: "隅のウィジェットバー", pt: "Barra de widgets no canto", zh: "角落小组件栏", cs: "Panel widgetů v rohu", es: "Barra de widgets en la esquina", de: "Widget-Leiste in der Ecke", fr: "Barre de widgets dans le coin", tr: "Köşede widget çubuğu", tw: "角落小工具列", ko: "모서리 위젯 바").into(),
+            Some(cfg.morph_on),
+            Op::Personal(184),
+        ),
+        Row::Cycle(
+            t!("Угол", "Corner", ja: "隅", pt: "Canto", zh: "角落", cs: "Roh", es: "Esquina", de: "Ecke", fr: "Coin", tr: "Köşe", tw: "角落", ko: "모서리").into(),
+            corner_names()[winrust_common::dock_widgets::Corner::ALL.iter().position(|v| *v == cfg.morph_corner).unwrap_or(0)].into(),
+            Op::Personal(185),
+        ),
+        Row::Cycle(
+            t!("Раскрывать", "Expand", ja: "展開", pt: "Expandir", zh: "展开方式", cs: "Rozbalit", es: "Expandir", de: "Aufklappen", fr: "Déplier", tr: "Açma", tw: "展開方式", ko: "펼치기").into(),
+            morph_toggle_names()[winrust_common::dock_widgets::MorphToggle::ALL.iter().position(|v| *v == cfg.morph_toggle).unwrap_or(0)].into(),
+            Op::Personal(186),
+        ),
+        Row::Cycle(
+            t!("Профиль", "Profile", ja: "プロファイル", pt: "Perfil", zh: "配置文件", cs: "Profil", es: "Perfil", de: "Profil", fr: "Profil", tr: "Profil", tw: "設定檔", ko: "프로필").into(),
+            cfg.profiles.get(cfg.profile_sel).map(|p| p.name.clone()).unwrap_or_default(),
+            Op::Personal(187),
+        ),
+        Row::Cycle(
+            t!("Название профиля…", "Profile name…", ja: "プロファイル名…", pt: "Nome do perfil…", zh: "配置文件名称…", cs: "Název profilu…", es: "Nombre del perfil…", de: "Profilname…", fr: "Nom du profil…", tr: "Profil adı…", tw: "設定檔名稱…", ko: "프로필 이름…").into(),
+            cfg.profiles.get(cfg.profile_sel).map(|p| p.name.clone()).unwrap_or_default(),
+            Op::Personal(188),
+        ),
+        Row::Cycle(
+            t!("Напоминание о воде, мин", "Drink reminder, minutes", ja: "水のリマインダー（分）", pt: "Lembrete de água, minutos", zh: "喝水提醒（分钟）", cs: "Připomínka pití, minuty", es: "Recordatorio de agua, minutos", de: "Wasser-Erinnerung, Minuten", fr: "Rappel d'eau, minutes", tr: "Su hatırlatma, dakika", tw: "喝水提醒（分鐘）", ko: "물 알림, 분").into(),
+            format!("{}", cfg.drink_mins),
+            Op::Personal(189),
+        ),
+        Row::Cycle(
+            t!("Название счётчика…", "Counter name…", ja: "カウンター名…", pt: "Nome do contador…", zh: "计数器名称…", cs: "Název počítadla…", es: "Nombre del contador…", de: "Zählername…", fr: "Nom du compteur…", tr: "Sayaç adı…", tw: "計數器名稱…", ko: "카운터 이름…").into(),
+            cfg.counter_label.clone(),
+            Op::Personal(190),
+        ),
+        Row::Cycle(
+            t!("Значение счётчика…", "Counter value…", ja: "カウンターの値…", pt: "Valor do contador…", zh: "计数器值…", cs: "Hodnota počítadla…", es: "Valor del contador…", de: "Zählerwert…", fr: "Valeur du compteur…", tr: "Sayaç değeri…", tw: "計數器值…", ko: "카운터 값…").into(),
+            cfg.counter_value.to_string(),
+            Op::Personal(191),
+        ),
+        Row::Cycle(
+            t!("Часы на панели", "Bar clock style", ja: "バーの時計", pt: "Relógio da barra", zh: "栏时钟样式", cs: "Hodiny na panelu", es: "Reloj de la barra", de: "Uhr in der Leiste", fr: "Horloge de la barre", tr: "Çubuk saati", tw: "列時鐘樣式", ko: "바 시계 스타일").into(),
+            if cfg.clock_dot { t!("Точки", "Dot-matrix", ja: "ドット", pt: "Pontos", zh: "点阵", cs: "Tečky", es: "Puntos", de: "Punkte", fr: "Points", tr: "Noktalar", tw: "點陣", ko: "도트").into() } else { t!("Цифры", "Digits", ja: "数字", pt: "Dígitos", zh: "数字", cs: "Číslice", es: "Dígitos", de: "Ziffern", fr: "Chiffres", tr: "Rakamlar", tw: "數字", ko: "숫자").into() },
+            Op::Personal(192),
+        ),
+        Row::Cycle(
+            t!("Папка с обоями…", "Wallpapers folder…", ja: "壁紙フォルダー…", pt: "Pasta de papéis de parede…", zh: "壁纸文件夹…", cs: "Složka tapet…", es: "Carpeta de fondos…", de: "Hintergrundordner…", fr: "Dossier de fonds d'écran…", tr: "Duvar kağıdı klasörü…", tw: "桌布資料夾…", ko: "배경화면 폴더…").into(),
+            cfg.wallpaper_dir.clone(),
+            Op::Personal(193),
+        ),
+    ]
+}
+
 /// The pet and focus rows for the Widgets page, in one group each.
 fn pet_rows() -> Vec<Row> {
     let cfg = pet_cfg();
@@ -1670,6 +2076,7 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     widgets.extend((20..=31).map(switch));
     widgets.extend((80..=87).map(switch));
     widgets.extend(pet_rows());
+    widgets.extend(dock_widget_rows());
     widgets.extend([
         head(t!("Настроить виджет", "Customise a widget", ja: "ウィジェットをカスタマイズ", pt: "Personalizar um widget", zh: "自定义小组件", cs: "Přizpůsobit widget", es: "Personalizar un widget", de: "Widget anpassen", fr: "Personnaliser un widget", tr: "Widget'ı özelleştir", tw: "自訂小工具", ko: "위젯 사용자 지정")),
         cycle(t!("Виджет", "Widget", ja: "ウィジェット", pt: "Widget", zh: "小组件", cs: "Widget", es: "Widget", de: "Widget", fr: "Widget", tr: "Widget", tw: "小工具", ko: "위젯"), 88),
@@ -1885,6 +2292,13 @@ fn tpl_pairs() -> Vec<(String, String)> {
         // keys, so switching templates never renames their pet.
         ("pet-enabled", "0"), ("pet-species", "cat"), ("pet-dock", "0"),
         ("pet-roam", "0"), ("pet-home", "0"), ("pet-weather", "off"),
+        // dock widgets: switches and glow look are template keys; the
+        // countdowns and habits themselves are the user's own content
+        ("dock-countdown", "0"), ("dock-habit", "0"),
+        ("dock-glow", "0"), ("dock-glow-style", "halo"), ("dock-glow-intensity", "55"),
+        ("dock-pill-size", "m"), ("dock-display", "all"),
+        ("dock-morph", "0"), ("dock-morph-corner", "br"), ("dock-morph-toggle", "click"),
+        ("dock-profile-sel", "0"), ("dock-clock-dot", "1"),
         // the retro look: empty means no retro template is applied
         ("retro", ""), ("retro-sky-top", ""), ("retro-sky-bottom", ""),
         ("retro-hill", ""), ("retro-bar-top", ""), ("retro-bar-bottom", ""),
@@ -2369,6 +2783,18 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "pet-roam" => flag(winrust_common::pet::PetConfig::from_personal_text(text).roam),
         "pet-home" => flag(winrust_common::pet::PetConfig::from_personal_text(text).home),
         "pet-weather" => winrust_common::pet::PetConfig::from_personal_text(text).weather.as_str().to_string(),
+        "dock-countdown" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).countdown_on),
+        "dock-habit" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).habit_on),
+        "dock-glow" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).glow_on),
+        "dock-glow-style" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).glow_style.as_str().to_string(),
+        "dock-glow-intensity" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).glow_intensity.to_string(),
+        "dock-pill-size" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).pill_size.as_str().to_string(),
+        "dock-display" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).display.as_str().to_string(),
+        "dock-morph" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).morph_on),
+        "dock-morph-corner" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).morph_corner.as_str().to_string(),
+        "dock-morph-toggle" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).morph_toggle.as_str().to_string(),
+        "dock-profile-sel" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).profile_sel.to_string(),
+        "dock-clock-dot" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).clock_dot),
         _ if key == "retro" || key.starts_with("retro-") => text
             .lines()
             .filter_map(|l| l.split_once('='))

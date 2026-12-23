@@ -17,6 +17,7 @@ pub mod bar_displays;
 pub mod clipboard;
 pub mod control;
 pub mod desktop;
+pub mod dock_widgets;
 #[cfg(feature = "dwrite")]
 pub mod dwrite;
 pub mod eco;

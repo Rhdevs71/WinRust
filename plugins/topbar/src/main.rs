@@ -29,6 +29,8 @@ mod desk; // desktop widget cards behind the icons
 mod widgetfree_ui; // free-form desktop widgets: any kind, anywhere, any tilt (widgetfree::Layout)
 mod lyricwall; // karaoke lyrics card paint
 mod pet_roam; // roaming/dock pet, home corner, desktop weather
+mod dock_widgets; // countdown + habit pills and wallpaper glow beside the dock icons
+mod morphbar; // morphing widget bar: corner pill <-> full-width frosted tiles, profiles
 mod decl; // third-party declarative widgets (.wrwidget): text only, off by default
 mod emoji;
 mod hist;
@@ -1166,6 +1168,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCapture(hwnd);
                 hide_tip(hwnd);
                 press(h);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN) && dock_widgets::dock_widgets_click_at(hwnd, x, y, msg == WM_RBUTTONDOWN) {
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }

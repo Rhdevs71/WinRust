@@ -1,0 +1,362 @@
+//! Dock widgets: a countdown pill, a habit check-in and a wallpaper
+//! glow, as pure logic. Config lives in personal.txt (`dock-*` keys);
+//! habit check-ins persist in their own small state text. Everything is
+//! off by default; with every switch off nothing here is read or painted.
+
+use std::collections::BTreeSet;
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// The civil date for days since 1970-01-01.
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Parses `YYYY-MM-DD` into days since the epoch; anything else is None.
+pub fn parse_date(s: &str) -> Option<i64> {
+    let mut it = s.trim().split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: u32 = it.next()?.parse().ok()?;
+    let d: u32 = it.next()?.parse().ok()?;
+    if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..=2200).contains(&y) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    // a date like 2026-02-31 rolls over in the arithmetic; reject it
+    (civil_from_days(days) == (y, m, d)).then_some(days)
+}
+
+pub fn format_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Free text that survives the `;`/`|` list encoding and one-line files.
+pub fn sanitize(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, ';' | '|' | '=' | '\n' | '\r')).collect::<String>().trim().chars().take(48).collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Countdown {
+    pub label: String,
+    pub target: i64, // days since epoch
+    pub start: i64,  // when it was set, for the progress ring
+}
+
+impl Countdown {
+    /// Whole days left at `today` (negative once past), and hours left
+    /// inside the final day given seconds into today.
+    pub fn left(&self, today: i64, secs_today: u32) -> (i64, u32) {
+        let days = self.target - today;
+        let hours = if days == 0 { (86400u32.saturating_sub(secs_today)) / 3600 } else { 0 };
+        (days, hours)
+    }
+    pub fn reached(&self, today: i64) -> bool {
+        today >= self.target
+    }
+    /// 0..1 of the way from start to target; a same-day countdown is full.
+    pub fn progress(&self, today: i64) -> f32 {
+        let span = self.target - self.start;
+        if span <= 0 {
+            return 1.0;
+        }
+        ((today - self.start) as f32 / span as f32).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Habit {
+    pub name: String,
+    pub done: BTreeSet<i64>, // days since epoch checked in
+}
+
+impl Habit {
+    /// Consecutive days ending today (or yesterday, while today is still
+    /// open — a streak is never shown broken before the day ends).
+    pub fn streak(&self, today: i64) -> u32 {
+        let mut day = if self.done.contains(&today) { today } else { today - 1 };
+        let mut n = 0;
+        while self.done.contains(&day) {
+            n += 1;
+            day -= 1;
+        }
+        n
+    }
+    /// The last seven days, oldest first, true where checked in.
+    pub fn week(&self, today: i64) -> [bool; 7] {
+        let mut out = [false; 7];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.done.contains(&(today - 6 + i as i64));
+        }
+        out
+    }
+    pub fn checked_today(&self, today: i64) -> bool {
+        self.done.contains(&today)
+    }
+    /// Gentle reminder state: due today and not yet done, from midday on.
+    pub fn due(&self, today: i64, hour: u32) -> bool {
+        !self.checked_today(today) && hour >= 12
+    }
+    pub fn toggle(&mut self, today: i64) {
+        if !self.done.remove(&today) {
+            self.done.insert(today);
+        }
+        // keep the file small: a year of history is plenty for streaks
+        self.done.retain(|d| *d > today - 370);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlowStyle {
+    Halo,
+    Edge,
+    Pill,
+}
+
+impl GlowStyle {
+    pub const ALL: [GlowStyle; 3] = [GlowStyle::Halo, GlowStyle::Edge, GlowStyle::Pill];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GlowStyle::Halo => "halo",
+            GlowStyle::Edge => "edge",
+            GlowStyle::Pill => "pill",
+        }
+    }
+    pub fn parse(s: &str) -> GlowStyle {
+        match s.trim() {
+            "edge" => GlowStyle::Edge,
+            "pill" => GlowStyle::Pill,
+            _ => GlowStyle::Halo,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockWidgets {
+    pub countdown_on: bool,
+    pub countdowns: Vec<Countdown>,
+    pub countdown_sel: usize,
+    pub habit_on: bool,
+    pub habit_names: Vec<String>,
+    pub habit_sel: usize,
+    pub glow_on: bool,
+    pub glow_style: GlowStyle,
+    pub glow_intensity: u8, // percent 0..=100
+}
+
+impl Default for DockWidgets {
+    fn default() -> Self {
+        DockWidgets {
+            countdown_on: false,
+            countdowns: Vec::new(),
+            countdown_sel: 0,
+            habit_on: false,
+            habit_names: Vec::new(),
+            habit_sel: 0,
+            glow_on: false,
+            glow_style: GlowStyle::Halo,
+            glow_intensity: 55,
+        }
+    }
+}
+
+impl DockWidgets {
+    pub fn from_personal_text(text: &str) -> DockWidgets {
+        let mut c = DockWidgets::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "dock-countdown" => c.countdown_on = v == "1",
+                "dock-countdowns" => {
+                    c.countdowns = v.split(';').filter_map(|item| {
+                        let mut p = item.split('|');
+                        let label = sanitize(p.next()?);
+                        let target = parse_date(p.next()?)?;
+                        let start = p.next().and_then(parse_date).unwrap_or(target);
+                        (!label.is_empty()).then_some(Countdown { label, target, start })
+                    }).take(12).collect();
+                }
+                "dock-countdown-sel" => c.countdown_sel = v.parse().unwrap_or(0),
+                "dock-habit" => c.habit_on = v == "1",
+                "dock-habits" => {
+                    c.habit_names = v.split(';').map(sanitize).filter(|n| !n.is_empty()).take(12).collect();
+                }
+                "dock-habit-sel" => c.habit_sel = v.parse().unwrap_or(0),
+                "dock-glow" => c.glow_on = v == "1",
+                "dock-glow-style" => c.glow_style = GlowStyle::parse(v),
+                "dock-glow-intensity" => c.glow_intensity = v.parse::<u8>().unwrap_or(55).min(100),
+                _ => {}
+            }
+        }
+        if c.countdown_sel >= c.countdowns.len() {
+            c.countdown_sel = 0;
+        }
+        if c.habit_sel >= c.habit_names.len() {
+            c.habit_sel = 0;
+        }
+        c
+    }
+
+    pub fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        let countdowns = self.countdowns.iter()
+            .map(|c| format!("{}|{}|{}", sanitize(&c.label), format_date(c.target), format_date(c.start)))
+            .collect::<Vec<_>>().join(";");
+        vec![
+            ("dock-countdown", if self.countdown_on { "1".into() } else { "0".into() }),
+            ("dock-countdowns", countdowns),
+            ("dock-countdown-sel", self.countdown_sel.to_string()),
+            ("dock-habit", if self.habit_on { "1".into() } else { "0".into() }),
+            ("dock-habits", self.habit_names.iter().map(|n| sanitize(n)).collect::<Vec<_>>().join(";")),
+            ("dock-habit-sel", self.habit_sel.to_string()),
+            ("dock-glow", if self.glow_on { "1".into() } else { "0".into() }),
+            ("dock-glow-style", self.glow_style.as_str().into()),
+            ("dock-glow-intensity", self.glow_intensity.min(100).to_string()),
+        ]
+    }
+
+    pub fn countdown(&self) -> Option<&Countdown> {
+        self.countdown_on.then(|| self.countdowns.get(self.countdown_sel)).flatten()
+    }
+    pub fn habit_name(&self) -> Option<&str> {
+        self.habit_on.then(|| self.habit_names.get(self.habit_sel).map(|s| s.as_str())).flatten()
+    }
+    pub fn any_on(&self) -> bool {
+        self.countdown().is_some() || self.habit_name().is_some() || self.glow_on
+    }
+}
+
+/// Habit state text: one `name|day,day,...` line per habit.
+pub fn habits_from_text(text: &str, names: &[String]) -> Vec<Habit> {
+    names.iter().map(|name| {
+        let done = text.lines().find_map(|line| {
+            let (n, days) = line.split_once('|')?;
+            (n.trim() == name).then(|| days.split(',').filter_map(|d| d.trim().parse::<i64>().ok()).collect())
+        }).unwrap_or_default();
+        Habit { name: name.clone(), done }
+    }).collect()
+}
+
+pub fn habits_to_text(habits: &[Habit]) -> String {
+    habits.iter().map(|h| {
+        let days = h.done.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+        format!("{}|{days}", sanitize(&h.name))
+    }).collect::<Vec<_>>().join("\n")
+}
+
+/// One damped step of a colour toward its target (tau in seconds), so a
+/// wallpaper change glides instead of snapping. Colours are 0x00BBGGRR.
+pub fn damp_color(cur: u32, target: u32, dt_secs: f32, tau: f32) -> u32 {
+    if cur == target || dt_secs <= 0.0 {
+        return cur;
+    }
+    let k = 1.0 - (-dt_secs / tau.max(0.01)).exp();
+    let mut out = 0u32;
+    for shift in [0, 8, 16] {
+        let a = ((cur >> shift) & 0xff) as f32;
+        let b = ((target >> shift) & 0xff) as f32;
+        let v = (a + (b - a) * k).round().clamp(0.0, 255.0) as u32;
+        out |= v << shift;
+    }
+    // settle exactly once close, so the repaint loop can stop
+    if (0..3).all(|i| (((out >> (i * 8)) & 0xff) as i32 - ((target >> (i * 8)) & 0xff) as i32).abs() <= 1) {
+        target
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_round_trip_and_reject_rollovers() {
+        for (y, m, d) in [(1970, 1, 1), (2026, 12, 23), (2028, 2, 29), (2100, 3, 1)] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        assert_eq!(parse_date("2026-12-23"), Some(days_from_civil(2026, 12, 23)));
+        assert_eq!(parse_date("2026-02-31"), None);
+        assert_eq!(parse_date("23.12.2026"), None);
+        assert_eq!(format_date(days_from_civil(2027, 1, 5)), "2027-01-05");
+    }
+
+    #[test]
+    fn countdown_left_progress_and_reached() {
+        let c = Countdown { label: "Trip".into(), target: 100, start: 80 };
+        assert_eq!(c.left(90, 0), (10, 0));
+        assert_eq!(c.left(100, 3600), (0, 23));
+        assert!(c.reached(100) && !c.reached(99));
+        assert!((c.progress(90) - 0.5).abs() < 0.001);
+        assert_eq!(c.progress(50), 0.0);
+        assert_eq!(c.progress(200), 1.0);
+    }
+
+    #[test]
+    fn habit_streak_week_due_and_toggle() {
+        let mut h = Habit { name: "Read".into(), done: [10, 11, 12, 14].into_iter().collect() };
+        assert_eq!(h.streak(14), 1);
+        assert_eq!(h.streak(15), 1); // today still open: not broken yet
+        assert_eq!(h.week(14), [false, false, true, true, true, false, true]);
+        assert!(h.due(15, 13) && !h.due(15, 9) && !h.due(14, 20));
+        h.toggle(15);
+        assert_eq!(h.streak(15), 2);
+        h.toggle(15);
+        assert!(!h.checked_today(15));
+    }
+
+    #[test]
+    fn config_round_trip_defaults_off() {
+        let d = DockWidgets::default();
+        assert!(!d.any_on());
+        let text = "dock-countdown=1\ndock-countdowns=Trip|2027-01-10|2026-12-23;Exam|2027-02-01|2026-12-23\ndock-countdown-sel=1\ndock-habit=1\ndock-habits=Read;Run\ndock-habit-sel=1\ndock-glow=1\ndock-glow-style=edge\ndock-glow-intensity=80\n";
+        let c = DockWidgets::from_personal_text(text);
+        assert_eq!(c.countdown().map(|x| x.label.as_str()), Some("Exam"));
+        assert_eq!(c.habit_name(), Some("Run"));
+        assert_eq!(c.glow_style, GlowStyle::Edge);
+        assert_eq!(c.glow_intensity, 80);
+        let pairs = c.to_pairs();
+        let again = DockWidgets::from_personal_text(&pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"));
+        assert_eq!(again, c);
+        // stray switches without content stay inert
+        let stray = DockWidgets::from_personal_text("dock-countdown=1\ndock-habit=1\n");
+        assert!(stray.countdown().is_none() && stray.habit_name().is_none());
+    }
+
+    #[test]
+    fn habit_state_round_trip() {
+        let names = vec!["Read".to_string(), "Run".to_string()];
+        let habits = habits_from_text("Read|10,11,12\nOther|1\n", &names);
+        assert_eq!(habits[0].done.len(), 3);
+        assert!(habits[1].done.is_empty());
+        let text = habits_to_text(&habits);
+        assert_eq!(habits_from_text(&text, &names), habits);
+    }
+
+    #[test]
+    fn glow_colour_damps_and_settles() {
+        let (a, b) = (0x000000, 0xffffff);
+        let mid = damp_color(a, b, 0.1, 0.35);
+        assert!(mid > a && mid < b);
+        assert_eq!(damp_color(b, b, 0.1, 0.35), b);
+        assert_eq!(damp_color(0xfefefe, b, 1.0, 0.35), b);
+    }
+}

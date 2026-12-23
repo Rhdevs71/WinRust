@@ -1,4 +1,6 @@
 // Alt+Space opens a search card; results come from the `rs --serve` services (one pipe per drive).
+// `? <question>` or `tanya <question>` is point-and-ask: drag a screen region, then the capture
+// (thumbnail in the card) plus the question go to the clipboard and a saved PNG — nothing uploads.
 // Type to search, Up/Down (or mouse) to pick, Enter to open, Ctrl+Enter to show in Explorer, Esc to close.
 // `rs-launcher --autostart` registers it to start at logon.
 //
@@ -103,6 +105,7 @@ const INPUT_H: i32 = 64;
 const ROW_H: i32 = 52;
 const PAD: i32 = 8;
 const FOOT_H: i32 = 34;
+const ASK_H: i32 = 76; // point-and-ask band: capture thumbnail + chip label, between input and rows
 const MAX_ROWS: usize = 7;
 const RADIUS: i32 = 14;
 
@@ -153,8 +156,16 @@ struct St {
     mod_keys: Vec<String>,  // command of each registered mod hotkey (hotkey id = MOD_KEY0 + index)
     scripts: Vec<(std::path::PathBuf, std::time::SystemTime, Option<std::sync::Arc<script::Script>>)>, // loaded script mods (None: failed)
     ime: Option<(i32, i32, i32)>, // (caret x, composition y, candidate y) for the TSF fallback, see `place_ime`
+    ask: Option<AskSt>,          // point-and-ask composing: capture attached, input is the question
 }
 thread_local!(static ST: RefCell<St> = RefCell::new(St::default()));
+
+/// Point-and-ask while composing in the card: the model, and the crop
+/// bitmap the thumbnail band draws (owned here, deleted on clear).
+struct AskSt {
+    ask: winrust_common::capsule::PointAsk,
+    bmp: isize,
+}
 
 // Keep borrows short: window messages re-enter the proc, so never call Win32 from inside `f`.
 fn st<R>(f: impl FnOnce(&mut St) -> R) -> R {
@@ -256,7 +267,31 @@ fn ranked(q: &str, rows: Vec<(String, HitKind, u32)>) -> Vec<String> {
         })
         .collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    control::merge_search(q, &hits, now, 0).into_iter().map(|s| s.hit.key).collect()
+    let mut scored = control::merge_search(q, &hits, now, 0);
+    // Tepi capsule profile (Settings capsule-profile): scopes outside
+    // the profile drop out, earlier scopes rank first; typed commands
+    // (calculator, kill) always stay. Absent/Semua = the old order.
+    let profile_name = winrust_common::style::data_file("personal.txt")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| t.lines().filter_map(|l| l.split_once('='))
+            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case("capsule-profile"))
+            .map(|(_, v)| v.trim().to_string()))
+        .unwrap_or_default();
+    if let Some(profile) = winrust_common::capsule::builtin_profiles().into_iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&profile_name) && p.name != "Semua") {
+        use winrust_common::capsule::Scope;
+        let scope_of = |k: HitKind| match k {
+            HitKind::App => Some(Scope::Apps),
+            HitKind::File => Some(Scope::Files),
+            HitKind::Setting => Some(Scope::Settings),
+            HitKind::Command => None,
+        };
+        scored.retain(|s| scope_of(s.hit.kind).is_none_or(|sc| profile.has(sc)));
+        scored.sort_by_key(|s| -scope_of(s.hit.kind).map_or(0, |sc| {
+            winrust_common::capsule::score_result(&profile, sc, &s.hit.title, q).max(profile.scope_weight(sc))
+        }));
+    }
+    scored.into_iter().map(|s| s.hit.key).collect()
 }
 
 /// (title, subtitle) for a Run mode row.
@@ -281,7 +316,8 @@ fn run_labels(line: &str, src: Option<run::Src>) -> (String, String) {
 fn target_height(s: &St) -> f32 {
     let p = |v: i32| v as f32 * s.scale;
     let rows = s.results.len().clamp(1, MAX_ROWS) as i32;
-    let base = if s.text.is_empty() && s.results.is_empty() { p(INPUT_H) } else { p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
+    let band = if s.ask.is_some() { ASK_H } else { 0 };
+    let base = if s.text.is_empty() && s.results.is_empty() && s.ask.is_none() { p(INPUT_H) } else { p(INPUT_H + band + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
     if s.purge.is_some() {
         p(INPUT_H + PAD + PANEL_H)
     } else if let Some(m) = &s.menu {
@@ -338,6 +374,9 @@ unsafe fn show(h: HWND, run: bool) {
         (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (recent::paths(), vec![]) };
         s.recent = !run && !s.results.is_empty();
         (s.rename, s.menu) = (None, None);
+        if let Some(a) = s.ask.take() {
+            unsafe { DeleteObject(a.bmp as _); }
+        }
         if matches!(s.purge, Some(Purge::Confirm { .. })) {
             s.purge = None;
         }
@@ -411,7 +450,18 @@ static ANSWER: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::
 
 unsafe fn refresh(h: HWND) {
     use std::sync::atomic::Ordering::SeqCst;
+    if st(|s| s.ask.is_some()) {
+        return apply_results(h, ask_rows());
+    }
     let q = st(|s| String::from_utf16_lossy(&s.text));
+    if let Some(question) = winrust_common::capsule::point_ask_question(&q) {
+        return apply_results(h, vec![quick::row(
+            winrust_common::t!("Указать и спросить: выделить область экрана", "Point and ask: drag a screen region", id: "Tunjuk & tanya: seret area layar"),
+            winrust_common::t!("Enter: выделить область; картинка и вопрос попадут в буфер обмена и в сохранённый PNG", "Enter: drag the region; image + question go to the clipboard and a saved PNG", id: "Enter: seret area; gambar + pertanyaan disalin ke clipboard dan disimpan sebagai PNG"),
+            "\u{E8F2}",
+            &format!("pointask:{}", question.replace('\u{1}', " ")),
+        )]);
+    }
     let seq = QUERY_SEQ.fetch_add(1, SeqCst) + 1;
     if q.trim().is_empty() {
         return apply_recent(h);
@@ -769,7 +819,15 @@ unsafe fn quick_act(h: HWND, act: &str) {
         }
         return;
     }
-    if let Some(text) = act.strip_prefix("copy:") {
+    if let Some(question) = act.strip_prefix("pointask:") {
+        start_capture(h, question.to_string());
+    } else if act == "askcopy" {
+        finish_ask(true);
+    } else if act == "asksave" {
+        finish_ask(false);
+    } else if act == "askdiscard" {
+        discard_ask();
+    } else if let Some(text) = act.strip_prefix("copy:") {
         set_clip(text);
     } else if let Some(url) = act.strip_prefix("sopen:") {
         if script::may_open(url) {
@@ -824,6 +882,399 @@ unsafe fn set_clip(text: &str) {
         }
     }
     CloseClipboard();
+}
+
+// ---------------------------------------------------------------- point-and-ask
+//
+// `? <question>` / `tanya <question>` in the capsule: the card hides, a
+// full-screen overlay (a dimmed snapshot of the virtual screen, taken
+// before the overlay shows so the capture never contains it) lets the
+// user drag the region they mean — a plain click takes a 480x300 area
+// around the point. The crop is saved as a PNG under
+// %APPDATA%\WinRust\point-ask, the card reopens composing with the
+// capture's thumbnail in a band over the rows and the question in the
+// input, and the honest send targets are the rows: copy image +
+// question to the clipboard (paste into any chat), keep the saved PNG
+// only, or discard (the PNG is deleted). Nothing is uploaded.
+
+fn ask_rows() -> Vec<String> {
+    let path = st(|s| s.ask.as_ref().and_then(|a| a.ask.image.as_ref()).map(|i| i.path.clone()).unwrap_or_default());
+    vec![
+        quick::row(
+            winrust_common::t!("Скопировать картинку и вопрос", "Copy image + question to the clipboard", id: "Salin gambar + pertanyaan ke clipboard"),
+            winrust_common::t!("Вставить в любой чат; PNG тоже сохранён", "Paste into any chat; the PNG is saved too", id: "Tempel di chat mana pun; PNG-nya juga tersimpan"),
+            "\u{E8C8}",
+            "askcopy",
+        ),
+        quick::row(
+            winrust_common::t!("Только сохранить PNG и закрыть", "Keep the saved PNG only and close", id: "Simpan PNG saja, lalu tutup"),
+            &path,
+            "\u{E74E}",
+            "asksave",
+        ),
+        quick::row(
+            winrust_common::t!("Выбросить снимок", "Discard the capture", id: "Buang tangkapan"),
+            winrust_common::t!("Сохранённый PNG будет удалён", "The saved PNG is deleted", id: "PNG yang tersimpan dihapus"),
+            "\u{E74D}",
+            "askdiscard",
+        ),
+    ]
+}
+
+/// Ends composing: copy (image + question to the clipboard) or keep
+/// the saved PNG only. The question is whatever the input holds now.
+unsafe fn finish_ask(copy: bool) {
+    let Some(mut a) = st(|s| s.ask.take()) else { return };
+    a.ask.question = st(|s| String::from_utf16_lossy(&s.text));
+    let sent = a.ask.begin_send();
+    let ok = if copy { sent && set_clip_ask(&a.ask, a.bmp) } else { sent };
+    a.ask.finish_send(ok);
+    DeleteObject(a.bmp as _);
+    if copy && !ok {
+        note(
+            winrust_common::t!("Не удалось скопировать; PNG всё равно сохранён.", "Copying failed; the PNG is still saved.", id: "Gagal menyalin; PNG-nya tetap tersimpan."),
+            MB_ICONERROR,
+        );
+    }
+}
+
+unsafe fn discard_ask() {
+    if let Some(a) = st(|s| s.ask.take()) {
+        if let Some(img) = &a.ask.image {
+            let _ = fs::remove_file(&img.path);
+        }
+        DeleteObject(a.bmp as _);
+    }
+}
+
+/// Clipboard with both formats: CF_DIB (the capture) and
+/// CF_UNICODETEXT (question + saved path), so a paste carries the
+/// image, the words, or both, as the receiving app chooses.
+unsafe fn set_clip_ask(ask: &winrust_common::capsule::PointAsk, bmp: isize) -> bool {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let Some(img) = &ask.image else { return false };
+    let (w, h) = (img.width as i32, img.height as i32);
+    if OpenClipboard(null_mut()) == 0 {
+        return false;
+    }
+    EmptyClipboard();
+    let mut dib_ok = false;
+    let bytes = (w as usize) * (h as usize) * 4;
+    let g = GlobalAlloc(GMEM_MOVEABLE, size_of::<BITMAPINFOHEADER>() + bytes);
+    if !g.is_null() {
+        let p = GlobalLock(g) as *mut u8;
+        if !p.is_null() {
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = h; // bottom-up, as CF_DIB expects
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            bmi.bmiHeader.biSizeImage = bytes as u32;
+            std::ptr::copy_nonoverlapping(&bmi.bmiHeader, p as *mut BITMAPINFOHEADER, 1);
+            let dc = GetDC(null_mut());
+            let got = GetDIBits(dc, bmp as _, 0, h as u32, p.add(size_of::<BITMAPINFOHEADER>()) as _, &mut bmi, DIB_RGB_COLORS);
+            ReleaseDC(null_mut(), dc);
+            GlobalUnlock(g);
+            if got != 0 && !SetClipboardData(8, g as _).is_null() {
+                dib_ok = true; // CF_DIB: the clipboard owns the memory now
+            } else {
+                GlobalFree(g);
+            }
+        } else {
+            GlobalFree(g);
+        }
+    }
+    let text = wide(&ask.clipboard_text());
+    let g = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+    if !g.is_null() {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), GlobalLock(g) as *mut u16, text.len());
+        GlobalUnlock(g);
+        if SetClipboardData(13, g as _).is_null() {
+            GlobalFree(g);
+        }
+    }
+    CloseClipboard();
+    dib_ok
+}
+
+struct CapSt {
+    card: isize,
+    question: String,
+    orig: isize, // virtual-screen snapshot
+    dim: isize,  // the same, darkened, for outside the selection
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    start: Option<(i32, i32)>, // client coords
+    cur: (i32, i32),
+}
+
+thread_local!(static CAP: RefCell<Option<CapSt>> = const { RefCell::new(None) });
+
+unsafe fn start_capture(card: HWND, question: String) {
+    let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+    let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    if vw <= 0 || vh <= 0 {
+        return;
+    }
+    // snapshot first, overlay second: the capture cannot contain the
+    // overlay or the card — force the card fully hidden (not mid-fade)
+    // and let the compositor present the desktop under it first
+    ShowWindow(card, SW_HIDE);
+    st(|s| (s.alpha, s.ta) = (0.0, 0.0));
+    windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let orig = CreateCompatibleBitmap(screen, vw, vh);
+    let old = SelectObject(mem, orig);
+    BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY | CAPTUREBLT);
+    // dimmed copy, darkened per pixel once
+    let dim = CreateCompatibleBitmap(screen, vw, vh);
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = vw;
+    bmi.bmiHeader.biHeight = -vh;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut px = vec![0u32; (vw as usize) * (vh as usize)];
+    if GetDIBits(mem, orig, 0, vh as u32, px.as_mut_ptr() as _, &mut bmi, DIB_RGB_COLORS) != 0 {
+        for p in &mut px {
+            let (r, g, b) = ((*p >> 16) & 0xff, (*p >> 8) & 0xff, *p & 0xff);
+            *p = 0xff00_0000 | ((r * 11 / 20) << 16) | ((g * 11 / 20) << 8) | (b * 11 / 20);
+        }
+        SetDIBits(mem, dim, 0, vh as u32, px.as_ptr() as _, &bmi, DIB_RGB_COLORS);
+    }
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+
+    let hi = GetModuleHandleW(null());
+    let cls = wide("rs_point_ask");
+    RegisterClassW(&WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(cap_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hi,
+        hIcon: null_mut(),
+        hCursor: LoadCursorW(null_mut(), IDC_CROSS),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: cls.as_ptr(),
+    });
+    let overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), wide("").as_ptr(), WS_POPUP, vx, vy, vw, vh, null_mut(), null_mut(), hi, null());
+    if overlay.is_null() {
+        DeleteObject(orig);
+        DeleteObject(dim);
+        return;
+    }
+    CAP.with(|c| *c.borrow_mut() = Some(CapSt { card: card as isize, question, orig: orig as isize, dim: dim as isize, vx, vy, vw, vh, start: None, cur: (0, 0) }));
+    ShowWindow(overlay, SW_SHOW);
+    SetForegroundWindow(overlay);
+    UpdateWindow(overlay);
+}
+
+fn cap_sel(c: &CapSt) -> Option<(i32, i32, i32, i32)> {
+    let (sx, sy) = c.start?;
+    let (x, y) = (sx.min(c.cur.0), sy.min(c.cur.1));
+    Some((x, y, (sx - c.cur.0).abs(), (sy - c.cur.1).abs()))
+}
+
+unsafe extern "system" fn cap_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let pos = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+    match m {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            CAP.with(|c| {
+                if let Some(c) = c.borrow().as_ref() {
+                    let mem = CreateCompatibleDC(dc);
+                    let old = SelectObject(mem, c.dim as _);
+                    BitBlt(dc, 0, 0, c.vw, c.vh, mem, 0, 0, SRCCOPY);
+                    if let Some((x, y, w, hgt)) = cap_sel(c) {
+                        SelectObject(mem, c.orig as _);
+                        BitBlt(dc, x, y, w, hgt, mem, x, y, SRCCOPY);
+                        let pen = CreatePen(PS_SOLID, 2, rgb(c_accent()));
+                        let old_pen = SelectObject(dc, pen);
+                        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                        Rectangle(dc, x, y, x + w, y + hgt);
+                        SelectObject(dc, old_brush);
+                        SelectObject(dc, old_pen);
+                        DeleteObject(pen);
+                        let label = format!("{w} \u{d7} {hgt}");
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        text(dc, GetStockObject(DEFAULT_GUI_FONT) as isize, (255, 255, 255),
+                             RECT { left: x + 6, top: (y - 22).max(2), right: x + 220, bottom: (y - 2).max(22) },
+                             &label, DT_SINGLELINE);
+                    } else {
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        text(dc, GetStockObject(DEFAULT_GUI_FONT) as isize, (255, 255, 255),
+                             RECT { left: 24, top: 18, right: c.vw - 24, bottom: 44 },
+                             winrust_common::t!("Выделите область, о которой спрашиваете; Esc — отмена", "Drag the region you are asking about; Esc cancels", id: "Seret area yang ditanyakan; Esc untuk batal"),
+                             DT_SINGLELINE);
+                    }
+                    SelectObject(mem, old);
+                    DeleteDC(mem);
+                }
+            });
+            EndPaint(h, &ps);
+            0
+        }
+        WM_MOUSEMOVE => {
+            CAP.with(|c| {
+                if let Some(c) = c.borrow_mut().as_mut() {
+                    c.cur = pos;
+                }
+            });
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            CAP.with(|c| {
+                if let Some(c) = c.borrow_mut().as_mut() {
+                    c.start = Some(pos);
+                    c.cur = pos;
+                }
+            });
+            SetCapture(h);
+            0
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            finish_capture(h);
+            0
+        }
+        WM_RBUTTONDOWN => {
+            cancel_capture(h);
+            0
+        }
+        WM_KEYDOWN if wp == VK_ESCAPE as usize => {
+            cancel_capture(h);
+            0
+        }
+        _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
+unsafe fn cap_teardown(h: HWND) -> Option<CapSt> {
+    let cap = CAP.with(|c| c.borrow_mut().take());
+    DestroyWindow(h);
+    cap
+}
+
+unsafe fn cancel_capture(h: HWND) {
+    let Some(cap) = cap_teardown(h) else { return };
+    DeleteObject(cap.orig as _);
+    DeleteObject(cap.dim as _);
+    // back to the card with the command restored, ready to retry
+    let card = cap.card as HWND;
+    show(card, false);
+    st(|s| s.text = format!("? {}", cap.question).encode_utf16().collect());
+    text_changed(card);
+}
+
+unsafe fn finish_capture(h: HWND) {
+    let Some(cap) = cap_teardown(h) else { return };
+    let card = cap.card as HWND;
+    // a drag is the region; a plain click points, and takes a
+    // 480x300 area around the point, kept inside the virtual screen
+    let (mut x, mut y, mut w, mut hgt) = cap_sel(&cap).unwrap_or((cap.cur.0, cap.cur.1, 0, 0));
+    if w < 8 || hgt < 8 {
+        (w, hgt) = (480.min(cap.vw), 300.min(cap.vh));
+        x = (cap.cur.0 - w / 2).clamp(0, (cap.vw - w).max(0));
+        y = (cap.cur.1 - hgt / 2).clamp(0, (cap.vh - hgt).max(0));
+    }
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let crop = CreateCompatibleBitmap(screen, w, hgt);
+    let old = SelectObject(mem, crop);
+    let src = CreateCompatibleDC(screen);
+    let old_src = SelectObject(src, cap.orig as _);
+    BitBlt(mem, 0, 0, w, hgt, src, x, y, SRCCOPY);
+    SelectObject(src, old_src);
+    DeleteDC(src);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+    DeleteObject(cap.orig as _);
+    DeleteObject(cap.dim as _);
+
+    let saved = save_png(crop);
+    let image = saved.as_ref().and_then(|(path, bytes)| {
+        winrust_common::capsule::AskImage::new(&path.to_string_lossy(), w as u32, hgt as u32, *bytes)
+    });
+    let Some(image) = image else {
+        DeleteObject(crop);
+        match &saved {
+            Some((path, _)) => note(
+                &winrust_common::tf!("Снимок слишком большой для вложения; PNG сохранён: {}", "The capture is too large to attach; the PNG is saved: {}", id: "Tangkapan terlalu besar untuk dilampirkan; PNG tersimpan: {}", path.display()),
+                MB_ICONERROR,
+            ),
+            None => note(
+                winrust_common::t!("Не удалось сохранить снимок области.", "The region capture could not be saved.", id: "Tangkapan area gagal disimpan."),
+                MB_ICONERROR,
+            ),
+        }
+        show(card, false);
+        st(|s| s.text = format!("? {}", cap.question).encode_utf16().collect());
+        text_changed(card);
+        return;
+    };
+    let region = winrust_common::personal::Rect::new(cap.vx + x, cap.vy + y, w, hgt);
+    let mut ask = winrust_common::capsule::PointAsk::new(region.center());
+    ask.set_region(region);
+    ask.question = cap.question.clone();
+    ask.attach(image);
+    // reopen composing: thumbnail band + question in the input
+    show(card, false);
+    st(|s| {
+        s.text = cap.question.encode_utf16().collect();
+        s.ask = Some(AskSt { ask, bmp: crop as isize });
+    });
+    let rows = ask_rows();
+    st(|s| {
+        s.results = rows;
+        s.recent = false;
+        (s.top, s.sel, s.sel_f, s.caret) = (0, 0, 0.0, true);
+        s.th = target_height(s);
+    });
+    start_anim(card);
+    InvalidateRect(card, null(), 0);
+}
+
+/// The crop as a PNG in %APPDATA%\WinRust\point-ask (GDI+ encoder,
+/// already loaded for the card's shapes). (path, bytes) when written.
+unsafe fn save_png(bmp: HBITMAP) -> Option<(std::path::PathBuf, u64)> {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipSaveImageToFile, GpBitmap, GpImage};
+    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("WinRust").join("point-ask");
+    fs::create_dir_all(&dir).ok()?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut path = dir.join(format!("ask-{secs}.png"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("ask-{secs}-{n}.png"));
+        n += 1;
+    }
+    let mut img: *mut GpBitmap = null_mut();
+    if GdipCreateBitmapFromHBITMAP(bmp, null_mut(), &mut img) != 0 || img.is_null() {
+        return None;
+    }
+    // PNG encoder CLSID {557cf406-1a04-11d3-9a73-0000f81ef32e}
+    let png = windows_sys::core::GUID {
+        data1: 0x557c_f406,
+        data2: 0x1a04,
+        data3: 0x11d3,
+        data4: [0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e],
+    };
+    let status = GdipSaveImageToFile(img as *mut GpImage, wide(&path.to_string_lossy()).as_ptr(), &png, null());
+    GdipDisposeImage(img as *mut GpImage);
+    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    (status == 0 && bytes > 0).then_some((path, bytes))
 }
 
 // Mod hotkeys: ids from MOD_KEY0 up, re-registered on every open so an edited mod file takes effect without a restart.
@@ -961,7 +1412,7 @@ fn move_sel(delta: isize) {
 
 fn row_at(y: i32) -> Option<usize> {
     st(|s| {
-        let rel = y as f32 - (INPUT_H + PAD) as f32 * s.scale;
+        let rel = y as f32 - (INPUT_H + if s.ask.is_some() { ASK_H } else { 0 } + PAD) as f32 * s.scale;
         let row = (rel / (ROW_H as f32 * s.scale)).floor();
         (s.purge.is_none() && rel >= 0.0 && (row as usize) < MAX_ROWS && s.top + (row as usize) < s.results.len()).then(|| s.top + row as usize)
     })
@@ -1018,7 +1469,12 @@ unsafe fn backspace(h: HWND, word: bool) {
 unsafe fn text_changed(h: HWND) {
     st(|s| s.all = false);
     QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // any answer still in flight is for older text
-    if st(|s| s.rename.is_some()) {
+    if st(|s| s.ask.is_some()) {
+        // composing a point-and-ask question: the action rows stay,
+        // typing only edits the question
+        KillTimer(h, T_DEBOUNCE);
+        apply_results(h, ask_rows());
+    } else if st(|s| s.rename.is_some()) {
         // editing a file name: the results must stay put
     } else if st(|s| s.run) {
         // Run mode: history and folder entries are local and quick, no service to ask
@@ -1180,7 +1636,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             match wp as u16 {
                 VK_ESCAPE => {
-                    if st(|s| s.rename.is_some()) { end_rename(h, None) } else { hide(h) }
+                    if st(|s| s.ask.is_some()) {
+                        discard_ask();
+                        hide(h);
+                    } else if st(|s| s.rename.is_some()) { end_rename(h, None) } else { hide(h) }
                 }
                 VK_RETURN => {
                     if st(|s| s.rename.is_some()) { finish_rename(h) } else { open(h, ctrl) }
@@ -1910,6 +2369,7 @@ struct View {
     menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
     menu_search_pinned: bool, // the menu's file is pinned in search: item 4 reads "Unpin from search"
     purge: Option<PView>,
+    ask: Option<(isize, i32, i32, i32, i32, String, String)>, // capture bmp, thumb w/h + image w/h, chip label, saved file name
     run: bool,
     recent: bool, // rows are the search history (empty query)
 }
@@ -2225,6 +2685,13 @@ unsafe fn paint(h: HWND) {
         menu_pinned: !s.run && s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
         menu_search_pinned: !s.run && s.menu.as_ref().is_some_and(|m| winrust_common::search::is_pinned(&s.pins, &m.path)),
         purge: purge_view(s),
+        ask: s.ask.as_ref().map(|a| {
+            let img = a.ask.image.as_ref();
+            let (tw, th) = img.map_or((0, 0), |i| i.thumbnail_fit(110, 56));
+            let chip = img.map_or(String::new(), |i| i.chip_label());
+            let name = img.and_then(|i| std::path::Path::new(&i.path).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+            (a.bmp, tw, th, img.map_or(0, |i| i.width as i32), img.map_or(0, |i| i.height as i32), chip, name)
+        }),
         run: s.run,
         recent: s.recent,
     });
@@ -2281,7 +2748,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     SetBkMode(dc, TRANSPARENT as i32);
     fill(dc, 0, 0, w, hgt, c_bg());
 
-    let (rows_top, row_h) = (p(INPUT_H + PAD), ROW_H as f32 * s);
+    let (rows_top, row_h) = (p(INPUT_H + if v.ask.is_some() { ASK_H } else { 0 } + PAD), ROW_H as f32 * s);
     let nrows = v.rows.len();
 
     // anti-aliased shapes first, then text on top
@@ -2297,12 +2764,16 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
 
     // input row
     let mid = p(INPUT_H) / 2;
-    let (glyph, gc) = if v.run { ("\u{E756}", c_accent()) } else { ("\u{E721}", c_dim()) }; // Run mode: a prompt, not a magnifier
-    text(dc, v.fonts[F_ICON], gc, RECT { left: p(22), top: mid - p(14), right: p(52), bottom: mid + p(14) }, glyph, DT_SINGLELINE | DT_VCENTER);
+    if v.ask.is_some() {
+        text(dc, v.fonts[F_INPUT], c_accent(), RECT { left: p(22), top: mid - p(14), right: p(52), bottom: mid + p(14) }, "?", DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    } else {
+        let (glyph, gc) = if v.run { ("\u{E756}", c_accent()) } else { ("\u{E721}", c_dim()) }; // Run mode: a prompt, not a magnifier
+        text(dc, v.fonts[F_ICON], gc, RECT { left: p(22), top: mid - p(14), right: p(52), bottom: mid + p(14) }, glyph, DT_SINGLELINE | DT_VCENTER);
+    }
     let area = RECT { left: p(58), top: mid - p(18), right: w - p(24), bottom: mid + p(18) };
     let shown = String::from_utf16_lossy(&v.text);
     if v.text.is_empty() {
-        let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站", es: "Escribe un programa, carpeta, documento o sitio web", de: "Programm, Ordner, Dokument oder Website eingeben", fr: "Saisissez le nom d’un programme, dossier, document ou site web", tr: "Program, klasör, belge veya web sitesi yaz", tw: "輸入程式、資料夾、文件或網站", ko: "프로그램, 폴더, 문서 또는 웹사이트 입력") } else { winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店", es: "Archivos, apps, comandos  ·  «mods» abre la tienda de mods", de: "Dateien, Apps, Befehle  ·  mods öffnet den Mod-Store", fr: "Fichiers, applications, commandes · « mods » ouvre la boutique de mods", tr: "Dosyalar, uygulamalar, komutlar · mod mağazası için mods yaz", tw: "檔案、應用程式、命令  ·  輸入 mods 開啟模組商店", ko: "파일, 앱, 명령어 · mods 입력 시 모드 스토어 열기") };
+        let hint = if v.ask.is_some() { winrust_common::t!("Вопрос об этой области", "Ask about this region", id: "Tulis pertanyaan tentang area ini") } else if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站", es: "Escribe un programa, carpeta, documento o sitio web", de: "Programm, Ordner, Dokument oder Website eingeben", fr: "Saisissez le nom d’un programme, dossier, document ou site web", tr: "Program, klasör, belge veya web sitesi yaz", tw: "輸入程式、資料夾、文件或網站", ko: "프로그램, 폴더, 문서 또는 웹사이트 입력") } else { winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店", es: "Archivos, apps, comandos  ·  «mods» abre la tienda de mods", de: "Dateien, Apps, Befehle  ·  mods öffnet den Mod-Store", fr: "Fichiers, applications, commandes · « mods » ouvre la boutique de mods", tr: "Dosyalar, uygulamalar, komutlar · mod mağazası için mods yaz", tw: "檔案、應用程式、命令  ·  輸入 mods 開啟模組商店", ko: "파일, 앱, 명령어 · mods 입력 시 모드 스토어 열기") };
         text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
     } else {
         let mut size: SIZE = zeroed();
@@ -2327,6 +2798,27 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
 
     if !v.text.is_empty() || v.purge.is_some() || nrows > 0 {
         fill(dc, p(PAD + 6), p(INPUT_H) - 1, w - p(PAD + 6), p(INPUT_H), c_border()); // separator
+    }
+    if let Some((bmp, tw, th, iw, ih, chip, name)) = &v.ask {
+        // the capture itself, fitted (never cropped, never upscaled
+        // past the band), with its size chip beside it
+        let (x, y) = (p(PAD + 16), p(INPUT_H) + p(10));
+        let mem = CreateCompatibleDC(dc);
+        let old = SelectObject(mem, *bmp as _);
+        SetStretchBltMode(dc, HALFTONE);
+        StretchBlt(dc, x, y, p(*tw), p(*th), mem, 0, 0, *iw, *ih, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteDC(mem);
+        let pen = CreatePen(PS_SOLID, 1, rgb(c_border()));
+        let old_pen = SelectObject(dc, pen);
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, x, y, x + p(*tw), y + p(*th));
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
+        let tx = p(PAD + 16 + 118);
+        text(dc, v.fonts[F_NAME], c_text(), RECT { left: tx, top: y + p(2), right: w - p(PAD + 14), bottom: y + p(24) }, chip, DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(dc, v.fonts[F_PATH], c_dim(), RECT { left: tx, top: y + p(26), right: w - p(PAD + 14), bottom: y + p(44) }, name, DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     if let Some(pv) = &v.purge {
         return draw_purge(dc, w, v, pv);
@@ -2359,6 +2851,8 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         RECT { left: p(PAD + 16), top: foot_y + p(4), right: w - p(PAD + 14), bottom: foot_y + p(FOOT_H) },
         &if v.run {
             winrust_common::t!("{21B5} выполнить     Ctrl+Shift+{21B5} от администратора     Tab дополнить     Esc закрыть", "\u{21B5} run     Ctrl+Shift+\u{21B5} as administrator     Tab complete     Esc close", ja: "{21B5} 実行     Ctrl+Shift+{21B5} 管理者として実行     Tab 補完     Esc 閉じる", pt: "{21B5} executar     Ctrl+Shift+{21B5} como administrador     Tab completar     Esc fechar", zh: "↵ 运行     Ctrl+Shift+↵ 以管理员身份运行     Tab 补全     Esc 关闭", es: "\u{21B5} ejecutar     Ctrl+Shift+\u{21B5} como administrador     Tab completar     Esc cerrar", de: "↵ ausführen     Strg+Umschalt+↵ als Administrator     Tab vervollständigen     Esc schließen", fr: "↵ exécuter     Ctrl+Shift+↵ en tant qu’administrateur     Tab compléter     Esc fermer", tr: "↵ çalıştır     Ctrl+Shift+↵ yönetici olarak     Tab tamamla     Esc kapat", tw: "↵ 執行     Ctrl+Shift+↵ 以系統管理員身分執行     Tab 自動完成     Esc 關閉").to_string()
+        } else if v.ask.is_some() {
+            winrust_common::t!("\u{2191}\u{2193} выбор     \u{21B5} выполнить     Esc выбросить снимок", "\u{2191}\u{2193} select     \u{21B5} do it     Esc discard the capture", id: "\u{2191}\u{2193} pilih     \u{21B5} jalankan     Esc buang tangkapan").to_string()
         } else if v.renaming {
             winrust_common::t!("Новое имя     ↵ переименовать     Esc отмена", "Type the new name     \u{21B5} rename     Esc cancel", ja: "新しい名前     ↵ 名前の変更     Esc キャンセル", pt: "Novo nome     ↵ renomear     Esc cancelar", zh: "新名称     ↵ 重命名     Esc 取消", es: "Escribe el nombre nuevo     \u{21B5} cambiar nombre     Esc cancelar", de: "Neuen Namen eingeben     ↵ umbenennen     Esc abbrechen", fr: "Saisissez le nouveau nom     ↵ renommer     Esc annuler", tr: "Yeni adı yaz     ↵ yeniden adlandır     Esc iptal", tw: "輸入新名稱     ↵ 重新命名     Esc 取消").to_string()
         } else {

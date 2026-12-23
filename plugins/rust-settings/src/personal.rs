@@ -501,6 +501,10 @@ fn restore_personal(text: &str) -> bool {
 }
 
 pub(super) fn toggle(id: u8) {
+    if matches!(id, 212 | 215) {
+        free_toggle(id);
+        return;
+    }
     if matches!(id, 130 | 135 | 140 | 144 | 146 | 147 | 148) {
         pet_toggle(id);
         return;
@@ -511,6 +515,15 @@ pub(super) fn toggle(id: u8) {
     }
     if matches!(id, 170 | 175 | 179 | 184) {
         dock_widget_toggle(id);
+        return;
+    }
+    if matches!(id, 230..=233) {
+        // a mood applies whole; clicking the active one re-applies it
+        apply_mood(MoodProfile::ALL[(id - 230) as usize]);
+        return;
+    }
+    if matches!(id, 240..=249) {
+        dock_tile_toggle(id);
         return;
     }
     match id {
@@ -837,6 +850,39 @@ fn island_click_names() -> [&'static str; 3] {
     ]
 }
 
+// Row ids 250..=253 are the island HUD and recorder rows: who shows the
+// volume/brightness HUD (`island-hud`, common::hud) and the shape of a
+// recording (`island-record-*`, common::record). Both live in
+// personal.txt, where the topbar reads them; the choice lists stay inside
+// the clamps the topbar's parsers apply, and each list carries the
+// parser's default, so an untouched desktop reads back exactly.
+const HUD_VALUES: [&str; 3] = ["auto", "island", "system"];
+const RECORD_FPS: [u32; 6] = [5, 10, 15, 20, 24, 30];
+const RECORD_WIDTHS: [u32; 7] = [640, 854, 1280, 1600, 1920, 2560, 3840];
+const RECORD_QUALITIES: [u32; 6] = [40, 55, 70, 80, 90, 95];
+
+fn personal_text() -> String {
+    personal_path().map(|p| read_bounded(&p)).unwrap_or_default()
+}
+
+fn hud_mode() -> winrust_common::hud::HudMode {
+    winrust_common::hud::parse_hud_mode(&personal_text())
+}
+
+fn record_cfg() -> winrust_common::record::RecordConfig {
+    winrust_common::record::parse_record_config(&personal_text())
+}
+
+/// Who shows the volume/brightness HUD (`island-hud` auto/island/system,
+/// in `HUD_VALUES` order).
+fn island_hud_names() -> [&'static str; 3] {
+    [
+        t!("Авто (без двойного HUD)", "Auto (no double HUD)", ja: "自動（二重表示なし）", pt: "Automático (sem HUD duplo)", zh: "自动（避免双重提示）", cs: "Automaticky (bez dvojího HUD)", es: "Automático (sin HUD doble)", de: "Automatisch (kein doppeltes HUD)", fr: "Automatique (pas de double HUD)", tr: "Otomatik (çift HUD yok)", tw: "自動（避免雙重提示）", ko: "자동(중복 HUD 없음)", id: "Otomatis (tanpa HUD ganda)"),
+        t!("Всегда остров", "Island always", ja: "常にアイランド", pt: "Sempre a ilha", zh: "始终灵动岛", cs: "Vždy ostrov", es: "Siempre la isla", de: "Immer die Insel", fr: "Toujours l'île", tr: "Her zaman ada", tw: "始終靈動島", ko: "항상 아일랜드", id: "Selalu island"),
+        t!("Всегда Windows", "Windows always", ja: "常に Windows", pt: "Sempre o Windows", zh: "始终 Windows", cs: "Vždy Windows", es: "Siempre Windows", de: "Immer Windows", fr: "Toujours Windows", tr: "Her zaman Windows", tw: "始終 Windows", ko: "항상 Windows", id: "Selalu Windows"),
+    ]
+}
+
 /// A card's outline (`desk.<name>` shape 0..=3).
 fn widget_shape_names() -> [&'static str; 4] {
     [
@@ -857,6 +903,9 @@ fn position_names() -> [&'static str; 4] {
 }
 
 pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
+    if matches!(id, 210..=216) {
+        return free_choices(id);
+    }
     if matches!(id, 131..=134 | 141..=143 | 145 | 149 | 156 | 157) {
         return pet_choices(id);
     }
@@ -934,6 +983,17 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
         ),
         113 => (island_maximized_names().iter().map(|s| s.to_string()).collect(), Some(cfg.island_maximized.min(2) as usize)),
         114 => (island_click_names().iter().map(|s| s.to_string()).collect(), Some(cfg.island_click.min(2) as usize)),
+        250 => (
+            island_hud_names().iter().map(|s| s.to_string()).collect(),
+            Some(match hud_mode() {
+                winrust_common::hud::HudMode::Auto => 0,
+                winrust_common::hud::HudMode::Island => 1,
+                winrust_common::hud::HudMode::System => 2,
+            }),
+        ),
+        251 => (RECORD_FPS.iter().map(|v| format!("{v} fps")).collect(), RECORD_FPS.iter().position(|v| *v == record_cfg().fps)),
+        252 => (RECORD_WIDTHS.iter().map(|v| format!("{v} px")).collect(), RECORD_WIDTHS.iter().position(|v| *v == record_cfg().max_width)),
+        253 => (RECORD_QUALITIES.iter().map(|v| format!("{v} %")).collect(), RECORD_QUALITIES.iter().position(|v| *v == record_cfg().quality)),
         120 => (DOCK_SCALES.iter().map(|v| format!("{v} %")).collect(), DOCK_SCALES.iter().position(|v| *v == cfg.dock_max_scale_pct)),
         121 => (DOCK_RADII.iter().map(|v| format!("{v} px")).collect(), DOCK_RADII.iter().position(|v| *v == cfg.dock_radius_px)),
         122 => (indicator_names().iter().map(|s| s.to_string()).collect(), Some(indicator_value().min(3) as usize)),
@@ -942,6 +1002,10 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
 }
 
 pub(super) fn choose(id: u8, i: usize) {
+    if matches!(id, 210..=216) {
+        free_choose(id, i);
+        return;
+    }
     if matches!(id, 131..=134 | 141..=143 | 145 | 149 | 156 | 157) {
         pet_choose(id, i);
         return;
@@ -1042,6 +1106,26 @@ pub(super) fn choose(id: u8, i: usize) {
                 _ => return,
             }
             write_desk(&states);
+        }
+        250 => {
+            if let Some(v) = HUD_VALUES.get(i) {
+                write_personal(&[("island-hud", v.to_string())]);
+            }
+        }
+        251 => {
+            if let Some(v) = RECORD_FPS.get(i) {
+                write_personal(&[("island-record-fps", v.to_string())]);
+            }
+        }
+        252 => {
+            if let Some(v) = RECORD_WIDTHS.get(i) {
+                write_personal(&[("island-record-width", v.to_string())]);
+            }
+        }
+        253 => {
+            if let Some(v) = RECORD_QUALITIES.get(i) {
+                write_personal(&[("island-record-quality", v.to_string())]);
+            }
         }
         120 => {
             if let Some(v) = DOCK_SCALES.get(i) {
@@ -1876,11 +1960,276 @@ fn dock_widget_choose(id: u8, i: usize) {
     ping();
 }
 
+// ---------------------------------------------------------------- free widgets
+//
+// The free-form desktop widgets (`winrust_common::widgetfree::Layout`):
+// any kind, anywhere, any tilt. Their lines live in topbar-widgets.txt
+// beside the fixed cards' choices — the file the topbar re-reads once a
+// second — so adding, listing and removing one here is writing those
+// `free=` lines and nothing else. Row ids 210..=216 are this section's.
+
+use winrust_common::widgetfree::{ClockStyle as FreeClock, Kind as FreeKind, Layout as FreeLayout, CLOCK_STYLES as FREE_CLOCKS, KINDS as FREE_KINDS};
+
+/// The arrangement as saved, from the whole widgets file (the parser
+/// ignores every line that is not a free widget's).
+fn free_layout() -> FreeLayout {
+    widgets_path().map(|p| FreeLayout::parse(&read_bounded(&p))).unwrap_or_default()
+}
+
+/// The widgets file with its free-widget lines replaced by `layout`'s,
+/// every other line — fixed cards, choices, unknown keys — untouched.
+fn merge_free_lines(text: &str, layout: &FreeLayout) -> String {
+    let mut out: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let key = l.split_once('=').map(|(k, _)| k.trim());
+            !matches!(key, Some("free" | "free-look" | "free-photo" | "free-snap" | "free-grid"))
+        })
+        .collect();
+    let free = layout.text();
+    out.extend(free.lines());
+    out.join("\n") + "\n"
+}
+
+/// Writes the arrangement atomically and reads it back: success means
+/// the topbar will parse exactly this layout from the file.
+fn write_free_layout(layout: &FreeLayout) -> bool {
+    use std::io::Write;
+    let Some(path) = widgets_path() else { return false };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = merge_free_lines(&read_bounded(&path), layout);
+    let tmp = path.with_extension("txt.tmp");
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_err() || std::fs::rename(&tmp, &path).is_err() || FreeLayout::parse(&read_bounded(&path)) != *layout {
+        let _ = std::fs::remove_file(&tmp);
+        look::write_denied_note();
+        return false;
+    }
+    winrust_common::style::broadcast(); // the topbar syncs the windows at once
+    true
+}
+
+/// Which free widget the rows below act on (`free-widget-sel` in
+/// personal.txt; the first widget when the saved one is gone).
+fn free_selected(layout: &FreeLayout) -> Option<u32> {
+    let saved = personal_path()
+        .map(|p| read_bounded(&p))
+        .and_then(|text| {
+            text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "free-widget-sel").and_then(|(_, v)| v.trim().parse::<u32>().ok())
+        })
+        .filter(|id| layout.widgets.iter().any(|w| w.id == *id));
+    saved.or_else(|| layout.widgets.first().map(|w| w.id))
+}
+
+fn free_select(id: u32) {
+    write_personal(&[("free-widget-sel", id.to_string())]);
+}
+
+fn free_kind_name(kind: FreeKind) -> &'static str {
+    match kind {
+        FreeKind::Clock => t!("Часы", "Clock", ja: "時計", pt: "Relógio", zh: "时钟", cs: "Hodiny", es: "Reloj", de: "Uhr", fr: "Horloge", tr: "Saat", tw: "時鐘", ko: "시계", id: "Jam"),
+        FreeKind::Calendar => t!("Календарь", "Calendar", ja: "カレンダー", pt: "Calendário", zh: "日历", cs: "Kalendář", es: "Calendario", de: "Kalender", fr: "Calendrier", tr: "Takvim", tw: "行事曆", ko: "달력", id: "Kalender"),
+        FreeKind::Weather => t!("Погода", "Weather", ja: "天気", pt: "Tempo", zh: "天气", cs: "Počasí", es: "Tiempo", de: "Wetter", fr: "Météo", tr: "Hava durumu", tw: "天氣", ko: "날씨", id: "Cuaca"),
+        FreeKind::Note => t!("Заметка", "Note", ja: "メモ", pt: "Nota", zh: "便签", cs: "Poznámka", es: "Nota", de: "Notiz", fr: "Note", tr: "Not", tw: "便條", ko: "메모", id: "Catatan"),
+        FreeKind::System => t!("Процессор и память", "CPU and memory", ja: "CPU とメモリ", pt: "CPU e memória", zh: "CPU 与内存", cs: "CPU a paměť", es: "CPU y memoria", de: "CPU und Speicher", fr: "CPU et mémoire", tr: "CPU ve bellek", tw: "CPU 與記憶體", ko: "CPU와 메모리", id: "CPU dan memori"),
+        FreeKind::Disk => t!("Диск", "Disk", ja: "ディスク", pt: "Disco", zh: "磁盘", cs: "Disk", es: "Disco", de: "Datenträger", fr: "Disque", tr: "Disk", tw: "磁碟", ko: "디스크", id: "Disk"),
+        FreeKind::Network => t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", cs: "Síť", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크", id: "Jaringan"),
+        FreeKind::Music => t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악", id: "Musik"),
+        FreeKind::Lyrics => t!("Текст песни", "Lyrics", ja: "歌詞", pt: "Letra", zh: "歌词", cs: "Text písně", es: "Letra", de: "Liedtext", fr: "Paroles", tr: "Şarkı sözü", tw: "歌詞", ko: "가사", id: "Lirik"),
+        FreeKind::Photo => t!("Фото", "Photos", ja: "写真", pt: "Fotos", zh: "照片", cs: "Fotky", es: "Fotos", de: "Fotos", fr: "Photos", tr: "Fotoğraflar", tw: "照片", ko: "사진", id: "Foto"),
+        FreeKind::Agenda => t!("Расписание", "Agenda", ja: "予定", pt: "Agenda", zh: "日程", cs: "Program", es: "Agenda", de: "Termine", fr: "Agenda", tr: "Ajanda", tw: "行程", ko: "일정", id: "Agenda"),
+        FreeKind::Countdown => t!("Обратный отсчёт", "Countdown", ja: "カウントダウン", pt: "Contagem regressiva", zh: "倒计时", cs: "Odpočet", es: "Cuenta atrás", de: "Countdown", fr: "Compte à rebours", tr: "Geri sayım", tw: "倒數計時", ko: "카운트다운", id: "Hitung mundur"),
+    }
+}
+
+fn free_clock_name(style: FreeClock) -> &'static str {
+    match style {
+        FreeClock::AnalogClassic => t!("Аналоговые, классика", "Analog, classic", ja: "アナログ、クラシック", pt: "Analógico, clássico", zh: "模拟，经典", cs: "Analogové, klasické", es: "Analógico, clásico", de: "Analog, klassisch", fr: "Analogique, classique", tr: "Analog, klasik", tw: "類比，經典", ko: "아날로그, 클래식", id: "Analog, klasik"),
+        FreeClock::AnalogMinimal => t!("Аналоговые, минимум", "Analog, minimal", ja: "アナログ、ミニマル", pt: "Analógico, mínimo", zh: "模拟，极简", cs: "Analogové, minimální", es: "Analógico, mínimo", de: "Analog, minimal", fr: "Analogique, minimal", tr: "Analog, minimal", tw: "類比，極簡", ko: "아날로그, 미니멀", id: "Analog, minimal"),
+        FreeClock::AnalogDots => t!("Аналоговые, точки", "Analog, dots", ja: "アナログ、ドット", pt: "Analógico, pontos", zh: "模拟，圆点", cs: "Analogové, tečky", es: "Analógico, puntos", de: "Analog, Punkte", fr: "Analogique, points", tr: "Analog, noktalar", tw: "類比，圓點", ko: "아날로그, 점", id: "Analog, titik"),
+        FreeClock::AnalogRoman => t!("Аналоговые, римские", "Analog, Roman", ja: "アナログ、ローマ数字", pt: "Analógico, romano", zh: "模拟，罗马数字", cs: "Analogové, římské", es: "Analógico, romano", de: "Analog, römisch", fr: "Analogique, romain", tr: "Analog, Roma", tw: "類比，羅馬數字", ko: "아날로그, 로마 숫자", id: "Analog, Romawi"),
+        FreeClock::Digital => t!("Цифровые", "Digital", ja: "デジタル", pt: "Digital", zh: "数字", cs: "Digitální", es: "Digital", de: "Digital", fr: "Numérique", tr: "Dijital", tw: "數位", ko: "디지털", id: "Digital"),
+        FreeClock::DigitalSeconds => t!("Цифровые с секундами", "Digital with seconds", ja: "秒付きデジタル", pt: "Digital com segundos", zh: "带秒数字", cs: "Digitální se sekundami", es: "Digital con segundos", de: "Digital mit Sekunden", fr: "Numérique avec secondes", tr: "Saniyeli dijital", tw: "帶秒數位", ko: "초 표시 디지털", id: "Digital dengan detik"),
+        FreeClock::Word => t!("Словами", "In words", ja: "言葉で", pt: "Por extenso", zh: "文字时钟", cs: "Slovy", es: "En palabras", de: "In Worten", fr: "En toutes lettres", tr: "Yazıyla", tw: "文字時鐘", ko: "말로", id: "Dengan kata"),
+        FreeClock::Flip => t!("Перекидные", "Flip", ja: "フリップ", pt: "Flip", zh: "翻页", cs: "Překlápěcí", es: "Flip", de: "Flip", fr: "Flip", tr: "Flip", tw: "翻頁", ko: "플립", id: "Flip"),
+        FreeClock::Minimal => t!("Минимум", "Minimal", ja: "ミニマル", pt: "Mínimo", zh: "极简", cs: "Minimální", es: "Mínimo", de: "Minimal", fr: "Minimal", tr: "Minimal", tw: "極簡", ko: "미니멀", id: "Minimal"),
+        FreeClock::Retro => t!("Ретро", "Retro", ja: "レトロ", pt: "Retrô", zh: "复古", cs: "Retro", es: "Retro", de: "Retro", fr: "Rétro", tr: "Retro", tw: "復古", ko: "레트로", id: "Retro"),
+    }
+}
+
+/// "Clock #3" — the list entry of one widget, numbered so two of a kind
+/// stay tellable apart.
+fn free_widget_label(w: &winrust_common::widgetfree::Free) -> String {
+    format!("{} #{}", free_kind_name(w.kind), w.id)
+}
+
+const FREE_PHOTO_MINS: [u16; 6] = [0, 1, 5, 15, 30, 60];
+
+fn free_photo_name(mins: u16) -> String {
+    if mins == 0 {
+        t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关", cs: "Vypnuto", es: "Apagado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關", ko: "끔", id: "Mati").to_string()
+    } else {
+        tf!("Каждые {} мин", "Every {} min", ja: "{}分ごと", pt: "A cada {} min", zh: "每 {} 分钟", cs: "Každých {} min", es: "Cada {} min", de: "Alle {} Min.", fr: "Toutes les {} min", tr: "{} dakikada bir", tw: "每 {} 分鐘", ko: "{}분마다", id: "Setiap {} menit", mins)
+    }
+}
+
+/// Add / list / remove rows for the Widgets page, plus the picked
+/// widget's switch, clock face, photo timer and the snap switch.
+fn free_rows() -> Vec<Row> {
+    let layout = free_layout();
+    let sel = free_selected(&layout);
+    let picked = sel.and_then(|id| layout.widgets.iter().find(|w| w.id == id));
+    let count = tf!("Всего: {}", "{} in all", ja: "全部で{}", pt: "{} no total", zh: "共 {} 个", cs: "Celkem {}", es: "{} en total", de: "{} insgesamt", fr: "{} en tout", tr: "Toplam {}", tw: "共 {} 個", ko: "모두 {}", id: "{} semuanya", layout.widgets.len());
+    vec![
+        Row::Header(t!("Свободные виджеты", "Free widgets", ja: "フリーウィジェット", pt: "Widgets livres", zh: "自由小组件", cs: "Volné widgety", es: "Widgets libres", de: "Freie Widgets", fr: "Widgets libres", tr: "Serbest widget'lar", tw: "自由小工具", ko: "자유 위젯", id: "Widget bebas").into()),
+        Row::Note(t!("Любой виджет в любом месте рабочего стола: добавьте, затем перетащите его (сначала снимите закрепление в его меню).", "Any widget anywhere on the desktop: add one, then drag it (unlock it in its own menu first).", ja: "デスクトップのどこにでも置けるウィジェットです。追加してからドラッグしてください（先にメニューで固定を外します）。", pt: "Qualquer widget em qualquer lugar da área de trabalho: adicione e arraste (desbloqueie no menu dele primeiro).", zh: "桌面任意位置的小组件：添加后拖动它（先在它的菜单中解锁）。", cs: "Jakýkoli widget kdekoli na ploše: přidejte ho a přetáhněte (nejdřív ho odemkněte v jeho nabídce).", es: "Cualquier widget en cualquier lugar del escritorio: añádelo y arrástralo (desbloquéalo antes en su menú).", de: "Jedes Widget überall auf dem Desktop: hinzufügen, dann ziehen (zuerst in seinem Menü entsperren).", fr: "N'importe quel widget n'importe où sur le bureau : ajoutez-le, puis déplacez-le (déverrouillez-le d'abord dans son menu).", tr: "Masaüstünde her yerde her widget: ekleyin, sonra sürükleyin (önce kendi menüsünden kilidini açın).", tw: "桌面任意位置的小工具：加入後拖曳它（先在它的選單中解鎖）。", ko: "바탕 화면 어디에나 위젯을 둘 수 있습니다. 추가한 뒤 끌어 옮기세요(먼저 해당 메뉴에서 잠금을 해제하세요).", id: "Widget apa pun di mana pun di desktop: tambahkan, lalu seret (buka kuncinya dulu di menunya).").into()),
+        Row::Cycle(
+            t!("Добавить виджет", "Add a widget", ja: "ウィジェットを追加", pt: "Adicionar um widget", zh: "添加小组件", cs: "Přidat widget", es: "Añadir un widget", de: "Widget hinzufügen", fr: "Ajouter un widget", tr: "Widget ekle", tw: "加入小工具", ko: "위젯 추가", id: "Tambah widget").into(),
+            count,
+            Op::Personal(210),
+        ),
+        Row::Cycle(
+            t!("Виджет", "Widget", ja: "ウィジェット", pt: "Widget", zh: "小组件", cs: "Widget", es: "Widget", de: "Widget", fr: "Widget", tr: "Widget", tw: "小工具", ko: "위젯", id: "Widget").into(),
+            picked.map(free_widget_label).unwrap_or_default(),
+            Op::Personal(211),
+        ),
+        Row::Switch(
+            t!("Показывать этот виджет", "Show this widget", ja: "このウィジェットを表示", pt: "Mostrar este widget", zh: "显示此小组件", cs: "Zobrazit tento widget", es: "Mostrar este widget", de: "Dieses Widget zeigen", fr: "Afficher ce widget", tr: "Bu widget'ı göster", tw: "顯示此小工具", ko: "이 위젯 표시", id: "Tampilkan widget ini").into(),
+            picked.map(|w| w.on),
+            Op::Personal(212),
+        ),
+        Row::Cycle(
+            t!("Убрать этот виджет", "Remove this widget", ja: "このウィジェットを削除", pt: "Remover este widget", zh: "移除此小组件", cs: "Odebrat tento widget", es: "Quitar este widget", de: "Dieses Widget entfernen", fr: "Retirer ce widget", tr: "Bu widget'ı kaldır", tw: "移除此小工具", ko: "이 위젯 제거", id: "Hapus widget ini").into(),
+            String::new(),
+            Op::Personal(213),
+        ),
+        Row::Cycle(
+            t!("Циферблат часов", "Clock face", ja: "時計の文字盤", pt: "Mostrador do relógio", zh: "时钟表盘", cs: "Ciferník hodin", es: "Esfera del reloj", de: "Zifferblatt", fr: "Cadran de l'horloge", tr: "Saat kadranı", tw: "時鐘錶盤", ko: "시계 문자판", id: "Tampilan jam").into(),
+            picked.filter(|w| w.kind == FreeKind::Clock).map(|w| free_clock_name(w.clock).to_string()).unwrap_or_default(),
+            Op::Personal(214),
+        ),
+        Row::Switch(
+            t!("Прилипание к сетке при перетаскивании", "Snap to a grid while dragging", ja: "ドラッグ時にグリッドへ吸着", pt: "Encaixar na grelha ao arrastar", zh: "拖动时吸附到网格", cs: "Přichytávat k mřížce při tažení", es: "Ajustar a la cuadrícula al arrastrar", de: "Beim Ziehen am Raster einrasten", fr: "Aligner sur la grille en déplaçant", tr: "Sürüklerken ızgaraya yapış", tw: "拖曳時吸附到格線", ko: "끌 때 격자에 맞추기", id: "Menempel ke kisi saat diseret").into(),
+            Some(layout.snap),
+            Op::Personal(215),
+        ),
+        Row::Cycle(
+            t!("Смена фото по таймеру", "Change photo on a timer", ja: "タイマーで写真を切り替え", pt: "Trocar a foto por temporizador", zh: "定时更换照片", cs: "Měnit fotku podle časovače", es: "Cambiar la foto con temporizador", de: "Foto per Timer wechseln", fr: "Changer de photo sur minuterie", tr: "Fotoğrafı zamanlayıcıyla değiştir", tw: "定時更換照片", ko: "타이머로 사진 바꾸기", id: "Ganti foto dengan pengatur waktu").into(),
+            picked.filter(|w| w.kind == FreeKind::Photo).map(|w| free_photo_name(w.photo_mins)).unwrap_or_default(),
+            Op::Personal(216),
+        ),
+    ]
+}
+
+fn free_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
+    let layout = free_layout();
+    let sel = free_selected(&layout);
+    let picked = sel.and_then(|id| layout.widgets.iter().find(|w| w.id == id));
+    Some(match id {
+        210 => (FREE_KINDS.iter().map(|k| free_kind_name(*k).to_string()).collect(), None),
+        211 => (
+            layout.widgets.iter().map(free_widget_label).collect(),
+            sel.and_then(|id| layout.widgets.iter().position(|w| w.id == id)),
+        ),
+        213 => (
+            vec![
+                t!("Оставить", "Keep it", ja: "残す", pt: "Manter", zh: "保留", cs: "Ponechat", es: "Conservar", de: "Behalten", fr: "Le garder", tr: "Kalsın", tw: "保留", ko: "유지", id: "Biarkan").to_string(),
+                t!("Убрать", "Remove", ja: "削除", pt: "Remover", zh: "移除", cs: "Odebrat", es: "Quitar", de: "Entfernen", fr: "Retirer", tr: "Kaldır", tw: "移除", ko: "제거", id: "Hapus").to_string(),
+            ],
+            Some(0),
+        ),
+        214 => (
+            FREE_CLOCKS.iter().map(|c| free_clock_name(*c).to_string()).collect(),
+            picked.map(|w| FREE_CLOCKS.iter().position(|c| *c == w.clock).unwrap_or(0)),
+        ),
+        216 => (
+            FREE_PHOTO_MINS.iter().map(|m| free_photo_name(*m)).collect(),
+            picked.and_then(|w| FREE_PHOTO_MINS.iter().position(|m| *m == w.photo_mins)),
+        ),
+        _ => return None,
+    })
+}
+
+fn free_choose(id: u8, i: usize) {
+    let mut layout = free_layout();
+    match id {
+        210 => {
+            // the kind picker adds at once and picks the new widget, so
+            // the rows below already act on it
+            let Some(kind) = FREE_KINDS.get(i).copied() else { return };
+            let Some(new_id) = layout.add(kind) else { return }; // at the cap: nothing added, nothing promised
+            if write_free_layout(&layout) {
+                free_select(new_id);
+            }
+        }
+        211 => {
+            if let Some(w) = layout.widgets.get(i) {
+                free_select(w.id);
+            }
+        }
+        213 => {
+            if i == 1 {
+                if let Some(sel) = free_selected(&layout) {
+                    layout.remove(sel);
+                    if write_free_layout(&layout) {
+                        if let Some(first) = layout.widgets.first() {
+                            free_select(first.id);
+                        }
+                    }
+                }
+            }
+        }
+        214 => {
+            let Some(style) = FREE_CLOCKS.get(i).copied() else { return };
+            if let Some(sel) = free_selected(&layout) {
+                if let Some(w) = layout.widgets.iter_mut().find(|w| w.id == sel && w.kind == FreeKind::Clock) {
+                    w.clock = style;
+                    write_free_layout(&layout);
+                }
+            }
+        }
+        216 => {
+            let Some(mins) = FREE_PHOTO_MINS.get(i).copied() else { return };
+            if let Some(sel) = free_selected(&layout) {
+                if let Some(w) = layout.widgets.iter_mut().find(|w| w.id == sel && w.kind == FreeKind::Photo) {
+                    w.photo_mins = mins; // 0 = off, the still card it was
+                    write_free_layout(&layout);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn free_toggle(id: u8) {
+    let mut layout = free_layout();
+    match id {
+        212 => {
+            if let Some(sel) = free_selected(&layout) {
+                if let Some(w) = layout.widgets.iter_mut().find(|w| w.id == sel) {
+                    w.on = !w.on;
+                    write_free_layout(&layout);
+                }
+            }
+        }
+        215 => {
+            layout.snap = !layout.snap;
+            write_free_layout(&layout);
+        }
+        _ => {}
+    }
+}
+
 /// Countdown, habit and wallpaper-glow rows for the Widgets page.
 fn dock_widget_rows() -> Vec<Row> {
     let cfg = dock_cfg();
     let cd = cfg.countdowns.get(cfg.countdown_sel);
-    vec![
+    let mut rows = vec![
         Row::Header(t!("Виджеты дока", "Dock widgets", ja: "Dock ウィジェット", pt: "Widgets do dock", zh: "Dock 小组件", cs: "Widgety docku", es: "Widgets del dock", de: "Dock-Widgets", fr: "Widgets du dock", tr: "Dock widget'ları", tw: "Dock 小工具", ko: "Dock 위젯").into()),
         Row::Switch(
             t!("Обратный отсчёт в доке", "Countdown in the dock", ja: "Dock のカウントダウン", pt: "Contagem no dock", zh: "Dock 中的倒计时", cs: "Odpočet v docku", es: "Cuenta atrás en el dock", de: "Countdown im Dock", fr: "Compte à rebours dans le dock", tr: "Dock'ta geri sayım", tw: "Dock 中的倒數", ko: "Dock 카운트다운").into(),
@@ -2003,7 +2352,53 @@ fn dock_widget_rows() -> Vec<Row> {
             cfg.wallpaper_dir.clone(),
             Op::Personal(193),
         ),
-    ]
+    ];
+    rows.extend(tile_picker_rows(&cfg));
+    rows
+}
+
+// ---------------------------------------------------------------- morph tile picker
+//
+// Row ids 240..=249 are this section's: one switch per morph tile, for
+// the profile picked above (row 187). Toggling writes `dock-profiles`
+// through the same dock config the morph bar reads; the last tile of a
+// profile stays on, so a profile never paints an empty bar.
+
+fn tile_name(tile: winrust_common::dock_widgets::Tile) -> &'static str {
+    use winrust_common::dock_widgets::Tile;
+    match tile {
+        Tile::Music => t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악", id: "Musik"),
+        Tile::Drink => t!("Вода", "Drink water", ja: "水を飲む", pt: "Beber água", zh: "喝水", cs: "Napít se", es: "Beber agua", de: "Wasser trinken", fr: "Boire de l'eau", tr: "Su iç", tw: "喝水", ko: "물 마시기", id: "Minum air"),
+        Tile::Ring => t!("Кольцо дня", "Day ring", ja: "1日のリング", pt: "Anel do dia", zh: "今日圆环", cs: "Kruh dne", es: "Anillo del día", de: "Tagesring", fr: "Anneau du jour", tr: "Gün halkası", tw: "今日圓環", ko: "하루 링", id: "Cincin hari"),
+        Tile::Weather => t!("Погода", "Weather", ja: "天気", pt: "Tempo", zh: "天气", cs: "Počasí", es: "Tiempo", de: "Wetter", fr: "Météo", tr: "Hava durumu", tw: "天氣", ko: "날씨", id: "Cuaca"),
+        Tile::Clock => t!("Часы", "Clock", ja: "時計", pt: "Relógio", zh: "时钟", cs: "Hodiny", es: "Reloj", de: "Uhr", fr: "Horloge", tr: "Saat", tw: "時鐘", ko: "시계", id: "Jam"),
+        Tile::Volume => t!("Громкость", "Volume", ja: "音量", pt: "Volume", zh: "音量", cs: "Hlasitost", es: "Volumen", de: "Lautstärke", fr: "Volume", tr: "Ses", tw: "音量", ko: "볼륨", id: "Volume"),
+        Tile::Counter => t!("Счётчик", "Counter", ja: "カウンター", pt: "Contador", zh: "计数器", cs: "Počítadlo", es: "Contador", de: "Zähler", fr: "Compteur", tr: "Sayaç", tw: "計數器", ko: "카운터", id: "Penghitung"),
+        Tile::Countdown => t!("Обратный отсчёт", "Countdown", ja: "カウントダウン", pt: "Contagem regressiva", zh: "倒计时", cs: "Odpočet", es: "Cuenta atrás", de: "Countdown", fr: "Compte à rebours", tr: "Geri sayım", tw: "倒數計時", ko: "카운트다운", id: "Hitung mundur"),
+        Tile::Habit => t!("Привычка", "Habit", ja: "習慣", pt: "Hábito", zh: "习惯", cs: "Návyk", es: "Hábito", de: "Gewohnheit", fr: "Habitude", tr: "Alışkanlık", tw: "習慣", ko: "습관", id: "Kebiasaan"),
+        Tile::Wallpapers => t!("Обои", "Wallpapers", ja: "壁紙", pt: "Papéis de parede", zh: "壁纸", cs: "Tapety", es: "Fondos", de: "Hintergründe", fr: "Fonds d'écran", tr: "Duvar kağıtları", tw: "桌布", ko: "배경화면", id: "Wallpaper"),
+    }
+}
+
+fn tile_picker_rows(cfg: &winrust_common::dock_widgets::DockWidgets) -> Vec<Row> {
+    let profile = cfg.profile();
+    let mut rows = vec![
+        Row::Header(format!("{} · {}", t!("Плитки профиля", "Tiles in profile", ja: "プロファイルのタイル", pt: "Blocos do perfil", zh: "配置文件的磁贴", cs: "Dlaždice profilu", es: "Mosaicos del perfil", de: "Kacheln im Profil", fr: "Tuiles du profil", tr: "Profil kutucukları", tw: "設定檔的磚塊", ko: "프로필 타일", id: "Tile profil"), profile.name)),
+        Row::Note(t!("Плитки выбранного профиля выше; последняя плитка остаётся включённой.", "Tiles of the profile picked above; the last tile stays on.", ja: "上で選んだプロファイルのタイル。最後のタイルはオンのままです。", pt: "Blocos do perfil escolhido acima; o último bloco fica ligado.", zh: "上方所选配置文件的磁贴；最后一个磁贴保持开启。", cs: "Dlaždice profilu vybraného výše; poslední dlaždice zůstává zapnutá.", es: "Mosaicos del perfil elegido arriba; el último mosaico queda activado.", de: "Kacheln des oben gewählten Profils; die letzte Kachel bleibt an.", fr: "Tuiles du profil choisi ci-dessus ; la dernière tuile reste activée.", tr: "Yukarıda seçilen profilin kutucukları; son kutucuk açık kalır.", tw: "上方所選設定檔的磚塊；最後一個磚塊保持開啟。", ko: "위에서 고른 프로필의 타일; 마지막 타일은 켜진 채로 남습니다.", id: "Tile profil yang dipilih di atas; tile terakhir tetap menyala.").into()),
+    ];
+    for (i, tile) in winrust_common::dock_widgets::Tile::ALL.iter().enumerate() {
+        rows.push(Row::Switch(tile_name(*tile).into(), Some(profile.tiles.contains(tile)), Op::Personal(240 + i as u8)));
+    }
+    rows
+}
+
+fn dock_tile_toggle(id: u8) {
+    let mut cfg = dock_cfg();
+    let tile = winrust_common::dock_widgets::Tile::ALL[(id - 240) as usize];
+    let sel = cfg.profile_sel.min(cfg.profiles.len().saturating_sub(1));
+    if cfg.profiles.get_mut(sel).is_some_and(|p| p.toggle_tile(tile)) {
+        write_dock(&cfg);
+    }
 }
 
 /// The pet and focus rows for the Widgets page, in one group each.
@@ -2102,6 +2497,7 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     widgets.extend((80..=87).map(switch));
     widgets.extend(pet_rows());
     widgets.extend(dock_widget_rows());
+    widgets.extend(free_rows());
     widgets.extend([
         head(t!("Настроить виджет", "Customise a widget", ja: "ウィジェットをカスタマイズ", pt: "Personalizar um widget", zh: "自定义小组件", cs: "Přizpůsobit widget", es: "Personalizar un widget", de: "Widget anpassen", fr: "Personnaliser un widget", tr: "Widget'ı özelleştir", tw: "自訂小工具", ko: "위젯 사용자 지정")),
         cycle(t!("Виджет", "Widget", ja: "ウィジェット", pt: "Widget", zh: "小组件", cs: "Widget", es: "Widget", de: "Widget", fr: "Widget", tr: "Widget", tw: "小工具", ko: "위젯"), 88),
@@ -2223,6 +2619,10 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
             Some(island_value(3) == 0),
             Op::Personal(73),
         ),
+        cycle(t!("HUD громкости и яркости", "Volume & brightness HUD", ja: "音量と明るさのHUD", pt: "HUD de volume e brilho", zh: "音量与亮度提示", cs: "HUD hlasitosti a jasu", es: "HUD de volumen y brillo", de: "HUD für Lautstärke und Helligkeit", fr: "HUD du volume et de la luminosité", tr: "Ses ve parlaklık HUD'ı", tw: "音量與亮度提示", ko: "볼륨·밝기 HUD", id: "HUD volume & kecerahan"), 250),
+        cycle(t!("Частота кадров записи", "Recording frame rate", ja: "録画のフレームレート", pt: "Taxa de quadros da gravação", zh: "录制帧率", cs: "Snímková frekvence záznamu", es: "Frecuencia de fotogramas de grabación", de: "Bildrate der Aufnahme", fr: "Fréquence d'images de l'enregistrement", tr: "Kayıt kare hızı", tw: "錄製幀率", ko: "녹화 프레임 속도", id: "Frame rate rekaman"), 251),
+        cycle(t!("Макс. ширина записи", "Recording max width", ja: "録画の最大幅", pt: "Largura máxima da gravação", zh: "录制最大宽度", cs: "Max. šířka záznamu", es: "Ancho máximo de grabación", de: "Max. Breite der Aufnahme", fr: "Largeur max. de l'enregistrement", tr: "Kayıt maks. genişliği", tw: "錄製最大寬度", ko: "녹화 최대 너비", id: "Lebar maks. rekaman"), 252),
+        cycle(t!("Качество записи", "Recording quality", ja: "録画の画質", pt: "Qualidade da gravação", zh: "录制质量", cs: "Kvalita záznamu", es: "Calidad de grabación", de: "Qualität der Aufnahme", fr: "Qualité de l'enregistrement", tr: "Kayıt kalitesi", tw: "錄製品質", ko: "녹화 품질", id: "Kualitas rekaman"), 253),
     ]);
     widgets.extend(tab_rows());
     let material = vec![
@@ -2312,6 +2712,10 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("island-show-transfer", "1"), ("island-show-music", "1"), ("island-show-timer", "1"),
         ("island-show-notes", "1"), ("island-show-system", "1"),
         ("island-priority", "0"), ("island-fullscreen", "0"), ("island-maximized", "0"), ("island-click", "0"),
+        // the HUD owner and the recorder's shape: the parsers' own
+        // defaults, so a template settles them like every island key
+        ("island-hud", "auto"), ("island-record-fps", "15"),
+        ("island-record-width", "1280"), ("island-record-quality", "80"),
         // the tab frame and its quiet extras: off until a template (or the
         // user, after it) turns them on; the order is the full default
         ("island-tabs", "0"), ("island-tab-order", TAB_ORDER_PRESETS[0]),
@@ -2329,6 +2733,14 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("dock-pill-size", "m"), ("dock-display", "all"),
         ("dock-morph", "0"), ("dock-morph-corner", "br"), ("dock-morph-toggle", "click"),
         ("dock-profile-sel", "0"), ("dock-clock-dot", "1"),
+        // the mood surface: a plain template clears the mood, its focus
+        // and its wallpaper playlist, so no half of a mood is left
+        // standing behind a template (the playlist items themselves and
+        // the pet's name/fur/accessory are the user's own and stay)
+        ("mood-profile", ""), ("focus-mode", "0"), ("focus-minutes", "50"),
+        ("game-mode", "0"), ("playlist", "0"), ("playlist-rotation", "30"),
+        ("pet-focus-enabled", "0"), ("pet-focus-sound", "1"),
+        ("night-warm", "0"), ("night-warm-kelvin", "2700"),
         // the retro look: empty means no retro template is applied
         ("retro", ""), ("retro-sky-top", ""), ("retro-sky-bottom", ""),
         ("retro-hill", ""), ("retro-bar-top", ""), ("retro-bar-bottom", ""),
@@ -2800,6 +3212,14 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "island-fullscreen" => cfg.island_fullscreen.to_string(),
         "island-maximized" => cfg.island_maximized.to_string(),
         "island-click" => cfg.island_click.to_string(),
+        "island-hud" => match winrust_common::hud::parse_hud_mode(text) {
+            winrust_common::hud::HudMode::Auto => "auto".to_string(),
+            winrust_common::hud::HudMode::Island => "island".to_string(),
+            winrust_common::hud::HudMode::System => "system".to_string(),
+        },
+        "island-record-fps" => winrust_common::record::parse_record_config(text).fps.to_string(),
+        "island-record-width" => winrust_common::record::parse_record_config(text).max_width.to_string(),
+        "island-record-quality" => winrust_common::record::parse_record_config(text).quality.to_string(),
         "island-tabs" => flag(winrust_common::island_tabs::parse_tab_config(text).tabs_on),
         "island-tab-order" => tab_order_text(&winrust_common::island_tabs::parse_tab_config(text).order),
         "island-prayer-notify" => flag(winrust_common::island_tabs::parse_tab_config(text).prayer_notify),
@@ -2824,6 +3244,18 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "dock-morph-toggle" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).morph_toggle.as_str().to_string(),
         "dock-profile-sel" => winrust_common::dock_widgets::DockWidgets::from_personal_text(text).profile_sel.to_string(),
         "dock-clock-dot" => flag(winrust_common::dock_widgets::DockWidgets::from_personal_text(text).clock_dot),
+        "mood-profile" => cfg.mood_profile.map(|m| m.as_str().to_string()).unwrap_or_default(),
+        "focus-mode" => flag(cfg.focus_mode),
+        "focus-minutes" => cfg.focus_minutes.to_string(),
+        "game-mode" => flag(cfg.game_mode),
+        "playlist" => flag(cfg.playlist),
+        "playlist-rotation" => cfg.playlist_rotation_minutes.to_string(),
+        "pet-focus-enabled" => flag(winrust_common::pet::FocusConfig::from_personal_text(text).enabled),
+        "pet-focus-sound" => flag(winrust_common::pet::FocusConfig::from_personal_text(text).sound),
+        "night-warm" => flag(cfg.night_warm),
+        "night-warm-kelvin" => cfg.night_warm_kelvin.to_string(),
+        "scheduled-theme" => flag(cfg.scheduled_theme),
+        "accent-from-wallpaper" => flag(cfg.accent_from_wallpaper),
         _ if key == "retro" || key.starts_with("retro-") => text
             .lines()
             .filter_map(|l| l.split_once('='))
@@ -2938,6 +3370,7 @@ struct LookBefore {
     island: [u32; 4],
     indicator: u32,
     desk: [DeskState; 20],
+    wallpaper: Option<std::path::PathBuf>, // restored if a retro apply rolls back
 }
 
 fn look_before() -> LookBefore {
@@ -2961,6 +3394,7 @@ fn look_before() -> LookBefore {
         island: [island_value(0), island_value(1), island_rest(), island_value(3)],
         indicator: indicator_value(),
         desk: desk_states(),
+        wallpaper: winrust_common::wallpaper::stamp().0,
     }
 }
 
@@ -2978,6 +3412,12 @@ fn restore_file(path: Option<std::path::PathBuf>, text: &str) -> bool {
 }
 
 fn look_rollback(before: &LookBefore) {
+    if let Some(wp) = &before.wallpaper {
+        // a retro apply may already have painted its sky/hill wallpaper
+        if winrust_common::wallpaper::stamp().0.as_deref() != Some(wp.as_path()) {
+            winrust_common::wallpaper::set_for_monitor(None, wp);
+        }
+    }
     let _ = restore_personal(&before.personal);
     let _ = restore_file(widgets_path(), &before.widgets);
     let _ = restore_file(winrust_common::live_wallpaper::maker_file(), &before.maker);
@@ -3053,6 +3493,14 @@ fn apply_template(tpl: &Tpl) -> bool {
         // previous template, and unknown keys in the file survive
         let pairs: Vec<(&str, String)> = tpl.pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         ok = write_personal(&pairs);
+        // a retro template is not applied until the desktop wears it: its
+        // sky/hill wallpaper is generated and set with the bar's bevel and
+        // Start word; a refusal rolls the whole look back, wallpaper too
+        if ok {
+            if let Some((_, key)) = tpl.pairs.iter().find(|(k, v)| k == "retro" && !v.is_empty()) {
+                ok = winrust_common::widgetfree::apply_retro_wallpaper(key).unwrap_or(false);
+            }
+        }
     }
     if ok {
         ok = write_widgets(&[
@@ -3216,6 +3664,231 @@ pub(super) fn template_rows() -> Vec<Row> {
         t!("Сохранить текущий вид как шаблон…", "Save the current look as a template…", ja: "現在の見た目をテンプレートとして保存…", pt: "Salvar a aparência atual como modelo…", zh: "将当前外观另存为模板…", cs: "Uložit aktuální vzhled jako šablonu…", es: "Guardar el aspecto actual como plantilla…", de: "Aktuelles Aussehen als Vorlage speichern …", fr: "Enregistrer l’apparence actuelle comme modèle…", tr: "Geçerli görünümü şablon olarak kaydet…", tw: "將目前外觀另存為範本…", ko: "현재 모양을 템플릿으로 저장…").into(),
         String::new(),
         Cmd::SaveTemplate,
+    ));
+    rows.extend(mood_rows());
+    rows
+}
+
+// ---------------------------------------------------------------- mood profiles
+//
+// Row ids 230..=233 are this section's (210..=216 belong to the free
+// widgets, 240..=249 to the morph tile picker below). One click applies
+// the whole surface together: a template (colours, bar, dock, material),
+// the desktop widgets, the Dynamic Island, the pet, focus and the
+// wallpaper playlist keys, through the same apply/rollback path as a
+// template. A mood is shown on only when every field it controls still
+// matches exactly; anything else is the honest mixed state.
+
+use winrust_common::personal::MoodProfile;
+
+const MOOD_IDS: [u8; 4] = [230, 231, 232, 233];
+
+fn mood_name(mood: MoodProfile) -> &'static str {
+    match mood {
+        MoodProfile::Kerja => t!("Работа", "Kerja · Work", ja: "Kerja · 仕事", pt: "Kerja · Trabalho", zh: "Kerja · 工作", cs: "Kerja · Práce", es: "Kerja · Trabajo", de: "Kerja · Arbeit", fr: "Kerja · Travail", tr: "Kerja · İş", tw: "Kerja · 工作", ko: "Kerja · 업무", id: "Kerja"),
+        MoodProfile::Game => t!("Игра", "Game", ja: "Game · ゲーム", pt: "Game · Jogo", zh: "Game · 游戏", cs: "Game · Hra", es: "Game · Juego", de: "Game · Spiel", fr: "Game · Jeu", tr: "Game · Oyun", tw: "Game · 遊戲", ko: "Game · 게임", id: "Game"),
+        MoodProfile::Santai => t!("Отдых", "Santai · Relax", ja: "Santai · リラックス", pt: "Santai · Relaxar", zh: "Santai · 放松", cs: "Santai · Odpočinek", es: "Santai · Relax", de: "Santai · Entspannen", fr: "Santai · Détente", tr: "Santai · Rahatlama", tw: "Santai · 放鬆", ko: "Santai · 휴식", id: "Santai"),
+        MoodProfile::Malam => t!("Ночь", "Malam · Night", ja: "Malam · 夜", pt: "Malam · Noite", zh: "Malam · 夜晚", cs: "Malam · Noc", es: "Malam · Noche", de: "Malam · Nacht", fr: "Malam · Nuit", tr: "Malam · Gece", tw: "Malam · 夜晚", ko: "Malam · 밤", id: "Malam"),
+    }
+}
+
+/// Exactly these desk cards on, every other card off (both switches).
+fn tpl_widgets_only(tpl: &mut Tpl, names: &[&str]) {
+    tpl.desk_on = [false; 20];
+    for name in DESK_NAMES {
+        tpl_set(tpl, &format!("widget-{name}"), "0");
+    }
+    tpl_widgets(tpl, names);
+}
+
+/// The wallpaper-playlist half of a mood, in the live-wallpaper file
+/// rs-wallpaper actually reads: (rotate, minutes, shuffle, favourites).
+fn mood_playlist(mood: MoodProfile) -> (bool, u32, bool, bool) {
+    match mood {
+        MoodProfile::Kerja => (true, 60, false, false),
+        MoodProfile::Game => (false, 15, false, false),
+        MoodProfile::Santai => (true, 30, true, false),
+        MoodProfile::Malam => (true, 45, false, true),
+    }
+}
+
+/// One mood as a whole template. The theme, style, opacity, icons and
+/// accent are the mood preset's own (light moods glass-terang, dark
+/// moods hutan-lumut): the topbar lays that preset over the desktop
+/// when `mood-profile` lands, so a mood built on any other theme would
+/// be stomped into the mixed state seconds after applying. The pet's
+/// species is not a mood key — applying a mood never swaps the user's
+/// cat for a dog; name, fur and accessory stay theirs too.
+fn mood_template(mood: MoodProfile) -> Tpl {
+    let preset = winrust_common::personal::profile_preset(mood);
+    // start from the built-in look each mood is a mood of
+    let base = match mood {
+        MoodProfile::Kerja => 6,  // Glass
+        MoodProfile::Game => 5,   // Game
+        MoodProfile::Santai => 3, // Coffee
+        MoodProfile::Malam => 7,  // Minimal
+    };
+    let mut t = builtin_templates().into_iter().nth(base).unwrap_or_else(|| tpl_base(mood_name(mood).into()));
+    t.name = mood_name(mood).into();
+    if preset.dark {
+        t.theme = Some("builtin:hutan-lumut".into());
+        t.style = Style::Normal;
+        t.radius = 10;
+        t.opacity = 94;
+    } else {
+        t.theme = Some("builtin:glass-terang".into());
+        t.style = Style::Mac;
+        t.radius = 16;
+        t.opacity = 80;
+    }
+    t.side = Side::Bottom;
+    t.icon_variant = 1;
+    t.colors = [u32::MAX; 7];
+    t.colors[4] = preset.accent.to_colorref();
+    t.pet = None;
+    t.pairs.retain(|(k, _)| k != "pet-species");
+    // the mood itself, and the two switches that would otherwise fight
+    // it on the next tick (the clock flipping the theme, the wallpaper
+    // repainting the accent)
+    tpl_set(&mut t, "mood-profile", mood.as_str());
+    tpl_set(&mut t, "scheduled-theme", "0");
+    tpl_set(&mut t, "accent-from-wallpaper", "0");
+    let (rotate, minutes, _, _) = mood_playlist(mood);
+    tpl_set(&mut t, "playlist", if rotate { "1" } else { "0" });
+    tpl_set(&mut t, "playlist-rotation", &minutes.to_string());
+    tpl_set(&mut t, "island-material", "1"); // one glass language
+    match mood {
+        MoodProfile::Kerja => {
+            t.autohide = st::AutoHide::Smart;
+            t.floating = false;
+            t.indicator = 1;
+            t.island = [1, 0, 1, 1]; // on, floating, thin line at rest, quiet
+            tpl_widgets_only(&mut t, &["clock", "calendar", "agenda", "countdown"]);
+            tpl_set(&mut t, "island-show-notes", "0");
+            tpl_set(&mut t, "island-show-music", "0");
+            tpl_set(&mut t, "island-expression", "0");
+            tpl_set(&mut t, "island-tabs", "1");
+            tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[2]);
+            tpl_on(&mut t, &["pet-enabled", "pet-dock", "focus-mode", "pet-focus-enabled",
+                "dock-countdown", "dock-habit", "dock-morph"]);
+            tpl_set(&mut t, "focus-minutes", "50");
+            tpl_set(&mut t, "pet-focus-sound", "0");
+        }
+        MoodProfile::Game => {
+            t.autohide = st::AutoHide::Always;
+            t.floating = true;
+            t.indicator = 1;
+            t.island = [1, 0, 0, 1];
+            tpl_widgets_only(&mut t, &["system", "music"]);
+            tpl_set(&mut t, "island-show-notes", "0");
+            tpl_set(&mut t, "island-show-transfer", "0");
+            tpl_set(&mut t, "island-tabs", "1");
+            tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[4]);
+            tpl_on(&mut t, &["game-mode", "dock-glow"]);
+            tpl_set(&mut t, "dock-glow-style", "edge");
+            tpl_set(&mut t, "dock-glow-intensity", "75");
+        }
+        MoodProfile::Santai => {
+            t.autohide = st::AutoHide::Off;
+            t.floating = false;
+            t.indicator = 1;
+            t.island = [1, 0, 2, 0]; // clock at rest, changes shown
+            tpl_widgets_only(&mut t, &["clock", "weather", "music", "photo"]);
+            tpl_set(&mut t, "island-tabs", "1");
+            tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[1]);
+            tpl_on(&mut t, &["pet-enabled", "pet-dock", "pet-roam", "pet-home",
+                "dock-habit", "dock-glow", "dock-morph", "night-warm"]);
+            tpl_set(&mut t, "pet-weather", "auto");
+            tpl_set(&mut t, "dock-morph-corner", "bl");
+            tpl_set(&mut t, "dock-morph-toggle", "hover");
+            tpl_set(&mut t, "night-warm-kelvin", "4500");
+        }
+        MoodProfile::Malam => {
+            t.autohide = st::AutoHide::Smart;
+            t.floating = false;
+            t.bar_size = 0;
+            t.icon_size = 50;
+            t.indicator = 3;
+            t.island = [1, 0, 1, 1];
+            tpl_widgets_only(&mut t, &["clock", "sun-moon"]);
+            tpl_set(&mut t, "island-show-notes", "0");
+            tpl_set(&mut t, "island-show-music", "0");
+            tpl_set(&mut t, "island-expression", "0");
+            tpl_on(&mut t, &["pet-enabled", "pet-home", "dock-glow", "night-warm"]);
+            tpl_set(&mut t, "dock-glow-style", "pill");
+            tpl_set(&mut t, "dock-glow-intensity", "40");
+            tpl_set(&mut t, "pet-focus-sound", "0");
+            tpl_set(&mut t, "night-warm-kelvin", "2700");
+        }
+    }
+    t
+}
+
+fn mood_live_matches(mood: MoodProfile) -> bool {
+    let live = winrust_common::live_wallpaper::Live::load();
+    let (rotate, minutes, shuffle, fav_only) = mood_playlist(mood);
+    live.playlist == rotate && live.interval_min == minutes && live.shuffle == shuffle && live.fav_only == fav_only
+}
+
+/// Whether the desktop is exactly this mood right now, playlist file
+/// included; anything else is mixed, however close it looks.
+fn mood_active(mood: MoodProfile) -> bool {
+    tpl_active(&mood_template(mood), &cfg(), &desk_states()) && mood_live_matches(mood)
+}
+
+/// Applies a mood in one click. The template half goes through
+/// `apply_template` (shared files first, read back, rolled back on any
+/// refusal); the wallpaper playlist lands after it, and a refusal
+/// there rolls the whole desktop — look and playlist file — back to
+/// what it was before the click.
+fn apply_mood(mood: MoodProfile) -> bool {
+    let before = look_before();
+    let live_path = winrust_common::live_wallpaper::file();
+    let live_before = winrust_common::live_wallpaper::Live::load();
+    let live_existed = live_path.as_ref().is_some_and(|p| p.is_file());
+    if !apply_template(&mood_template(mood)) {
+        return false; // already rolled back; the playlist was not touched
+    }
+    let (rotate, minutes, shuffle, fav_only) = mood_playlist(mood);
+    let mut live = live_before.clone();
+    live.playlist = rotate;
+    live.interval_min = minutes;
+    live.shuffle = shuffle;
+    live.fav_only = fav_only;
+    if live.save().is_ok() && mood_active(mood) {
+        look::refresh_snapshot();
+        st::broadcast();
+        return true;
+    }
+    if live_existed {
+        let _ = live_before.save();
+    } else if let Some(path) = &live_path {
+        let _ = std::fs::remove_file(path);
+    }
+    look_rollback(&before);
+    look::write_denied_note();
+    false
+}
+
+/// The mood group under the Template Style gallery: four one-click
+/// moods with their exact state, and the honest current state.
+fn mood_rows() -> Vec<Row> {
+    let exact = MoodProfile::ALL.iter().copied().find(|m| mood_active(*m));
+    let mut rows = vec![
+        Row::Header(t!("Настроение", "Mood profile", ja: "ムード プロファイル", pt: "Perfil de humor", zh: "心情模式", cs: "Profil nálady", es: "Perfil de ánimo", de: "Stimmungsprofil", fr: "Profil d'ambiance", tr: "Ruh hali profili", tw: "心情模式", ko: "무드 프로필", id: "Profil mood").into()),
+        Row::Note(t!("Один клик: шаблон, виджеты, остров, питомец, фокус и плейлист обоев вместе.", "One click: template, widgets, island, pet, focus and the wallpaper playlist together.", ja: "ワンクリックでテンプレート、ウィジェット、アイランド、ペット、集中、壁紙プレイリストをまとめて。", pt: "Um clique: modelo, widgets, ilha, animal, foco e playlist de papéis de parede juntos.", zh: "一键同时应用模板、小组件、灵动岛、宠物、专注和壁纸播放列表。", cs: "Jedno kliknutí: šablona, widgety, ostrov, mazlíček, soustředění a playlist tapet najednou.", es: "Un clic: plantilla, widgets, isla, mascota, foco y lista de fondos a la vez.", de: "Ein Klick: Vorlage, Widgets, Insel, Haustier, Fokus und Hintergrund-Playlist zusammen.", fr: "Un clic : modèle, widgets, île, animal, focus et playlist de fonds ensemble.", tr: "Tek tık: şablon, widget'lar, ada, evcil hayvan, odak ve duvar kağıdı listesi birlikte.", tw: "一鍵同時套用範本、小工具、靈動島、寵物、專注與桌布播放清單。", ko: "한 번의 클릭으로 템플릿, 위젯, 아일랜드, 반려동물, 집중, 배경화면 재생목록을 함께.", id: "Satu klik: template, widget, island, peliharaan, fokus, dan playlist wallpaper sekaligus.").into()),
+    ];
+    for (i, mood) in MoodProfile::ALL.iter().enumerate() {
+        rows.push(Row::Switch(mood_name(*mood).into(), Some(exact == Some(*mood)), Op::Personal(MOOD_IDS[i])));
+    }
+    let current = match exact {
+        Some(mood) => mood_name(mood).to_string(),
+        None if cfg().mood_profile.is_some() => t!("Смешанное — изменено вручную", "Mixed — changed by hand", ja: "混合 — 手動で変更済み", pt: "Misto — alterado à mão", zh: "混合 — 已手动更改", cs: "Smíšený — upraveno ručně", es: "Mixto — cambiado a mano", de: "Gemischt — von Hand geändert", fr: "Mixte — modifié à la main", tr: "Karışık — elle değiştirilmiş", tw: "混合 — 已手動變更", ko: "혼합 — 직접 변경됨", id: "Campuran — diubah manual").into(),
+        None => t!("Не выбрано", "None", ja: "なし", pt: "Nenhum", zh: "无", cs: "Žádný", es: "Ninguno", de: "Keines", fr: "Aucun", tr: "Yok", tw: "無", ko: "없음", id: "Tidak ada").into(),
+    };
+    rows.push(Row::Info(
+        t!("Текущее настроение", "Current mood", ja: "現在のムード", pt: "Humor atual", zh: "当前心情", cs: "Aktuální nálada", es: "Ánimo actual", de: "Aktuelle Stimmung", fr: "Ambiance actuelle", tr: "Geçerli ruh hali", tw: "目前心情", ko: "현재 무드", id: "Mood saat ini").into(),
+        current,
     ));
     rows
 }
@@ -3636,6 +4309,45 @@ mod tests {
     }
 
     #[test]
+    fn hud_and_record_rows_write_the_keys_the_topbar_reads() {
+        use winrust_common::hud::{HudMode, parse_hud_mode};
+        use winrust_common::record::parse_record_config;
+        // every HUD choice is a value the topbar parser reads back as itself
+        for (i, v) in HUD_VALUES.iter().enumerate() {
+            let want = [HudMode::Auto, HudMode::Island, HudMode::System][i];
+            assert_eq!(parse_hud_mode(&format!("island-hud={v}")), want, "{v}");
+        }
+        // every recorder choice survives the topbar parser's clamps, and
+        // each list carries the parser default an untouched desktop shows
+        for v in RECORD_FPS {
+            assert_eq!(parse_record_config(&format!("island-record-fps={v}")).fps, v);
+        }
+        for v in RECORD_WIDTHS {
+            assert_eq!(parse_record_config(&format!("island-record-width={v}")).max_width, v);
+        }
+        for v in RECORD_QUALITIES {
+            assert_eq!(parse_record_config(&format!("island-record-quality={v}")).quality, v);
+        }
+        let d = parse_record_config("");
+        assert!(RECORD_FPS.contains(&d.fps) && RECORD_WIDTHS.contains(&d.max_width) && RECORD_QUALITIES.contains(&d.quality));
+        // templates control all four keys, at the parser defaults, and
+        // pair_value reads a hand-edited file the way the topbar does
+        let pairs = tpl_pairs();
+        for (k, v) in [("island-hud", "auto"), ("island-record-fps", "15"), ("island-record-width", "1280"), ("island-record-quality", "80")] {
+            assert!(pairs.iter().any(|(pk, pv)| pk == k && pv == v), "{k}");
+        }
+        let cfg = PersonalConfig::default();
+        let text = "island-hud=SYSTEM\nisland-record-fps=999\nisland-record-width=1920\nisland-record-quality=abc\n";
+        assert_eq!(pair_value(&cfg, text, "island-hud").as_deref(), Some("system"));
+        assert_eq!(pair_value(&cfg, text, "island-record-fps").as_deref(), Some("30")); // clamped, as the topbar sees it
+        assert_eq!(pair_value(&cfg, text, "island-record-width").as_deref(), Some("1920"));
+        assert_eq!(pair_value(&cfg, text, "island-record-quality").as_deref(), Some("80")); // bad value: the default
+        // the rows' writes keep the rest of personal.txt standing
+        let new = edit_lines("future-key=keep\nisland-hud=island\n", &[("island-hud", "auto".into()), ("island-record-fps", "24".into())]);
+        assert_eq!(new, "future-key=keep\nisland-hud=auto\nisland-record-fps=24\n");
+    }
+
+    #[test]
     fn island_tab_rows_write_the_keys_the_island_reads() {
         use winrust_common::island_tabs::{Tab, parse_tab_config};
         // presets are real orders the parser reads back unchanged
@@ -3653,6 +4365,99 @@ mod tests {
         assert!(new.contains("island-tabs=1\nisland-tab-order=timer,music\npet-name=Mochi\nfuture-key=keep\n"));
         assert!(new.ends_with("island-otp=1\n"));
         assert!(parse_tab_config(&new).otp_copy);
+    }
+
+    #[test]
+    fn free_widget_lines_merge_without_touching_the_rest() {
+        // the fixed cards and unknown keys survive; old free lines go
+        let old = "desk.clock=1,1,0,0,1000,40,92\nphotos=C:\\pics\nfree-snap=1\nfree=9\tnote\tanalog\t1,1,0,0,0,0,100,0,92,0\told\nfuture=keep\n";
+        let mut layout = FreeLayout::default();
+        let clock = layout.add(FreeKind::Clock).unwrap();
+        let photo = layout.add(FreeKind::Photo).unwrap();
+        layout.widgets.iter_mut().find(|w| w.id == clock).unwrap().clock = FreeClock::Word;
+        layout.widgets.iter_mut().find(|w| w.id == photo).unwrap().photo_mins = 15;
+        let merged = merge_free_lines(old, &layout);
+        assert!(merged.contains("desk.clock=1,1,0,0,1000,40,92\n"));
+        assert!(merged.contains("photos=C:\\pics\n"));
+        assert!(merged.contains("future=keep\n"));
+        assert!(!merged.contains("old"), "the replaced widget is gone: {merged}");
+        // what Settings wrote is exactly what the topbar parses back
+        assert_eq!(FreeLayout::parse(&merged), layout);
+        // every kind and clock face has a name in the row language
+        assert!(FREE_KINDS.iter().all(|k| !free_kind_name(*k).is_empty()));
+        assert!(FREE_CLOCKS.iter().all(|c| !free_clock_name(*c).is_empty()));
+        assert_eq!(free_widget_label(&layout.widgets[0]), format!("{} #{}", free_kind_name(FreeKind::Clock), clock));
+        // photo timer names: off is a word, minutes are counted
+        assert!(!free_photo_name(0).contains('0'));
+        assert!(free_photo_name(15).contains("15"));
+    }
+
+    #[test]
+    fn mood_templates_are_whole_surfaces() {
+        let pair = |tpl: &Tpl, key: &str| tpl.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        for mood in MoodProfile::ALL {
+            let tpl = mood_template(mood);
+            let preset = winrust_common::personal::profile_preset(mood);
+            // template half: the preset's own theme/style/accent, so the
+            // topbar laying the preset over it changes nothing
+            assert_eq!(tpl.theme.as_deref(), Some(if preset.dark { "builtin:hutan-lumut" } else { "builtin:glass-terang" }), "{}", tpl.name);
+            assert_eq!(tpl.colors[4], preset.accent.to_colorref(), "{}", tpl.name);
+            assert_eq!(pair(&tpl, "mood-profile").as_deref(), Some(mood.as_str()));
+            assert_eq!(pair(&tpl, "scheduled-theme").as_deref(), Some("0"));
+            assert_eq!(pair(&tpl, "accent-from-wallpaper").as_deref(), Some("0"));
+            // island, pet, focus and playlist keys are all settled
+            for key in ["island-tabs", "island-show-notes", "pet-enabled", "pet-dock", "pet-roam", "pet-home",
+                "focus-mode", "game-mode", "pet-focus-enabled", "playlist", "playlist-rotation", "night-warm"] {
+                assert!(pair(&tpl, key).is_some(), "{} {key}", tpl.name);
+            }
+            // the pet's species is the user's own, never a mood key
+            assert!(pair(&tpl, "pet-species").is_none(), "{}", tpl.name);
+            // widgets: the desk set and the widget-* keys agree, and a
+            // mood is never the empty desktop
+            let on = tpl.desk_on.iter().filter(|v| **v).count();
+            assert!(on >= 2, "{}", tpl.name);
+            for (i, name) in DESK_NAMES.iter().enumerate() {
+                assert_eq!(pair(&tpl, &format!("widget-{name}")).as_deref(), Some(if tpl.desk_on[i] { "1" } else { "0" }), "{} {name}", tpl.name);
+            }
+            // the personal playlist keys mirror the live-wallpaper file
+            let (rotate, minutes, _, _) = mood_playlist(mood);
+            assert_eq!(pair(&tpl, "playlist").as_deref(), Some(if rotate { "1" } else { "0" }));
+            assert_eq!(pair(&tpl, "playlist-rotation"), Some(minutes.to_string()));
+            assert_eq!(tpl.island[0], 1, "{} island on", tpl.name);
+        }
+        // the four moods are four different desktops, not one renamed
+        let kerja = mood_template(MoodProfile::Kerja);
+        let game = mood_template(MoodProfile::Game);
+        let santai = mood_template(MoodProfile::Santai);
+        let malam = mood_template(MoodProfile::Malam);
+        assert_eq!(pair(&kerja, "focus-mode").as_deref(), Some("1"));
+        assert_eq!(pair(&kerja, "pet-focus-enabled").as_deref(), Some("1"));
+        assert_eq!(pair(&game, "game-mode").as_deref(), Some("1"));
+        assert_eq!(pair(&game, "pet-enabled").as_deref(), Some("0"));
+        assert_eq!(pair(&game, "playlist").as_deref(), Some("0"));
+        assert_eq!(pair(&santai, "pet-roam").as_deref(), Some("1"));
+        assert_eq!(pair(&malam, "night-warm-kelvin").as_deref(), Some("2700"));
+        assert_ne!(kerja.desk_on, game.desk_on);
+        assert_ne!(santai.desk_on, malam.desk_on);
+        // mood row ids are this section's own, clear of the free widgets
+        assert!(MOOD_IDS.iter().all(|id| !(210..=216).contains(id)));
+    }
+
+    #[test]
+    fn tile_picker_rows_mirror_the_picked_profile() {
+        let mut cfg = winrust_common::dock_widgets::DockWidgets::default();
+        cfg.profile_sel = 1; // Work: clock, drink, ring, countdown, habit, music
+        let rows = tile_picker_rows(&cfg);
+        let switches: Vec<(u8, bool)> = rows.iter().filter_map(|r| match r {
+            Row::Switch(_, Some(on), Op::Personal(id)) => Some((*id, *on)),
+            _ => None,
+        }).collect();
+        assert_eq!(switches.len(), 10);
+        assert_eq!(switches.iter().map(|(id, _)| *id).collect::<Vec<_>>(), (240..=249).collect::<Vec<_>>());
+        let on: Vec<bool> = switches.iter().map(|(_, on)| *on).collect();
+        // Tile::ALL order: music, drink, ring, weather, clock, volume, counter, countdown, habit, wallpapers
+        assert_eq!(on, vec![true, true, true, false, true, false, false, true, true, false]);
+        assert!(winrust_common::dock_widgets::Tile::ALL.iter().all(|t| !tile_name(*t).is_empty()));
     }
 
     #[test]

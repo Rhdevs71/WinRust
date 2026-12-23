@@ -559,3 +559,578 @@ mod slideshow_tests {
         assert_eq!(sh.pick(&imgs, 12345), sh.pick(&imgs, 12345)); // same clock, same picture
     }
 }
+
+// ---------- the live-wallpaper maker (own scenes, no other app needed) ----------
+
+/// What one display shows, chosen in our own settings: a file or folder the
+/// user picked, or a scene drawn by the player itself. `Lyrics` is the
+/// karaoke wallpaper (the `.lrc` beside the playing track, see `Lrc`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scene {
+    None,
+    Video,
+    Gif,
+    Image,
+    Folder,    // rotate the pictures/videos of a folder
+    Gradient,  // a slow drawn gradient, preset in `variant`
+    Particles, // snow/stars/leaves, kind in `variant` (1..=3, as `Live::particles`)
+    Clock,     // time and date over the still wallpaper
+    Slideshow, // the photo folder slideshow
+    Lyrics,
+}
+
+impl Scene {
+    pub fn name(self) -> &'static str {
+        match self {
+            Scene::None => "none",
+            Scene::Video => "video",
+            Scene::Gif => "gif",
+            Scene::Image => "image",
+            Scene::Folder => "folder",
+            Scene::Gradient => "gradient",
+            Scene::Particles => "particles",
+            Scene::Clock => "clock",
+            Scene::Slideshow => "slideshow",
+            Scene::Lyrics => "lyrics",
+        }
+    }
+    pub fn of(s: &str) -> Option<Scene> {
+        [Scene::None, Scene::Video, Scene::Gif, Scene::Image, Scene::Folder, Scene::Gradient,
+         Scene::Particles, Scene::Clock, Scene::Slideshow, Scene::Lyrics]
+            .into_iter().find(|x| x.name() == s)
+    }
+    /// A still scene needs no frame timer at all once painted.
+    pub fn is_still(self) -> bool {
+        matches!(self, Scene::None | Scene::Image)
+    }
+    /// The scene a picked path suggests: a folder rotates, a file plays or
+    /// shows by its kind. The user can still override it in settings.
+    pub fn suggest(path: &str, is_dir: bool) -> Scene {
+        if is_dir {
+            return Scene::Folder;
+        }
+        match kind_of(path) {
+            Kind::Video => Scene::Video,
+            Kind::Gif => Scene::Gif,
+            Kind::Image => Scene::Image,
+            Kind::Other => Scene::None,
+        }
+    }
+}
+
+/// One display's assignment: its scene, the file/folder for it, and the
+/// variant (gradient preset, particle kind).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Assign {
+    pub scene: Scene,
+    pub source: String,
+    pub variant: u8,
+}
+
+impl Default for Assign {
+    fn default() -> Assign {
+        Assign { scene: Scene::None, source: String::new(), variant: 0 }
+    }
+}
+
+/// The measured-cost ceiling the user allows the player. The player compares
+/// its own measured numbers (`Perf`, process CPU, working set) against this
+/// and steps its frame rate down instead of silently eating the machine.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Budget {
+    pub cpu_pct_x10: u32,  // tenths of a percent of one core, 5..=500
+    pub mem_mb: u32,       // working set ceiling, 32..=2048
+    pub paint_us: u32,     // average overlay paint ceiling, microseconds
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget { cpu_pct_x10: 50, mem_mb: 256, paint_us: 4000 }
+    }
+}
+
+/// The maker's whole config (`wallpaper-maker.txt` beside `wallpaper.txt`):
+/// a default assignment, per-monitor overrides, when to pause, how fast to
+/// paint at most, and the budget the measured cost must stay inside. Off, or
+/// paused, means no timer and no frames: `timer_ms` says so in one number.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Maker {
+    pub on: bool,
+    pub base: Assign,
+    pub per: Vec<(String, Assign)>, // (monitor key, assignment)
+    pub pause_fullscreen: bool,
+    pub pause_lock: bool,   // locked or display off (always honoured in practice)
+    pub pause_battery: bool,
+    pub battery_below: u8,  // pause on battery under this charge, 5..=90
+    pub fps_cap: u8,        // 5..=60; still scenes ignore it (no timer)
+    pub accent_follow: bool, // the shell accent follows the wallpaper's colour
+    pub budget: Budget,
+}
+
+impl Default for Maker {
+    fn default() -> Maker {
+        Maker {
+            on: false, base: Assign::default(), per: vec![],
+            pause_fullscreen: true, pause_lock: true, pause_battery: false,
+            battery_below: 20, fps_cap: 30, accent_follow: false, budget: Budget::default(),
+        }
+    }
+}
+
+/// What the machine is doing right now, as the player measured it. Pure input
+/// to the pause decision, so the rule is testable without a real lock screen.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Env {
+    pub fullscreen: bool, // a fullscreen window or game covers the display
+    pub locked: bool,
+    pub display_off: bool,
+    pub on_ac: bool,
+    pub battery_pct: i32, // -1: no battery
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Paused {
+    Running,
+    Off,
+    Locked,
+    Fullscreen,
+    Battery,
+}
+
+impl Maker {
+    pub fn assign_for(&self, monitor: &str) -> &Assign {
+        self.per.iter().find(|(m, _)| m.eq_ignore_ascii_case(monitor)).map_or(&self.base, |(_, a)| a)
+    }
+
+    pub fn set_assign(&mut self, monitor: Option<&str>, a: Assign) {
+        match monitor {
+            None => self.base = a,
+            Some(m) => {
+                self.per.retain(|(k, _)| !k.eq_ignore_ascii_case(m));
+                self.per.push((m.into(), a));
+            }
+        }
+    }
+
+    /// Whether any display would show anything: the switch is on and some
+    /// assignment is a real scene.
+    pub fn active(&self) -> bool {
+        self.on && (self.base.scene != Scene::None || self.per.iter().any(|(_, a)| a.scene != Scene::None))
+    }
+
+    /// The pause rule in one place. Locked/display-off always pauses (nothing
+    /// is visible, painting would be pure waste); fullscreen and low battery
+    /// pause only when the user asked for that.
+    pub fn paused(&self, env: Env) -> Paused {
+        if !self.active() {
+            return Paused::Off;
+        }
+        if env.locked || env.display_off {
+            return Paused::Locked;
+        }
+        if self.pause_fullscreen && env.fullscreen {
+            return Paused::Fullscreen;
+        }
+        if self.pause_battery && !env.on_ac && env.battery_pct >= 0 && env.battery_pct < self.battery_below as i32 {
+            return Paused::Battery;
+        }
+        Paused::Running
+    }
+
+    /// Frame timer for one display, 0 = no timer exists. A still scene, a
+    /// paused player and a switched-off maker all cost exactly nothing; a
+    /// clock scene wakes once a second; everything else runs at the fps cap,
+    /// halved on battery when the battery pause is armed but not yet hit.
+    pub fn timer_ms(&self, monitor: &str, env: Env) -> u32 {
+        if self.paused(env) != Paused::Running {
+            return 0;
+        }
+        match self.assign_for(monitor).scene {
+            Scene::None | Scene::Image => 0,
+            Scene::Clock | Scene::Slideshow => 1000,
+            Scene::Lyrics => 250, // the karaoke line moves with the music
+            _ => {
+                let fps = self.fps_cap.clamp(5, 60) as u32;
+                let fps = if self.pause_battery && !env.on_ac { (fps / 2).max(5) } else { fps };
+                (1000 / fps).max(1)
+            }
+        }
+    }
+
+    /// True when the measured cost broke the budget: the player then halves
+    /// its frame rate (and says so in its perf file) instead of carrying on.
+    pub fn over_budget(&self, perf: &Perf, cpu_pct: f64, ws_kb: u64) -> bool {
+        cpu_pct * 10.0 > self.budget.cpu_pct_x10 as f64
+            || ws_kb > self.budget.mem_mb as u64 * 1024
+            || (perf.frames > 30 && perf.paint_avg_us() > self.budget.paint_us as u64)
+    }
+
+    pub fn parse(s: &str) -> Maker {
+        let mut m = Maker::default();
+        let assign = |v: &str| -> Option<Assign> {
+            let f: Vec<&str> = v.split('\t').collect();
+            if f.len() < 2 {
+                return None;
+            }
+            Some(Assign {
+                scene: Scene::of(f[0].trim()).unwrap_or(Scene::None),
+                // u32, not u8: "999" must clamp to the cap, not overflow the parse and fall back
+                variant: f[1].trim().parse().map_or(0, |n: u32| n.min(15) as u8),
+                source: f[2..].join("\t"),
+            })
+        };
+        for (k, v) in s.lines().filter_map(|line| line.split_once('=')) {
+            match k.trim() {
+                "on" => m.on = v.trim() == "1",
+                "base" => {
+                    if let Some(a) = assign(v) {
+                        m.base = a;
+                    }
+                }
+                "monitor" => {
+                    // key, scene, variant, source (a device path holds no tab)
+                    let f: Vec<&str> = v.split('\t').collect();
+                    if f.len() >= 3 {
+                        if let Some(a) = assign(&f[1..].join("\t")) {
+                            m.set_assign(Some(f[0]), a);
+                        }
+                    }
+                }
+                "pause-fullscreen" => m.pause_fullscreen = v.trim() == "1",
+                "pause-lock" => m.pause_lock = v.trim() == "1",
+                "pause-battery" => m.pause_battery = v.trim() == "1",
+                "battery-below" => m.battery_below = v.trim().parse().map_or(m.battery_below, |n: u32| n.clamp(5, 90) as u8),
+                "fps" => m.fps_cap = v.trim().parse().map_or(m.fps_cap, |n: u32| n.clamp(5, 60) as u8),
+                "accent-follow" => m.accent_follow = v.trim() == "1",
+                "budget-cpu" => m.budget.cpu_pct_x10 = v.trim().parse().map_or(m.budget.cpu_pct_x10, |n: u32| n.clamp(5, 500)),
+                "budget-mem" => m.budget.mem_mb = v.trim().parse().map_or(m.budget.mem_mb, |n: u32| n.clamp(32, 2048)),
+                "budget-paint" => m.budget.paint_us = v.trim().parse().map_or(m.budget.paint_us, |n: u32| n.clamp(500, 50_000)),
+                _ => {}
+            }
+        }
+        m
+    }
+
+    pub fn text(&self) -> String {
+        let line = |a: &Assign| format!("{}\t{}\t{}", a.scene.name(), a.variant.min(15), a.source);
+        let per: String = self.per.iter().map(|(k, a)| format!("monitor={k}\t{}\n", line(a))).collect();
+        format!(
+            "on={}\nbase={}\n{per}pause-fullscreen={}\npause-lock={}\npause-battery={}\nbattery-below={}\nfps={}\naccent-follow={}\nbudget-cpu={}\nbudget-mem={}\nbudget-paint={}\n",
+            self.on as u8, line(&self.base), self.pause_fullscreen as u8, self.pause_lock as u8,
+            self.pause_battery as u8, self.battery_below.clamp(5, 90), self.fps_cap.clamp(5, 60),
+            self.accent_follow as u8, self.budget.cpu_pct_x10, self.budget.mem_mb, self.budget.paint_us,
+        )
+    }
+
+    pub fn load() -> Maker {
+        maker_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| Maker::parse(&s)).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let f = maker_file().ok_or(std::io::ErrorKind::NotFound)?;
+        std::fs::create_dir_all(f.parent().unwrap_or(&f))?;
+        let tmp = f.with_extension("tmp");
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(tmp, f)
+    }
+}
+
+pub fn maker_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"WinRust\wallpaper-maker.txt"))
+}
+
+/// The drawn gradient presets: (top, bottom) 0xRRGGBB pairs, our own colours.
+pub const GRADIENTS: [(u32, u32); 6] = [
+    (0x1E3A5F, 0x7FB2D9), // dawn blue
+    (0x2E2A6E, 0xE8793E), // sunset
+    (0x0E4D3C, 0x9AD1B4), // meadow
+    (0x3A2E5E, 0xB48BE0), // violet dusk
+    (0x101418, 0x3A4A5A), // graphite
+    (0x6E2A3A, 0xE8A87C), // rose
+];
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 255) as f32, ((b >> s) & 255) as f32);
+        (x + (y - x) * t.clamp(0.0, 1.0)).round() as u32
+    };
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// The gradient colours at time `t_secs`: the pair breathes slowly between
+/// the preset and its swap over two minutes, so the wallpaper lives without
+/// ever distracting. Pure: the same clock gives the same colours.
+pub fn gradient_at(preset: u8, t_secs: f32) -> (u32, u32) {
+    let (top, bottom) = GRADIENTS[preset as usize % GRADIENTS.len()];
+    let k = 0.5 - 0.5 * (t_secs / 60.0 * std::f32::consts::PI).cos(); // 0..1, two-minute period, opposite at half period
+    (mix_rgb(top, bottom, k * 0.35), mix_rgb(bottom, top, k * 0.35))
+}
+
+// ---------- karaoke lyrics: the local .lrc beside the track ----------
+
+/// Parsed lyrics. Only ever the user's own local file (the `.lrc` beside the
+/// audio file, or text the user pasted): nothing is fetched, and a track
+/// without lyrics stays honestly empty instead of showing invented lines.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Lrc {
+    pub title: String,
+    pub artist: String,
+    pub offset_ms: i32,               // the file's [offset:] shift, applied to every line
+    pub lines: Vec<(u32, String)>,    // (start ms, text), sorted; empty text = a musical gap
+    pub plain: Vec<String>,           // untimed text, when the file has no timestamps
+}
+
+/// What the karaoke painter shows at one playback position.
+#[derive(Clone, PartialEq, Debug)]
+pub enum LyricView<'a> {
+    /// No lyrics for this track: the painter says so, plainly.
+    None,
+    /// Lyrics exist but are untimed: show them as a still block.
+    Plain(&'a [String]),
+    /// Timed, but the first line has not started yet.
+    BeforeFirst { next: &'a str, starts_in_ms: u32 },
+    /// The line being sung, how far through it (0..1), and the next line.
+    Line { index: usize, current: &'a str, next: Option<&'a str>, progress: f32 },
+}
+
+/// One `[mm:ss.xx]` tag's time in ms, None when the tag is not a timestamp.
+fn lrc_time(tag: &str) -> Option<u32> {
+    let (m, rest) = tag.split_once(':')?;
+    let minutes: u32 = m.trim().parse().ok()?;
+    let (secs, frac) = match rest.split_once(['.', ':']) {
+        Some((s, f)) => (s, f),
+        None => (rest, "0"),
+    };
+    let seconds: u32 = secs.trim().parse().ok()?;
+    if seconds >= 60 {
+        return None;
+    }
+    // .5, .50 and .500 are the same half second; more digits are truncated
+    let mut digits = String::from(frac.trim());
+    digits.retain(|c| c.is_ascii_digit());
+    while digits.len() < 3 {
+        digits.push('0');
+    }
+    let ms: u32 = digits[..3].parse().ok()?;
+    Some(minutes * 60_000 + seconds * 1000 + ms)
+}
+
+impl Lrc {
+    pub fn parse(s: &str) -> Lrc {
+        let mut l = Lrc::default();
+        for raw in s.trim_start_matches('\u{FEFF}').lines() {
+            let mut rest = raw.trim();
+            let mut stamps: Vec<u32> = Vec::new();
+            // leading [..] tags: timestamps (several = the line repeats) or metadata
+            while rest.starts_with('[') {
+                let Some(close) = rest.find(']') else { break };
+                let tag = &rest[1..close];
+                if let Some(t) = lrc_time(tag) {
+                    stamps.push(t);
+                } else if let Some((k, v)) = tag.split_once(':') {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "ti" => l.title = v.trim().chars().take(120).collect(),
+                        "ar" => l.artist = v.trim().chars().take(120).collect(),
+                        "offset" => l.offset_ms = v.trim().parse().map_or(0, |n: i32| n.clamp(-30_000, 30_000)),
+                        _ => {} // al/by/length/unknown: read past, never shown as lyrics
+                    }
+                }
+                rest = rest[close + 1..].trim_start();
+            }
+            // enhanced word tags <mm:ss.xx> are timing, not words: strip them
+            let mut text = String::new();
+            let mut tail = rest;
+            while let Some(open) = tail.find('<') {
+                text += &tail[..open];
+                match tail[open..].find('>') {
+                    Some(close) if lrc_time(&tail[open + 1..open + close]).is_some() => tail = &tail[open + close + 1..],
+                    _ => {
+                        text.push('<');
+                        tail = &tail[open + 1..];
+                    }
+                }
+            }
+            text += tail;
+            let text = text.trim().chars().take(300).collect::<String>();
+            if stamps.is_empty() {
+                if !text.is_empty() && l.plain.len() < 500 {
+                    l.plain.push(text);
+                }
+            } else {
+                for t in stamps {
+                    if l.lines.len() < 2000 {
+                        l.lines.push((t, text.clone()));
+                    }
+                }
+            }
+        }
+        l.lines.sort_by_key(|(t, _)| *t);
+        // a file with timestamps is timed; its untimed scraps are not lyrics
+        if !l.lines.is_empty() {
+            l.plain.clear();
+        }
+        l
+    }
+
+    pub fn has_lyrics(&self) -> bool {
+        !self.lines.is_empty() || !self.plain.is_empty()
+    }
+
+    /// The view at `position_ms` of the playing track (the caller passes the
+    /// media session's position; the file's offset shifts the lines, so a
+    /// positive offset makes them appear sooner, as the format means it).
+    pub fn at(&self, position_ms: u32) -> LyricView<'_> {
+        if self.lines.is_empty() {
+            return if self.plain.is_empty() { LyricView::None } else { LyricView::Plain(&self.plain) };
+        }
+        let pos = (position_ms as i64 + self.offset_ms as i64).max(0) as u32;
+        let idx = self.lines.partition_point(|(t, _)| *t <= pos);
+        if idx == 0 {
+            return LyricView::BeforeFirst { next: &self.lines[0].1, starts_in_ms: self.lines[0].0 - pos };
+        }
+        let i = idx - 1;
+        let start = self.lines[i].0;
+        let next = self.lines.get(i + 1);
+        // the last line sings for a nominal five seconds, then rests full
+        let end = next.map_or(start + 5000, |(t, _)| *t).max(start + 1);
+        LyricView::Line {
+            index: i,
+            current: &self.lines[i].1,
+            next: next.map(|(_, t)| t.as_str()),
+            progress: ((pos - start) as f32 / (end - start) as f32).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// The lyrics file for an audio file: the same name with `.lrc` beside it.
+pub fn lrc_path_for(audio: &std::path::Path) -> PathBuf {
+    audio.with_extension("lrc")
+}
+
+/// Loads the `.lrc` beside `audio`; None when there is none or it is empty of
+/// lyrics, so the caller shows the honest no-lyrics state.
+pub fn load_lrc(audio: &std::path::Path) -> Option<Lrc> {
+    let text = std::fs::read_to_string(lrc_path_for(audio)).ok()?;
+    let l = Lrc::parse(&text);
+    l.has_lyrics().then_some(l)
+}
+
+#[cfg(test)]
+mod maker_tests {
+    use super::*;
+
+    fn maker() -> Maker {
+        let mut m = Maker { on: true, pause_battery: true, fps_cap: 30, ..Maker::default() };
+        m.set_assign(None, Assign { scene: Scene::Gradient, source: String::new(), variant: 1 });
+        m.set_assign(Some(r"\\?\DISPLAY#A"), Assign { scene: Scene::Video, source: r"C:\sea = calm.mp4".into(), variant: 0 });
+        m
+    }
+
+    #[test]
+    fn maker_round_trips_and_assigns_per_monitor() {
+        let m = maker();
+        assert_eq!(Maker::parse(&m.text()), m);
+        assert_eq!(m.assign_for(r"\\?\display#a").scene, Scene::Video);
+        assert_eq!(m.assign_for("other").scene, Scene::Gradient);
+        assert!(m.active());
+        assert_eq!(Maker::parse("fps=999\nbattery-below=1\nbase=nope\t99\tx\n").fps_cap, 60);
+        assert_eq!(Maker::parse("battery-below=1\n").battery_below, 5);
+        assert_eq!(Maker::parse("battery-below=999\n").battery_below, 90); // clamps, never overflows the parse
+        assert!(!Maker::default().active()); // off until chosen
+        assert_eq!(Scene::suggest(r"C:\a.mp4", false), Scene::Video);
+        assert_eq!(Scene::suggest(r"C:\Pics", true), Scene::Folder);
+        assert_eq!(Scene::suggest("x.txt", false), Scene::None);
+    }
+
+    #[test]
+    fn pause_rules_and_zero_timers() {
+        let m = maker();
+        let ac = Env { on_ac: true, battery_pct: 100, ..Env::default() };
+        assert_eq!(m.paused(ac), Paused::Running);
+        assert_eq!(m.timer_ms("other", ac), 33); // gradient at the 30 fps cap
+        assert_eq!(m.timer_ms(r"\\?\DISPLAY#A", ac), 33); // video likewise
+        // locked always pauses, fullscreen and battery only when armed
+        assert_eq!(m.paused(Env { locked: true, ..ac }), Paused::Locked);
+        assert_eq!(m.timer_ms("other", Env { locked: true, ..ac }), 0);
+        assert_eq!(m.paused(Env { display_off: true, ..ac }), Paused::Locked);
+        assert_eq!(m.paused(Env { fullscreen: true, ..ac }), Paused::Fullscreen);
+        let mut no_fs = maker();
+        no_fs.pause_fullscreen = false;
+        assert_eq!(no_fs.paused(Env { fullscreen: true, ..ac }), Paused::Running);
+        let low = Env { on_ac: false, battery_pct: 10, ..Env::default() };
+        assert_eq!(m.paused(low), Paused::Battery); // below the 20% line, armed
+        assert_eq!(m.paused(Env { battery_pct: 50, ..low }), Paused::Running);
+        assert_eq!(m.timer_ms("other", Env { battery_pct: 50, ..low }), 66); // halved on battery
+        assert_eq!(m.paused(Env { battery_pct: -1, ..low }), Paused::Running); // no battery: never battery-paused
+        // off and still scenes cost nothing
+        assert_eq!(Maker::default().timer_ms("other", ac), 0);
+        let mut still = maker();
+        still.set_assign(None, Assign { scene: Scene::Image, source: r"C:\a.jpg".into(), variant: 0 });
+        assert_eq!(still.timer_ms("other", ac), 0);
+        still.set_assign(None, Assign { scene: Scene::Clock, source: String::new(), variant: 0 });
+        assert_eq!(still.timer_ms("other", ac), 1000);
+        still.set_assign(None, Assign { scene: Scene::Lyrics, source: String::new(), variant: 0 });
+        assert_eq!(still.timer_ms("other", ac), 250);
+    }
+
+    #[test]
+    fn budget_and_gradient() {
+        let m = maker();
+        let mut perf = Perf::default();
+        for _ in 0..40 {
+            perf.note_paint(9000);
+        }
+        assert!(m.over_budget(&perf, 1.0, 10_000)); // paint average over the ceiling
+        assert!(m.over_budget(&Perf::default(), 9.0, 10_000)); // 9% of a core over a 5% budget
+        assert!(m.over_budget(&Perf::default(), 1.0, 300 * 1024)); // working set over
+        assert!(!m.over_budget(&Perf::default(), 1.0, 10_000));
+        // the gradient breathes and comes back; a wild preset wraps, never panics
+        assert_eq!(gradient_at(0, 0.0), gradient_at(0, 120.0));
+        assert_ne!(gradient_at(0, 0.0), gradient_at(0, 60.0));
+        assert_eq!(gradient_at(99, 0.0), gradient_at(99 % 6, 0.0));
+    }
+
+    #[test]
+    fn lrc_parses_and_sings_in_sync() {
+        let l = Lrc::parse("[ti:Song]\n[ar:Singer]\n[offset:+500]\n[00:01.00]first line\n[00:03.50][00:10.00]chorus <00:03.70>again\n[00:06.25]\nnot timed scrap\n");
+        assert_eq!((l.title.as_str(), l.artist.as_str(), l.offset_ms), ("Song", "Singer", 500));
+        assert_eq!(l.lines.len(), 4); // the chorus repeats, the gap line stays
+        assert!(l.plain.is_empty()); // timed file: scraps are not lyrics
+        // before the first line (the +500 offset brings it half a second sooner)
+        assert_eq!(l.at(0), LyricView::BeforeFirst { next: "first line", starts_in_ms: 500 });
+        match l.at(500) {
+            LyricView::Line { index: 0, current: "first line", next: Some("chorus again"), progress } => {
+                assert!(progress < 0.01, "{progress}");
+            }
+            v => panic!("{v:?}"),
+        }
+        match l.at(3000) {
+            LyricView::Line { index: 1, current: "chorus again", progress, .. } => {
+                assert!((0.0..1.0).contains(&progress), "{progress}");
+            }
+            v => panic!("{v:?}"),
+        }
+        // the gap line is current during the instrumental break
+        match l.at(6000) {
+            LyricView::Line { current: "", .. } => {}
+            v => panic!("{v:?}"),
+        }
+        // long past the end: the last line rests at full progress
+        match l.at(999_000) {
+            LyricView::Line { index: 3, progress: 1.0, next: None, .. } => {}
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn lrc_honest_empty_and_plain() {
+        assert_eq!(Lrc::parse("").at(1000), LyricView::None);
+        assert!(!Lrc::parse("[ti:Only a title]\n").has_lyrics());
+        let plain = Lrc::parse("just words\nmore words\n");
+        assert!(matches!(plain.at(0), LyricView::Plain(lines) if lines.len() == 2));
+        // a bad timestamp is metadata-shaped noise, not a line at a wrong time
+        let bad = Lrc::parse("[00:99.00]never\n[01:02.5]ok\n");
+        assert_eq!(bad.lines, vec![(62_500, "ok".to_string())]);
+        assert_eq!(lrc_path_for(std::path::Path::new(r"C:\Music\song.flac")), PathBuf::from(r"C:\Music\song.lrc"));
+    }
+}

@@ -93,6 +93,33 @@ impl Accessory {
     }
 }
 
+/// Desktop weather over the pet's corner: off, following the real weather
+/// code, or a manual snow/rain the user picked. Off is the default and
+/// means no particle window and no timer at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WeatherFx {
+    #[default]
+    Off,
+    Auto,
+    Snow,
+    Rain,
+}
+
+impl WeatherFx {
+    pub const ALL: [WeatherFx; 4] = [WeatherFx::Off, WeatherFx::Auto, WeatherFx::Snow, WeatherFx::Rain];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WeatherFx::Off => "off",
+            WeatherFx::Auto => "auto",
+            WeatherFx::Snow => "snow",
+            WeatherFx::Rain => "rain",
+        }
+    }
+    pub fn parse(s: &str) -> Option<WeatherFx> {
+        WeatherFx::ALL.into_iter().find(|v| v.as_str() == s.trim().to_ascii_lowercase())
+    }
+}
+
 /// Who the pet is. `name` empty means the caller shows the species word;
 /// a hand-edited `pet-name` is honoured exactly like a picked one.
 #[derive(Clone, PartialEq, Debug)]
@@ -105,11 +132,48 @@ pub struct PetConfig {
     /// Eyes follow the pointer. On unless switched off; it costs nothing
     /// while the pet itself is off, because then nothing paints at all.
     pub eyes_follow: bool,
+    /// A small pet beside the dock/taskbar icons (`pet-dock`).
+    pub dock: bool,
+    /// The pet walks along the bottom edge of the desktop (`pet-roam`).
+    pub roam: bool,
+    /// A drawn house/basket corner the pet returns to (`pet-home`).
+    pub home: bool,
+    /// Snow/rain particles over the desktop (`pet-weather`).
+    pub weather: WeatherFx,
 }
 
 impl Default for PetConfig {
     fn default() -> PetConfig {
-        PetConfig { enabled: false, species: Species::Cat, name: String::new(), fur: Fur::Ginger, accessory: Accessory::None, eyes_follow: true }
+        PetConfig {
+            enabled: false,
+            species: Species::Cat,
+            name: String::new(),
+            fur: Fur::Ginger,
+            accessory: Accessory::None,
+            eyes_follow: true,
+            dock: false,
+            roam: false,
+            home: false,
+            weather: WeatherFx::Off,
+        }
+    }
+}
+
+impl PetConfig {
+    /// The roaming window exists only while the pet is on and either walks
+    /// or has a home corner to sit in; off means no window, no timer.
+    pub fn roam_window(&self) -> bool {
+        self.enabled && (self.roam || self.home)
+    }
+    /// The particle window exists only while the pet is on and weather is
+    /// not off (auto with a clear sky still hides it; see
+    /// `resolve_weather_fx`).
+    pub fn weather_window(&self) -> bool {
+        self.enabled && self.weather != WeatherFx::Off
+    }
+    /// Any surface at all beyond the desktop card.
+    pub fn any_surface(&self) -> bool {
+        self.enabled && (self.dock || self.roam || self.home || self.weather != WeatherFx::Off)
     }
 }
 
@@ -181,6 +245,14 @@ impl PetConfig {
                     }
                 }
                 "pet-eyes-follow" => c.eyes_follow = v.trim() != "0",
+                "pet-dock" => c.dock = v.trim() == "1",
+                "pet-roam" => c.roam = v.trim() == "1",
+                "pet-home" => c.home = v.trim() == "1",
+                "pet-weather" => {
+                    if let Some(w) = WeatherFx::parse(v) {
+                        c.weather = w;
+                    }
+                }
                 _ => {}
             }
         }
@@ -197,6 +269,10 @@ impl PetConfig {
             ("pet-fur", self.fur.as_str().into()),
             ("pet-accessory", self.accessory.as_str().into()),
             ("pet-eyes-follow", if self.eyes_follow { "1".into() } else { "0".into() }),
+            ("pet-dock", if self.dock { "1".into() } else { "0".into() }),
+            ("pet-roam", if self.roam { "1".into() } else { "0".into() }),
+            ("pet-home", if self.home { "1".into() } else { "0".into() }),
+            ("pet-weather", self.weather.as_str().into()),
         ]
     }
 
@@ -903,6 +979,379 @@ pub fn praise_wav() -> Vec<u8> {
     wav(&s, rate)
 }
 
+// ---------- roaming along the bottom edge ----------
+//
+// The walking pet's brain, pure: the caller supplies the clock, the
+// monitor's walkable span (already clamped to one monitor's work area, so
+// a second screen is a new span, never a jump across the gap) and whether
+// the pet is tired. Decisions are a seeded xorshift, so the same seed
+// walks the same walk and tests can pin the whole state machine down.
+
+/// Where the pet may walk, in screen pixels: centre x between the ends,
+/// feet on `ground_y`. An inverted or empty span is a one-point span.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RoamBounds {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub ground_y: f32,
+}
+
+impl RoamBounds {
+    pub fn span(&self) -> f32 {
+        (self.max_x - self.min_x).max(0.0)
+    }
+    /// Multi-monitor safety in one place: whatever the caller computed,
+    /// the pet's centre never leaves this monitor's span.
+    pub fn clamp_x(&self, x: f32) -> f32 {
+        if self.span() <= 0.0 || !x.is_finite() {
+            (self.min_x + self.max_x) / 2.0
+        } else {
+            x.clamp(self.min_x, self.max_x)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RoamMode {
+    Walk,
+    Sit,
+    Stretch,
+    Sleep,
+    ReturnHome,
+    Dragged,
+}
+
+/// Walk speed in pixels a second; coming home tired is a little brisker.
+pub const ROAM_SPEED: f32 = 52.0;
+pub const ROAM_HOME_SPEED: f32 = 84.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Roam {
+    pub x: f32,
+    /// -1 walking left, 1 walking right; kept while sitting.
+    pub facing: i32,
+    pub mode: RoamMode,
+    target_x: f32,
+    until_ms: u64,
+    petted_until_ms: u64,
+    seed: u64,
+}
+
+impl Roam {
+    pub fn new(x: f32, seed: u64) -> Roam {
+        Roam { x, facing: 1, mode: RoamMode::Sit, target_x: x, until_ms: 0, petted_until_ms: 0, seed: seed | 1 }
+    }
+
+    fn next(&mut self) -> u64 {
+        // xorshift64*: tiny, deterministic, no dependency
+        let mut v = self.seed;
+        v ^= v >> 12;
+        v ^= v << 25;
+        v ^= v >> 27;
+        self.seed = v;
+        v.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    /// A span of milliseconds in `lo..=hi`, from the seed.
+    fn span_ms(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next() % (hi - lo + 1)
+    }
+    fn pick_target(&mut self, bounds: RoamBounds) -> f32 {
+        let span = bounds.span();
+        if span < 8.0 {
+            return bounds.clamp_x(self.x);
+        }
+        // walk somewhere worth walking to, not two steps and a turn
+        let frac = (self.next() % 1000) as f32 / 1000.0;
+        let mut target = bounds.min_x + frac * span;
+        if (target - self.x).abs() < span * 0.18 {
+            target = bounds.clamp_x(self.x + if target >= self.x { span * 0.3 } else { -span * 0.3 });
+        }
+        bounds.clamp_x(target)
+    }
+
+    /// A click on the walking pet: it stops, sits and enjoys it briefly.
+    pub fn pet(&mut self, now_ms: u64) {
+        self.petted_until_ms = now_ms + 1_600;
+        if self.mode == RoamMode::Walk || self.mode == RoamMode::ReturnHome {
+            self.mode = RoamMode::Sit;
+            self.until_ms = now_ms + 2_400;
+        }
+    }
+    pub fn petted(&self, now_ms: u64) -> bool {
+        now_ms < self.petted_until_ms
+    }
+    /// The user picked the pet up; the caller moves the window, this only
+    /// remembers the centre, clamped to the monitor it was dropped on.
+    pub fn drag_to(&mut self, x: f32, bounds: RoamBounds) {
+        self.mode = RoamMode::Dragged;
+        self.x = bounds.clamp_x(x);
+        self.target_x = self.x;
+    }
+    pub fn release(&mut self, now_ms: u64) {
+        if self.mode == RoamMode::Dragged {
+            self.mode = RoamMode::Sit;
+            self.until_ms = now_ms + 1_800;
+        }
+    }
+    /// Send it home now (the home corner was switched on, or it is tired).
+    pub fn go_home(&mut self, home_x: f32, bounds: RoamBounds) {
+        self.target_x = bounds.clamp_x(home_x);
+        self.mode = RoamMode::ReturnHome;
+    }
+
+    /// Advance one frame. `tired` is the needs model's word (asleep or
+    /// nearly): a tired pet goes home when it has one, sleeps there (or
+    /// where it stands without one), and stretches awake when rested.
+    pub fn step(&mut self, now_ms: u64, dt_ms: u64, bounds: RoamBounds, tired: bool, home_x: Option<f32>) -> RoamMode {
+        self.x = bounds.clamp_x(self.x);
+        if self.mode == RoamMode::Dragged {
+            return self.mode;
+        }
+        if tired && self.mode != RoamMode::Sleep {
+            match home_x {
+                Some(hx) if (bounds.clamp_x(hx) - self.x).abs() > 6.0 => self.go_home(hx, bounds),
+                _ => self.mode = RoamMode::Sleep,
+            }
+        }
+        match self.mode {
+            RoamMode::Sleep => {
+                if !tired {
+                    self.mode = RoamMode::Stretch;
+                    self.until_ms = now_ms + 2_500;
+                }
+            }
+            RoamMode::Walk | RoamMode::ReturnHome => {
+                let speed = if self.mode == RoamMode::ReturnHome { ROAM_HOME_SPEED } else { ROAM_SPEED };
+                let dx = self.target_x - self.x;
+                if dx.abs() > 0.5 {
+                    self.facing = if dx > 0.0 { 1 } else { -1 };
+                }
+                let step = speed * dt_ms.min(250) as f32 / 1000.0;
+                if dx.abs() <= step.max(1.0) {
+                    self.x = bounds.clamp_x(self.target_x);
+                    if self.mode == RoamMode::ReturnHome && tired {
+                        self.mode = RoamMode::Sleep;
+                    } else {
+                        self.mode = RoamMode::Sit;
+                        self.until_ms = now_ms + self.span_ms(3_000, 7_000);
+                    }
+                } else {
+                    self.x = bounds.clamp_x(self.x + step * self.facing as f32);
+                }
+            }
+            RoamMode::Sit => {
+                if now_ms >= self.until_ms && !self.petted(now_ms) {
+                    // mostly walk, sometimes stretch first, like a real cat
+                    if self.next() & 3 == 0 {
+                        self.mode = RoamMode::Stretch;
+                        self.until_ms = now_ms + 2_500;
+                    } else {
+                        self.target_x = self.pick_target(bounds);
+                        self.mode = RoamMode::Walk;
+                    }
+                }
+            }
+            RoamMode::Stretch => {
+                if now_ms >= self.until_ms {
+                    self.mode = RoamMode::Sit;
+                    self.until_ms = now_ms + self.span_ms(1_500, 3_500);
+                }
+            }
+            RoamMode::Dragged => {}
+        }
+        self.mode
+    }
+}
+
+// ---------- desktop weather particles ----------
+//
+// Snow and rain over the desktop, light on purpose: a hard particle cap,
+// a budget from the area, and nothing at all while the setting is off or
+// the real sky is clear. The field is pure; the painter only draws dots
+// and streaks where the field says.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ParticleKind {
+    Snow,
+    Rain,
+}
+
+/// The hard cap, whatever the screen: at 10 fps this is a few hundred
+/// vector shapes a second, not a weather simulation.
+pub const MAX_PARTICLES: usize = 90;
+
+/// How many particles an area earns: sparse on a small screen, capped on
+/// a big one, rain a little denser than snow because streaks read thinner.
+pub fn particle_budget(w: i32, h: i32, kind: ParticleKind) -> usize {
+    let area = (w.max(0) as i64 * h.max(0) as i64) as f32;
+    let per = match kind {
+        ParticleKind::Snow => 26_000.0,
+        ParticleKind::Rain => 20_000.0,
+    };
+    ((area / per) as usize).clamp(18, MAX_PARTICLES)
+}
+
+/// WMO weather codes (Open-Meteo) that mean falling water or snow.
+/// Drizzle, rain, showers and thunder are rain; snow and snow showers are
+/// snow; everything else is a clear desktop.
+pub fn particle_kind_for_code(code: i32) -> Option<ParticleKind> {
+    match code {
+        71 | 73 | 75 | 77 | 85 | 86 => Some(ParticleKind::Snow),
+        51 | 53 | 55 | 56 | 57 | 61 | 63 | 65 | 66 | 67 | 80 | 81 | 82 | 95 | 96 | 99 => Some(ParticleKind::Rain),
+        _ => None,
+    }
+}
+
+/// What actually falls: the manual choice always wins, auto follows the
+/// real code, and no reading yet means nothing falls (never a guess).
+pub fn resolve_weather_fx(fx: WeatherFx, code: Option<i32>) -> Option<ParticleKind> {
+    match fx {
+        WeatherFx::Off => None,
+        WeatherFx::Snow => Some(ParticleKind::Snow),
+        WeatherFx::Rain => Some(ParticleKind::Rain),
+        WeatherFx::Auto => code.and_then(particle_kind_for_code),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Particle {
+    pub x: f32,
+    pub y: f32,
+    /// Fall speed, pixels a second.
+    pub speed: f32,
+    /// Sideways drift (snow sway / rain slant), pixels a second.
+    pub drift: f32,
+    /// Flake radius or streak length, pixels.
+    pub size: f32,
+    pub phase: f32,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ParticleField {
+    pub kind: ParticleKind,
+    pub parts: Vec<Particle>,
+}
+
+fn hash01(n: u64) -> f32 {
+    let mut v = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    v ^= v >> 29;
+    v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    v ^= v >> 32;
+    (v % 10_000) as f32 / 10_000.0
+}
+
+impl ParticleField {
+    pub fn new(kind: ParticleKind, w: i32, h: i32) -> ParticleField {
+        let count = particle_budget(w, h, kind);
+        let mut parts = Vec::with_capacity(count);
+        for i in 0..count {
+            let a = hash01(i as u64 * 4 + 1);
+            let b = hash01(i as u64 * 4 + 2);
+            let c = hash01(i as u64 * 4 + 3);
+            let (speed, drift, size) = match kind {
+                ParticleKind::Snow => (26.0 + c * 42.0, (a - 0.5) * 18.0, 1.6 + b * 2.6),
+                ParticleKind::Rain => (520.0 + c * 380.0, -70.0 - a * 50.0, 11.0 + b * 12.0),
+            };
+            parts.push(Particle {
+                x: a * w.max(1) as f32,
+                y: b * h.max(1) as f32,
+                speed,
+                drift,
+                size,
+                phase: c * std::f32::consts::TAU,
+            });
+        }
+        ParticleField { kind, parts }
+    }
+
+    /// One frame: fall, sway (snow) or slant (rain), wrap at the edges so
+    /// the count — and the cost — never changes while it runs.
+    pub fn step(&mut self, now_ms: u64, dt_ms: u64, w: i32, h: i32) {
+        let dt = dt_ms.min(250) as f32 / 1000.0;
+        let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+        for p in &mut self.parts {
+            let sway = match self.kind {
+                ParticleKind::Snow => ((now_ms as f32 / 900.0) + p.phase).sin() * 14.0,
+                ParticleKind::Rain => 0.0,
+            };
+            p.x += (p.drift + sway) * dt;
+            p.y += p.speed * dt;
+            if p.y - p.size > h {
+                p.y = -p.size;
+            }
+            if p.x < -24.0 {
+                p.x += w + 48.0;
+            } else if p.x > w + 24.0 {
+                p.x -= w + 48.0;
+            }
+        }
+    }
+}
+
+// ---------- the pet beside the dock ----------
+//
+// A small pet living next to the dock/taskbar icons. What it shows is a
+// pure read of the needs model plus three live signals the bar already
+// has (focus scolding, music playing, battery), in a fixed priority so
+// the face never flickers between two stories.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DockSignals {
+    pub scolding: bool,
+    pub music: bool,
+    /// -1 = no battery / unknown.
+    pub battery_pct: i32,
+    pub charging: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DockMood {
+    Sleep,
+    Angry,
+    LowBattery,
+    Hungry,
+    Dance,
+    Happy,
+    Idle,
+}
+
+pub fn dock_mood(state: &PetState, sig: DockSignals) -> DockMood {
+    if state.asleep {
+        DockMood::Sleep
+    } else if sig.scolding {
+        DockMood::Angry
+    } else if sig.battery_pct >= 0 && sig.battery_pct <= 15 && !sig.charging {
+        DockMood::LowBattery
+    } else if state.needs.satiety < 35.0 {
+        DockMood::Hungry
+    } else if sig.music {
+        DockMood::Dance
+    } else if state.mood() == Mood::Happy {
+        DockMood::Happy
+    } else {
+        DockMood::Idle
+    }
+}
+
+/// What a click on the dock pet does: wake it, feed it when it is hungry
+/// (the first dish of its own menu), otherwise just pet it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DockAction {
+    Wake,
+    Feed,
+    Pet,
+}
+
+pub fn dock_click_action(state: &PetState) -> DockAction {
+    if state.asleep {
+        DockAction::Wake
+    } else if state.needs.satiety < 35.0 {
+        DockAction::Feed
+    } else {
+        DockAction::Pet
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +1367,10 @@ mod tests {
             fur: Fur::Brown,
             accessory: Accessory::Scarf,
             eyes_follow: false,
+            dock: true,
+            roam: true,
+            home: true,
+            weather: WeatherFx::Auto,
         };
         let text = mine.key();
         assert_eq!(PetConfig::from_personal_text(&text), mine);
@@ -1118,4 +1571,134 @@ mod tests {
         }
     }
 
+    #[test]
+    fn presence_keys_default_off_and_round_trip() {
+        let c = PetConfig::default();
+        assert!(!c.dock && !c.roam && !c.home && c.weather == WeatherFx::Off);
+        assert!(!c.roam_window() && !c.weather_window() && !c.any_surface());
+        // surfaces need the master switch: a stray pet-roam=1 alone is inert
+        let stray = PetConfig::from_personal_text("pet-roam=1\npet-dock=1\npet-weather=snow\n");
+        assert!(stray.roam && !stray.roam_window() && !stray.any_surface());
+        let on = PetConfig::from_personal_text("pet-enabled=1\npet-roam=1\npet-home=1\npet-weather=auto\n");
+        assert!(on.roam_window() && on.weather_window() && on.any_surface());
+        assert_eq!(PetConfig::from_personal_text(&on.key()), on);
+        // junk weather keeps off; home alone still earns the window
+        let home = PetConfig::from_personal_text("pet-enabled=1\npet-home=1\npet-weather=storm\n");
+        assert!(home.roam_window() && home.weather == WeatherFx::Off && !home.weather_window());
+    }
+
+    #[test]
+    fn roam_walks_sits_stretches_and_never_leaves_its_monitor() {
+        let bounds = RoamBounds { min_x: 100.0, max_x: 900.0, ground_y: 1000.0 };
+        let mut r = Roam::new(500.0, 42);
+        let (mut walked, mut sat, mut stretched) = (false, false, false);
+        let mut now = 0u64;
+        for _ in 0..6_000 {
+            now += 100;
+            match r.step(now, 100, bounds, false, Some(150.0)) {
+                RoamMode::Walk => walked = true,
+                RoamMode::Sit => sat = true,
+                RoamMode::Stretch => stretched = true,
+                _ => {}
+            }
+            assert!((100.0..=900.0).contains(&r.x), "x {} escaped its monitor", r.x);
+            assert!(r.facing == 1 || r.facing == -1);
+        }
+        assert!(walked && sat, "ten minutes of frames must include walking and sitting");
+        assert!(stretched, "and a stretch now and then");
+        // a narrow or inverted span pins the pet to the middle, never NaN
+        let tiny = RoamBounds { min_x: 300.0, max_x: 200.0, ground_y: 0.0 };
+        assert_eq!(tiny.clamp_x(10_000.0), 250.0);
+        assert_eq!(bounds.clamp_x(f32::NAN), 500.0);
+        // dragging clamps to the drop monitor and release sits down
+        r.drag_to(5_000.0, bounds);
+        assert_eq!((r.mode, r.x), (RoamMode::Dragged, 900.0));
+        assert_eq!(r.step(now + 100, 100, bounds, true, Some(150.0)), RoamMode::Dragged);
+        r.release(now + 100);
+        assert_eq!(r.mode, RoamMode::Sit);
+        // petting stops a walk
+        let mut w = Roam::new(500.0, 7);
+        w.step(10_000, 100, bounds, false, None);
+        w.pet(10_100);
+        assert!(w.petted(11_000) && !w.petted(12_000));
+    }
+
+    #[test]
+    fn tired_pet_returns_home_sleeps_and_stretches_awake() {
+        let bounds = RoamBounds { min_x: 0.0, max_x: 1600.0, ground_y: 900.0 };
+        let mut r = Roam::new(1400.0, 3);
+        let mut now = 0u64;
+        let mut went_home = false;
+        for _ in 0..600 {
+            now += 100;
+            if r.step(now, 100, bounds, true, Some(120.0)) == RoamMode::ReturnHome {
+                went_home = true;
+            }
+            if r.mode == RoamMode::Sleep {
+                break;
+            }
+        }
+        assert!(went_home && r.mode == RoamMode::Sleep, "tired pet walks home and sleeps there");
+        assert!((r.x - 120.0).abs() <= 6.0, "sleeps at home, x={}", r.x);
+        // still tired: stays asleep; rested: stretch, then sit
+        assert_eq!(r.step(now + 100, 100, bounds, true, Some(120.0)), RoamMode::Sleep);
+        assert_eq!(r.step(now + 200, 100, bounds, false, Some(120.0)), RoamMode::Stretch);
+        // without a home it sleeps where it stands
+        let mut stray = Roam::new(800.0, 9);
+        assert_eq!(stray.step(0, 100, bounds, true, None), RoamMode::Sleep);
+        assert_eq!(stray.x, 800.0);
+    }
+
+    #[test]
+    fn weather_codes_budget_and_field_stay_light() {
+        assert_eq!(particle_kind_for_code(73), Some(ParticleKind::Snow));
+        assert_eq!(particle_kind_for_code(86), Some(ParticleKind::Snow));
+        assert_eq!(particle_kind_for_code(63), Some(ParticleKind::Rain));
+        assert_eq!(particle_kind_for_code(95), Some(ParticleKind::Rain));
+        assert_eq!(particle_kind_for_code(0), None);
+        assert_eq!(particle_kind_for_code(3), None);
+        // manual wins, auto needs a real code, off is off
+        assert_eq!(resolve_weather_fx(WeatherFx::Snow, Some(0)), Some(ParticleKind::Snow));
+        assert_eq!(resolve_weather_fx(WeatherFx::Auto, None), None);
+        assert_eq!(resolve_weather_fx(WeatherFx::Auto, Some(71)), Some(ParticleKind::Snow));
+        assert_eq!(resolve_weather_fx(WeatherFx::Off, Some(71)), None);
+        // the budget is capped however big the screen, floored however small
+        assert_eq!(particle_budget(7680, 4320, ParticleKind::Rain), MAX_PARTICLES);
+        assert_eq!(particle_budget(320, 200, ParticleKind::Snow), 18);
+        assert!(particle_budget(1920, 1080, ParticleKind::Snow) <= MAX_PARTICLES);
+        // the field wraps instead of growing, and stays on screen
+        let mut f = ParticleField::new(ParticleKind::Rain, 800, 600);
+        let count = f.parts.len();
+        for i in 0..300u64 {
+            f.step(i * 100, 100, 800, 600);
+        }
+        assert_eq!(f.parts.len(), count);
+        assert!(f.parts.iter().all(|p| p.y <= 600.0 + p.size && p.x >= -24.0 && p.x <= 824.0));
+        let snow = ParticleField::new(ParticleKind::Snow, 1920, 1080);
+        assert!(snow.parts.iter().all(|p| p.speed < 100.0), "snow drifts, it does not plummet");
+    }
+
+    #[test]
+    fn dock_mood_priority_and_click_action() {
+        let mut st = PetState::default();
+        let sig = DockSignals { scolding: false, music: true, battery_pct: 80, charging: false };
+        assert_eq!(dock_mood(&st, sig), DockMood::Dance);
+        assert_eq!(dock_click_action(&st), DockAction::Pet);
+        // hungry outranks the music, and a click feeds instead of petting
+        st.needs.satiety = 20.0;
+        assert_eq!(dock_mood(&st, sig), DockMood::Hungry);
+        assert_eq!(dock_click_action(&st), DockAction::Feed);
+        // a dying battery outranks hunger, unless it is charging
+        let low = DockSignals { battery_pct: 10, ..sig };
+        assert_eq!(dock_mood(&st, low), DockMood::LowBattery);
+        assert_eq!(dock_mood(&st, DockSignals { charging: true, ..low }), DockMood::Hungry);
+        // no battery at all is not a low battery
+        assert_eq!(dock_mood(&st, DockSignals { battery_pct: -1, ..sig }), DockMood::Hungry);
+        // scolding outranks everything awake; sleep outranks scolding
+        let cross = DockSignals { scolding: true, ..low };
+        assert_eq!(dock_mood(&st, cross), DockMood::Angry);
+        st.asleep = true;
+        assert_eq!(dock_mood(&st, cross), DockMood::Sleep);
+        assert_eq!(dock_click_action(&st), DockAction::Wake);
+    }
 }

@@ -26,6 +26,7 @@ pub mod icons;
 pub mod install;
 pub mod journal;
 pub mod launch;
+pub mod island_tabs;
 pub mod live_wallpaper;
 pub mod mem;
 pub mod mft;
@@ -53,6 +54,7 @@ pub mod usage;
 pub mod utf16;
 pub mod svc;
 pub mod wallpaper;
+pub mod widgetfree;
 pub mod window_list;
 
 /// Console programs print the UI language, and Rust writes UTF-8: a console decodes those bytes with its output code page,

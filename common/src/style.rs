@@ -973,6 +973,72 @@ impl Theme {
     }
 }
 
+/// A built-in glass theme whose mascot is the pet itself: the palette, the
+/// species that lives in it, and the preview flag the Settings gallery
+/// reads to draw the mascot on the card (a theme with a pet in it, not
+/// just a name). Applying one also writes the pet keys (`pet_pairs`), so
+/// the cat/dog is actually there — dock, roaming and home corner — not
+/// only painted on the preview.
+#[derive(Clone, Copy)]
+pub struct PetGlassTheme {
+    pub id: &'static str,
+    pub species: crate::pet::Species,
+    pub pal: Pal,
+    pub opacity: u8,
+    pub radius: u8,
+    /// The gallery preview draws the mascot on this card.
+    pub preview_pet: bool,
+}
+
+impl PetGlassTheme {
+    /// The palette as the seven user colours, in `Pal` field order.
+    pub fn colors(&self) -> [u32; 7] {
+        [self.pal.bg, self.pal.line, self.pal.hover, self.pal.active, self.pal.accent, self.pal.text, self.pal.dim]
+    }
+    /// The personal.txt keys applying this theme writes for the pet.
+    pub fn pet_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("pet-enabled", "1".into()),
+            ("pet-species", self.species.as_str().into()),
+            ("pet-dock", "1".into()),
+            ("pet-roam", "1".into()),
+            ("pet-home", "1".into()),
+        ]
+    }
+}
+
+/// Kucing Glass (warm cream glass, ginger accent) and Anjing Glass (cool
+/// blue-grey glass, warm brown accent): one glass language, two mascots.
+pub const PET_GLASS_THEMES: [PetGlassTheme; 2] = [
+    PetGlassTheme {
+        id: "kucing-glass",
+        species: crate::pet::Species::Cat,
+        pal: Pal { bg: rgb(252, 244, 232), line: rgb(238, 220, 196), hover: rgb(248, 234, 214), active: rgb(244, 224, 196), accent: rgb(232, 145, 62), text: rgb(62, 42, 28), dim: rgb(150, 122, 96) },
+        opacity: 82,
+        radius: 16,
+        preview_pet: true,
+    },
+    PetGlassTheme {
+        id: "anjing-glass",
+        species: crate::pet::Species::Dog,
+        pal: Pal { bg: rgb(30, 38, 48), line: rgb(54, 66, 82), hover: rgb(40, 50, 64), active: rgb(48, 60, 76), accent: rgb(201, 139, 94), text: rgb(240, 236, 228), dim: rgb(156, 166, 180) },
+        opacity: 85,
+        radius: 16,
+        preview_pet: true,
+    },
+];
+
+pub fn pet_glass_theme(id: &str) -> Option<&'static PetGlassTheme> {
+    PET_GLASS_THEMES.iter().find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+}
+
+/// Which pet theme a palette belongs to, by its accent and species: the
+/// classify the gallery and the dock pet use to know the mascot matches
+/// the glass around it. Anything else is not a pet theme.
+pub fn classify_pet_glass(accent: u32, species: crate::pet::Species) -> Option<&'static PetGlassTheme> {
+    PET_GLASS_THEMES.iter().find(|t| t.pal.accent == accent && t.species == species)
+}
+
 /// The saved templates, oldest first.
 pub fn themes() -> Vec<Theme> {
     // (a byte order mark, left by an editor or a script, is not a part of the first name)
@@ -1369,6 +1435,34 @@ mod tests {
         let mut one = [u32::MAX; 7];
         one[0] = rgb(1, 2, 3);
         assert_eq!(parse_colors("bg=010203\nzz=1;text=GG"), one);
+    }
+
+    #[test]
+    fn pet_glass_themes_carry_their_mascot() {
+        assert_eq!(PET_GLASS_THEMES.len(), 2);
+        let cat = pet_glass_theme("KUCING-GLASS").unwrap();
+        let dog = pet_glass_theme("anjing-glass").unwrap();
+        assert_eq!(cat.species, crate::pet::Species::Cat);
+        assert_eq!(dog.species, crate::pet::Species::Dog);
+        assert!(cat.preview_pet && dog.preview_pet, "the preview must draw the mascot");
+        assert_ne!(cat.pal.accent, dog.pal.accent);
+        assert_eq!(cat.colors()[4], cat.pal.accent);
+        // applying writes a pet that is really there, of the theme's species
+        // both themes write the same pet key set, so switching between
+        // them (or away, through the template pairs) leaves no residue
+        for theme in PET_GLASS_THEMES {
+            let keys: Vec<&str> = theme.pet_pairs().iter().map(|(k, _)| *k).collect();
+            assert_eq!(keys, ["pet-enabled", "pet-species", "pet-dock", "pet-roam", "pet-home"]);
+        }
+        let pairs = dog.pet_pairs();
+        let text = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+        let cfg = crate::pet::PetConfig::from_personal_text(&text);
+        assert!(cfg.enabled && cfg.dock && cfg.roam && cfg.home && cfg.species == crate::pet::Species::Dog);
+        // classify by accent+species; a mismatch is not a pet theme
+        assert_eq!(classify_pet_glass(cat.pal.accent, crate::pet::Species::Cat).map(|t| t.id), Some("kucing-glass"));
+        assert!(classify_pet_glass(cat.pal.accent, crate::pet::Species::Dog).is_none());
+        assert!(classify_pet_glass(rgb(1, 2, 3), crate::pet::Species::Cat).is_none());
+        assert!(pet_glass_theme("sakura").is_none());
     }
 
     #[test]

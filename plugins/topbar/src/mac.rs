@@ -294,35 +294,123 @@ pub(crate) fn stacks_w() -> i32 {
     if n == 0 { 0 } else { n * cell() + divider_room() }
 }
 
-/// The magnified app cells for a pointer at `px` (resting coordinates) with magnification
-/// `strength` 0..1: each cell widens by what its icon grows past the cell, neighbours move
-/// aside, nobody is covered. Pure: positions come from cumulative rounding, so the cells tile
-/// exactly, their widths sum to the window's widening, and no cell jitters by a rounding px
-/// while the pointer stands still. Returns (btn_x, btn_w, tallest icon) for buttons 0..n
-/// (button 0 is Start, never magnified).
-fn dock_cells(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, air: f32, px: f32, strength: f32, max: f32, radius: f32) -> (Vec<i32>, Vec<i32>, f32) {
-    let mut btn_x = Vec::with_capacity(n.max(0) as usize);
-    let mut btn_w = Vec::with_capacity(n.max(0) as usize);
-    let mut tallest = app_rest;
-    let mut edge = edge0 as f32; // the next cell's left edge, unrounded: rounding only ever happens once per edge
-    for i in 0..n {
-        if i == 0 {
-            btn_x.push(pad);
-            btn_w.push(start_w);
-            continue;
+/// One cell of a dock row for the wave engine: where it rests, how wide it
+/// is, its icon's resting size, and whether the wave may magnify it. The
+/// resting centre is separate from `x` because a grown window offsets the
+/// row (the floating pill widens around its centre) while the pointer is
+/// tracked in resting coordinates.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct WaveCell {
+    pub x: i32,
+    pub w: i32,
+    pub cx_rest: f32,
+    pub icon: f32,
+    pub air: f32, // cell width minus icon at rest; the widened cell keeps it
+    pub magnify: bool,
+}
+
+/// The one wave engine for every dock row (macOS shelf, floating pill, and
+/// the lead/stack cells when the layout hands them over): each magnified
+/// cell widens by what its icon grows past the cell, neighbours move aside,
+/// gaps and non-magnified cells keep their size, nobody is covered. Pure:
+/// positions come from cumulative rounding, so the cells tile exactly, their
+/// widths sum to the window's widening, and no cell jitters by a rounding px
+/// while the pointer stands still. Returns (x, w, icon size) per cell.
+pub(crate) fn wave_row(cells: &[WaveCell], px: f32, strength: f32, max: f32, radius: f32) -> (Vec<i32>, Vec<i32>, Vec<f32>) {
+    let mut xs = Vec::with_capacity(cells.len());
+    let mut ws = Vec::with_capacity(cells.len());
+    let mut icons = Vec::with_capacity(cells.len());
+    let strength = strength.clamp(0.0, 1.0);
+    let mut edge = cells.first().map_or(0.0, |c| c.x as f32);
+    for (i, c) in cells.iter().enumerate() {
+        if i > 0 {
+            let prev = &cells[i - 1];
+            edge += (c.x - (prev.x + prev.w)).max(0) as f32; // the resting gap survives the wave
         }
-        let cx = (a0 + (i - 1) * (bw + gap)) as f32 + bw as f32 / 2.0;
-        let scale = 1.0 + (winrust_common::personal::dock_scale(px - cx, max, radius) - 1.0) * strength.clamp(0.0, 1.0);
-        let size = app_rest * scale;
-        tallest = tallest.max(size);
-        let w = (size + air).max(bw as f32);
+        let scale = if c.magnify && strength > 0.0 {
+            1.0 + (winrust_common::personal::dock_scale(px - c.cx_rest, max, radius) - 1.0) * strength
+        } else {
+            1.0
+        };
+        let size = c.icon.max(1.0) * scale;
+        let w = (size + c.air.max(0.0)).max(c.w as f32);
         let x = edge.round() as i32;
         edge += w;
-        btn_x.push(x);
-        btn_w.push(edge.round() as i32 - x);
-        edge += gap as f32;
+        xs.push(x);
+        ws.push(edge.round() as i32 - x);
+        icons.push(size);
     }
-    (btn_x, btn_w, tallest)
+    (xs, ws, icons)
+}
+
+/// The magnified app cells for a pointer at `px` (resting coordinates) with magnification
+/// `strength` 0..1. Returns (btn_x, btn_w, tallest icon) for buttons 0..n
+/// (button 0 is Start, never magnified by the layout; its mark still grows
+/// in the paint, see `mag_scale_at`).
+fn dock_cells(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, air: f32, px: f32, strength: f32, max: f32, radius: f32) -> (Vec<i32>, Vec<i32>, f32) {
+    let mut cells: Vec<WaveCell> = Vec::with_capacity(n.max(0) as usize);
+    for i in 0..n {
+        if i == 0 {
+            cells.push(WaveCell { x: pad, w: start_w, cx_rest: pad as f32 + start_w as f32 / 2.0, icon: app_rest, air: (start_w as f32 - app_rest).max(0.0), magnify: false });
+        } else {
+            let rest_x = a0 + (i - 1) * (bw + gap);
+            cells.push(WaveCell {
+                x: edge0 + (i - 1) * (bw + gap),
+                w: bw,
+                cx_rest: rest_x as f32 + bw as f32 / 2.0,
+                icon: app_rest,
+                air,
+                magnify: true,
+            });
+        }
+    }
+    let (xs, ws, icons) = wave_row(&cells, px, strength, max, radius);
+    let tallest = icons.into_iter().fold(app_rest, f32::max);
+    (xs, ws, tallest)
+}
+
+/// How much a mark at window centre `cx` grows right now (1.0 = rest): the
+/// same damped pointer state the app cells use, so Start, search, Task View
+/// and the folder stacks swell with the wave instead of standing still
+/// inside it. Their cells do not move (the layout and hit tests own those);
+/// the mark grows bottom-anchored into the window's extra height, capped so
+/// a stack's label is never covered.
+pub(crate) fn mag_scale_at(cx: i32, cap: f32) -> f32 {
+    let Some((max, radius)) = personal_ui::magnification() else { return 1.0 };
+    let (px, strength, _) = MAG.get();
+    if strength <= 0.0 {
+        return 1.0;
+    }
+    // the pointer is tracked in resting coordinates; a window centre maps
+    // back by half the spread the grown window gained
+    let rest_cx = cx as f32 - LAST_SPREAD.get() / 2.0;
+    let scale = 1.0 + (winrust_common::personal::dock_scale(px - rest_cx, max, radius) - 1.0) * strength.clamp(0.0, 1.0);
+    scale.clamp(1.0, cap.max(1.0))
+}
+
+/// The running-app indicator under a cell: (x, width, alpha) for a cell
+/// centred at `cx` of width `cell_w`. The app in front gets a longer,
+/// brighter line; a minimized one a faint dot; attention is the caller's
+/// accent colour at full alpha. Pure, so the geometry is host-tested.
+pub(crate) fn indicator(cx: f32, cell_w: i32, active: bool, minimized: bool, attention: bool, unit: i32) -> (f32, f32, f32) {
+    let u = unit.max(1) as f32;
+    let w = if active { (14.0 * u).min((cell_w as f32 - 4.0 * u).max(5.0 * u)) } else { (5.0 * u).min((cell_w as f32 - 2.0 * u).max(3.0 * u)) };
+    let alpha = if attention { 1.0 } else if active { 0.78 } else if minimized { 0.3 } else { 0.46 };
+    (cx - w / 2.0, w, alpha)
+}
+
+/// Auto-hide reveal: whether a hidden dock should come back for a pointer at
+/// `pointer_y` on a screen `screen_h` tall whose dock rests with its top at
+/// `dock_top`. The reveal strip is the bottom `strip` px; a fullscreen app
+/// or an open menu keeps the dock away, and a dock that is not hidden never
+/// needs revealing. Pure: the slide itself stays in anim.rs.
+#[cfg_attr(not(test), allow(dead_code))] // called by the autohide poll once it is hooked in
+pub(crate) fn reveal_wanted(hidden: bool, fullscreen: bool, menu_open: bool, pointer_y: i32, screen_h: i32, dock_top: i32, strip: i32) -> bool {
+    if !hidden || fullscreen || menu_open {
+        return false;
+    }
+    let strip = strip.clamp(1, 24);
+    pointer_y >= screen_h - strip && pointer_y < screen_h && dock_top < screen_h
 }
 
 /// Magnification spread for the app cells (layout/target_w/hit test all read it, so it must be
@@ -885,7 +973,8 @@ pub(crate) unsafe fn wash(dc: HDC, r: RECT, a: f32, rad: i32) {
 
 /// A field on the glass (the search pill): lighter than the glass around it.
 pub(crate) unsafe fn field(dc: HDC, r: RECT, lit: f32, rad: i32) {
-    let a = if style().light() { 0.5 + 0.3 * lit } else { 0.09 + 0.08 * lit };
+    // the lit step is the shared glass highlight amount (0.08 by default)
+    let a = if style().light() { 0.5 + 0.3 * lit } else { 0.09 + i18n::style::glass_tokens().highlight_mix * lit };
     fill_round(dc, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, rad as f32, rgb(255, 255, 255), a);
 }
 
@@ -959,7 +1048,7 @@ pub(crate) unsafe fn magnifier_pub(dc: HDC, cx: i32, cy: i32, s: i32, c: u32) {
 unsafe fn divider(dc: HDC, x: i32, top: i32, bottom: i32) {
     let h = bottom - top;
     let air = (h as f32 * 0.28).min(sc(13) as f32); // a small dock keeps a line worth the name
-    fill_round(dc, x as f32, top as f32 + air, sc(1).max(1) as f32, h as f32 - 2.0 * air, 0.0, pal().text, 0.2);
+    fill_round(dc, x as f32, top as f32 + air, sc(i18n::style::glass_tokens().border_width as i32).max(1) as f32, h as f32 - 2.0 * air, 0.0, pal().text, 0.2);
 }
 
 /// The product name of an exe ("Google Chrome"), else its file name; cached.
@@ -1037,7 +1126,7 @@ pub(crate) unsafe fn real_name(exe: &str, w: HWND, pin_id: &str) -> String {
     match found {
         Some(n) => n,
         None if low.is_empty() || is_host(exe) => String::new(),
-        None if low.ends_with("\\explorer.exe") => t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器").into(),
+        None if low.ends_with("\\explorer.exe") => t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器", cs: "Průzkumník souborů", es: "Explorador de archivos", de: "Explorer", fr: "Explorateur de fichiers", tr: "Dosya Gezgini", tw: "檔案總管", ko: "파일 탐색기").into(),
         None => app_name(exe),
     }
 }
@@ -1059,7 +1148,7 @@ unsafe fn button_app(i: usize) -> Option<(String, HWND, String, String)> {
 /// The name label of dock button `i`: the app's name (not a window title, as on a Mac).
 pub(crate) unsafe fn label(i: i32) -> String {
     if i == 0 {
-        return t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始").into();
+        return t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始", cs: "Start", es: "Inicio", de: "Start", fr: "Démarrer", tr: "Başlat", tw: "開始", ko: "시작").into();
     }
     let Some((exe, w, pin_id, stem)) = button_app(i as usize) else { return String::new() };
     let name = real_name(&exe, w, &pin_id);
@@ -1104,30 +1193,36 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         RECT { left: x + m, top: oy + sc(3), right: x + w - m, bottom: oy + h - sc(3) }
     };
     let lit = |k: i32, on: bool| hv(k, on) * 0.1 + press_t(k) * 0.07;
+    // a hovered tile's corner: the shared glass radius plus one (sc(9) by default)
+    let tile_rad = sc(i18n::style::glass_tokens().radius as i32 + 1);
 
     // Start
     let start_w = l.btn_width(0);
-    wash(dc, tile(l.start_x, start_w), lit(0, hot == 0 || fly::is_open(fly::Kind::Start)), sc(9));
-    start_mark(dc, l.start_x as f32 + start_w as f32 / 2.0, mid as f32, (rest * 0.68).round(), ink, 0.9 - 0.3 * press_t(0));
+    wash(dc, tile(l.start_x, start_w), lit(0, hot == 0 || fly::is_open(fly::Kind::Start)), tile_rad);
+    // the lead marks swell with the same wave as the apps (mag_scale_at)
+    let start_s = (rest * 0.68 * mag_scale_at(l.start_x + start_w / 2, 1.45)).round();
+    start_mark(dc, l.start_x as f32 + start_w as f32 / 2.0, (oy + h / 2 + (rest * 0.68) as i32 / 2) as f32 - start_s / 2.0, start_s, ink, 0.9 - 0.3 * press_t(0));
 
     // search: a pill, or just the magnifier
     let (sx, sw, pill) = search();
     if sw > 0 && !pill {
-        wash(dc, tile(sx - sc(2), sw + sc(4)), lit(SEARCH, hot == SEARCH), sc(9));
-        magnifier(dc, (sx + sw / 2) as f32, mid as f32, (rest * 0.6).round(), ink, 0.9 - 0.3 * press_t(SEARCH));
+        wash(dc, tile(sx - sc(2), sw + sc(4)), lit(SEARCH, hot == SEARCH), tile_rad);
+        let s_s = (rest * 0.6 * mag_scale_at(sx + sw / 2, 1.45)).round();
+        magnifier(dc, (sx + sw / 2) as f32, (oy + h / 2 + (rest * 0.6) as i32 / 2) as f32 - s_s / 2.0, s_s, ink, 0.9 - 0.3 * press_t(SEARCH));
     }
     // Task View: two windows, one behind the other
     let (tx, tw) = taskview();
     if tw > 0 {
-        wash(dc, tile(tx - sc(2), tw + sc(4)), lit(TASKVIEW, hot == TASKVIEW || IsWindowVisible(SWWND.get()) != 0), sc(9));
-        windows_mark(dc, (tx + tw / 2) as f32, mid as f32, (rest * 0.62).round(), ink, 0.9 - 0.3 * press_t(TASKVIEW));
+        wash(dc, tile(tx - sc(2), tw + sc(4)), lit(TASKVIEW, hot == TASKVIEW || IsWindowVisible(SWWND.get()) != 0), tile_rad);
+        let t_s = (rest * 0.62 * mag_scale_at(tx + tw / 2, 1.45)).round();
+        windows_mark(dc, (tx + tw / 2) as f32, (oy + h / 2 + (rest * 0.62) as i32 / 2) as f32 - t_s / 2.0, t_s, ink, 0.9 - 0.3 * press_t(TASKVIEW));
     }
     if sw > 0 && pill {
         let r = RECT { left: sx, top: oy + sc(6), right: sx + sw, bottom: oy + h - sc(6) };
         field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
-        magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32, ink, 0.6);
+        magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32 * mag_scale_at(r.left + sc(19), 1.3), ink, 0.6);
         SelectObject(dc, f_txt);
-        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
+        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", cs: "Hledat", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
     }
     if n > 1 {
         divider(dc, apps_x0() - divider_room() / 2, oy, oy + h);
@@ -1172,7 +1267,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let room = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - sc(1) as f32).max(app_rest);
             let s = (full.min(room) * (0.7 + 0.3 * appear(key))).round();
             let tile_top = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(3) as f32).max(0.0) as i32;
-            wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
+            wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, if act { 0.13 } else { 0.0 } + lit(k, hot == k), tile_rad);
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
             let ic = match b.pin {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
@@ -1185,10 +1280,10 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             }
             if !b.wins.is_empty() && (i18n::style::glass_cfg().dots || magnify.is_some() || l.stacks.1 > 0) {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let w = if act { sc(14).min((l.bw - sc(4)).max(sc(5))) } else { sc(5).min((l.bw - sc(2)).max(sc(3))) } as f32;
+                let (ix, w, a) = indicator(cx, l.bw, act, min, att, sc(1));
                 let t = (sc(4) as f32 * 0.5).max(2.0);
-                let (c, a) = if att { (pal().accent, 1.0) } else { (ink, if act { 0.78 } else if min { 0.3 } else { 0.46 }) };
-                fill_round(dc, cx - w / 2.0, (oy + h) as f32 - sc(5) as f32 * 0.5 - t, w, t, t / 2.0, c, a);
+                let c = if att { pal().accent } else { ink };
+                fill_round(dc, ix, (oy + h) as f32 - sc(5) as f32 * 0.5 - t, w, t, t / 2.0, c, a);
             }
         }
     });
@@ -1200,8 +1295,9 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let tints = [rgb(96, 165, 250), rgb(52, 199, 123), rgb(250, 176, 96), rgb(196, 141, 250)];
         for (i, (_, label)) in stacks().iter().enumerate() {
             let x = l.stacks.0 + i as i32 * cell();
-            wash(dc, tile(x, cell()), lit(STACK - i as i32, hot == STACK - i as i32), sc(9));
-            folder_mark(dc, x as f32 + cell() as f32 / 2.0, (mid - sc(7)) as f32, rest * 0.72, tints[i % tints.len()]);
+            wash(dc, tile(x, cell()), lit(STACK - i as i32, hot == STACK - i as i32), tile_rad);
+            let f_s = rest * 0.72 * mag_scale_at(x + cell() / 2, 1.35);
+            folder_mark(dc, x as f32 + cell() as f32 / 2.0, (mid - sc(7)) as f32 + (rest * 0.72 - f_s) / 2.0, f_s, tints[i % tints.len()]);
             SelectObject(dc, f_small);
             text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + cell() - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
         }
@@ -1468,7 +1564,7 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod dock_tests {
-    use super::dock_cells;
+    use super::{dock_cells, indicator, reveal_wanted, wave_row, WaveCell};
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
@@ -1510,6 +1606,58 @@ mod dock_tests {
         // cumulative edge rounding can split a symmetric pair by 1 px
         assert!((w[2] - w[4]).abs() <= 1, "symmetric cells match within rounding: {w:?}");
         assert!((tallest - 32.0 * 1.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn wave_row_magnifies_lead_and_stacks_too() {
+        // a whole row: Start, search, two apps, a stack; every cell may wave
+        let cell = |x: i32, w: i32| WaveCell { x, w, cx_rest: x as f32 + w as f32 / 2.0, icon: 38.0, air: (w - 38) as f32, magnify: true };
+        let row = [cell(12, 56), cell(76, 48), cell(140, 56), cell(196, 56), cell(268, 56)];
+        // pointer over Start: Start wins, the stack at the far end rests
+        let (x, w, icons) = wave_row(&row, 40.0, 1.0, 1.6, 90.0);
+        assert!(icons[0] > icons[1] && icons[1] > icons[2], "{icons:?}");
+        assert_eq!(icons[4], 38.0);
+        for i in 1..row.len() {
+            let gap = row[i].x - (row[i - 1].x + row[i - 1].w);
+            assert_eq!(x[i], x[i - 1] + w[i - 1] + gap, "gaps survive, cells tile: {x:?} {w:?}");
+        }
+        // pointer over the stack: the stack wins instead, Start rests
+        let (_, _, icons) = wave_row(&row, 296.0, 1.0, 1.6, 90.0);
+        assert!(icons[4] > icons[3] && icons[3] > 38.0, "{icons:?}");
+        assert_eq!(icons[0], 38.0);
+        // strength 0 and an empty row are exact rest / empty, never a panic
+        let (x, w, icons) = wave_row(&row, 40.0, 0.0, 1.6, 90.0);
+        assert_eq!(x, vec![12, 76, 140, 196, 268]);
+        assert_eq!(w, vec![56, 48, 56, 56, 56]);
+        assert!(icons.iter().all(|&i| i == 38.0));
+        assert_eq!(wave_row(&[], 0.0, 1.0, 1.6, 90.0), (vec![], vec![], vec![]));
+        // a pointer far away magnifies nobody; a non-magnified cell never grows
+        let mut row2 = row;
+        row2[0].magnify = false;
+        let (_, _, icons) = wave_row(&row2, 40.0, 1.0, 1.6, 90.0);
+        assert_eq!(icons[0], 38.0);
+        let (_, _, icons) = wave_row(&row, -10_000.0, 1.0, 1.6, 90.0);
+        assert!(icons.iter().all(|&i| i == 38.0));
+    }
+
+    #[test]
+    fn indicator_and_reveal_geometry() {
+        let (x, w, a) = indicator(100.0, 56, true, false, false, 1);
+        assert_eq!((x, w, a), (93.0, 14.0, 0.78));
+        let (_, w, a) = indicator(100.0, 56, false, true, false, 1);
+        assert_eq!((w, a), (5.0, 0.3)); // minimized: faint dot
+        let (_, _, a) = indicator(100.0, 56, false, false, true, 1);
+        assert_eq!(a, 1.0); // attention
+        let (_, w, _) = indicator(100.0, 20, true, false, false, 1);
+        assert_eq!(w, 14.0_f32.min(16.0)); // never wider than its cell allows
+        // reveal: only hidden, only the bottom strip, never over fullscreen/menu
+        assert!(reveal_wanted(true, false, false, 1079, 1080, 1020, 4));
+        assert!(!reveal_wanted(true, false, false, 1000, 1080, 1020, 4));
+        assert!(!reveal_wanted(false, false, false, 1079, 1080, 1020, 4));
+        assert!(!reveal_wanted(true, true, false, 1079, 1080, 1020, 4));
+        assert!(!reveal_wanted(true, false, true, 1079, 1080, 1020, 4));
+        assert!(!reveal_wanted(true, false, false, 1080, 1080, 1020, 4)); // off-screen pointer
+        assert!(reveal_wanted(true, false, false, 1079, 1080, 1020, 999)); // strip clamps
     }
 
     #[test]

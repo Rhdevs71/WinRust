@@ -1,6 +1,9 @@
 //! rs-wallpaper: video wallpapers behind the desktop icons, one window per display inside the desktop's "WorkerW" (the
 //! place Wallpaper Engine uses; rust-explorer's desktop has it too). rust-settings writes what to play; the player follows
-//! the file and exits once nothing is chosen.
+//! the file and exits once nothing is chosen. The live-wallpaper maker's scenes (`wallpaper-maker.txt`) play through the
+//! same surfaces: video/gif assignments on the media engine, the drawn scenes (gradient, particles, clock, image,
+//! folder, slideshow, lyrics) on the overlay window, all under the maker's pause rules and fps cap. Maker off and
+//! nothing chosen in the video file: the player exits, so off costs no window and no timer.
 #![windows_subsystem = "windows"]
 
 use std::{ptr::null, ptr::null_mut, time::SystemTime};
@@ -12,7 +15,9 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
-use winrust_common::live_wallpaper::{self, Display, Live, Perf, displays, fill_crop};
+#[macro_use]
+extern crate winrust_common;
+use winrust_common::live_wallpaper::{self, Assign, Display, Env, Live, Maker, Paused, Perf, Scene, displays, fill_crop};
 
 /// The video's size is known: the crop can be set.
 const WM_LOADED: u32 = WM_APP + 1;
@@ -320,6 +325,173 @@ fn effective(live: &Live, rotation: &mut Rotation, displays: &[Display]) -> Live
     out
 }
 
+// ---- the maker: per-display scenes over the same surfaces ----
+
+/// What one display's maker scene paints on the overlay window. `image` is
+/// the resolved picture for the image/folder/slideshow scenes ("" for the
+/// drawn ones); a video/gif assignment never lands here, it plays on the
+/// media-engine surface instead.
+#[derive(Clone, PartialEq, Debug)]
+struct ScenePaint {
+    assign: Assign,
+    image: String,
+}
+
+thread_local! {
+    static SCENES: std::cell::RefCell<Vec<(HWND, ScenePaint)>> = const { std::cell::RefCell::new(vec![]) };
+    static LRC_CACHE: std::cell::RefCell<Option<(String, live_wallpaper::Lrc)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The frame interval now armed on the overlay timer, 0 = no timer exists.
+static OVERLAY_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The last measured CPU share (tenths of a percent of one core), for the
+/// maker's budget check between perf writes.
+static LAST_CPU_X10: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn maker_modified() -> Option<SystemTime> {
+    std::fs::metadata(live_wallpaper::maker_file()?).and_then(|m| m.modified()).ok()
+}
+
+/// AC and battery charge for the maker's pause rule. No battery (255) is
+/// "on AC" for this purpose: a desktop is never battery-paused.
+fn power_env() -> (bool, i32) {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut st: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut st) } == 0 {
+        return (true, -1);
+    }
+    let pct = if st.BatteryLifePercent > 100 { -1 } else { st.BatteryLifePercent as i32 };
+    (st.ACLineStatus != 0 || pct < 0, pct)
+}
+
+fn env_for(fullscreen: bool) -> Env {
+    let (on_ac, battery_pct) = power_env();
+    Env {
+        fullscreen,
+        locked: LOCKED.load(Ordering::Relaxed),
+        display_off: DISPLAY_OFF.load(Ordering::Relaxed),
+        on_ac,
+        battery_pct,
+    }
+}
+
+/// The file a folder scene shows now: its pictures and videos in name
+/// order, one step per playlist interval (a stable hash walk when shuffled,
+/// so every display agrees without shared state).
+fn folder_pick(dir: &str, interval_min: u32, shuffle: bool) -> Option<String> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let step = secs / (interval_min.max(1) as u64 * 60);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(String, u64, bool, Option<String>)>> = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(hit) = CACHE.with(|c| match &*c.borrow() {
+        Some((d, at, sh, pick)) if d == dir && *at == step && *sh == shuffle => Some(pick.clone()),
+        _ => None,
+    }) {
+        return hit;
+    }
+    let pick = folder_pick_uncached(dir, step, shuffle);
+    CACHE.with(|c| *c.borrow_mut() = Some((dir.to_string(), step, shuffle, pick.clone())));
+    pick
+}
+
+fn folder_pick_uncached(dir: &str, step: u64, shuffle: bool) -> Option<String> {
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && kind_of(&p.to_string_lossy()) != Kind::Other)
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by_key(|f| f.to_lowercase());
+    files.truncate(500);
+    if files.is_empty() {
+        return None;
+    }
+    let idx = if shuffle {
+        let mut x = step.wrapping_mul(0x9E37_79B1_85EB_CA87);
+        x ^= x >> 29;
+        (x % files.len() as u64) as usize
+    } else {
+        (step % files.len() as u64) as usize
+    };
+    files.into_iter().nth(idx)
+}
+
+/// One display's maker assignment resolved: (video for the media surface,
+/// scene for the overlay). Exactly one of them is set, or neither for a
+/// display the maker leaves alone (scene None) or an empty source.
+fn resolve_scene(maker: &Maker, live: &Live, display: &Display) -> (Option<String>, Option<ScenePaint>) {
+    let assign = maker.assign_for(&display.key).clone();
+    let paint = |image: String| Some(ScenePaint { assign: assign.clone(), image });
+    match assign.scene {
+        Scene::None => (None, None),
+        Scene::Video | Scene::Gif => (Some(assign.source.clone()).filter(|v| !v.is_empty()), None),
+        Scene::Image => (None, paint(assign.source.clone())),
+        Scene::Folder => match folder_pick(&assign.source, live.interval_min, live.shuffle) {
+            Some(file) if matches!(kind_of(&file), Kind::Video | Kind::Gif) => (Some(file), None),
+            Some(file) => (None, paint(file)),
+            None => (None, None),
+        },
+        Scene::Slideshow => {
+            let images = live_wallpaper::slideshow_images(std::path::Path::new(&assign.source));
+            let show = live_wallpaper::Slideshow { folder: assign.source.clone(), interval_secs: live.interval_min.max(1) * 60, shuffle: live.shuffle };
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            (None, paint(show.pick(&images, secs).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()))
+        }
+        Scene::Gradient | Scene::Particles | Scene::Clock | Scene::Lyrics => (None, paint(String::new())),
+    }
+}
+
+/// The media session's answer for the lyrics scene: (title, position ms,
+/// length ms, playing, when read). Read on a worker, at most one at a
+/// time; the paint extrapolates a playing track from `when`.
+static MEDIA_CACHE: Mutex<Option<(String, i64, i64, bool, Instant)>> = Mutex::new(None);
+
+fn read_media_cache() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("wallpaper-media".into()).spawn(|| {
+        use windows::Media::Control::{GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
+        let read = (|| {
+            let manager = {
+                let mut kept = MANAGER.lock().ok()?;
+                if kept.as_ref().is_none_or(|m| m.GetSessions().is_err()) {
+                    *kept = Manager::RequestAsync().and_then(|a| a.join()).ok();
+                }
+                kept.clone()?
+            };
+            let session = manager.GetCurrentSession().ok()?;
+            let props = session.TryGetMediaPropertiesAsync().and_then(|a| a.join()).ok()?;
+            let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|v| v == Status::Playing);
+            let (pos, len) = session
+                .GetTimelineProperties()
+                .ok()
+                .and_then(|t| {
+                    let (start, end) = (t.StartTime().ok()?.Duration, t.EndTime().ok()?.Duration);
+                    Some(((t.Position().ok()?.Duration - start).clamp(0, (end - start).max(0)) / 10_000, (end - start).max(0) / 10_000))
+                })
+                .unwrap_or((0, 0));
+            Some((props.Title().map(|t| t.to_string()).unwrap_or_default(), pos, len, playing, Instant::now()))
+        })();
+        if let Ok(mut cache) = MEDIA_CACHE.lock() {
+            *cache = read;
+        }
+        BUSY.store(false, Ordering::Relaxed);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Relaxed);
+    }
+}
+
 struct Overlay {
     hwnd: HWND,
     display: Display,
@@ -338,6 +510,271 @@ thread_local! {
     static CLOCK_FONTS: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
     /// The previous frame's dirty rectangle per overlay, so trails are repainted too.
     static PREV_DIRTY: std::cell::RefCell<Vec<(HWND, Option<(i32, i32, i32, i32)>)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+
+/// 0xRRGGBB (the maker's colours) as a COLORREF (0x00BBGGRR).
+fn cref(c: u32) -> u32 {
+    (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255)
+}
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |sh: u32| {
+        let (x, y) = (((a >> sh) & 255) as f32, ((b >> sh) & 255) as f32);
+        (x + (y - x) * t.clamp(0.0, 1.0)).round() as u32
+    };
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// The overlay particles of one window, drawn in `kind`'s colours (1 snow,
+/// 2 stars, 3 leaves). One brush/pen per colour in use.
+unsafe fn draw_particles(mem: HDC, hwnd: HWND, kind: u8, parallax: bool, dirty: RECT, wpx: i32, hpx: i32) {
+    unsafe {
+    OVERLAY_PARTICLES.with(|p| {
+        let p = p.borrow();
+        if let Some((_, ps2)) = p.iter().find(|(h, _)| std::ptr::eq(*h, hwnd)) {
+            let (mut ox, mut oy) = (0.0f32, 0.0f32);
+            if parallax {
+                let (mut cur, mut wr) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+                GetCursorPos(&mut cur);
+                GetWindowRect(hwnd, &mut wr); // screen coords: a second display does not start at 0
+                ox = (((cur.x - wr.left) as f32 / wpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 24.0;
+                oy = (((cur.y - wr.top) as f32 / hpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 16.0;
+            }
+            let fixed = match kind {
+                3 => 0x0032A852,
+                _ => 0x00FFFFFF,
+            };
+            let mut brushes: Vec<(u32, HBRUSH, HPEN)> = vec![];
+            for part in ps2 {
+                let (x, y, sz) = ((part.x + ox) as i32, (part.y + oy) as i32, part.size as i32);
+                if x + sz < dirty.left || x - sz > dirty.right || y + sz < dirty.top || y - sz > dirty.bottom {
+                    continue;
+                }
+                let c = if kind == 2 {
+                    let a = (((part.phase.sin() * 0.5 + 0.5) * 7.0) as u32) * 28 + 55;
+                    a << 16 | a << 8 | a
+                } else {
+                    fixed
+                };
+                let (brush, pen) = match brushes.iter().find(|(k, ..)| *k == c) {
+                    Some((_, b, pen)) => (*b, *pen),
+                    None => {
+                        let pair = (CreateSolidBrush(c), CreatePen(PS_SOLID, 1, c));
+                        brushes.push((c, pair.0, pair.1));
+                        pair
+                    }
+                };
+                let (ob, op) = (SelectObject(mem, brush as _), SelectObject(mem, pen as _));
+                Ellipse(mem, x - sz, y - sz, x + sz, y + sz);
+                SelectObject(mem, ob);
+                SelectObject(mem, op);
+            }
+            for (_, b, pen) in brushes {
+                DeleteObject(b as _);
+                DeleteObject(pen as _);
+            }
+        }
+    });
+    }
+}
+
+/// The time/date layer in the bottom-right corner, with its shadow.
+unsafe fn draw_clock(mem: HDC, wpx: i32, hpx: i32) {
+    unsafe {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+    GetLocalTime(&mut st);
+    let (time, date) = clock_lines(st.wHour as u32, st.wMinute as u32, st.wDay as u32, st.wMonth as u32, st.wYear as u32);
+    SetBkMode(mem, TRANSPARENT as i32);
+    let (big, small) = CLOCK_FONTS.with(|c| {
+        let (mut a, mut b) = c.get();
+        if a == 0 {
+            a = CreateFontW(72, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr()) as isize;
+            b = CreateFontW(32, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr()) as isize;
+            c.set((a, b));
+        }
+        (a, b)
+    });
+    for (text, font, size, y) in [(&time, big, 72, hpx - 150), (&date, small, 32, hpx - 70)] {
+        let old = SelectObject(mem, font as _);
+        let wide_text = wide(text);
+        let mut tr = RECT { left: 0, top: y, right: wpx - 40, bottom: y + size + 10 };
+        SetTextColor(mem, 0x00000000);
+        let mut shadow = tr;
+        shadow.left += 2;
+        shadow.top += 2;
+        shadow.right += 2;
+        DrawTextW(mem, wide_text.as_ptr(), -1, &mut shadow, DT_RIGHT | DT_SINGLELINE);
+        SetTextColor(mem, 0x00FFFFFF);
+        DrawTextW(mem, wide_text.as_ptr(), -1, &mut tr, DT_RIGHT | DT_SINGLELINE);
+        SelectObject(mem, old);
+    }
+    }
+}
+
+unsafe fn draw_centered(mem: HDC, text: &str, r: RECT, px: i32, weight: i32, color: u32) {
+    unsafe {
+    let font = CreateFontW(-px.max(1), 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr());
+    let old = SelectObject(mem, font as _);
+    SetBkMode(mem, TRANSPARENT as i32);
+    let wide_text = wide(text);
+    let mut shadow = r;
+    shadow.left += 2;
+    shadow.top += 2;
+    shadow.right += 2;
+    shadow.bottom += 2;
+    SetTextColor(mem, 0x00000000);
+    DrawTextW(mem, wide_text.as_ptr(), -1, &mut shadow, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    let mut tr = r;
+    SetTextColor(mem, color);
+    DrawTextW(mem, wide_text.as_ptr(), -1, &mut tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    SelectObject(mem, old);
+    DeleteObject(font as _);
+    }
+}
+
+/// The maker's scene for this overlay window, under the video file's own
+/// layers. Gradient and image fill the display; particles, clock and
+/// lyrics draw over the transparent key, so the still wallpaper (or a
+/// video under them) stays visible around them.
+unsafe fn paint_scene(mem: HDC, hwnd: HWND, dirty: RECT, wpx: i32, hpx: i32) {
+    unsafe {
+    let Some(scene) = SCENES.with(|c| c.borrow().iter().find(|(h, _)| std::ptr::eq(*h, hwnd)).map(|(_, s)| s.clone())) else {
+        return;
+    };
+    match scene.assign.scene {
+        Scene::Gradient => {
+            // the breathing gradient, in horizontal bands over the dirty rect
+            let t = OVERLAY_T.get();
+            let (top, bottom) = live_wallpaper::gradient_at(scene.assign.variant, t);
+            let bands = 48;
+            for i in 0..bands {
+                let y0 = hpx * i / bands;
+                let y1 = hpx * (i + 1) / bands;
+                if y1 < dirty.top || y0 > dirty.bottom {
+                    continue;
+                }
+                let c = cref(mix_rgb(top, bottom, i as f32 / (bands - 1) as f32));
+                let brush = CreateSolidBrush(c);
+                FillRect(mem, &RECT { left: dirty.left, right: dirty.right, top: y0.max(dirty.top), bottom: y1.min(dirty.bottom) }, brush);
+                DeleteObject(brush as _);
+            }
+        }
+        Scene::Image | Scene::Folder | Scene::Slideshow => {
+            if scene.image.is_empty() {
+                return; // no picture resolved: the desktop shows through, honestly
+            }
+            use windows_sys::Win32::Graphics::GdiPlus::{
+                GdipCreateFromHDC, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRectI, GdipGetImageHeight, GdipGetImageWidth,
+                GdipLoadImageFromFile, GdipSetInterpolationMode, GpGraphics, GpImage, InterpolationModeHighQualityBicubic,
+            };
+            let mut img: *mut GpImage = null_mut();
+            if GdipLoadImageFromFile(wide(&scene.image).as_ptr(), &mut img) != 0 || img.is_null() {
+                return;
+            }
+            let (mut iw, mut ih) = (0u32, 0u32);
+            GdipGetImageWidth(img, &mut iw);
+            GdipGetImageHeight(img, &mut ih);
+            let mut g: *mut GpGraphics = null_mut();
+            if iw > 0 && ih > 0 && GdipCreateFromHDC(mem, &mut g) == 0 && !g.is_null() {
+                GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+                // cover the display, cropping the longer side, never stretching
+                let scale = (wpx as f32 / iw as f32).max(hpx as f32 / ih as f32);
+                let (dw, dh) = (iw as f32 * scale, ih as f32 * scale);
+                GdipDrawImageRectI(g, img, ((wpx as f32 - dw) / 2.0) as i32, ((hpx as f32 - dh) / 2.0) as i32, dw as i32, dh as i32);
+                GdipDeleteGraphics(g);
+            }
+            GdipDisposeImage(img);
+        }
+        Scene::Particles => {
+            let kind = scene.assign.variant.clamp(1, 3);
+            draw_particles(mem, hwnd, kind, false, dirty, wpx, hpx);
+        }
+        Scene::Clock => draw_clock(mem, wpx, hpx),
+        Scene::Lyrics => {
+            // the words are the assignment's own: a .lrc path, or the text
+            // itself. Synced to the media session's position; no words or
+            // no track is said plainly, never invented.
+            let source = scene.assign.source.clone();
+            let lrc = LRC_CACHE.with(|c| {
+                let mut slot = c.borrow_mut();
+                if slot.as_ref().map(|(s, _)| s.as_str()) != Some(source.as_str()) {
+                    let parsed = if source.to_lowercase().ends_with(".lrc") {
+                        std::fs::read_to_string(&source).map(|t| live_wallpaper::Lrc::parse(&t)).unwrap_or_default()
+                    } else {
+                        live_wallpaper::Lrc::parse(&source)
+                    };
+                    *slot = Some((source.clone(), parsed));
+                }
+                slot.as_ref().map(|(_, l)| l.clone()).unwrap_or_default()
+            });
+            let (title, pos) = match MEDIA_CACHE.lock().ok().and_then(|c| c.clone()) {
+                Some((title, pos, len, playing, at)) => {
+                    let pos = if playing { pos + at.elapsed().as_millis() as i64 } else { pos };
+                    (title, pos.clamp(0, len.max(0)).max(0) as u32)
+                }
+                None => (String::new(), 0),
+            };
+            let cy = hpx / 2;
+            match lrc.at(pos) {
+                live_wallpaper::LyricView::None => {
+                    if !title.is_empty() {
+                        draw_centered(mem, &title, RECT { left: 40, right: wpx - 40, top: cy - 70, bottom: cy - 10 }, 36, 600, 0x00FFFFFF);
+                    }
+                    draw_centered(
+                        mem,
+                        t!("Нет текста песни рядом с файлом", "No lyrics file beside this track", ja: "この曲の歌詞ファイルがありません", pt: "Sem arquivo de letra junto a esta faixa", zh: "此曲旁没有歌词文件", cs: "Vedle skladby není soubor s textem", es: "No hay archivo de letra junto a esta pista", de: "Keine Textdatei neben diesem Titel", fr: "Aucun fichier de paroles à côté de ce titre", tr: "Bu parçanın yanında söz dosyası yok", tw: "此曲旁沒有歌詞檔案", ko: "이 곡 옆에 가사 파일이 없습니다"),
+                        RECT { left: 40, right: wpx - 40, top: cy, bottom: cy + 50 },
+                        26,
+                        400,
+                        0x00C8C8C8,
+                    );
+                }
+                live_wallpaper::LyricView::Plain(lines) => {
+                    let step = 44;
+                    let top = cy - step * lines.len().min(8) as i32 / 2;
+                    for (i, text) in lines.iter().take(8).enumerate() {
+                        draw_centered(mem, text, RECT { left: 40, right: wpx - 40, top: top + i as i32 * step, bottom: top + (i as i32 + 1) * step }, 30, 400, 0x00FFFFFF);
+                    }
+                }
+                live_wallpaper::LyricView::BeforeFirst { next, .. } => {
+                    draw_centered(mem, next, RECT { left: 40, right: wpx - 40, top: cy - 60, bottom: cy + 20 }, 48, 600, 0x00969696);
+                }
+                live_wallpaper::LyricView::Line { current, next, progress, .. } => {
+                    if current.is_empty() {
+                        for i in -1..=1 {
+                            let brush = CreateSolidBrush(0x00C8C8C8);
+                            let pen = CreatePen(PS_SOLID, 1, 0x00C8C8C8);
+                            let (ob, op) = (SelectObject(mem, brush as _), SelectObject(mem, pen as _));
+                            Ellipse(mem, wpx / 2 + i * 28 - 6, cy - 6, wpx / 2 + i * 28 + 6, cy + 6);
+                            SelectObject(mem, ob);
+                            SelectObject(mem, op);
+                            DeleteObject(brush as _);
+                            DeleteObject(pen as _);
+                        }
+                    } else {
+                        draw_centered(mem, current, RECT { left: 40, right: wpx - 40, top: cy - 70, bottom: cy + 10 }, 52, 600, 0x00FFFFFF);
+                    }
+                    if let Some(next) = next {
+                        if !next.is_empty() {
+                            draw_centered(mem, next, RECT { left: 40, right: wpx - 40, top: cy + 16, bottom: cy + 66 }, 30, 400, 0x00A8A8A8);
+                        }
+                    }
+                    // the line's progress as a quiet bar under the words
+                    let (bw, x0, y0) = ((wpx / 3).max(120), wpx / 2 - (wpx / 3).max(120) / 2, cy + 84);
+                    let track = CreateSolidBrush(0x00505050);
+                    FillRect(mem, &RECT { left: x0, right: x0 + bw, top: y0, bottom: y0 + 4 }, track);
+                    DeleteObject(track as _);
+                    let fill = CreateSolidBrush(0x00FFFFFF);
+                    FillRect(mem, &RECT { left: x0, right: x0 + (bw as f32 * progress.clamp(0.0, 1.0)) as i32, top: y0, bottom: y0 + 4 }, fill);
+                    DeleteObject(fill as _);
+                }
+            }
+        }
+        Scene::None | Scene::Video | Scene::Gif => {}
+    }
+    }
 }
 
 /// Paints only `ps.rcPaint` (the dirty union the tick invalidated) into the cached back
@@ -381,58 +818,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
         let key = CreateSolidBrush(0x00FF00FF); // magenta colour key = transparent
         FillRect(mem, &dirty, key);
         DeleteObject(key as _);
+        paint_scene(mem, hwnd, dirty, wpx, hpx);
         OVERLAY_LIVE.with(|cell| {
             let live = cell.borrow();
             if live.particles > 0 {
-                OVERLAY_PARTICLES.with(|p| {
-                    let p = p.borrow();
-                    if let Some((_, ps2)) = p.iter().find(|(h, _)| std::ptr::eq(*h, hwnd)) {
-                        let (mut ox, mut oy) = (0.0f32, 0.0f32);
-                        if live.parallax {
-                            let (mut cur, mut wr) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
-                            GetCursorPos(&mut cur);
-                            GetWindowRect(hwnd, &mut wr); // screen coords: a second display does not start at 0
-                            ox = (((cur.x - wr.left) as f32 / wpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 24.0;
-                            oy = (((cur.y - wr.top) as f32 / hpx.max(1) as f32) - 0.5).clamp(-0.5, 0.5) * 16.0;
-                        }
-                        // one brush/pen per colour in use: snow and leaves are one colour, stars
-                        // quantize to 8 greys (the twinkle reads the same, 90 GDI objects do not)
-                        let fixed = match live.particles {
-                            3 => 0x0032A852,
-                            _ => 0x00FFFFFF,
-                        };
-                        let mut brushes: Vec<(u32, HBRUSH, HPEN)> = vec![];
-                        let mut brush_for = |c: u32| {
-                            if let Some((_, b, pen)) = brushes.iter().find(|(k, ..)| *k == c) {
-                                return (*b, *pen);
-                            }
-                            let pair = (CreateSolidBrush(c), CreatePen(PS_SOLID, 1, c));
-                            brushes.push((c, pair.0, pair.1));
-                            pair
-                        };
-                        for part in ps2 {
-                            let (x, y, s) = ((part.x + ox) as i32, (part.y + oy) as i32, part.size as i32);
-                            if x + s < dirty.left || x - s > dirty.right || y + s < dirty.top || y - s > dirty.bottom {
-                                continue;
-                            }
-                            let c = if live.particles == 2 {
-                                let a = (((part.phase.sin() * 0.5 + 0.5) * 7.0) as u32) * 28 + 55;
-                                a << 16 | a << 8 | a
-                            } else {
-                                fixed
-                            };
-                            let (brush, pen) = brush_for(c);
-                            let (ob, op) = (SelectObject(mem, brush as _), SelectObject(mem, pen as _));
-                            Ellipse(mem, x - s, y - s, x + s, y + s);
-                            SelectObject(mem, ob);
-                            SelectObject(mem, op);
-                        }
-                        for (_, b, pen) in brushes {
-                            DeleteObject(b as _);
-                            DeleteObject(pen as _);
-                        }
-                    }
-                });
+                draw_particles(mem, hwnd, live.particles, live.parallax, dirty, wpx, hpx);
             }
             if live.audio_react {
                 if let Ok(bars) = BARS.lock() {
@@ -447,34 +837,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
                 }
             }
             if live.clock {
-                use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-                let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
-                GetLocalTime(&mut st);
-                let (time, date) = clock_lines(st.wHour as u32, st.wMinute as u32, st.wDay as u32, st.wMonth as u32, st.wYear as u32);
-                SetBkMode(mem, TRANSPARENT as i32);
-                let (big, small) = CLOCK_FONTS.with(|c| {
-                    let (mut a, mut b) = c.get();
-                    if a == 0 {
-                        a = CreateFontW(72, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr()) as isize;
-                        b = CreateFontW(32, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, wide("Segoe UI").as_ptr()) as isize;
-                        c.set((a, b));
-                    }
-                    (a, b)
-                });
-                for (text, font, size, y) in [(&time, big, 72, hpx - 150), (&date, small, 32, hpx - 70)] {
-                    let old = SelectObject(mem, font as _);
-                    let wide_text = wide(text);
-                    let mut tr = RECT { left: 0, top: y, right: wpx - 40, bottom: y + size + 10 };
-                    SetTextColor(mem, 0x00000000);
-                    let mut shadow = tr;
-                    shadow.left += 2;
-                    shadow.top += 2;
-                    shadow.right += 2;
-                    DrawTextW(mem, wide_text.as_ptr(), -1, &mut shadow, DT_RIGHT | DT_SINGLELINE);
-                    SetTextColor(mem, 0x00FFFFFF);
-                    DrawTextW(mem, wide_text.as_ptr(), -1, &mut tr, DT_RIGHT | DT_SINGLELINE);
-                    SelectObject(mem, old);
-                }
+                draw_clock(mem, wpx, hpx);
             }
         });
         BitBlt(dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, mem, dirty.left, dirty.top, SRCCOPY);
@@ -492,9 +855,11 @@ thread_local! {
     static OVERLAY_PARTICLES: std::cell::RefCell<Vec<(HWND, Vec<Particle>)>> = const { std::cell::RefCell::new(vec![]) };
 }
 
-/// Makes overlay windows match the displays while any layer is on. ~15 fps tick, only then.
-fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live, displays: &[Display]) {
-    if !live.overlay_on() {
+/// Makes overlay windows match the displays while any layer or maker scene
+/// is on: the video file's layers want every display, a maker scene only
+/// its own. Nothing on: every overlay window goes, and with it the timer.
+fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live, displays: &[Display], scenes: &[(Display, ScenePaint)]) {
+    if !live.overlay_on() && scenes.is_empty() {
         for o in overlays.drain(..) {
             unsafe { DestroyWindow(o.hwnd) };
         }
@@ -508,9 +873,14 @@ fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live, displays: &[Display])
                 }
             }
         });
+        SCENES.with(|c| c.borrow_mut().clear());
         return;
     }
-    let want: Vec<Display> = displays.to_vec();
+    let want: Vec<Display> = if live.overlay_on() {
+        displays.to_vec()
+    } else {
+        scenes.iter().map(|(d, _)| d.clone()).collect()
+    };
     overlays.retain(|o| {
         let keep = unsafe { IsWindow(o.hwnd) != 0 } && want.contains(&o.display);
         if !keep {
@@ -542,6 +912,34 @@ fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live, displays: &[Display])
         }
     }
     OVERLAY_LIVE.with(|c| *c.borrow_mut() = live.clone());
+    // the maker scenes by window; a changed scene (a new picture, another
+    // gradient) repaints its whole display once, a still scene never again
+    SCENES.with(|c| {
+        let mut map = c.borrow_mut();
+        for o in overlays.iter() {
+            let want = scenes.iter().find(|(d, _)| *d == o.display).map(|(_, s)| s.clone());
+            let at = map.iter().position(|(h, _)| std::ptr::eq(*h, o.hwnd));
+            match (at, want) {
+                (Some(i), Some(scene)) => {
+                    if map[i].1 != scene {
+                        map[i].1 = scene;
+                        unsafe { InvalidateRect(o.hwnd, null(), 0) };
+                    }
+                }
+                (Some(i), None) => {
+                    map.remove(i);
+                    unsafe { InvalidateRect(o.hwnd, null(), 0) };
+                }
+                (None, Some(scene)) => {
+                    map.push((o.hwnd, scene));
+                    unsafe { InvalidateRect(o.hwnd, null(), 0) };
+                }
+                (None, None) => {}
+            }
+        }
+        let live_hwnds: Vec<HWND> = overlays.iter().map(|o| o.hwnd).collect();
+        map.retain(|(h, _)| live_hwnds.iter().any(|x| std::ptr::eq(*x, *h)));
+    });
     // particles live in OVERLAY_PARTICLES and are stepped there: no clone of every particle
     // on every housekeeping tick, and no SetWindowPos(HWND_TOP) churn twice a second
     let live_hwnds: Vec<HWND> = overlays.iter().map(|o| o.hwnd).collect();
@@ -693,6 +1091,7 @@ fn write_perf(since: &mut Option<(Instant, u64)>) {
         _ => 0.0,
     };
     *since = Some((now, cpu_ms));
+    LAST_CPU_X10.store((cpu_pct * 10.0).max(0.0) as u64, Ordering::Relaxed);
     if let (Ok(perf), Some(file)) = (PERF.lock(), live_wallpaper::file()) {
         let _ = std::fs::write(file.with_file_name("wallpaper-perf.txt"), perf.text(cpu_ms, cpu_pct, own_gpu_pct(), ws_kb));
     }
@@ -720,8 +1119,12 @@ fn main() -> windows_core::Result<()> {
         let mut last_minute = u64::MAX;
         let mut perf_since: Option<(Instant, u64)> = None;
         let (mut live, mut stamp) = (Live::load(), modified());
+        let (mut maker, mut maker_stamp) = (Maker::load(), maker_modified());
+        let mut overlay_ms = 0u32; // the frame timer now armed; 0 = none exists
+        let mut accent_written: Option<u32> = None;
         SetTimer(null_mut(), 0, 500, None);
-        SetTimer(null_mut(), 1, 66, None); // overlay layers only; idle when they are off
+        // the frame timer (1) is armed by the housekeeping tick only while
+        // a layer or scene actually moves, at its own capped interval
         let mut m: MSG = std::mem::zeroed();
         // one pass before the first tick
         PostThreadMessageW(GetCurrentThreadId(), WM_TIMER, 0, 0);
@@ -733,8 +1136,12 @@ fn main() -> windows_core::Result<()> {
                     if edited {
                         (live, stamp) = (Live::load(), now);
                     }
-                    if !live.active() {
-                        break;
+                    let maker_now = maker_modified();
+                    if maker_now != maker_stamp {
+                        (maker, maker_stamp) = (Maker::load(), maker_now);
+                    }
+                    if !live.active() && !maker.active() {
+                        break; // off is off: no window, no timer, no process
                     }
                     // audio reaction follows its toggle exactly; off = the thread is stopped, nothing is captured
                     if live.audio_react && audio.is_none() {
@@ -749,27 +1156,103 @@ fn main() -> windows_core::Result<()> {
                     // one EnumDisplayMonitors per tick, shared by rotation, surfaces and overlays
                     // (it ran three times before, twice a second)
                     let displays = displays();
-                    let now_live = effective(&live, &mut rotation, &displays);
+                    let mut now_live = effective(&live, &mut rotation, &displays);
+                    // the maker owns its displays while it is on: a video/gif
+                    // assignment plays on the media surface, every other scene
+                    // paints on the overlay, and a display assigned None (or
+                    // an empty source) shows no video at all
+                    let mut scenes: Vec<(Display, ScenePaint)> = vec![];
+                    if maker.active() {
+                        for d in &displays {
+                            let (video, scene) = resolve_scene(&maker, &live, d);
+                            now_live.set_video(Some(&d.key), video.as_deref().unwrap_or(""));
+                            if let Some(scene) = scene {
+                                scenes.push((d.clone(), scene));
+                            }
+                        }
+                        if scenes.iter().any(|(_, s)| s.assign.scene == Scene::Lyrics) {
+                            read_media_cache();
+                        }
+                        // the shell accent follows a gradient scene's foot colour
+                        if maker.accent_follow {
+                            if let Some((_, scene)) = scenes.iter().find(|(_, s)| s.assign.scene == Scene::Gradient) {
+                                let bottom = live_wallpaper::GRADIENTS[scene.assign.variant as usize % live_wallpaper::GRADIENTS.len()].1;
+                                if accent_written != Some(bottom) {
+                                    accent_written = Some(bottom);
+                                    winrust_common::style::set_custom_color(4, Some(cref(bottom)));
+                                }
+                            }
+                        }
+                    }
                     if sync(&mut surfaces, &now_live, &displays) || edited {
                         apply_all(&surfaces, &now_live);
                     }
-                    sync_overlays(&mut overlays, &live, &displays);
+                    sync_overlays(&mut overlays, &live, &displays, &scenes);
                     let (locked, off) = (LOCKED.load(Ordering::Relaxed), DISPLAY_OFF.load(Ordering::Relaxed));
                     // locked or display off: everything pauses on the event alone, so the
                     // EnumWindows covering scan and the game check are skipped entirely
                     let (front, game) = if locked || off { (vec![], false) } else { (covering(), winrust_common::eco::game_on()) };
-                    let mut all_paused = !surfaces.is_empty();
+                    let covered = |rect: (i32, i32, i32, i32)| game || front.iter().any(|&w| covers(w, rect));
+                    let mut all_paused = !surfaces.is_empty() || !scenes.is_empty();
                     for s in &surfaces {
-                        let pause = should_pause(live.pause, game || front.iter().any(|&w| covers(w, s.display.rect)), locked, off);
+                        // a maker video obeys the maker's pause rules
+                        // (fullscreen/lock/battery); the file's own videos
+                        // keep the file's pause switch
+                        let pause = if maker.active() {
+                            maker.paused(env_for(covered(s.display.rect))) != Paused::Running
+                        } else {
+                            should_pause(live.pause, covered(s.display.rect), locked, off)
+                        };
                         all_paused &= pause;
                         s.pause(pause);
                     }
-                    OVERLAY_HIDDEN.store(locked || off || (live.pause && !overlays.is_empty() && overlays.iter().all(|o| front.iter().any(|&w| covers(w, o.display.rect)))), Ordering::Relaxed);
+                    if scenes.is_empty() {
+                        all_paused = all_paused && !surfaces.is_empty();
+                    } else {
+                        all_paused &= scenes.iter().all(|(d, _)| maker.paused(env_for(covered(d.rect))) != Paused::Running);
+                    }
+                    let overlay_pause = live.pause || (maker.active() && maker.pause_fullscreen);
+                    OVERLAY_HIDDEN.store(locked || off || (overlay_pause && !overlays.is_empty() && overlays.iter().all(|o| front.iter().any(|&w| covers(w, o.display.rect)))), Ordering::Relaxed);
+                    // the frame timer: the fastest wake anything visible
+                    // needs, and no timer at all while everything is still,
+                    // paused or hidden. The maker's fps cap is its timer;
+                    // over its measured budget the interval doubles.
+                    let mut want_ms = 0u32;
+                    let mut consider = |ms: u32| {
+                        if ms > 0 && (want_ms == 0 || ms < want_ms) {
+                            want_ms = ms;
+                        }
+                    };
+                    if live.overlay_on() && !OVERLAY_HIDDEN.load(Ordering::Relaxed) {
+                        consider(if live.particles > 0 || live.audio_react { 66 } else { 1000 });
+                    }
+                    if maker.active() {
+                        let (_, ws_kb) = process_cost();
+                        let over = PERF.lock().map(|perf| maker.over_budget(&perf, LAST_CPU_X10.load(Ordering::Relaxed) as f64 / 10.0, ws_kb)).unwrap_or(false);
+                        for (d, scene) in &scenes {
+                            // a still picture is painted on sync and rotated
+                            // by the housekeeping tick: no frame timer for it
+                            let ms = match scene.assign.scene {
+                                Scene::Image | Scene::Folder | Scene::Slideshow => 0,
+                                _ => maker.timer_ms(&d.key, env_for(covered(d.rect))),
+                            };
+                            consider(if over { ms.saturating_mul(2) } else { ms });
+                        }
+                    }
+                    if want_ms != overlay_ms {
+                        overlay_ms = want_ms;
+                        OVERLAY_MS.store(want_ms, Ordering::Relaxed);
+                        if want_ms > 0 {
+                            SetTimer(null_mut(), 1, want_ms, None);
+                        } else {
+                            KillTimer(null_mut(), 1);
+                        }
+                    }
                     if let Ok(mut perf) = PERF.lock() {
                         perf.ticks += 1;
                         perf.paused_ticks += u64::from(all_paused);
-                        perf.surfaces = surfaces.len();
-                        perf.overlay = live.overlay_on();
+                        perf.surfaces = surfaces.len() + scenes.len();
+                        perf.overlay = live.overlay_on() || !scenes.is_empty();
                         if perf.ticks % 20 == 0 {
                             drop(perf);
                             write_perf(&mut perf_since); // every ~10 s: measured CPU/GPU/paint
@@ -782,28 +1265,56 @@ fn main() -> windows_core::Result<()> {
                     // clock alone needs one repaint a minute, not fifteen a second
                     let clock_only = live.clock && live.particles == 0 && !live.audio_react;
                     let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0);
-                    let due = !clock_only || minute != last_minute;
-                    if due {
+                    let live_due = !clock_only || minute != last_minute;
+                    if live_due {
                         last_minute = minute;
                     }
-                    if live.overlay_on() && due && !OVERLAY_HIDDEN.load(Ordering::Relaxed) {
-                        OVERLAY_T.set(OVERLAY_T.get() + 0.066);
+                    let has_scene = SCENES.with(|c| !c.borrow().is_empty());
+                    if (live.overlay_on() || has_scene) && !OVERLAY_HIDDEN.load(Ordering::Relaxed) {
+                        let dt = (OVERLAY_MS.load(Ordering::Relaxed).max(1) as f32 / 1000.0).clamp(0.001, 1.0);
+                        OVERLAY_T.set(OVERLAY_T.get() + dt);
                         let t = OVERLAY_T.get();
                         for o in overlays.iter() {
                             let (l, tp, r, b) = o.display.rect;
                             let (wpx, hpx) = (r - l, b - tp);
-                            // step in place in the map the painter reads: no particle clone a frame
-                            let dirty = OVERLAY_PARTICLES.with(|p| {
+                            // step in place in the map the painter reads: no particle clone a frame.
+                            // The scene decides its own dirty rect: gradient and
+                            // lyrics repaint whole, particles their bounds, the
+                            // clock its corner, a still picture nothing at all.
+                            let scene = SCENES.with(|c| c.borrow().iter().find(|(h, _)| std::ptr::eq(*h, o.hwnd)).map(|(_, s)| s.clone()));
+                            let particle_kind = if live.particles > 0 {
+                                live.particles
+                            } else {
+                                match &scene {
+                                    Some(s) if s.assign.scene == Scene::Particles => s.assign.variant.clamp(1, 3),
+                                    _ => 0,
+                                }
+                            };
+                            let mut dirty = OVERLAY_PARTICLES.with(|p| {
                                 let mut p = p.borrow_mut();
                                 let ps = p.iter_mut().find(|(h, _)| std::ptr::eq(*h, o.hwnd)).map(|(_, v)| v);
                                 match ps {
-                                    Some(ps) if live.particles > 0 => {
-                                        step_particles(ps, live.particles, wpx as f32, hpx as f32, 0.066, t);
-                                        overlay_dirty(ps, live.audio_react, live.clock, wpx, hpx)
+                                    Some(ps) if particle_kind > 0 => {
+                                        step_particles(ps, particle_kind, wpx as f32, hpx as f32, dt, t);
+                                        if live.overlay_on() && live_due {
+                                            overlay_dirty(ps, live.audio_react, live.clock, wpx, hpx)
+                                        } else {
+                                            overlay_dirty(ps, false, false, wpx, hpx)
+                                        }
                                     }
-                                    _ => overlay_dirty(&[], live.audio_react, live.clock, wpx, hpx),
+                                    _ if live.overlay_on() && live_due => overlay_dirty(&[], live.audio_react, live.clock, wpx, hpx),
+                                    _ => None,
                                 }
                             });
+                            if let Some(s) = &scene {
+                                let scene_dirty = match s.assign.scene {
+                                    Scene::Gradient | Scene::Lyrics => Some((0, 0, wpx, hpx)),
+                                    Scene::Clock => overlay_dirty(&[], false, true, wpx, hpx),
+                                    Scene::Particles => dirty,
+                                    _ => None, // a still picture was painted on sync
+                                };
+                                dirty = dirty_union(dirty, scene_dirty);
+                            }
                             // repaint this frame's bounds plus the last frame's (trails), nothing else
                             let prev = PREV_DIRTY.with(|p| {
                                 let mut p = p.borrow_mut();

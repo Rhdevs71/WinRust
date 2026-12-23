@@ -219,6 +219,151 @@ fn write_island(i: usize, v: u32) -> bool {
     }
 }
 
+// ---------------------------------------------------------------- island tabs
+//
+// The open island's tab frame (common::island_tabs): its switches are plain
+// personal.txt keys, all off by default, so a fresh desktop runs no timer
+// or polling for them. These rows are the discoverable way to turn them
+// on; nothing here needs a hand edit, and every save is the same
+// line-editing write that keeps unknown keys in the file.
+
+fn tab_cfg() -> winrust_common::island_tabs::TabConfig {
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
+    winrust_common::island_tabs::parse_tab_config(&text)
+}
+
+/// The ready tab orders the row offers; a hand-written order that matches
+/// none of them shows as no preset picked, and the per-tab switches below
+/// still describe it exactly.
+const TAB_ORDER_PRESETS: [&str; 5] = [
+    "music,prayer,today,timer,tools,control,system",
+    "prayer,today,music,timer,tools,control,system",
+    "music,today,timer",
+    "today,timer,tools,control,system,music",
+    "music,today,timer,tools,control,system",
+];
+
+fn tab_order_names() -> [&'static str; 5] {
+    [
+        t!("Все вкладки", "All tabs", ja: "すべてのタブ", pt: "Todas as abas", zh: "全部标签", cs: "Všechny karty", es: "Todas las pestañas", de: "Alle Tabs", fr: "Tous les onglets", tr: "Tüm sekmeler", tw: "全部分頁", ko: "모든 탭"),
+        t!("Сначала молитва", "Prayer first", ja: "祈りを先に", pt: "Oração primeiro", zh: "祈祷优先", cs: "Modlitba první", es: "Oración primero", de: "Gebet zuerst", fr: "Prière d'abord", tr: "Önce namaz", tw: "祈禱優先", ko: "기도 먼저"),
+        t!("Минимум: музыка, сегодня, таймер", "Minimal: music, today, timer", ja: "最小: 音楽・今日・タイマー", pt: "Mínimo: música, hoje, temporizador", zh: "极简：音乐、今天、计时器", cs: "Minimum: hudba, dnes, časovač", es: "Mínimo: música, hoy, temporizador", de: "Minimal: Musik, heute, Timer", fr: "Minimal : musique, aujourd'hui, minuteur", tr: "En az: müzik, bugün, zamanlayıcı", tw: "極簡：音樂、今天、計時器", ko: "최소: 음악, 오늘, 타이머"),
+        t!("Работа", "Work", ja: "仕事", pt: "Trabalho", zh: "工作", cs: "Práce", es: "Trabajo", de: "Arbeit", fr: "Travail", tr: "İş", tw: "工作", ko: "업무"),
+        t!("Без вкладки молитвы", "Without the prayer tab", ja: "祈りタブなし", pt: "Sem a aba de oração", zh: "不含祈祷标签", cs: "Bez karty modlitby", es: "Sin la pestaña de oración", de: "Ohne Gebets-Tab", fr: "Sans l'onglet prière", tr: "Namaz sekmesi olmadan", tw: "不含祈禱分頁", ko: "기도 탭 없이"),
+    ]
+}
+
+fn tab_name(tab: winrust_common::island_tabs::Tab) -> &'static str {
+    use winrust_common::island_tabs::Tab;
+    match tab {
+        Tab::Music => t!("Вкладка «Музыка»", "Music tab", ja: "音楽タブ", pt: "Aba de música", zh: "音乐标签", cs: "Karta Hudba", es: "Pestaña de música", de: "Musik-Tab", fr: "Onglet musique", tr: "Müzik sekmesi", tw: "音樂分頁", ko: "음악 탭"),
+        Tab::Prayer => t!("Вкладка «Молитва»", "Prayer tab", ja: "祈りタブ", pt: "Aba de oração", zh: "祈祷标签", cs: "Karta Modlitba", es: "Pestaña de oración", de: "Gebets-Tab", fr: "Onglet prière", tr: "Namaz sekmesi", tw: "祈禱分頁", ko: "기도 탭"),
+        Tab::Today => t!("Вкладка «Сегодня»", "Today tab", ja: "今日タブ", pt: "Aba de hoje", zh: "今天标签", cs: "Karta Dnes", es: "Pestaña de hoy", de: "Heute-Tab", fr: "Onglet aujourd'hui", tr: "Bugün sekmesi", tw: "今天分頁", ko: "오늘 탭"),
+        Tab::Timer => t!("Вкладка «Таймер»", "Timer tab", ja: "タイマータブ", pt: "Aba do temporizador", zh: "计时器标签", cs: "Karta Časovač", es: "Pestaña del temporizador", de: "Timer-Tab", fr: "Onglet minuteur", tr: "Zamanlayıcı sekmesi", tw: "計時器分頁", ko: "타이머 탭"),
+        Tab::Tools => t!("Вкладка «Инструменты»", "Tools tab", ja: "ツールタブ", pt: "Aba de ferramentas", zh: "工具标签", cs: "Karta Nástroje", es: "Pestaña de herramientas", de: "Werkzeuge-Tab", fr: "Onglet outils", tr: "Araçlar sekmesi", tw: "工具分頁", ko: "도구 탭"),
+        Tab::Control => t!("Вкладка «Управление»", "Control tab", ja: "コントロールタブ", pt: "Aba de controle", zh: "控制标签", cs: "Karta Ovládání", es: "Pestaña de control", de: "Steuerungs-Tab", fr: "Onglet contrôle", tr: "Kontrol sekmesi", tw: "控制分頁", ko: "제어 탭"),
+        Tab::System => t!("Вкладка «Система»", "System tab", ja: "システムタブ", pt: "Aba do sistema", zh: "系统标签", cs: "Karta Systém", es: "Pestaña del sistema", de: "System-Tab", fr: "Onglet système", tr: "Sistem sekmesi", tw: "系統分頁", ko: "시스템 탭"),
+    }
+}
+
+/// The order as the file stores it, from the enabled tabs in their order.
+fn tab_order_text(order: &[winrust_common::island_tabs::Tab]) -> String {
+    order.iter().map(|t| t.key()).collect::<Vec<_>>().join(",")
+}
+
+/// One tab switched on (at the end of the order) or off. The last tab
+/// cannot go: an empty order in the file means "not set", which the
+/// island reads as every tab, so removing it would switch everything on.
+fn tab_order_toggled(order: &[winrust_common::island_tabs::Tab], tab: winrust_common::island_tabs::Tab) -> Vec<winrust_common::island_tabs::Tab> {
+    if order.contains(&tab) {
+        if order.len() <= 1 {
+            order.to_vec()
+        } else {
+            order.iter().copied().filter(|t| *t != tab).collect()
+        }
+    } else {
+        let mut out = order.to_vec();
+        out.push(tab);
+        out
+    }
+}
+
+fn tab_toggle(id: u8) {
+    let cfg = tab_cfg();
+    let flag = |on: bool| if on { "0".to_string() } else { "1".to_string() };
+    match id {
+        150 => {
+            write_personal(&[("island-tabs", flag(cfg.tabs_on))]);
+        }
+        151 => {
+            write_personal(&[("island-prayer-notify", flag(cfg.prayer_notify))]);
+        }
+        152 => {
+            write_personal(&[("island-meeting", flag(cfg.meeting_mode))]);
+        }
+        153 => {
+            write_personal(&[("island-otp", flag(cfg.otp_copy))]);
+        }
+        154 => {
+            write_personal(&[("island-update-check", flag(cfg.update_check))]);
+        }
+        160..=166 => {
+            let tab = winrust_common::island_tabs::Tab::ALL[(id - 160) as usize];
+            let order = tab_order_toggled(&cfg.order, tab);
+            write_personal(&[("island-tab-order", tab_order_text(&order))]);
+        }
+        _ => {}
+    }
+}
+
+/// The island-tab rows, under the Dynamic Island group: the frame itself,
+/// its order (ready orders plus one switch per tab), and the quiet-by-
+/// default extras. Every row writes the key the island reads.
+fn tab_rows() -> Vec<Row> {
+    let cfg = tab_cfg();
+    let order = tab_order_text(&cfg.order);
+    let preset = TAB_ORDER_PRESETS.iter().position(|p| *p == order);
+    let mut rows = vec![
+        Row::Header(t!("Вкладки острова", "Island tabs", ja: "アイランドのタブ", pt: "Abas da ilha", zh: "灵动岛标签", cs: "Karty ostrova", es: "Pestañas de la isla", de: "Insel-Tabs", fr: "Onglets de l'île", tr: "Ada sekmeleri", tw: "靈動島分頁", ko: "아일랜드 탭").into()),
+        Row::Switch(
+            t!("Вкладки в открытом острове", "Tabs in the open island", ja: "開いたアイランドのタブ", pt: "Abas na ilha aberta", zh: "展开灵动岛中的标签", cs: "Karty v otevřeném ostrově", es: "Pestañas en la isla abierta", de: "Tabs in der offenen Insel", fr: "Onglets dans l'île ouverte", tr: "Açık adada sekmeler", tw: "展開靈動島中的分頁", ko: "펼친 아일랜드의 탭").into(),
+            Some(cfg.tabs_on),
+            Op::Personal(150),
+        ),
+        Row::Cycle(
+            t!("Порядок вкладок", "Tab order", ja: "タブの順序", pt: "Ordem das abas", zh: "标签顺序", cs: "Pořadí karet", es: "Orden de las pestañas", de: "Tab-Reihenfolge", fr: "Ordre des onglets", tr: "Sekme sırası", tw: "分頁順序", ko: "탭 순서").into(),
+            preset.map(|i| tab_order_names()[i].to_string()).unwrap_or_default(),
+            Op::Personal(155),
+        ),
+    ];
+    for (i, tab) in winrust_common::island_tabs::Tab::ALL.iter().enumerate() {
+        rows.push(Row::Switch(tab_name(*tab).into(), Some(cfg.order.contains(tab)), Op::Personal(160 + i as u8)));
+    }
+    rows.extend([
+        Row::Switch(
+            t!("Напоминание о молитве", "Prayer reminder", ja: "祈りのリマインダー", pt: "Lembrete de oração", zh: "祈祷提醒", cs: "Připomínka modlitby", es: "Recordatorio de oración", de: "Gebetserinnerung", fr: "Rappel de prière", tr: "Namaz hatırlatıcısı", tw: "祈禱提醒", ko: "기도 알림").into(),
+            Some(cfg.prayer_notify),
+            Op::Personal(151),
+        ),
+        Row::Switch(
+            t!("Режим встречи", "Meeting mode", ja: "会議モード", pt: "Modo de reunião", zh: "会议模式", cs: "Režim schůzky", es: "Modo de reunión", de: "Besprechungsmodus", fr: "Mode réunion", tr: "Toplantı modu", tw: "會議模式", ko: "회의 모드").into(),
+            Some(cfg.meeting_mode),
+            Op::Personal(152),
+        ),
+        Row::Switch(
+            t!("Код из уведомления одним нажатием", "One-tap code from a notification", ja: "通知のコードをワンタップで", pt: "Código da notificação com um toque", zh: "一键复制通知中的验证码", cs: "Kód z oznámení jedním klepnutím", es: "Código de la notificación con un toque", de: "Code aus der Mitteilung mit einem Tipp", fr: "Code de la notification en un toucher", tr: "Bildirimdeki kod tek dokunuşla", tw: "一鍵複製通知中的驗證碼", ko: "알림의 코드를 한 번의 탭으로").into(),
+            Some(cfg.otp_copy),
+            Op::Personal(153),
+        ),
+        Row::Switch(
+            t!("Проверка обновлений на острове", "Update check on the island", ja: "アイランドで更新確認", pt: "Verificação de atualizações na ilha", zh: "在灵动岛上检查更新", cs: "Kontrola aktualizací na ostrově", es: "Comprobación de actualizaciones en la isla", de: "Update-Prüfung auf der Insel", fr: "Vérification des mises à jour sur l'île", tr: "Adada güncelleme denetimi", tw: "在靈動島上檢查更新", ko: "아일랜드에서 업데이트 확인").into(),
+            Some(cfg.update_check),
+            Op::Personal(154),
+        ),
+    ]);
+    rows
+}
+
 // ---------------------------------------------------------------- switches
 
 fn switch_key(id: u8) -> Option<&'static str> {
@@ -344,8 +489,12 @@ fn restore_personal(text: &str) -> bool {
 }
 
 pub(super) fn toggle(id: u8) {
-    if matches!(id, 130 | 135 | 140 | 144) {
+    if matches!(id, 130 | 135 | 140 | 144 | 146 | 147 | 148) {
         pet_toggle(id);
+        return;
+    }
+    if matches!(id, 150..=154 | 160..=166) {
+        tab_toggle(id);
         return;
     }
     match id {
@@ -680,8 +829,15 @@ fn position_names() -> [&'static str; 4] {
 }
 
 pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
-    if matches!(id, 131..=134 | 141..=143 | 145) {
+    if matches!(id, 131..=134 | 141..=143 | 145 | 149 | 156 | 157) {
         return pet_choices(id);
+    }
+    if id == 155 {
+        let order = tab_order_text(&tab_cfg().order);
+        return Some((
+            tab_order_names().iter().map(|s| s.to_string()).collect(),
+            TAB_ORDER_PRESETS.iter().position(|p| *p == order),
+        ));
     }
     let cfg = cfg();
     let pct = |v: &[u8]| v.iter().map(|v| format!("{v} %")).collect::<Vec<_>>();
@@ -755,8 +911,14 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
 }
 
 pub(super) fn choose(id: u8, i: usize) {
-    if matches!(id, 131..=134 | 141..=143 | 145) {
+    if matches!(id, 131..=134 | 141..=143 | 145 | 149 | 156 | 157) {
         pet_choose(id, i);
+        return;
+    }
+    if id == 155 {
+        if let Some(preset) = TAB_ORDER_PRESETS.get(i) {
+            write_personal(&[("island-tab-order", preset.to_string())]);
+        }
         return;
     }
     match id {
@@ -1005,6 +1167,15 @@ fn pet_allow_names() -> [&'static str; 4] {
     ]
 }
 
+fn pet_weather_names() -> [&'static str; 4] {
+    [
+        t!("Выключена", "Off", ja: "オフ", pt: "Desligada", zh: "关闭", cs: "Vypnuta", es: "Apagada", de: "Aus", fr: "Désactivée", tr: "Kapalı", tw: "關閉", ko: "꺼짐"),
+        t!("Как настоящая погода", "Following the real weather", ja: "実際の天気に合わせる", pt: "Seguindo o tempo real", zh: "跟随真实天气", cs: "Podle skutečného počasí", es: "Según el tiempo real", de: "Nach dem echten Wetter", fr: "Selon la météo réelle", tr: "Gerçek havaya göre", tw: "跟隨真實天氣", ko: "실제 날씨에 맞춰"),
+        t!("Снег", "Snow", ja: "雪", pt: "Neve", zh: "雪", cs: "Sníh", es: "Nieve", de: "Schnee", fr: "Neige", tr: "Kar", tw: "雪", ko: "눈"),
+        t!("Дождь", "Rain", ja: "雨", pt: "Chuva", zh: "雨", cs: "Déšť", es: "Lluvia", de: "Regen", fr: "Pluie", tr: "Yağmur", tw: "雨", ko: "비"),
+    ]
+}
+
 fn pet_toggle(id: u8) {
     match id {
         130 => {
@@ -1032,6 +1203,30 @@ fn pet_toggle(id: u8) {
             let mut focus = pet_focus_cfg();
             focus.sound = !focus.sound;
             write_pet_focus(&focus);
+        }
+        // where the pet lives: dock, roaming, home corner. Switching a
+        // surface on brings the pet itself too, like focus does; off
+        // means that window and its timer are gone entirely.
+        146..=148 => {
+            let mut cfg = pet_cfg();
+            let on = match id {
+                146 => {
+                    cfg.dock = !cfg.dock;
+                    cfg.dock
+                }
+                147 => {
+                    cfg.roam = !cfg.roam;
+                    cfg.roam
+                }
+                _ => {
+                    cfg.home = !cfg.home;
+                    cfg.home
+                }
+            };
+            if on {
+                cfg.enabled = true;
+            }
+            write_pet(&cfg);
         }
         _ => {}
     }
@@ -1087,6 +1282,14 @@ fn pet_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
         145 => (
             pet_allow_names().iter().map(|s| s.to_string()).collect(),
             PET_ALLOW_PRESETS.iter().position(|p| *p == focus.allow.trim()),
+        ),
+        156 | 157 => (
+            vec![t!("Изменить…", "Edit…", ja: "編集…", pt: "Editar…", zh: "编辑…", cs: "Upravit…", es: "Editar…", de: "Bearbeiten…", fr: "Modifier…", tr: "Düzenle…", tw: "編輯…", ko: "편집…").to_string()],
+            Some(0),
+        ),
+        149 => (
+            pet_weather_names().iter().map(|s| s.to_string()).collect(),
+            winrust_common::pet::WeatherFx::ALL.iter().position(|w| *w == cfg.weather),
         ),
         _ => return None,
     })
@@ -1149,7 +1352,227 @@ fn pet_choose(id: u8, i: usize) {
                 write_pet_focus(&focus);
             }
         }
+        156 => {
+            let title = t!("Имя питомца", "Pet name", ja: "ペットの名前", pt: "Nome do animal", zh: "宠物名字", cs: "Jméno mazlíčka", es: "Nombre de la mascota", de: "Name des Haustiers", fr: "Nom de l'animal", tr: "Evcil hayvanın adı", tw: "寵物名字", ko: "반려동물 이름");
+            if let Some(name) = ask_text(title, &cfg.name) {
+                set_pet_name(&name);
+                ping();
+            }
+        }
+        157 => {
+            let title = t!("Разрешённые программы, через запятую", "Allowed programs, comma separated", ja: "許可するプログラム（カンマ区切り）", pt: "Programas permitidos, separados por vírgula", zh: "允许的程序，用逗号分隔", cs: "Povolené programy, oddělené čárkou", es: "Programas permitidos, separados por comas", de: "Erlaubte Programme, durch Kommas getrennt", fr: "Programmes autorisés, séparés par des virgules", tr: "İzin verilen programlar, virgülle ayrılmış", tw: "允許的程式，以逗號分隔", ko: "허용된 프로그램, 쉼표로 구분");
+            if let Some(list) = ask_text(title, &focus.allow) {
+                set_focus_allow(&list);
+                ping();
+            }
+        }
+        149 => {
+            if let Some(w) = winrust_common::pet::WeatherFx::ALL.get(i) {
+                cfg.weather = *w;
+                if cfg.weather != winrust_common::pet::WeatherFx::Off {
+                    cfg.enabled = true;
+                }
+                write_pet(&cfg);
+            }
+        }
         _ => {}
+    }
+}
+
+/// A pet name as it may be stored: trimmed, no control characters, one
+/// card line long. Empty is honest — the island then shows the species
+/// word instead of an invented name.
+fn clean_pet_name(v: &str) -> String {
+    v.trim().chars().filter(|c| !c.is_control()).take(24).collect::<String>().trim().to_string()
+}
+
+/// The allowed-program list as it may be stored: comma-separated file-name
+/// or title fragments, each trimmed and bounded, duplicates dropped, the
+/// whole list inside the 300 characters the reader keeps. Empty means
+/// everything is allowed except the block list.
+fn clean_allow_list(v: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for part in v.split([',', ';', '\n']) {
+        let part: String = part.trim().chars().filter(|c| !c.is_control() && *c != '=').take(64).collect();
+        let part = part.trim().to_string();
+        if !part.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&part)) {
+            out.push(part);
+        }
+    }
+    out.join(",").chars().take(300).collect()
+}
+
+pub(super) fn set_pet_name(name: &str) -> bool {
+    let mut cfg = pet_cfg();
+    cfg.name = clean_pet_name(name);
+    write_pet(&cfg)
+}
+
+pub(super) fn set_focus_allow(list: &str) -> bool {
+    let mut focus = pet_focus_cfg();
+    focus.allow = clean_allow_list(list);
+    write_pet_focus(&focus)
+}
+
+// A small modal text dialog for the two free-text rows (the pet's name and
+// the allowed-program list), built from the same EDIT control the prompt
+// bar uses. It lives here because the prompt bar's kinds are fixed in
+// prompts.rs; the dialog is modal to the Settings window, Enter saves,
+// Esc cancels, and nothing is written until Save.
+thread_local! {
+    static TEXT_EDIT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe extern "system" fn text_dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND => {
+                match wp & 0xFFFF {
+                    1 => {
+                        // IDOK: keep the field's text, then close
+                        let ed = GetDlgItem(hwnd, 100);
+                        if !ed.is_null() {
+                            let mut buf = vec![0u16; 320];
+                            let n = GetWindowTextW(ed, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+                            TEXT_EDIT.with_borrow_mut(|r| *r = Some(String::from_utf16_lossy(&buf[..n])));
+                        }
+                        DestroyWindow(hwnd);
+                        0
+                    }
+                    2 => {
+                        DestroyWindow(hwnd); // IDCANCEL: nothing kept
+                        0
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wp, lp),
+                }
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// Asks for one line of text, prefilled with `initial`; None when the
+/// dialog is cancelled or cannot open.
+fn ask_text(title: &str, initial: &str) -> Option<String> {
+    unsafe {
+        let owner = MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+        let inst = GetModuleHandleW(null());
+        let class = wide("WinRustPersonalText");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(text_dialog_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_WINDOW + 1) as isize as _,
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+        };
+        RegisterClassW(&wc); // already registered after the first dialog: fine
+        let (dpi, font) = APP.with_borrow(|a| (a.dpi, a.fonts[0]));
+        let p = |n: i32| n * dpi.max(96) / 96;
+        let (w, h) = (p(420), p(150));
+        let mut rc: RECT = std::mem::zeroed();
+        if !owner.is_null() {
+            GetWindowRect(owner, &mut rc);
+        }
+        let (x, y) = ((rc.left + rc.right - w) / 2, (rc.top + rc.bottom - h) / 2);
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            class.as_ptr(),
+            wide(title).as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            x.max(0),
+            y.max(0),
+            w,
+            h,
+            owner,
+            null_mut(),
+            inst,
+            null(),
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        let edit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            wide("EDIT").as_ptr(),
+            wide(initial).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            p(16),
+            p(20),
+            w - p(32),
+            p(32),
+            hwnd,
+            100 as HMENU,
+            inst,
+            null(),
+        );
+        let save = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(t!("Сохранить", "Save", ja: "保存", pt: "Salvar", zh: "保存", cs: "Uložit", es: "Guardar", de: "Speichern", fr: "Enregistrer", tr: "Kaydet", tw: "儲存", ko: "저장")).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            w - p(208),
+            p(72),
+            p(88),
+            p(32),
+            hwnd,
+            1 as HMENU,
+            inst,
+            null(),
+        );
+        let cancel = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", cs: "Zrušit", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消", ko: "취소")).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            w - p(104),
+            p(72),
+            p(88),
+            p(32),
+            hwnd,
+            2 as HMENU,
+            inst,
+            null(),
+        );
+        for child in [edit, save, cancel] {
+            if !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font as usize, 0);
+            }
+        }
+        if !edit.is_null() {
+            SendMessageW(edit, EM_LIMITTEXT, 300, 0);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+        }
+        TEXT_EDIT.with_borrow_mut(|r| *r = None);
+        if !owner.is_null() {
+            EnableWindow(owner, 0);
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        if !edit.is_null() {
+            SetFocus(edit);
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while IsWindow(hwnd) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !owner.is_null() {
+            EnableWindow(owner, 1);
+            SetForegroundWindow(owner);
+            SetFocus(owner);
+        }
+        TEXT_EDIT.with_borrow_mut(|r| r.take())
     }
 }
 
@@ -1167,6 +1590,11 @@ fn pet_rows() -> Vec<Row> {
         ),
         cycle(t!("Кто это", "Species", ja: "種類", pt: "Espécie", zh: "种类", cs: "Druh", es: "Especie", de: "Art", fr: "Espèce", tr: "Tür", tw: "種類", ko: "종류"), 131),
         cycle(t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名字", cs: "Jméno", es: "Nombre", de: "Name", fr: "Nom", tr: "İsim", tw: "名字", ko: "이름"), 132),
+        Row::Cycle(
+            t!("Своё имя…", "A name of your own…", ja: "自分の名前…", pt: "Um nome próprio…", zh: "自定义名字…", cs: "Vlastní jméno…", es: "Un nombre propio…", de: "Ein eigener Name…", fr: "Un nom à vous…", tr: "Kendi adınız…", tw: "自訂名字…", ko: "직접 지은 이름…").into(),
+            cfg.name.clone(),
+            Op::Personal(156),
+        ),
         cycle(t!("Цвет шерсти", "Fur colour", ja: "毛の色", pt: "Cor do pelo", zh: "毛色", cs: "Barva srsti", es: "Color del pelaje", de: "Fellfarbe", fr: "Couleur du pelage", tr: "Tüy rengi", tw: "毛色", ko: "털 색상"), 133),
         cycle(t!("Аксессуар", "Accessory", ja: "アクセサリー", pt: "Acessório", zh: "配饰", cs: "Doplněk", es: "Accesorio", de: "Accessoire", fr: "Accessoire", tr: "Aksesuar", tw: "配飾", ko: "액세서리"), 134),
         Row::Switch(
@@ -1174,6 +1602,22 @@ fn pet_rows() -> Vec<Row> {
             Some(cfg.eyes_follow),
             Op::Personal(135),
         ),
+        Row::Switch(
+            t!("Питомец рядом с доком", "Pet beside the dock", ja: "Dock のそばのペット", pt: "Animal ao lado do dock", zh: "Dock 旁的宠物", cs: "Mazlíček vedle docku", es: "Mascota junto al dock", de: "Haustier neben dem Dock", fr: "Animal près du dock", tr: "Dock'un yanında evcil hayvan", tw: "Dock 旁的寵物", ko: "Dock 옆의 반려동물").into(),
+            Some(cfg.dock),
+            Op::Personal(146),
+        ),
+        Row::Switch(
+            t!("Гуляет по рабочему столу", "Roams the desktop", ja: "デスクトップを歩く", pt: "Passeia pela área de trabalho", zh: "在桌面上漫步", cs: "Prochází se po ploše", es: "Pasea por el escritorio", de: "Streift über den Desktop", fr: "Se promène sur le bureau", tr: "Masaüstünde dolaşır", tw: "在桌面上漫步", ko: "바탕 화면을 돌아다님").into(),
+            Some(cfg.roam),
+            Op::Personal(147),
+        ),
+        Row::Switch(
+            t!("Домик в углу", "A home in the corner", ja: "隅のおうち", pt: "Uma casinha no canto", zh: "角落里的小窝", cs: "Domeček v rohu", es: "Una casita en la esquina", de: "Ein Zuhause in der Ecke", fr: "Une maison dans le coin", tr: "Köşede bir yuva", tw: "角落裡的小窩", ko: "구석의 집").into(),
+            Some(cfg.home),
+            Op::Personal(148),
+        ),
+        cycle(t!("Погода на рабочем столе", "Desktop weather", ja: "デスクトップの天気", pt: "Tempo na área de trabalho", zh: "桌面天气", cs: "Počasí na ploše", es: "Tiempo en el escritorio", de: "Wetter auf dem Desktop", fr: "Météo sur le bureau", tr: "Masaüstü havası", tw: "桌面天氣", ko: "바탕 화면 날씨"), 149),
         Row::Header(t!("Фокус", "Focus", ja: "集中", pt: "Foco", zh: "专注", cs: "Soustředění", es: "Concentración", de: "Fokus", fr: "Concentration", tr: "Odak", tw: "專注", ko: "집중").into()),
         Row::Switch(
             t!("Питомец охраняет фокус", "Pet guards my focus", ja: "ペットが集中を見守る", pt: "O animal guarda meu foco", zh: "宠物守护专注", cs: "Mazlíček hlídá soustředění", es: "La mascota cuida mi concentración", de: "Haustier bewacht meinen Fokus", fr: "L'animal veille sur ma concentration", tr: "Evcil hayvan odağımı korur", tw: "寵物守護專注", ko: "반려동물이 집중을 지켜줌").into(),
@@ -1184,6 +1628,11 @@ fn pet_rows() -> Vec<Row> {
         cycle(t!("Фокус до", "Focus until", ja: "集中の終了", pt: "Foco até", zh: "专注结束", cs: "Soustředění do", es: "Concentración hasta", de: "Fokus bis", fr: "Concentration jusqu'à", tr: "Odak bitişi", tw: "專注結束", ko: "집중 종료"), 142),
         cycle(t!("Сессия сейчас", "Session now", ja: "今すぐセッション", pt: "Sessão agora", zh: "立即专注", cs: "Relace teď", es: "Sesión ahora", de: "Sitzung jetzt", fr: "Session maintenant", tr: "Şimdi oturum", tw: "立即專注", ko: "지금 세션"), 143),
         cycle(t!("Разрешённые программы", "Allowed programs", ja: "許可するプログラム", pt: "Programas permitidos", zh: "允许的程序", cs: "Povolené programy", es: "Programas permitidos", de: "Erlaubte Programme", fr: "Programmes autorisés", tr: "İzin verilen programlar", tw: "允許的程式", ko: "허용된 프로그램"), 145),
+        Row::Cycle(
+            t!("Свой список программ…", "Your own program list…", ja: "自分のプログラム一覧…", pt: "Sua própria lista de programas…", zh: "自定义程序列表…", cs: "Vlastní seznam programů…", es: "Tu propia lista de programas…", de: "Eigene Programmliste…", fr: "Votre propre liste de programmes…", tr: "Kendi program listeniz…", tw: "自訂程式清單…", ko: "직접 만든 프로그램 목록…").into(),
+            focus.allow.clone(),
+            Op::Personal(157),
+        ),
         Row::Switch(
             t!("Голос питомца", "Pet voice", ja: "ペットの声", pt: "Voz do animal", zh: "宠物声音", cs: "Hlas mazlíčka", es: "Voz de la mascota", de: "Stimme des Haustiers", fr: "Voix de l'animal", tr: "Evcil hayvan sesi", tw: "寵物聲音", ko: "반려동물 소리").into(),
             Some(focus.sound),
@@ -1343,6 +1792,7 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
             Op::Personal(73),
         ),
     ]);
+    widgets.extend(tab_rows());
     let material = vec![
         head(t!("Материал панели задач", "Taskbar material", ja: "タスクバーの素材", pt: "Material da barra de tarefas", zh: "任务栏材质", cs: "Materiál hlavního panelu", es: "Material de la barra de tareas", de: "Taskleisten-Material", fr: "Matériau de la barre des tâches", tr: "Görev çubuğu malzemesi", tw: "工作列材質", ko: "작업 표시줄 재질")),
         cycle(t!("На рабочем столе", "On the desktop", ja: "デスクトップでは", pt: "Na área de trabalho", zh: "在桌面时", cs: "Na ploše", es: "En el escritorio", de: "Auf dem Desktop", fr: "Sur le bureau", tr: "Masaüstünde", tw: "在桌面時", ko: "바탕 화면에서"), 40),
@@ -1387,6 +1837,20 @@ struct Tpl {
     full_desk: bool,
     /// The user's own colours: all unset for a built-in template.
     colors: [u32; 7],
+    /// The pet glass themes' mascot: applying one brings that species to
+    /// the dock, the desktop and its home corner. Other templates leave
+    /// the pet exactly as the user keeps it.
+    pet: Option<winrust_common::pet::Species>,
+    /// The free-widget layout switches (topbar-widgets.txt `free-snap` /
+    /// `free-grid`). The widgets themselves are the user's own placement
+    /// and stay; a template only settles how they snap.
+    free_snap: bool,
+    free_grid: i32,
+    /// The wallpaper maker's switches (wallpaper-maker.txt). Its scene
+    /// assignment is the user's own content and stays in the file; a
+    /// template settles on/pause/fps/budget, so no maker from the
+    /// previous template keeps painting (off = no timer at all).
+    maker: winrust_common::live_wallpaper::Maker,
 }
 
 /// The personal.txt keys a template controls, with the plain-desktop
@@ -1411,6 +1875,23 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("island-show-transfer", "1"), ("island-show-music", "1"), ("island-show-timer", "1"),
         ("island-show-notes", "1"), ("island-show-system", "1"),
         ("island-priority", "0"), ("island-fullscreen", "0"), ("island-maximized", "0"), ("island-click", "0"),
+        // the tab frame and its quiet extras: off until a template (or the
+        // user, after it) turns them on; the order is the full default
+        ("island-tabs", "0"), ("island-tab-order", TAB_ORDER_PRESETS[0]),
+        ("island-prayer-notify", "0"), ("island-meeting", "0"),
+        ("island-otp", "0"), ("island-update-check", "0"),
+        // the pet: absent unless the template is a pet glass theme. The
+        // name, fur and accessory are the user's own and are not template
+        // keys, so switching templates never renames their pet.
+        ("pet-enabled", "0"), ("pet-species", "cat"), ("pet-dock", "0"),
+        ("pet-roam", "0"), ("pet-home", "0"), ("pet-weather", "off"),
+        // the retro look: empty means no retro template is applied
+        ("retro", ""), ("retro-sky-top", ""), ("retro-sky-bottom", ""),
+        ("retro-hill", ""), ("retro-bar-top", ""), ("retro-bar-bottom", ""),
+        ("retro-bar-height", ""), ("retro-bar-radius", ""), ("retro-bevel", ""),
+        ("retro-start-top", ""), ("retro-start-bottom", ""),
+        ("retro-start-radius", ""), ("retro-start-label", ""),
+        ("retro-accent", ""), ("retro-text", ""), ("retro-clock-plate", ""),
     ] {
         pairs.push((k.to_string(), v.to_string()));
     }
@@ -1453,6 +1934,10 @@ fn tpl_base(name: String) -> Tpl {
         desk_on: [false; 20],
         full_desk: false,
         colors: [u32::MAX; 7],
+        pet: None,
+        free_snap: false,
+        free_grid: 25,
+        maker: winrust_common::live_wallpaper::Maker::default(),
     }
 }
 
@@ -1465,7 +1950,7 @@ fn tpl_widgets(tpl: &mut Tpl, names: &[&str]) {
     }
 }
 
-/// The eight built-in templates. A template with a colour theme carries
+/// The ten built-in templates. A template with a colour theme carries
 /// that theme's own style, radius, opacity and icons, so what the gallery
 /// shows is exactly what applying it leaves behind.
 fn builtin_templates() -> Vec<Tpl> {
@@ -1493,6 +1978,7 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-window", "blur");
     tpl_set(&mut t, "bar-effect-start", "acrylic");
     tpl_set(&mut t, "island-material", "1");
+    tpl_set(&mut t, "island-tabs", "1");
     tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
     out.push(t);
     // Terminal: square, amber on black, no island, no widgets
@@ -1519,6 +2005,8 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-window", "tinted");
     tpl_set(&mut t, "bar-effect-start", "tinted");
     tpl_set(&mut t, "bar-tint", "55");
+    tpl_set(&mut t, "island-tabs", "1");
+    tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[1]);
     tpl_widgets(&mut t, &["clock", "calendar", "weather"]);
     out.push(t);
     // Focus: the bar steps aside, the island stays quiet, no widgets
@@ -1533,6 +2021,8 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-window", "blur");
     tpl_set(&mut t, "bar-effect-start", "blur");
     tpl_set(&mut t, "island-show-notes", "0");
+    tpl_set(&mut t, "island-tabs", "1");
+    tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[2]);
     tpl_set(&mut t, "island-fullscreen", "0");
     out.push(t);
     // Game: a floating dock that hides, system and music at hand
@@ -1550,6 +2040,8 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-window", "acrylic");
     tpl_set(&mut t, "bar-effect-start", "acrylic");
     tpl_set(&mut t, "island-color", "2");
+    tpl_set(&mut t, "island-tabs", "1");
+    tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[4]);
     tpl_widgets(&mut t, &["system", "music"]);
     out.push(t);
     // Glass: light frosted surfaces, menu bar and island in glass
@@ -1568,6 +2060,7 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-start", "acrylic");
     tpl_set(&mut t, "bar-effect-opacity", "45");
     tpl_set(&mut t, "island-material", "1");
+    tpl_set(&mut t, "island-tabs", "1");
     tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
     out.push(t);
     // Minimal: small, quiet, almost nothing on screen
@@ -1584,6 +2077,54 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-start", "transparent");
     tpl_set(&mut t, "bar-effect-opacity", "15");
     out.push(t);
+    // Kucing Glass / Anjing Glass: the pet is the mascot of the theme —
+    // its colours, its preview card and the living pet on dock + desktop
+    for (theme, name) in [
+        (st::PET_GLASS_THEMES[0], t!("Стеклянная кошка", "Kucing Glass", ja: "Kucing Glass", pt: "Kucing Glass", zh: "Kucing Glass", cs: "Kucing Glass", es: "Kucing Glass", de: "Kucing Glass", fr: "Kucing Glass", tr: "Kucing Glass", tw: "Kucing Glass", ko: "Kucing Glass")),
+        (st::PET_GLASS_THEMES[1], t!("Стеклянная собака", "Anjing Glass", ja: "Anjing Glass", pt: "Anjing Glass", zh: "Anjing Glass", cs: "Anjing Glass", es: "Anjing Glass", de: "Anjing Glass", fr: "Anjing Glass", tr: "Anjing Glass", tw: "Anjing Glass", ko: "Anjing Glass")),
+    ] {
+        let mut t = tpl_base(name.into());
+        t.style = Style::Mac;
+        t.radius = theme.radius;
+        t.opacity = theme.opacity;
+        t.icon_variant = 1;
+        t.icon_size = 70;
+        t.indicator = 1;
+        t.island = [1, 0, 2, 0];
+        t.colors = theme.colors();
+        t.pet = Some(theme.species);
+        tpl_on(&mut t, &["macos-dock-magnification", "macos-menu-bar", "macos-frosted-glass", "macos-rounded-icons", "island-expression"]);
+        tpl_set(&mut t, "bar-effect-desktop", "acrylic");
+        tpl_set(&mut t, "bar-effect-window", "acrylic");
+        tpl_set(&mut t, "bar-effect-start", "acrylic");
+        tpl_set(&mut t, "bar-effect-opacity", "45");
+        tpl_set(&mut t, "island-material", "1");
+        tpl_set(&mut t, "island-tabs", "1");
+        // the mascot is present, not only painted on the card
+        for (k, v) in theme.pet_pairs() {
+            tpl_set(&mut t, k, &v);
+        }
+        tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
+        out.push(t);
+    }
+    // Retro: three own-drawn nostalgia looks, applied from the same gallery
+    for key in ["meadow", "teal", "sunset"] {
+        let Some(retro) = winrust_common::widgetfree::retro_of(key) else { continue };
+        let name = match key {
+            "meadow" => t!("Луг", "Meadow", ja: "草原", pt: "Prado", zh: "草原", cs: "Louka", es: "Pradera", de: "Wiese", fr: "Prairie", tr: "Çayır", tw: "草原", ko: "초원"),
+            "teal" => t!("Бирюза", "Teal", ja: "ティール", pt: "Verde-azulado", zh: "蓝绿", cs: "Tyrkys", es: "Verde azulado", de: "Petrol", fr: "Sarcelle", tr: "Turkuaz", tw: "藍綠", ko: "청록"),
+            _ => t!("Закат", "Sunset", ja: "夕日", pt: "Pôr do sol", zh: "日落", cs: "Západ slunce", es: "Atardecer", de: "Sonnenuntergang", fr: "Coucher de soleil", tr: "Gün batımı", tw: "日落", ko: "노을"),
+        };
+        let mut t = tpl_base(name.into());
+        t.style = retro.style();
+        t.radius = retro.bar_radius.clamp(0, 24) as u8;
+        t.opacity = 100;
+        t.colors = retro.colors();
+        for (k, v) in retro.pairs() {
+            tpl_set(&mut t, k, &v);
+        }
+        out.push(t);
+    }
     out
 }
 
@@ -1651,6 +2192,18 @@ fn tpl_parse(text: &str, stem: &str) -> Tpl {
                     }
                 }
             }
+            "tpl-free-snap" => tpl.free_snap = v == "1",
+            "tpl-free-grid" => tpl.free_grid = v.parse().unwrap_or(25).clamp(5, 100),
+            "tpl-maker-on" => tpl.maker.on = v == "1",
+            "tpl-maker-pause-fullscreen" => tpl.maker.pause_fullscreen = v == "1",
+            "tpl-maker-pause-lock" => tpl.maker.pause_lock = v == "1",
+            "tpl-maker-pause-battery" => tpl.maker.pause_battery = v == "1",
+            "tpl-maker-battery-below" => tpl.maker.battery_below = v.parse().unwrap_or(20).clamp(5, 90),
+            "tpl-maker-fps" => tpl.maker.fps_cap = v.parse().unwrap_or(30).clamp(5, 60),
+            "tpl-maker-accent-follow" => tpl.maker.accent_follow = v == "1",
+            "tpl-maker-budget-cpu" => tpl.maker.budget.cpu_pct_x10 = v.parse().unwrap_or(50).clamp(5, 500),
+            "tpl-maker-budget-mem" => tpl.maker.budget.mem_mb = v.parse().unwrap_or(256).clamp(32, 2048),
+            "tpl-maker-budget-paint" => tpl.maker.budget.paint_us = v.parse().unwrap_or(4000).clamp(500, 50_000),
             "tpl-colors" => {
                 for (i, part) in v.split(',').take(7).enumerate() {
                     if let Ok(n) = u32::from_str_radix(part.trim(), 16) {
@@ -1687,6 +2240,11 @@ fn tpl_text(tpl: &Tpl) -> String {
     put("tpl-island", tpl.island.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
     put("tpl-desk", DESK_NAMES.iter().zip(tpl.desk_on).filter(|(_, on)| *on).map(|(n, _)| *n).collect::<Vec<_>>().join(","));
     put("tpl-colors", tpl.colors.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(","));
+    put("tpl-free-snap", (tpl.free_snap as u8).to_string());
+    put("tpl-free-grid", tpl.free_grid.to_string());
+    for (k, v) in maker_pairs(&tpl.maker) {
+        put(&format!("tpl-maker-{k}"), v);
+    }
     for (k, v) in &tpl.pairs {
         put(k, v.clone());
     }
@@ -1699,9 +2257,67 @@ fn all_templates() -> Vec<Tpl> {
     out
 }
 
+/// The wallpaper-maker keys a template controls, with their values. The
+/// scene assignment (`base` / `monitor`) is deliberately not among them.
+fn maker_pairs(m: &winrust_common::live_wallpaper::Maker) -> Vec<(&'static str, String)> {
+    vec![
+        ("on", (m.on as u8).to_string()),
+        ("pause-fullscreen", (m.pause_fullscreen as u8).to_string()),
+        ("pause-lock", (m.pause_lock as u8).to_string()),
+        ("pause-battery", (m.pause_battery as u8).to_string()),
+        ("battery-below", m.battery_below.clamp(5, 90).to_string()),
+        ("fps", m.fps_cap.clamp(5, 60).to_string()),
+        ("accent-follow", (m.accent_follow as u8).to_string()),
+        ("budget-cpu", m.budget.cpu_pct_x10.to_string()),
+        ("budget-mem", m.budget.mem_mb.to_string()),
+        ("budget-paint", m.budget.paint_us.to_string()),
+    ]
+}
+
+/// Whether two makers agree on every key a template controls.
+fn maker_same(a: &winrust_common::live_wallpaper::Maker, b: &winrust_common::live_wallpaper::Maker) -> bool {
+    maker_pairs(a) == maker_pairs(b)
+}
+
+/// Writes the maker's controlled keys into wallpaper-maker.txt line by
+/// line (the scene assignment and unknown keys survive) and reads back.
+fn write_maker(m: &winrust_common::live_wallpaper::Maker) -> bool {
+    use std::io::Write;
+    let Some(path) = winrust_common::live_wallpaper::maker_file() else { return false };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let pairs = maker_pairs(m);
+    let text = edit_lines(&read_bounded(&path), &pairs);
+    let tmp = path.with_extension("txt.tmp");
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    maker_same(&winrust_common::live_wallpaper::Maker::parse(&read_bounded(&path)), m)
+}
+
+fn maker_now() -> winrust_common::live_wallpaper::Maker {
+    winrust_common::live_wallpaper::maker_file()
+        .map(|p| winrust_common::live_wallpaper::Maker::parse(&read_bounded(&p)))
+        .unwrap_or_default()
+}
+
+fn free_now() -> (bool, i32) {
+    let text = widgets_path().map(|p| read_bounded(&p)).unwrap_or_default();
+    let layout = winrust_common::widgetfree::Layout::parse(&text);
+    (layout.snap, layout.grid)
+}
+
 /// The current value of a controlled personal.txt key, as the text a
-/// template stores for it. None for a key no template controls.
-fn pair_value(cfg: &PersonalConfig, key: &str) -> Option<String> {
+/// template stores for it. `text` is the whole personal.txt, for the keys
+/// the personalisation model does not carry (island tabs, pet, retro).
+/// None for a key no template controls.
+fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
     let flag = |on: bool| if on { "1".to_string() } else { "0".to_string() };
     Some(match key {
         "macos-dock-magnification" => flag(cfg.macos_dock_magnification),
@@ -1741,6 +2357,24 @@ fn pair_value(cfg: &PersonalConfig, key: &str) -> Option<String> {
         "island-fullscreen" => cfg.island_fullscreen.to_string(),
         "island-maximized" => cfg.island_maximized.to_string(),
         "island-click" => cfg.island_click.to_string(),
+        "island-tabs" => flag(winrust_common::island_tabs::parse_tab_config(text).tabs_on),
+        "island-tab-order" => tab_order_text(&winrust_common::island_tabs::parse_tab_config(text).order),
+        "island-prayer-notify" => flag(winrust_common::island_tabs::parse_tab_config(text).prayer_notify),
+        "island-meeting" => flag(winrust_common::island_tabs::parse_tab_config(text).meeting_mode),
+        "island-otp" => flag(winrust_common::island_tabs::parse_tab_config(text).otp_copy),
+        "island-update-check" => flag(winrust_common::island_tabs::parse_tab_config(text).update_check),
+        "pet-enabled" => flag(winrust_common::pet::PetConfig::from_personal_text(text).enabled),
+        "pet-species" => winrust_common::pet::PetConfig::from_personal_text(text).species.as_str().to_string(),
+        "pet-dock" => flag(winrust_common::pet::PetConfig::from_personal_text(text).dock),
+        "pet-roam" => flag(winrust_common::pet::PetConfig::from_personal_text(text).roam),
+        "pet-home" => flag(winrust_common::pet::PetConfig::from_personal_text(text).home),
+        "pet-weather" => winrust_common::pet::PetConfig::from_personal_text(text).weather.as_str().to_string(),
+        _ if key == "retro" || key.starts_with("retro-") => text
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default(),
         _ => {
             let name = key.strip_prefix("widget-")?;
             let i = DESK_NAMES.iter().position(|n| *n == name)?;
@@ -1799,6 +2433,7 @@ fn write_indicator(v: u32) -> bool {
 
 /// Whether the desktop is exactly this template right now, field by field.
 fn tpl_active(tpl: &Tpl, cfg: &PersonalConfig, desk: &[DeskState; 20]) -> bool {
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
     let desk_ok = if tpl.full_desk {
         (0..20).all(|i| desk[i].on == tpl.desk_on[i])
     } else {
@@ -1821,7 +2456,13 @@ fn tpl_active(tpl: &Tpl, cfg: &PersonalConfig, desk: &[DeskState; 20]) -> bool {
         && [island_value(0), island_value(1), island_rest(), island_value(3)] == tpl.island
         && indicator_value() == tpl.indicator
         && st::custom_colors().unwrap_or([u32::MAX; 7]) == tpl.colors
-        && tpl.pairs.iter().all(|(k, v)| pair_value(cfg, k).as_deref() == Some(v.as_str()))
+        && tpl.pairs.iter().all(|(k, v)| pair_value(cfg, &text, k).as_deref() == Some(v.as_str()))
+        && free_now() == (tpl.free_snap, tpl.free_grid)
+        && maker_same(&maker_now(), &tpl.maker)
+        && tpl.pet.is_none_or(|species| {
+            let pet = pet_cfg();
+            pet.enabled && pet.dock && pet.roam && pet.home && pet.species == species
+        })
         && desk_ok
 }
 
@@ -1841,6 +2482,8 @@ struct LookBefore {
     theme: Option<String>,
     colors: [u32; 7],
     personal: String,
+    widgets: String,
+    maker: String,
     island: [u32; 4],
     indicator: u32,
     desk: [DeskState; 20],
@@ -1862,14 +2505,31 @@ fn look_before() -> LookBefore {
         theme: winrust_common::theme_file::active_id(),
         colors: st::custom_colors().unwrap_or([u32::MAX; 7]),
         personal: personal_path().map(|p| read_bounded(&p)).unwrap_or_default(),
+        widgets: widgets_path().map(|p| read_bounded(&p)).unwrap_or_default(),
+        maker: winrust_common::live_wallpaper::maker_file().map(|p| read_bounded(&p)).unwrap_or_default(),
         island: [island_value(0), island_value(1), island_rest(), island_value(3)],
         indicator: indicator_value(),
         desk: desk_states(),
     }
 }
 
+fn restore_file(path: Option<std::path::PathBuf>, text: &str) -> bool {
+    use std::io::Write;
+    let Some(path) = path else { return false };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    written.is_ok() && read_bounded(&path) == text
+}
+
 fn look_rollback(before: &LookBefore) {
     let _ = restore_personal(&before.personal);
+    let _ = restore_file(widgets_path(), &before.widgets);
+    let _ = restore_file(winrust_common::live_wallpaper::maker_file(), &before.maker);
     match &before.theme {
         Some(id) => {
             if let Some(t) = winrust_common::theme_file::by_id(id) {
@@ -1937,8 +2597,17 @@ fn apply_template(tpl: &Tpl) -> bool {
     ok = ok && st::try_set_corner_radius(tpl.radius).is_ok() && st::corner_radius() == tpl.radius;
     ok = ok && st::try_set_bar_opacity(tpl.opacity).is_ok() && st::bar_opacity() == tpl.opacity;
     if ok {
+        // every controlled key in one line-editing write: island tabs and
+        // order, the pet, retro, widgets, material — no residue of the
+        // previous template, and unknown keys in the file survive
         let pairs: Vec<(&str, String)> = tpl.pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         ok = write_personal(&pairs);
+    }
+    if ok {
+        ok = write_widgets(&[
+            ("free-snap", (tpl.free_snap as u8).to_string()),
+            ("free-grid", tpl.free_grid.clamp(5, 100).to_string()),
+        ]) && write_maker(&tpl.maker);
     }
     if ok {
         for (i, v) in tpl.island.into_iter().enumerate() {
@@ -2010,9 +2679,14 @@ pub(super) fn save_current_template(name: &str) -> bool {
         tpl.desk_on[i] = desk[i].on;
         tpl_set(&mut tpl, &format!("widget-{}", DESK_NAMES[i]), if switch_on(&cfg, DESK_SWITCH_IDS[i]) { "1" } else { "0" });
     }
+    let (snap, grid) = free_now();
+    tpl.free_snap = snap;
+    tpl.free_grid = grid;
+    tpl.maker = maker_now();
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
     let keys: Vec<String> = tpl.pairs.iter().map(|(k, _)| k.clone()).collect();
     for key in keys {
-        if let Some(v) = pair_value(&cfg, &key) {
+        if let Some(v) = pair_value(&cfg, &text, &key) {
             tpl_set(&mut tpl, &key, &v);
         }
     }
@@ -2050,6 +2724,10 @@ pub(super) struct TemplateCard {
     pub dock: bool,
     pub menu_bar: bool,
     pub island: bool,
+    /// The pet glass themes: paint draws this species as the card's
+    /// mascot. None for every other template.
+    #[allow(dead_code)] // read by the gallery paint hook in look.rs
+    pub pet: Option<winrust_common::pet::Species>,
 }
 
 pub(super) fn template_cards() -> Vec<TemplateCard> {
@@ -2067,6 +2745,7 @@ pub(super) fn template_cards() -> Vec<TemplateCard> {
             dock: matches!(tpl.style, Style::Mac | Style::Dock) || tpl.floating,
             menu_bar: tpl.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"),
             island: tpl.island[0] != 0,
+            pet: tpl.pet,
         }
     }).collect()
 }
@@ -2272,11 +2951,16 @@ mod tests {
     #[test]
     fn builtin_templates_are_eight_whole_looks() {
         let all = builtin_templates();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 13); // eight looks, two pet glass, three retro
         let mut names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 13);
+        // the two pet glass themes carry their mascot and its colours
+        assert_eq!(all[8].pet, Some(winrust_common::pet::Species::Cat));
+        assert_eq!(all[9].pet, Some(winrust_common::pet::Species::Dog));
+        assert_eq!(all[8].colors, st::PET_GLASS_THEMES[0].colors());
+        assert!(all[..8].iter().all(|t| t.pet.is_none()));
         // macOS is the whole package, not a lone switch
         let mac = &all[1];
         assert_eq!(mac.style, Style::Mac);
@@ -2324,7 +3008,7 @@ mod tests {
         // that never touched them still counts as exactly Windows
         let cfg = PersonalConfig::default();
         for (k, v) in tpl_pairs() {
-            assert_eq!(pair_value(&cfg, &k).as_deref(), Some(v.as_str()), "{k}");
+            assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some(v.as_str()), "{k}");
         }
     }
 
@@ -2404,5 +3088,92 @@ mod tests {
         assert_eq!(target_index(&cfg), 0);
         // every card's switch has a label, so the target list is complete
         assert!(DESK_SWITCH_IDS.iter().all(|&id| !switch_label(id).is_empty()));
+    }
+
+    #[test]
+    fn every_template_controls_tabs_pet_and_retro_keys() {
+        // the same key set for every template (asserted above) must
+        // actually cover the families that used to leak between templates
+        let keys: Vec<String> = tpl_pairs().into_iter().map(|(k, _)| k).collect();
+        for key in [
+            "island-tabs", "island-tab-order", "island-prayer-notify", "island-meeting",
+            "island-otp", "island-update-check", "pet-enabled", "pet-species", "pet-dock",
+            "pet-roam", "pet-home", "pet-weather", "retro", "retro-bar-top", "retro-clock-plate",
+        ] {
+            assert!(keys.iter().any(|k| k == key), "{key}");
+        }
+        let all = builtin_templates();
+        // quiet extras stay off in every template; tabs follow the island
+        for tpl in &all {
+            for key in ["island-prayer-notify", "island-meeting", "island-otp", "island-update-check"] {
+                assert!(tpl.pairs.iter().any(|(k, v)| k == key && v == "0"), "{} {key}", tpl.name);
+            }
+            let tabs = tpl.pairs.iter().find(|(k, _)| k == "island-tabs").map(|(_, v)| v.as_str());
+            assert_eq!(tabs, Some(if tpl.island[0] != 0 { "1" } else { "0" }), "{}", tpl.name);
+            assert_eq!((tpl.free_snap, tpl.free_grid), (false, 25), "{}", tpl.name);
+            assert!(!tpl.maker.on, "{}", tpl.name);
+        }
+        // pet glass keeps the pet present; every other template settles it off
+        for tpl in &all[8..10] {
+            for (k, v) in [("pet-enabled", "1"), ("pet-dock", "1"), ("pet-roam", "1"), ("pet-home", "1")] {
+                assert!(tpl.pairs.iter().any(|(pk, pv)| pk == k && pv == v), "{} {k}", tpl.name);
+            }
+        }
+        assert!(all[8].pairs.iter().any(|(k, v)| k == "pet-species" && v == "cat"));
+        assert!(all[9].pairs.iter().any(|(k, v)| k == "pet-species" && v == "dog"));
+        for tpl in all[..8].iter().chain(&all[10..]) {
+            assert!(tpl.pairs.iter().any(|(k, v)| k == "pet-enabled" && v == "0"), "{}", tpl.name);
+        }
+        // a saved template round-trips the free-widget and maker switches
+        let mut tpl = tpl_base("Mine".into());
+        tpl.free_snap = true;
+        tpl.free_grid = 50;
+        tpl.maker.on = true;
+        tpl.maker.fps_cap = 24;
+        tpl_set(&mut tpl, "island-tabs", "1");
+        tpl_set(&mut tpl, "pet-enabled", "1");
+        let back = tpl_parse(&tpl_text(&tpl), "mine");
+        assert!(back.free_snap && back.free_grid == 50);
+        assert!(back.maker.on && back.maker.fps_cap == 24);
+        assert!(back.pairs.iter().any(|(k, v)| k == "island-tabs" && v == "1"));
+        assert!(back.pairs.iter().any(|(k, v)| k == "pet-enabled" && v == "1"));
+        // the maker write keeps the scene assignment it does not control
+        let old = "on=1\nbase=gradient\t1\tC:\\pics\\a.png\nmonitor=DISPLAY1\tscene\t0\t\n";
+        let edited = edit_lines(old, &maker_pairs(&winrust_common::live_wallpaper::Maker::default()));
+        assert!(edited.contains("on=0\n") && edited.contains("base=gradient\t1\tC:\\pics\\a.png\n"));
+        assert!(edited.contains("monitor=DISPLAY1\tscene\t0\t\n"));
+    }
+
+    #[test]
+    fn island_tab_rows_write_the_keys_the_island_reads() {
+        use winrust_common::island_tabs::{Tab, parse_tab_config};
+        // presets are real orders the parser reads back unchanged
+        for preset in TAB_ORDER_PRESETS {
+            assert_eq!(tab_order_text(&parse_tab_config(&format!("island-tab-order={preset}")).order), preset);
+        }
+        // per-tab toggles add at the end, remove in place, never empty
+        let order = vec![Tab::Music, Tab::Today];
+        assert_eq!(tab_order_toggled(&order, Tab::Prayer), [Tab::Music, Tab::Today, Tab::Prayer]);
+        assert_eq!(tab_order_toggled(&order, Tab::Music), [Tab::Today]);
+        assert_eq!(tab_order_toggled(&[Tab::Music], Tab::Music), [Tab::Music]);
+        // a Settings save keeps these keys and unknown ones alike
+        let old = "island-tabs=1\nisland-tab-order=timer,music\npet-name=Mochi\nfuture-key=keep\n";
+        let new = edit_lines(old, &[("island-otp", "1".into())]);
+        assert!(new.contains("island-tabs=1\nisland-tab-order=timer,music\npet-name=Mochi\nfuture-key=keep\n"));
+        assert!(new.ends_with("island-otp=1\n"));
+        assert!(parse_tab_config(&new).otp_copy);
+    }
+
+    #[test]
+    fn free_text_rows_sanitize_what_they_store() {
+        assert_eq!(clean_pet_name("  Mochi\u{7}  "), "Mochi");
+        assert_eq!(clean_pet_name(&"x".repeat(40)).len(), 24);
+        assert_eq!(clean_pet_name("   "), "");
+        assert_eq!(
+            clean_allow_list(" code.exe, WinWord.exe;code.exe, ,notes=bad, a\u{1}b.exe "),
+            "code.exe,WinWord.exe,notesbad,ab.exe"
+        );
+        assert_eq!(clean_allow_list(""), "");
+        assert!(clean_allow_list(&"a.exe,".repeat(100)).len() <= 300);
     }
 }

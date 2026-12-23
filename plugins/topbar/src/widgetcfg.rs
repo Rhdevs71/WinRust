@@ -196,6 +196,12 @@ pub(crate) struct Cfg {
     pub thirdparty: bool,
     /// The declarative widget ids the user allowed, one by one. Empty = none run, master or not.
     pub thirdparty_allow: Vec<String>,
+    /// Free-form widget lines (`free=`, `free-snap=`, `free-grid=`, `free-look=`),
+    /// kept verbatim: the model itself is `winrust_common::widgetfree::Layout`,
+    /// parsed by whoever paints them. Carrying the lines through here means a
+    /// bar that predates free widgets never deletes the user's arrangement
+    /// when it saves this file for another reason.
+    pub free_lines: Vec<String>,
 }
 
 impl Default for Cfg {
@@ -209,6 +215,7 @@ impl Default for Cfg {
             photo_dir: String::new(),
             thirdparty: false,
             thirdparty_allow: Vec::new(),
+            free_lines: Vec::new(),
         }
     }
 }
@@ -235,6 +242,12 @@ impl Cfg {
                 "weather-auto" => c.weather_auto = v == "1",
                 "photos" => c.photo_dir = v.chars().take(260).collect(),
                 "thirdparty" => c.thirdparty = v == "1",
+                "free" | "free-snap" | "free-grid" | "free-look" => {
+                    // one arrangement, bounded: a hand-edited flood is trimmed, not kept
+                    if c.free_lines.len() < 256 {
+                        c.free_lines.push(line.trim_end().to_string());
+                    }
+                }
                 "thirdparty.allow" => {
                     c.thirdparty_allow = v.split(',').map(str::trim).filter(|id| decl_id_ok(id)).map(str::to_string).collect();
                     c.thirdparty_allow.dedup();
@@ -288,7 +301,17 @@ impl Cfg {
         if !self.thirdparty_allow.is_empty() {
             s += &format!("thirdparty.allow={}\n", self.thirdparty_allow.join(","));
         }
+        for line in &self.free_lines {
+            s += line;
+            s += "\n";
+        }
         s
+    }
+
+    /// How many free widgets the arrangement holds (the `free=` lines).
+    #[cfg_attr(not(test), allow(dead_code))] // read by the free-widget painter once it is hooked in
+    pub(crate) fn free_count(&self) -> usize {
+        self.free_lines.iter().filter(|l| l.starts_with("free=")).count()
     }
 
     pub(crate) fn desk(&self, w: DeskWidget) -> &DeskState {
@@ -837,6 +860,21 @@ mod tests {
         assert!(DeclWidget::parse("a/b", "text=x").is_none());
         let plain = DeclWidget::parse("p", "text=line1\\nline2 {date}").unwrap();
         assert_eq!(plain.render("", "2026-12-21", &|_| None, &|_| None), "line1\nline2 2026-12-21");
+    }
+
+    #[test]
+    fn free_widget_lines_survive_a_save() {
+        // an arrangement written by the free-widget model rides through this
+        // file untouched, even though this parser does not interpret it
+        let text = "bar=cpu\nfree-snap=1\nfree-grid=25\nfree=1\tclock\tword\t1,1,0,0,250,40,175,-12,60,3\t\nfree-look=1\tE8793E\t2\nfree=2\tlyrics\tanalog\t0,1,0,1,500,500,100,0,92,0\t\n";
+        let c = Cfg::parse(text);
+        assert_eq!(c.free_count(), 2);
+        assert_eq!(Cfg::parse(&c.serialize()), c);
+        assert!(c.serialize().contains("free=1\tclock\tword"));
+        // no free lines: the file is byte-for-byte what it was before them
+        let plain = Cfg::parse("bar=cpu\n");
+        assert_eq!(plain.free_count(), 0);
+        assert!(!plain.serialize().contains("free"));
     }
 
     #[test]

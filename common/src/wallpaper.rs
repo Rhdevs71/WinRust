@@ -285,6 +285,14 @@ pub fn set_for_monitor(monitor: Option<&str>, path: &Path) -> bool {
     }
 }
 
+/// Sets `path` as the wallpaper through SPI_SETDESKWALLPAPER, the fallback
+/// when IDesktopWallpaper is unavailable: every display, persisted, and the
+/// change broadcast so the shell-less desktop repaints.
+pub fn set_system(path: &Path) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW};
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, wide(&path.to_string_lossy()).as_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != 0 }
+}
+
 #[cfg(test)]
 mod fit_tests {
     use super::*;

@@ -177,6 +177,9 @@ impl PillSize {
     pub fn parse(s: &str) -> PillSize { match s.trim() { "s" => PillSize::Small, "l" => PillSize::Large, _ => PillSize::Medium } }
     /// Logical pill width; Medium is the original 118.
     pub fn width(self) -> i32 { match self { PillSize::Small => 96, PillSize::Medium => 118, PillSize::Large => 148 } }
+    /// Logical height of one pill stacked on a vertical (left/right) bar:
+    /// ring on top, name and value under it.
+    pub fn vertical_height(self) -> i32 { match self { PillSize::Small => 52, PillSize::Medium => 62, PillSize::Large => 72 } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +229,49 @@ pub struct Profile {
     pub tiles: Vec<Tile>,
     pub countdown_sel: usize,
     pub habit_sel: usize,
+}
+
+impl Profile {
+    /// Toggles one tile of this profile (the Settings tile picker): a
+    /// tile that is on goes off, a tile that is off comes back in
+    /// `Tile::ALL` order, so the bar's order never depends on the order
+    /// tiles were picked in. The last remaining tile stays: a profile
+    /// with no tiles would paint an empty bar and could not be read
+    /// back from `dock-profiles`. True when the set changed.
+    pub fn toggle_tile(&mut self, tile: Tile) -> bool {
+        if let Some(i) = self.tiles.iter().position(|t| *t == tile) {
+            if self.tiles.len() <= 1 {
+                return false;
+            }
+            self.tiles.remove(i);
+        } else {
+            let at = self.tiles.iter().position(|t| Tile::ALL.iter().position(|a| a == t) > Tile::ALL.iter().position(|a| a == &tile))
+                .unwrap_or(self.tiles.len());
+            self.tiles.insert(at, tile);
+        }
+        true
+    }
+}
+
+/// Pill rects stacked on a vertical bar, anchored to the bottom of
+/// `area` (just above the tray segment) in countdown-then-habit order.
+/// Empty when nothing is on or the stack does not fit the free length:
+/// the pills hide rather than paint over the app buttons.
+pub fn vertical_pill_rects(area: (i32, i32, i32, i32), count: usize, pill_h: i32, gap: i32) -> Vec<(i32, i32, i32, i32)> {
+    let (x1, y1, x2, y2) = area;
+    if count == 0 || pill_h <= 0 || x2 <= x1 || y2 <= y1 {
+        return Vec::new();
+    }
+    let total = count as i32 * pill_h + (count as i32 - 1) * gap.max(0);
+    if total > y2 - y1 {
+        return Vec::new();
+    }
+    let mut y = y2 - total;
+    (0..count).map(|_| {
+        let r = (x1, y, x2, y + pill_h);
+        y += pill_h + gap.max(0);
+        r
+    }).collect()
 }
 
 pub fn default_profiles() -> Vec<Profile> {
@@ -597,6 +643,40 @@ mod tests {
         assert!(mid.0 > 12 && mid.0 < 1728 && mid.3 == 1028);
         assert_eq!(damp_progress(0.999, 1.0, 0.016), 1.0);
         assert!(damp_progress(0.0, 1.0, 0.016) > 0.0);
+    }
+
+    #[test]
+    fn tile_picker_toggles_in_canonical_order_and_keeps_one() {
+        let mut p = Profile { name: "Work".into(), tiles: vec![Tile::Clock, Tile::Habit], countdown_sel: 0, habit_sel: 0 };
+        assert!(p.toggle_tile(Tile::Music));
+        assert_eq!(p.tiles, vec![Tile::Music, Tile::Clock, Tile::Habit]); // Tile::ALL order, not pick order
+        assert!(p.toggle_tile(Tile::Volume));
+        assert_eq!(p.tiles, vec![Tile::Music, Tile::Clock, Tile::Volume, Tile::Habit]);
+        assert!(p.toggle_tile(Tile::Clock));
+        assert_eq!(p.tiles, vec![Tile::Music, Tile::Volume, Tile::Habit]);
+        assert!(p.toggle_tile(Tile::Music) && p.toggle_tile(Tile::Volume));
+        assert!(!p.toggle_tile(Tile::Habit)); // the last tile stays
+        assert_eq!(p.tiles, vec![Tile::Habit]);
+        // the picked set survives the dock-profiles encoding
+        let mut c = DockWidgets::default();
+        c.profiles = vec![p];
+        let pairs = c.to_pairs();
+        let again = DockWidgets::from_personal_text(&pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"));
+        assert_eq!(again.profiles[0].tiles, vec![Tile::Habit]);
+    }
+
+    #[test]
+    fn vertical_pills_stack_above_the_tray_or_hide() {
+        // two medium pills in a tall free length: bottom-anchored, in order
+        let rects = vertical_pill_rects((6, 100, 50, 900), 2, PillSize::Medium.vertical_height(), 6);
+        assert_eq!(rects, vec![(6, 770, 50, 832), (6, 838, 50, 900)]);
+        assert_eq!(vertical_pill_rects((6, 100, 50, 900), 1, 62, 6), vec![(6, 838, 50, 900)]);
+        // not enough free length, nothing on, degenerate area: no pills
+        assert!(vertical_pill_rects((6, 800, 50, 900), 2, 62, 6).is_empty());
+        assert!(vertical_pill_rects((6, 100, 50, 900), 0, 62, 6).is_empty());
+        assert!(vertical_pill_rects((50, 100, 50, 900), 1, 62, 6).is_empty());
+        assert!(PillSize::Small.vertical_height() < PillSize::Medium.vertical_height());
+        assert!(PillSize::Medium.vertical_height() < PillSize::Large.vertical_height());
     }
 
     #[test]

@@ -625,6 +625,14 @@ unsafe fn paint(hwnd: HWND) {
         }
     });
 
+    // dock widgets on this display too, when the display mode allows it
+    let dw = crate::dock_widgets::dock_widgets_width(false);
+    if dw > 0 {
+        let right = tray_x(cr.right, kept.len(), 0) - sc(6);
+        if right - dw > sc(60) {
+            crate::dock_widgets::paint_dock_widgets(hwnd, false, dc, RECT { left: right - dw, top, right, bottom: bot }, crate::quick::wall_ms());
+        }
+    }
     let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
     if hot == CLOCK {
         fill(dc, cb, pal().hover, sc(8));
@@ -779,11 +787,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            let y = (lp >> 16) as i16 as i32;
+            if msg == WM_LBUTTONDOWN && at_monitor(hwnd, || crate::dock_widgets::dock_widgets_click_at(hwnd, x, y, false)) {
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             let h = over();
             in_system(|| press_button(hwnd, h, msg, wp)); // what a click does belongs to the rest of the bar: its scale, its screen
             InvalidateRect(hwnd, null(), 0);
         }
         WM_RBUTTONDOWN => {
+            let y = (lp >> 16) as i16 as i32;
+            if at_monitor(hwnd, || crate::dock_widgets::dock_widgets_click_at(hwnd, x, y, true)) {
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             right_click(hwnd, x);
             InvalidateRect(hwnd, null(), 0);
         }

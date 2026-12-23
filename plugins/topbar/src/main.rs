@@ -1170,7 +1170,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
-            if msg == WM_LBUTTONDOWN && dock_widgets::dock_widgets_click_at(x, y) {
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN) && dock_widgets::dock_widgets_click_at(hwnd, x, y, msg == WM_RBUTTONDOWN) {
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }

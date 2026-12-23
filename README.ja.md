@@ -389,6 +389,8 @@ Windows エクスプローラーのデスクトップを必要とする壁紙エ
 
 [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のいずれかを選択できます。
 
+島の挙動は、odlaver の Tepi（MIT）を挙動の参考としてのみ参照しています。Tepi のコードや素材は含まれていません。都市データは [GeoNames](https://www.geonames.org/)（CC BY 4.0）によります。
+
 ---
 
 <p align="center">

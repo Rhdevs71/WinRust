@@ -539,9 +539,15 @@ unsafe fn paint(hwnd: HWND) {
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
-    fill(dc, cr, if tint_pct > 0 { mix(pal().bg, pal().accent, tint_pct as f32 / 100.0) } else { pal().bg }, 0);
+    // same material as the main bar: bar_material set the DWM acrylic
+    // (tint alpha 0, compositor blur) and bar_glass_fill is the one
+    // painted translucent layer; cartoon is solid cream with its outline
+    let cartoon = i18n::style::cartoon_tokens();
+    let base = bar_glass_fill().unwrap_or_else(|| if tint_pct > 0 { mix(pal().bg, pal().accent, tint_pct as f32 / 100.0) } else { pal().bg });
+    fill(dc, cr, base, 0);
     let edge = if at_top() { cr.bottom - 1 } else { 0 };
-    fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+    let rim = cartoon.map_or_else(|| if bar_glass_fill().is_some() { i18n::style::glass_tokens().rim } else { pal().line }, |t| t.outline);
+    fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, rim, 0);
     let bg = background(bits, cr.right, cr.bottom);
 
     let (top, bot) = (sc(4), cr.bottom - sc(4));
@@ -570,6 +576,10 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
             }
             if i == 0 {
+                if let Some(t) = cartoon {
+                    paw_mark(dc, (r.left + r.right) / 2, mid, sc(26), t.paw, t.outline);
+                    continue;
+                }
                 // four tiles, about as large as the app icons
                 let (t, g, cx) = (sc(10), sc(2).max(1), (r.left + r.right) / 2);
                 for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {

@@ -253,10 +253,6 @@ impl Profile {
     }
 }
 
-/// Pill rects stacked on a vertical bar, anchored to the bottom of
-/// `area` (just above the tray segment) in countdown-then-habit order.
-/// Empty when nothing is on or the stack does not fit the free length:
-/// the pills hide rather than paint over the app buttons.
 /// Largest candidate pill height whose stack fits `free_len`, trying
 /// `candidates` in order (callers pass them largest first, already
 /// scaled). None when even the smallest candidate does not fit, so
@@ -268,6 +264,10 @@ pub fn fitted_vertical_pill_height(free_len: i32, count: usize, gap: i32, candid
     candidates.iter().copied().find(|h| *h > 0 && count as i32 * *h + (count as i32 - 1) * gap.max(0) <= free_len)
 }
 
+/// Pill rects stacked on a vertical bar, anchored to the bottom of
+/// `area` (just above the tray segment) in countdown-then-habit order.
+/// Empty when nothing is on or the stack does not fit the free length:
+/// the pills hide rather than paint over the app buttons.
 pub fn vertical_pill_rects(area: (i32, i32, i32, i32), count: usize, pill_h: i32, gap: i32) -> Vec<(i32, i32, i32, i32)> {
     let (x1, y1, x2, y2) = area;
     if count == 0 || pill_h <= 0 || x2 <= x1 || y2 <= y1 {

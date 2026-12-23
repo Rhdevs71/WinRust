@@ -389,6 +389,8 @@ Para mecanismos de papel de parede e organizadores de área de trabalho que prec
 
 Licenciado sob [MIT](LICENSE-MIT) ou [Apache-2.0](LICENSE-APACHE), à sua escolha.
 
+O comportamento da ilha foi inspirado no Tepi, de odlaver (MIT), apenas como referência de comportamento; nenhum código ou recurso do Tepi está incluído. Os dados de cidades vêm do [GeoNames](https://www.geonames.org/), licenciado CC BY 4.0.
+
 ---
 
 <p align="center">

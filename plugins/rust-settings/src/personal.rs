@@ -500,7 +500,20 @@ fn restore_personal(text: &str) -> bool {
     written.is_ok() && read_bounded(&path) == text
 }
 
+/// A switch click. Manual edits are reported to the ownership ledger
+/// (a key edited by hand during a theme/profile becomes user-owned);
+/// mood and dock-preset clicks are layer applies, not manual edits.
 pub(super) fn toggle(id: u8) {
+    if matches!(id, 124..=127 | 217..=224 | 230..=234) {
+        toggle_inner(id);
+        return;
+    }
+    let before = current_values();
+    toggle_inner(id);
+    note_manual_diff(&before);
+}
+
+fn toggle_inner(id: u8) {
     if matches!(id, 212 | 215) {
         free_toggle(id);
         return;
@@ -517,9 +530,19 @@ pub(super) fn toggle(id: u8) {
         dock_widget_toggle(id);
         return;
     }
-    if matches!(id, 230..=233) {
-        // a mood applies whole; clicking the active one re-applies it
-        apply_mood(MoodProfile::ALL[(id - 230) as usize]);
+    if matches!(id, 217..=224) {
+        pick_pet_wallpaper((id - 217) as usize);
+        return;
+    }
+    if matches!(id, 230..=234) {
+        // a mood applies whole; clicking the mood that is on (or the Off
+        // row) turns it off again and restores the manual state from
+        // before the profile, keeping manual edits made during it
+        if id == MOOD_OFF_ID || cfg().mood_profile == Some(MoodProfile::ALL[(id - 230) as usize]) {
+            mood_off();
+        } else {
+            apply_mood(MoodProfile::ALL[(id - 230) as usize]);
+        }
         return;
     }
     if matches!(id, 240..=249) {
@@ -903,6 +926,9 @@ fn position_names() -> [&'static str; 4] {
 }
 
 pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
+    if matches!(id, 225..=229 | 235..=239 | 254 | 255) {
+        return tepi_choices(id);
+    }
     if matches!(id, 210..=216) {
         return free_choices(id);
     }
@@ -997,11 +1023,26 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
         120 => (DOCK_SCALES.iter().map(|v| format!("{v} %")).collect(), DOCK_SCALES.iter().position(|v| *v == cfg.dock_max_scale_pct)),
         121 => (DOCK_RADII.iter().map(|v| format!("{v} px")).collect(), DOCK_RADII.iter().position(|v| *v == cfg.dock_radius_px)),
         122 => (indicator_names().iter().map(|s| s.to_string()).collect(), Some(indicator_value().min(3) as usize)),
+        123 => (vec![
+            t!("Волна — соседи сдвигаются", "Wave — neighbours move", ja: "波 — 隣が動く", pt: "Onda — vizinhos se movem", zh: "波浪 — 邻居移动", cs: "Vlna — sousedé se posouvají", es: "Onda — los vecinos se mueven", de: "Welle — Nachbarn bewegen sich", fr: "Vague — les voisins bougent", tr: "Dalga — komşular kayar", tw: "波浪 — 鄰居移動", ko: "파도 — 이웃이 움직임", id: "Gelombang — tetangga bergeser").into(),
+            t!("На месте — соседи стоят", "In place — neighbours stay", ja: "その場 — 隣は止まる", pt: "No lugar — vizinhos ficam", zh: "原地 — 邻居不动", cs: "Na místě — sousedé stojí", es: "En el sitio — los vecinos quedan", de: "An Ort — Nachbarn bleiben", fr: "Sur place — les voisins restent", tr: "Yerinde — komşular durur", tw: "原地 — 鄰居不動", ko: "제자리 — 이웃은 그대로", id: "Di tempat — tetangga diam").into(),
+        ], Some(usize::from(cfg.dock_magnification_inplace))),
         _ => return None,
     })
 }
 
+/// A picker choice, reported to the ownership ledger like `toggle`.
 pub(super) fn choose(id: u8, i: usize) {
+    let before = current_values();
+    choose_inner(id, i);
+    note_manual_diff(&before);
+}
+
+fn choose_inner(id: u8, i: usize) {
+    if matches!(id, 225..=229 | 235..=239 | 254 | 255) {
+        tepi_choose(id, i);
+        return;
+    }
     if matches!(id, 210..=216) {
         free_choose(id, i);
         return;
@@ -1136,6 +1177,9 @@ pub(super) fn choose(id: u8, i: usize) {
             if let Some(v) = DOCK_RADII.get(i) {
                 write_personal(&[("dock-radius", v.to_string())]);
             }
+        }
+        123 => {
+            write_personal(&[("dock-magnification-mode", if i == 1 { "inplace".into() } else { "wave".into() })]);
         }
         122 => {
             if i <= 3 && write_indicator(i as u32) {
@@ -1983,7 +2027,7 @@ fn merge_free_lines(text: &str, layout: &FreeLayout) -> String {
         .lines()
         .filter(|l| {
             let key = l.split_once('=').map(|(k, _)| k.trim());
-            !matches!(key, Some("free" | "free-look" | "free-photo" | "free-snap" | "free-grid"))
+            !matches!(key, Some("free" | "free-look" | "free-photo" | "free-snap" | "free-grid" | "free-arrange"))
         })
         .collect();
     let free = layout.text();
@@ -2469,6 +2513,37 @@ fn pet_rows() -> Vec<Row> {
 // ---------------------------------------------------------------- rows
 
 /// The rows this module owns, split by the page each belongs on:
+/// Sample content for a desk card's Settings preview: the canonical
+/// common copy (21 cards), shared with the topbar.
+fn desk_preview_sample(name: &str) -> (&'static str, &'static str) {
+    winrust_common::widgetfree::desk_preview_sample(name)
+}
+
+/// The widget preview on the Widgets page: every desk card (and the pet)
+/// and every free-widget kind with its sample content, so Calendar,
+/// Weather, Network and the rest read nicely before live data exists.
+/// The live card replaces the sample the moment real data is there.
+fn widget_preview_rows() -> Vec<Row> {
+    let mut rows = vec![
+        Row::Header(t!("Предпросмотр виджетов", "Widget preview", ja: "ウィジェットのプレビュー", pt: "Pré-visualização dos widgets", zh: "小组件预览", cs: "Náhled widgetů", es: "Vista previa de widgets", de: "Widget-Vorschau", fr: "Aperçu des widgets", tr: "Widget önizlemesi", tw: "小工具預覽", ko: "위젯 미리보기", id: "Pratinjau widget").into()),
+        Row::Note(t!("Пример содержимого каждой карточки: живые данные заменят его, как только появятся.", "Sample content for every card: live data replaces it the moment it exists.", ja: "各カードのサンプル内容です。ライブデータがあればそちらに置き換わります。", pt: "Conteúdo de exemplo de cada cartão: os dados ao vivo o substituem assim que existirem.", zh: "每张卡片的示例内容：有实时数据时会自动替换。", cs: "Ukázkový obsah každé karty: živá data ho nahradí, jakmile budou k dispozici.", es: "Contenido de ejemplo de cada tarjeta: los datos en vivo lo reemplazan en cuanto existan.", de: "Beispielinhalt für jede Karte: Live-Daten ersetzen ihn, sobald sie vorhanden sind.", fr: "Contenu d'exemple pour chaque carte : les données en direct le remplacent dès qu'elles existent.", tr: "Her kart için örnek içerik: canlı veriler var olduğunda yerini alır.", tw: "每張卡片的範例內容：有即時資料時會自動取代。", ko: "각 카드의 샘플 내용입니다. 실시간 데이터가 있으면 바로 교체됩니다.", id: "Contoh isi setiap kartu: data langsung menggantikannya begitu tersedia.").into()),
+    ];
+    for (i, name) in DESK_NAMES.iter().enumerate() {
+        let (head, sub) = desk_preview_sample(name);
+        rows.push(Row::Info(switch_label(DESK_SWITCH_IDS[i]).into(), format!("{head} \u{00B7} {sub}")));
+    }
+    let (head, sub) = desk_preview_sample("pet");
+    rows.push(Row::Info(
+        t!("Питомец", "Pet", ja: "ペット", pt: "Animal", zh: "宠物", cs: "Mazlíček", es: "Mascota", de: "Haustier", fr: "Animal", tr: "Evcil hayvan", tw: "寵物", ko: "반려동물", id: "Peliharaan").into(),
+        format!("{head} \u{00B7} {sub}"),
+    ));
+    for kind in FREE_KINDS {
+        let (head, sub) = winrust_common::widgetfree::preview_sample(kind);
+        rows.push(Row::Info(free_kind_name(kind).into(), format!("{head} \u{00B7} {sub}")));
+    }
+    rows
+}
+
 /// (Taskbar & dock, Widgets, the Theme page's taskbar material). One read of
 /// the config files builds all three, in the background stage. No config key
 /// changed in the split: every switch and choice keeps its id, so choices
@@ -2498,6 +2573,8 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     widgets.extend(pet_rows());
     widgets.extend(dock_widget_rows());
     widgets.extend(free_rows());
+    widgets.extend(widget_preview_rows());
+    widgets.extend(tepi_rows());
     widgets.extend([
         head(t!("Настроить виджет", "Customise a widget", ja: "ウィジェットをカスタマイズ", pt: "Personalizar um widget", zh: "自定义小组件", cs: "Přizpůsobit widget", es: "Personalizar un widget", de: "Widget anpassen", fr: "Personnaliser un widget", tr: "Widget'ı özelleştir", tw: "自訂小工具", ko: "위젯 사용자 지정")),
         cycle(t!("Виджет", "Widget", ja: "ウィジェット", pt: "Widget", zh: "小组件", cs: "Widget", es: "Widget", de: "Widget", fr: "Widget", tr: "Widget", tw: "小工具", ko: "위젯"), 88),
@@ -2706,7 +2783,7 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("hot-corner-bottom-left", "start"), ("hot-corner-bottom-right", "desktop"),
         ("bar-effect-desktop", "off"), ("bar-effect-window", "off"), ("bar-effect-start", "off"),
         ("bar-effect-opacity", "55"), ("bar-tint", "35"),
-        ("dock-max-scale", "160"), ("dock-radius", "90"),
+        ("dock-max-scale", "160"), ("dock-radius", "90"), ("dock-magnification-mode", "wave"),
         ("island-position", "0"), ("island-size-pct", "100"), ("island-material", "0"),
         ("island-color", "0"), ("island-animation", "0"),
         ("island-show-transfer", "1"), ("island-show-music", "1"), ("island-show-timer", "1"),
@@ -2724,7 +2801,7 @@ fn tpl_pairs() -> Vec<(String, String)> {
         // the pet: absent unless the template is a pet glass theme. The
         // name, fur and accessory are the user's own and are not template
         // keys, so switching templates never renames their pet.
-        ("pet-enabled", "0"), ("pet-species", "cat"), ("pet-dock", "0"),
+        ("pet-enabled", "0"), ("pet-species", "cat"), ("pet-fur", "ginger"), ("pet-dock", "0"),
         ("pet-roam", "0"), ("pet-home", "0"), ("pet-weather", "off"),
         // dock widgets: switches and glow look are template keys; the
         // countdowns and habits themselves are the user's own content
@@ -2740,6 +2817,10 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("mood-profile", ""), ("focus-mode", "0"), ("focus-minutes", "50"),
         ("game-mode", "0"), ("playlist", "0"), ("playlist-rotation", "30"),
         ("pet-focus-enabled", "0"), ("pet-focus-sound", "1"),
+        // cartoon asset packs: neutral = none, so leaving a cartoon theme
+        // clears its cursor/wallpaper/sound pack names (manual pins win)
+        ("sound-cursor-per-theme", "0"), ("cursor-pack", ""), ("sound-pack", ""),
+        ("wallpaper-pack", ""), ("wallpaper-variant", ""),
         ("night-warm", "0"), ("night-warm-kelvin", "2700"),
         // the retro look: empty means no retro template is applied
         ("retro", ""), ("retro-sky-top", ""), ("retro-sky-bottom", ""),
@@ -2766,6 +2847,21 @@ fn tpl_on(tpl: &mut Tpl, keys: &[&str]) {
     for key in keys {
         tpl_set(tpl, key, "1");
     }
+}
+
+/// The material keys: bar effect per shell state, its opacity/tint, the
+/// macOS frosted surface and the island's material. A pet theme or a mood
+/// profile never sets them — not to acrylic/glass, and not to off either —
+/// so the material stays whatever the user chose by hand, before, during
+/// and after the theme/profile. Only a template whose whole point is a
+/// material (Glass, macOS) still carries them.
+const MATERIAL_KEYS: [&str; 7] = [
+    "bar-effect-desktop", "bar-effect-window", "bar-effect-start",
+    "bar-effect-opacity", "bar-tint", "macos-frosted-glass", "island-material",
+];
+
+fn drop_material_pairs(tpl: &mut Tpl) {
+    tpl.pairs.retain(|(k, _)| !MATERIAL_KEYS.contains(&k.as_str()));
 }
 
 /// The plain desktop every template starts from before its own choices.
@@ -2932,31 +3028,30 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-start", "transparent");
     tpl_set(&mut t, "bar-effect-opacity", "15");
     out.push(t);
-    // Senja Oren / Gerimis Cokelat: the pet is the mascot of the theme —
-    // its colours, its preview card and the living pet on dock + desktop
+    // Senja Oren / Gerimis Cokelat (additional opt-in templates after the
+    // eight existing looks): the pet is the mascot, Style::Dock cream pill
+    // per mockup, full CartoonTheme::pairs() as the theme layer
     for (theme, name) in [
-        (st::PET_GLASS_THEMES[0], t!("Senja Oren", "Senja Oren", ja: "Senja Oren", pt: "Senja Oren", zh: "Senja Oren", cs: "Senja Oren", es: "Senja Oren", de: "Senja Oren", fr: "Senja Oren", tr: "Senja Oren", tw: "Senja Oren", ko: "Senja Oren")),
-        (st::PET_GLASS_THEMES[1], t!("Gerimis Cokelat", "Gerimis Cokelat", ja: "Gerimis Cokelat", pt: "Gerimis Cokelat", zh: "Gerimis Cokelat", cs: "Gerimis Cokelat", es: "Gerimis Cokelat", de: "Gerimis Cokelat", fr: "Gerimis Cokelat", tr: "Gerimis Cokelat", tw: "Gerimis Cokelat", ko: "Gerimis Cokelat")),
+        (st::CARTOON_THEMES[0], t!("Senja Oren", "Senja Oren", ja: "Senja Oren", pt: "Senja Oren", zh: "Senja Oren", cs: "Senja Oren", es: "Senja Oren", de: "Senja Oren", fr: "Senja Oren", tr: "Senja Oren", tw: "Senja Oren", ko: "Senja Oren", id: "Senja Oren")),
+        (st::CARTOON_THEMES[1], t!("Gerimis Cokelat", "Gerimis Cokelat", ja: "Gerimis Cokelat", pt: "Gerimis Cokelat", zh: "Gerimis Cokelat", cs: "Gerimis Cokelat", es: "Gerimis Cokelat", de: "Gerimis Cokelat", fr: "Gerimis Cokelat", tr: "Gerimis Cokelat", tw: "Gerimis Cokelat", ko: "Gerimis Cokelat", id: "Gerimis Cokelat")),
     ] {
         let mut t = tpl_base(name.into());
-        t.style = Style::Mac;
+        // Style::Dock cream pill (mockup slides 2/5); pairs() is the whole
+        // theme layer (solid dock, glass island, cursor/wallpaper packs,
+        // inplace magnification) and ownership restores the pre-theme
+        // values on leave while manual edits during the theme stay pinned
+        t.style = theme.style;
         t.radius = theme.radius;
         t.opacity = theme.opacity;
-        t.icon_variant = 1;
+        t.icon_variant = theme.icon_variant;
         t.icon_size = 70;
         t.indicator = 1;
         t.island = [1, 0, 2, 0];
         t.colors = theme.colors();
         t.pet = Some(theme.species);
-        tpl_on(&mut t, &["macos-dock-magnification", "macos-menu-bar", "macos-frosted-glass", "macos-rounded-icons", "island-expression"]);
-        tpl_set(&mut t, "bar-effect-desktop", "acrylic");
-        tpl_set(&mut t, "bar-effect-window", "acrylic");
-        tpl_set(&mut t, "bar-effect-start", "acrylic");
-        tpl_set(&mut t, "bar-effect-opacity", "45");
-        tpl_set(&mut t, "island-material", "1");
+        tpl_on(&mut t, &["macos-dock-magnification", "macos-rounded-icons", "island-expression"]);
         tpl_set(&mut t, "island-tabs", "1");
-        // the mascot is present, not only painted on the card
-        for (k, v) in theme.pet_pairs() {
+        for (k, v) in theme.pairs() {
             tpl_set(&mut t, k, &v);
         }
         tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
@@ -3197,6 +3292,7 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "bar-tint" => cfg.bar_tint_pct.to_string(),
         "dock-max-scale" => cfg.dock_max_scale_pct.to_string(),
         "dock-radius" => cfg.dock_radius_px.to_string(),
+        "dock-magnification-mode" => if cfg.dock_magnification_inplace { "inplace".into() } else { "wave".into() },
         "island-position" => cfg.island_position.to_string(),
         "island-size-pct" => cfg.island_size_pct.to_string(),
         "island-material" => cfg.island_material.to_string(),
@@ -3228,6 +3324,7 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "island-update-check" => flag(winrust_common::island_tabs::parse_tab_config(text).update_check),
         "pet-enabled" => flag(winrust_common::pet::PetConfig::from_personal_text(text).enabled),
         "pet-species" => winrust_common::pet::PetConfig::from_personal_text(text).species.as_str().to_string(),
+        "pet-fur" => winrust_common::pet::PetConfig::from_personal_text(text).fur.as_str().to_string(),
         "pet-dock" => flag(winrust_common::pet::PetConfig::from_personal_text(text).dock),
         "pet-roam" => flag(winrust_common::pet::PetConfig::from_personal_text(text).roam),
         "pet-home" => flag(winrust_common::pet::PetConfig::from_personal_text(text).home),
@@ -3256,6 +3353,15 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "night-warm-kelvin" => cfg.night_warm_kelvin.to_string(),
         "scheduled-theme" => flag(cfg.scheduled_theme),
         "accent-from-wallpaper" => flag(cfg.accent_from_wallpaper),
+        "sound-cursor-per-theme" => flag(cfg.sound_cursor_per_theme),
+        "cursor-pack" => cfg.assets.cursor_pack.clone(),
+        "sound-pack" => cfg.assets.sound_pack.clone(),
+        "wallpaper-pack" | "wallpaper-variant" => text
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default(),
         _ if key == "retro" || key.starts_with("retro-") => text
             .lines()
             .filter_map(|l| l.split_once('='))
@@ -3536,11 +3642,440 @@ fn apply_template(tpl: &Tpl) -> bool {
     }
 }
 
+// ---------------------------------------------------------------- ownership
+//
+// The bookkeeping is `winrust_common::ownership` (theme and profile are
+// separate layers, PROFILE_LAYER over THEME_LAYER); this section is the
+// caller wiring: snapshot every tracked key, write the returned changes,
+// persist the ledger in %APPDATA%\WinRust\look-ownership.txt. From then on:
+//   * a key whose current value differs from the applied one was edited
+//     by hand — it is user-owned, and switching theme/profile (or turning
+//     the profile off) preserves it instead of overwriting/restoring it;
+//   * a key still at its applied value is profile-owned — switching
+//     settles it to the next look, and profile-off restores exactly its
+//     pre-profile value;
+//   * keys the look never set (material keys for pet themes and moods,
+//     the pet's name, unknown personal.txt keys) are never written.
+// A look with a user-owned key is shown as Mixed, never as exact.
+
+type Values = Vec<(String, String)>;
+
+fn values_get<'a>(values: &'a Values, key: &str) -> Option<&'a str> {
+    values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn values_set(values: &mut Values, key: &str, value: String) {
+    if let Some(pair) = values.iter_mut().find(|(k, _)| k == key) {
+        pair.1 = value;
+    } else {
+        values.push((key.to_string(), value));
+    }
+}
+
+/// Every value a template controls, as one flat key=value list: its
+/// personal.txt pairs plus the shared-file scalars (prefixed `@`), the
+/// desk cards' on flags, the island files, the indicator, the free-widget
+/// layout and the wallpaper maker's keys.
+fn tpl_values(tpl: &Tpl) -> Values {
+    let mut out: Values = tpl.pairs.clone();
+    let mut put = |k: &str, v: String| values_set(&mut out, k, v);
+    put("@style", tpl.style.name().into());
+    put("@side", tpl.side.name().into());
+    put("@bar-size", tpl.bar_size.to_string());
+    put("@icon-size", tpl.icon_size.to_string());
+    put("@align-left", (tpl.align_left as u8).to_string());
+    put("@start-left", (tpl.start_left as u8).to_string());
+    put("@autohide", (tpl.autohide as u8).to_string());
+    put("@floating", (tpl.floating as u8).to_string());
+    put("@radius", tpl.radius.to_string());
+    put("@opacity", tpl.opacity.to_string());
+    put("@icons", tpl.icon_variant.to_string());
+    put("@theme", tpl.theme.clone().unwrap_or_default());
+    put("@colors", tpl.colors.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    put("@island", tpl.island.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    put("@indicator", tpl.indicator.to_string());
+    put("@free-snap", (tpl.free_snap as u8).to_string());
+    put("@free-grid", tpl.free_grid.to_string());
+    for (i, name) in DESK_NAMES.iter().enumerate() {
+        put(&format!("@desk-{name}"), (tpl.desk_on[i] as u8).to_string());
+    }
+    for (k, v) in maker_pairs(&tpl.maker) {
+        put(&format!("@maker-{k}"), v);
+    }
+    // a pet theme brings its species' wallpaper; every other look leaves
+    // the wallpaper to whoever owns it (the user, or the theme below)
+    if let Some(species) = tpl.pet {
+        if let Some(theme) = st::CARTOON_THEMES.iter().find(|t| t.species == species) {
+            let variant = winrust_common::cartoon_wallpaper::variants(theme)[0];
+            if let Some(path) = winrust_common::cartoon_wallpaper::variant_path(theme, variant) {
+                put("@wallpaper", path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
+}
+
+/// The same list read from the desktop as it is right now, plus the
+/// wallpaper-playlist fields a mood controls (`@live-*`).
+fn current_values() -> Values {
+    let cfg = cfg();
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
+    let mut out: Values = Vec::new();
+    let mut keys: Vec<String> = tpl_pairs().into_iter().map(|(k, _)| k).collect();
+    for extra in ["scheduled-theme", "accent-from-wallpaper"] {
+        if !keys.iter().any(|k| k == extra) {
+            keys.push(extra.to_string());
+        }
+    }
+    for key in keys {
+        if let Some(v) = pair_value(&cfg, &text, &key) {
+            values_set(&mut out, &key, v);
+        }
+    }
+    let mut put = |k: &str, v: String| values_set(&mut out, k, v);
+    put("@style", st::style().name().into());
+    put("@side", st::side().name().into());
+    put("@bar-size", st::bar_size().to_string());
+    put("@icon-size", st::icon_size().to_string());
+    put("@align-left", (st::align_left() as u8).to_string());
+    put("@start-left", (st::start_left() as u8).to_string());
+    put("@autohide", (st::autohide_mode() as u8).to_string());
+    put("@floating", (st::floating() as u8).to_string());
+    put("@radius", st::corner_radius().to_string());
+    put("@opacity", st::bar_opacity().to_string());
+    put("@icons", winrust_common::icons::variant().to_string());
+    put("@theme", winrust_common::theme_file::active_id().unwrap_or_default());
+    put("@colors", st::custom_colors().unwrap_or([u32::MAX; 7]).iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    put("@island", [island_value(0), island_value(1), island_rest(), island_value(3)].iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    put("@indicator", indicator_value().to_string());
+    let (snap, grid) = free_now();
+    put("@free-snap", (snap as u8).to_string());
+    put("@free-grid", grid.to_string());
+    for (i, state) in desk_states().iter().enumerate() {
+        put(&format!("@desk-{}", DESK_NAMES[i]), (state.on as u8).to_string());
+    }
+    for (k, v) in maker_pairs(&maker_now()) {
+        put(&format!("@maker-{k}"), v);
+    }
+    let live = winrust_common::live_wallpaper::Live::load();
+    put("@live-playlist", (live.playlist as u8).to_string());
+    put("@live-interval", live.interval_min.to_string());
+    put("@live-shuffle", (live.shuffle as u8).to_string());
+    put("@live-fav-only", (live.fav_only as u8).to_string());
+    put("@wallpaper", wallpaper_now());
+    out
+}
+
+/// Writes a subset of controlled values back to the desktop (the
+/// user-owned keys after a switch, or the profile-owned keys on
+/// profile-off). Only the keys named are touched.
+fn apply_values(values: &Values) -> bool {
+    let mut ok = true;
+    let get = |k: &str| values_get(values, k);
+    // the theme first: it carries its own style/radius/opacity/icons, and
+    // the scalar writes below settle them to the recorded values
+    if let Some(theme) = get("@theme") {
+        ok = ok && if theme.is_empty() {
+            winrust_common::theme_file::clear_active().is_ok()
+        } else {
+            winrust_common::theme_file::by_id(theme).is_some_and(|t| winrust_common::theme_file::apply(theme, &t).is_ok())
+        };
+    }
+    if let Some(v) = get("@style") {
+        ok = ok && st::try_set_style(Style::parse(v)).is_ok();
+    }
+    if let Some(v) = get("@side") {
+        ok = ok && st::try_set_side(Side::parse(v)).is_ok();
+    }
+    if let Some(v) = get("@bar-size").and_then(|v| v.parse().ok()) {
+        ok = ok && st::try_set_bar_size(v).is_ok();
+    }
+    if let Some(v) = get("@icon-size").and_then(|v| v.parse().ok()) {
+        ok = ok && st::try_set_icon_size(v).is_ok();
+    }
+    if let Some(v) = get("@align-left") {
+        ok = ok && st::try_set_align_left(v == "1").is_ok();
+    }
+    if let Some(v) = get("@start-left") {
+        ok = ok && st::try_set_start_left(v == "1").is_ok();
+    }
+    if let Some(v) = get("@autohide") {
+        let mode = match v { "1" => st::AutoHide::Always, "2" => st::AutoHide::Smart, _ => st::AutoHide::Off };
+        ok = ok && st::try_set_autohide_mode(mode).is_ok();
+    }
+    if let Some(v) = get("@floating") {
+        ok = ok && st::try_set_floating(v == "1").is_ok();
+    }
+    if let Some(v) = get("@icons").and_then(|v| v.parse().ok()) {
+        ok = ok && winrust_common::icons::try_set_variant(v).is_ok();
+    }
+    if let Some(v) = get("@colors") {
+        for (i, part) in v.split(',').take(7).enumerate() {
+            if let Ok(n) = part.trim().parse::<u32>() {
+                ok = ok && st::try_set_custom_color(i, (n != u32::MAX).then_some(n)).is_ok();
+            }
+        }
+    }
+    if let Some(v) = get("@radius").and_then(|v| v.parse().ok()) {
+        ok = ok && st::try_set_corner_radius(v).is_ok();
+    }
+    if let Some(v) = get("@opacity").and_then(|v| v.parse().ok()) {
+        ok = ok && st::try_set_bar_opacity(v).is_ok();
+    }
+    let pairs: Vec<(&str, String)> = values.iter().filter(|(k, _)| !k.starts_with('@')).map(|(k, v)| (k.as_str(), v.clone())).collect();
+    if !pairs.is_empty() {
+        ok = write_personal(&pairs) && ok;
+    }
+    if let Some(v) = get("@island") {
+        for (i, part) in v.split(',').take(4).enumerate() {
+            if let Ok(n) = part.trim().parse::<u32>() {
+                ok = write_island_file(i, n) && ok;
+            }
+        }
+    }
+    if let Some(v) = get("@indicator").and_then(|v| v.parse().ok()) {
+        ok = write_indicator(v) && ok;
+    }
+    if values.iter().any(|(k, _)| k.starts_with("@desk-")) {
+        let mut states = desk_states();
+        for (i, name) in DESK_NAMES.iter().enumerate() {
+            if let Some(v) = get(&format!("@desk-{name}")) {
+                states[i].on = v == "1";
+            }
+        }
+        ok = write_desk(&states) && ok;
+    }
+    if get("@free-snap").is_some() || get("@free-grid").is_some() {
+        let (snap, grid) = free_now();
+        ok = write_widgets(&[
+            ("free-snap", get("@free-snap").map_or((snap as u8).to_string(), str::to_string)),
+            ("free-grid", get("@free-grid").map_or(grid.to_string(), str::to_string)),
+        ]) && ok;
+    }
+    if values.iter().any(|(k, _)| k.starts_with("@maker-")) {
+        let mut maker = maker_now();
+        for (k, v) in values {
+            match k.as_str() {
+                "@maker-on" => maker.on = v == "1",
+                "@maker-pause-fullscreen" => maker.pause_fullscreen = v == "1",
+                "@maker-pause-lock" => maker.pause_lock = v == "1",
+                "@maker-pause-battery" => maker.pause_battery = v == "1",
+                "@maker-battery-below" => maker.battery_below = v.parse().unwrap_or(maker.battery_below),
+                "@maker-fps" => maker.fps_cap = v.parse().unwrap_or(maker.fps_cap),
+                "@maker-accent-follow" => maker.accent_follow = v == "1",
+                "@maker-budget-cpu" => maker.budget.cpu_pct_x10 = v.parse().unwrap_or(maker.budget.cpu_pct_x10),
+                "@maker-budget-mem" => maker.budget.mem_mb = v.parse().unwrap_or(maker.budget.mem_mb),
+                "@maker-budget-paint" => maker.budget.paint_us = v.parse().unwrap_or(maker.budget.paint_us),
+                _ => {}
+            }
+        }
+        ok = write_maker(&maker) && ok;
+    }
+    if let Some(path) = get("@wallpaper") {
+        if !path.is_empty() && !path.eq_ignore_ascii_case(&wallpaper_now()) {
+            // a pet variant generates its file first; any other recorded
+            // path is set as it stands
+            let rich = st::CARTOON_THEMES.iter().find_map(|theme| {
+                winrust_common::cartoon_wallpaper::variants(theme).into_iter()
+                    .find(|v| winrust_common::cartoon_wallpaper::variant_path(theme, v).is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(path)))
+                    .map(|v| (theme, v))
+            });
+            ok = match rich {
+                Some((theme, v)) => {
+                    let p = std::path::Path::new(path);
+                    if p.is_file() {
+                        winrust_common::wallpaper::set_for_monitor(None, p) || winrust_common::wallpaper::set_system(p)
+                    } else {
+                        winrust_common::cartoon_wallpaper::apply(theme, v.id).is_ok()
+                    }
+                }
+                None => {
+                    let path = std::path::Path::new(path);
+                    path.is_file()
+                        && (winrust_common::wallpaper::set_for_monitor(None, path)
+                            || winrust_common::wallpaper::set_system(path))
+                }
+            } && ok;
+        }
+    }
+    if values.iter().any(|(k, _)| k.starts_with("@live-")) {
+        let mut live = winrust_common::live_wallpaper::Live::load();
+        if let Some(v) = get("@live-playlist") {
+            live.playlist = v == "1";
+        }
+        if let Some(v) = get("@live-interval").and_then(|v| v.parse().ok()) {
+            live.interval_min = v;
+        }
+        if let Some(v) = get("@live-shuffle") {
+            live.shuffle = v == "1";
+        }
+        if let Some(v) = get("@live-fav-only") {
+            live.fav_only = v == "1";
+        }
+        ok = live.save().is_ok() && ok;
+    }
+    ok
+}
+
+use winrust_common::ownership::{Ownership, PROFILE_LAYER, THEME_LAYER};
+
+fn ownership_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(r"WinRust\look-ownership.txt"))
+}
+
+fn ledger_load() -> Ownership {
+    ownership_path().map(|p| Ownership::from_text(&read_bounded(&p))).unwrap_or_default()
+}
+
+fn ledger_save(ledger: &Ownership) -> bool {
+    use std::io::Write;
+    let Some(path) = ownership_path() else { return false };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = ledger.to_text();
+    let tmp = path.with_extension("txt.tmp");
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    written.is_ok() && std::fs::rename(&tmp, &path).is_ok() && read_bounded(&path) == text
+}
+
+/// The snapshot the ledger contract asks for: every tracked key's live
+/// value (a missing key would read as deleted by hand, so the snapshot
+/// always covers the full controlled set plus the playlist fields).
+fn snapshot() -> winrust_common::ownership::Values {
+    current_values().into_iter().collect()
+}
+
+/// Ledger changes as values to write; a deletion restores the key's
+/// plain empty/default form in its file.
+fn changes_values(changes: &[winrust_common::ownership::Change]) -> Values {
+    changes.iter().map(|c| (c.key.clone(), c.value.clone().unwrap_or_default())).collect()
+}
+
+// Applies a template as one ownership layer (`THEME_LAYER` from the
+// gallery, `PROFILE_LAYER` for a mood, plus its `@live-*` playlist
+// values). The ledger decides first, from the live snapshot: manual
+// edits since the last apply become user-owned pins, keys this layer no
+// longer sets revert, and a layer underneath (theme under profile)
+// keeps governing the keys it owns. `apply_template` then writes the
+// whole surface with its read-back/rollback, and the ledger's changes
+// plus any pinned values are written back over it, so a pin is never
+// stomped by the surface write. The result may honestly be Mixed when
+// a user-owned key differs — that is the user's choice standing.
+
+/// Cursor + wallpaper for a theme-layer apply: cartoon template applies
+/// its paw cursor and rich wallpaper variant; any other template restores
+/// the pre-cartoon scheme/wallpaper. A user-owned pin on the pack keys or
+/// `@wallpaper` is manual and is never overwritten or restored away.
+fn sync_cartoon_assets(tpl: &Tpl, ledger: &Ownership, desired: &Values) -> bool {
+    let pinned = |k: &str| ledger.is_user_owned(k);
+    match tpl.pet.and_then(|sp| st::CARTOON_THEMES.iter().find(|t| t.species == sp)) {
+        Some(theme) => {
+            let mut ok = true;
+            if !pinned("cursor-pack") {
+                ok &= winrust_common::cursor::apply(theme).is_ok();
+            }
+            if !pinned("@wallpaper") && !pinned("wallpaper-pack") && !pinned("wallpaper-variant") {
+                let variant = values_get(desired, "wallpaper-variant").unwrap_or("");
+                ok &= winrust_common::cartoon_wallpaper::apply(theme, variant).is_ok();
+            }
+            ok
+        }
+        None => {
+            let mut ok = true;
+            if !pinned("cursor-pack") {
+                ok &= winrust_common::cursor::restore().is_ok();
+            }
+            if !pinned("@wallpaper") && !pinned("wallpaper-pack") {
+                ok &= winrust_common::cartoon_wallpaper::restore().is_ok();
+            }
+            ok
+        }
+    }
+}
+
+fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
+    let snap = snapshot();
+    let mut desired = tpl_values(tpl);
+    for (k, v) in extra_applied {
+        values_set(&mut desired, k, v.clone());
+    }
+    let mut ledger = ledger_load();
+    let desired_refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let changes = ledger.apply(layer, &snap, &desired_refs);
+    let before = look_before();
+    let live_before = winrust_common::live_wallpaper::Live::load();
+    if !apply_template(tpl) {
+        return false; // already rolled back; the ledger is not persisted
+    }
+    let live_applied: Values = extra_applied.iter().filter(|(k, _)| k.starts_with("@live-")).cloned().collect();
+    if !live_applied.is_empty() && !apply_values(&live_applied) {
+        let _ = live_before.save();
+        look_rollback(&before);
+        look::write_denied_note();
+        return false;
+    }
+    // the ledger's word over the surface write: residue reverts, the
+    // layer underneath reasserts its keys, pins stay pinned
+    let mut write_back = changes_values(&changes);
+    for (k, _) in &desired {
+        if let Some(pinned) = ledger.user_owned_value(k) {
+            values_set(&mut write_back, k, pinned.unwrap_or_default().to_string());
+        } else if let Some(effective) = ledger.effective(k, &snap) {
+            // a key an upper layer still owns keeps that layer's value
+            if ledger.owner(k) != winrust_common::ownership::Owner::Layer(layer.to_string()) {
+                values_set(&mut write_back, k, effective);
+            }
+        }
+    }
+    if !write_back.is_empty() && !apply_values(&write_back) {
+        look::write_denied_note();
+        return false;
+    }
+    // cartoon cursor/wallpaper follow the theme layer only (a mood over
+    // the theme never restores them); manual pins win
+    if layer == THEME_LAYER && !sync_cartoon_assets(tpl, &ledger, &desired) {
+        look_rollback(&before);
+        let _ = winrust_common::cursor::restore();
+        let _ = winrust_common::cartoon_wallpaper::restore();
+        look::write_denied_note();
+        return false;
+    }
+    if !ledger_save(&ledger) {
+        look::write_denied_note();
+        return false;
+    }
+    look::refresh_snapshot();
+    st::broadcast();
+    true
+}
+
+/// Reports a manual Settings edit to the ledger: every controlled key
+/// whose live value moved during `before`..now is noted, so an edit that
+/// lands exactly on the applied value pins too (detection from the
+/// snapshot at the next apply/off covers edits made anywhere else).
+fn note_manual_diff(before: &Values) {
+    let after = current_values();
+    let mut ledger = ledger_load();
+    let mut pinned = false;
+    for (k, v) in &after {
+        if values_get(before, k) != Some(v.as_str()) {
+            pinned = ledger.note_manual_edit(k, Some(v)) || pinned;
+        }
+    }
+    if pinned {
+        let _ = ledger_save(&ledger);
+    }
+}
+
 /// A click on the Template Style gallery's row `slot`.
 pub(super) fn pick_template(x: i32, left: i32, right: i32, slot: u8) {
     let card = look::column(x, left, right, look::GALLERY_COLS).map(|c| slot as usize / 2 * look::GALLERY_COLS + c);
     if let Some(tpl) = card.and_then(|i| all_templates().into_iter().nth(i)) {
-        apply_template(&tpl);
+        apply_owned(&tpl, THEME_LAYER, &Vec::new());
     }
 }
 
@@ -3669,6 +4204,377 @@ pub(super) fn template_rows() -> Vec<Row> {
     rows
 }
 
+// ---------------------------------------------------------------- pet wallpapers
+//
+// Four rich variants per species from common cartoon_wallpaper (mockup
+// slides 3/6), vector-drawn PNGs, no emoji. The theme carries its first
+// variant as `@wallpaper` + wallpaper-pack/variant theme keys; picking a
+// variant (or any other picture) by hand pins them user-owned.
+
+/// (theme, variant) picker entries in mockup order: cat 4, dog 4.
+fn pet_wallpaper_entries() -> Vec<(&'static st::CartoonTheme, &'static winrust_common::cartoon_wallpaper::Variant)> {
+    st::CARTOON_THEMES.iter().flat_map(|t| winrust_common::cartoon_wallpaper::variants(t).into_iter().map(move |v| (t, v))).collect()
+}
+
+/// Row ids 217..=224, clear of free widgets (210-216), moods (230-234),
+/// morph tiles (240-249).
+const PET_WALLPAPER_IDS: [u8; 8] = [217, 218, 219, 220, 221, 222, 223, 224];
+
+fn wallpaper_now() -> String {
+    winrust_common::wallpaper::stamp().0.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Marks the wallpaper as the user's own choice in the ledger: from
+/// here no theme/profile on, off or switch overwrites it.
+pub(super) fn note_manual_wallpaper() {
+    let path = wallpaper_now();
+    if path.is_empty() {
+        return;
+    }
+    let mut ledger = ledger_load();
+    if ledger.mark_user_owned("@wallpaper", Some(&path)) {
+        let _ = ledger_save(&ledger);
+    }
+    let _ = winrust_common::cartoon_wallpaper::note_manual_pick(Some(&path));
+}
+
+/// A picker click: apply the rich variant as a manual pick and pin
+/// `@wallpaper` + pack/variant user-owned in the settings ledger.
+fn pick_pet_wallpaper(index: usize) {
+    let entries = pet_wallpaper_entries();
+    let Some((theme, variant)) = entries.get(index) else { return };
+    match winrust_common::cartoon_wallpaper::apply_manual(theme, variant.id) {
+        Ok(path) => {
+            let mut sh = winrust_common::live_wallpaper::Slideshow::load();
+            if sh.active() {
+                sh.folder.clear();
+                let _ = sh.save();
+            }
+            winrust_common::live_wallpaper::off();
+            write_personal(&[("wallpaper-pack", theme.id.into()), ("wallpaper-variant", variant.id.into())]);
+            let mut ledger = ledger_load();
+            let p = path.to_string_lossy();
+            ledger.mark_user_owned("@wallpaper", Some(&p));
+            ledger.mark_user_owned("wallpaper-pack", Some(theme.id));
+            ledger.mark_user_owned("wallpaper-variant", Some(variant.id));
+            let _ = ledger_save(&ledger);
+            look::refresh_snapshot();
+            st::broadcast();
+        }
+        Err(_) => look::write_denied_note(),
+    }
+}
+
+/// The picker on the Wallpaper page: both species' variants with their
+/// honest state — on only when that exact picture is on the desktop.
+pub(super) fn pet_wallpaper_rows() -> Vec<Row> {
+    let now = wallpaper_now();
+    let entries = pet_wallpaper_entries();
+    let active = entries.iter().position(|(t, v)| {
+        winrust_common::cartoon_wallpaper::variant_path(t, v).is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&now))
+    });
+    let mut rows = vec![
+        Row::Header(t!("Обои с питомцем", "Pet wallpapers", ja: "ペットの壁紙", pt: "Papéis de parede do animal", zh: "宠物壁纸", cs: "Tapety s mazlíčkem", es: "Fondos con mascota", de: "Haustier-Hintergründe", fr: "Fonds avec animal", tr: "Evcil hayvan duvar kağıtları", tw: "寵物桌布", ko: "반려동물 배경화면", id: "Wallpaper peliharaan").into()),
+        Row::Note(t!("Тема Senja Oren / Gerimis Cokelat приносит обои своего питомца. Выбор вручную остаётся вашим: тема и профиль его не перезапишут.", "The Senja Oren / Gerimis Cokelat themes bring their pet's wallpaper. A wallpaper you pick by hand stays yours: no theme or profile will overwrite it.", ja: "Senja Oren / Gerimis Cokelat テーマはペットの壁紙を持ってきます。手動で選んだ壁紙はあなたのもので、テーマやプロファイルに上書きされません。", pt: "Os temas Senja Oren / Gerimis Cokelat trazem o papel de parede do seu animal. Um papel de parede escolhido à mão continua seu: nenhum tema ou perfil o sobrescreve.", zh: "Senja Oren / Gerimis Cokelat 主题会带来其宠物的壁纸。手动选择的壁纸属于你，主题或模式不会覆盖它。", cs: "Témata Senja Oren / Gerimis Cokelat přinášejí tapetu svého mazlíčka. Ručně vybraná tapeta zůstává vaše: žádné téma ani profil ji nepřepíše.", es: "Los temas Senja Oren / Gerimis Cokelat traen el fondo de su mascota. Un fondo elegido a mano sigue siendo tuyo: ningún tema o perfil lo sobrescribirá.", de: "Die Themen Senja Oren / Gerimis Cokelat bringen den Hintergrund ihres Haustiers mit. Ein von Hand gewählter Hintergrund bleibt Ihrer: Kein Thema oder Profil überschreibt ihn.", fr: "Les thèmes Senja Oren / Gerimis Cokelat apportent le fond de leur animal. Un fond choisi à la main reste le vôtre : aucun thème ni profil ne l'écrasera.", tr: "Senja Oren / Gerimis Cokelat temaları evcil hayvanının duvar kağıdını getirir. Elle seçtiğiniz duvar kağıdı sizin kalır: hiçbir tema veya profil üzerine yazmaz.", tw: "Senja Oren / Gerimis Cokelat 主題會帶來其寵物的桌布。手動選擇的桌布屬於你，主題或模式不會覆蓋它。", ko: "Senja Oren / Gerimis Cokelat 테마는 반려동물의 배경화면을 가져옵니다. 직접 고른 배경화면은 당신의 것으로, 테마나 프로필이 덮어쓰지 않습니다.", id: "Tema Senja Oren / Gerimis Cokelat membawa wallpaper peliharaannya. Wallpaper pilihan manual tetap milikmu: tema dan profil tidak akan menimpanya.").into()),
+    ];
+    for (i, (_, v)) in entries.iter().enumerate() {
+        rows.push(Row::Switch(v.title.into(), Some(active == Some(i)), Op::Personal(PET_WALLPAPER_IDS[i])));
+    }
+    let current = match active {
+        Some(i) => entries[i].1.title.to_string(),
+        None if ledger_load().is_user_owned("@wallpaper") => t!("Своя картинка — выбор вручную", "Your own picture — chosen by hand", ja: "自分の画像 — 手動で選択", pt: "Sua própria imagem — escolhida à mão", zh: "自己的图片 — 手动选择", cs: "Váš vlastní obrázek — vybráno ručně", es: "Tu propia imagen — elegida a mano", de: "Ihr eigenes Bild — von Hand gewählt", fr: "Votre propre image — choisie à la main", tr: "Kendi resminiz — elle seçildi", tw: "自己的圖片 — 手動選擇", ko: "내 그림 — 직접 선택", id: "Gambar sendiri — pilihan manual").into(),
+        None => t!("Другая картинка", "Another picture", ja: "別の画像", pt: "Outra imagem", zh: "其他图片", cs: "Jiný obrázek", es: "Otra imagen", de: "Ein anderes Bild", fr: "Une autre image", tr: "Başka bir resim", tw: "其他圖片", ko: "다른 그림", id: "Gambar lain").into(),
+    };
+    rows.push(Row::Info(
+        t!("Текущие обои", "Current wallpaper", ja: "現在の壁紙", pt: "Papel de parede atual", zh: "当前壁纸", cs: "Aktuální tapeta", es: "Fondo actual", de: "Aktueller Hintergrund", fr: "Fond actuel", tr: "Geçerli duvar kağıdı", tw: "目前桌布", ko: "현재 배경화면", id: "Wallpaper saat ini").into(),
+        current,
+    ));
+    rows
+}
+
+
+// ---------------------------------------------------------------- Tepi surfaces
+// City picker / guide / compress / reminders / sleep / agent / QR receive /
+// dictation / tiling / capsule: rows write personal.txt keys the topbar and
+// island read; defaults are off/safe, nothing runs until picked.
+
+fn tepi_key(key: &str) -> String {
+    personal_text().lines().filter_map(|l| l.split_once('='))
+        .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim().to_string()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- place picker
+//
+// Row 254 picks the country (all 246), row 255 the city inside it (the
+// country's full list, up to China's 930). The drop-down list has no
+// type-ahead (arrows and wheel only, eight rows shown), so a country
+// with many cities opens on letter buckets first and the bucket opens
+// the cities under that letter, largest first; small countries list
+// their cities directly. Browsing state lives in memory only: the
+// saved place (`place-*`) changes when a city is picked, never when a
+// country or a letter is merely looked at. The catalog parses once
+// (common::cities OnceLock); row values are built without building a
+// choice list, so rebuilding the page stays cheap.
+// Ids 254/255, not 250: 250 is the island HUD row, and the city row
+// squatting on it made the HUD row open the city list.
+
+/// Above this many cities the city row opens on letter buckets.
+const PLACE_BUCKET_OVER: usize = 80;
+
+struct PlaceBrowse {
+    cc: String,             // empty = follow the saved place (or ID)
+    letter: Option<char>,   // the open letter bucket, if any
+}
+
+static PLACE_BROWSE: std::sync::Mutex<PlaceBrowse> = std::sync::Mutex::new(PlaceBrowse { cc: String::new(), letter: None });
+
+/// The country the picker is browsing: the browsed one, else the saved
+/// place's, else Indonesia.
+fn place_browse_cc() -> String {
+    let cc = PLACE_BROWSE.lock().map(|b| b.cc.clone()).unwrap_or_default();
+    if !cc.is_empty() {
+        return cc;
+    }
+    let saved = tepi_key("place-cc");
+    if saved.is_empty() { "ID".to_string() } else { saved }
+}
+
+fn place_browse_letter() -> Option<char> {
+    PLACE_BROWSE.lock().ok().and_then(|b| b.letter)
+}
+
+/// The bucket a city files under: its normalized first letter, '#'
+/// when the name starts with anything else.
+fn place_initial(name: &str) -> char {
+    winrust_common::cities::normalize(name).chars().next()
+        .filter(|c| c.is_ascii_alphabetic()).map_or('#', |c| c.to_ascii_uppercase())
+}
+
+/// (letter, count) buckets of a country's cities, A-Z then '#'.
+fn place_buckets(cities: &[&winrust_common::cities::City]) -> Vec<(char, usize)> {
+    let mut out: Vec<(char, usize)> = Vec::new();
+    for c in cities {
+        let at = place_initial(&c.name);
+        match out.iter_mut().find(|(l, _)| *l == at) {
+            Some((_, n)) => *n += 1,
+            None => out.push((at, 1)),
+        }
+    }
+    out.sort_by_key(|(l, _)| (*l == '#', *l));
+    out
+}
+
+/// Where the saved place sits in a city list (by coordinates when they
+/// were saved, so same-name cities do not steal the check), if it is
+/// in this list at all.
+fn place_current_at(cities: &[&winrust_common::cities::City]) -> Option<usize> {
+    let (name, lat, lon) = (tepi_key("place-name"), tepi_key("place-lat-e5"), tepi_key("place-lon-e5"));
+    if name.is_empty() {
+        return None;
+    }
+    let (lat, lon) = (lat.parse::<i32>().ok(), lon.parse::<i32>().ok());
+    cities.iter().position(|c| c.name == name && lat.is_none_or(|v| v == c.lat_e5) && lon.is_none_or(|v| v == c.lon_e5))
+}
+
+fn place_city_label(c: &winrust_common::cities::City) -> String {
+    format!("{} · {}", c.name, c.subtitle())
+}
+
+/// The city row's list: letter buckets, one bucket's cities (behind a
+/// back entry), or a small country's cities directly.
+fn place_city_choices() -> (Vec<String>, Option<usize>) {
+    let cat = winrust_common::cities::catalog();
+    let cities = cat.cities_in_country(&place_browse_cc());
+    if cities.len() <= PLACE_BUCKET_OVER {
+        let at = place_current_at(&cities);
+        return (cities.iter().map(|c| place_city_label(c)).collect(), at);
+    }
+    match place_browse_letter() {
+        None => {
+            let buckets = place_buckets(&cities);
+            let saved = place_current_at(&cities).map(|i| place_initial(&cities[i].name));
+            let at = saved.and_then(|l| buckets.iter().position(|(b, _)| *b == l));
+            (buckets.iter().map(|(l, n)| format!("{l} · {n} {}", t!("городов", "cities", ja: "都市", pt: "cidades", zh: "个城市", cs: "měst", es: "ciudades", de: "Städte", fr: "villes", tr: "şehir", tw: "個城市", ko: "개 도시", id: "kota"))).collect(), at)
+        }
+        Some(letter) => {
+            let in_bucket: Vec<_> = cities.iter().filter(|c| place_initial(&c.name) == letter).copied().collect();
+            let at = place_current_at(&in_bucket).map(|i| i + 1);
+            let mut list = vec![t!("← Все буквы", "← All letters", ja: "← すべての文字", pt: "← Todas as letras", zh: "← 全部字母", cs: "← Všechna písmena", es: "← Todas las letras", de: "← Alle Buchstaben", fr: "← Toutes les lettres", tr: "← Tüm harfler", tw: "← 全部字母", ko: "← 모든 글자", id: "← Semua huruf").to_string()];
+            list.extend(in_bucket.iter().map(|c| place_city_label(c)));
+            (list, at)
+        }
+    }
+}
+
+/// A pick on the city row: a bucket opens, the back entry closes it, a
+/// city is saved as the place (weather + prayer follow).
+fn place_city_choose(i: usize) {
+    let cat = winrust_common::cities::catalog();
+    let cities = cat.cities_in_country(&place_browse_cc());
+    if cities.len() > PLACE_BUCKET_OVER {
+        match place_browse_letter() {
+            None => {
+                if let Some((letter, _)) = place_buckets(&cities).get(i) {
+                    if let Ok(mut b) = PLACE_BROWSE.lock() {
+                        b.letter = Some(*letter);
+                    }
+                }
+                return;
+            }
+            Some(letter) => {
+                if i == 0 {
+                    if let Ok(mut b) = PLACE_BROWSE.lock() {
+                        b.letter = None;
+                    }
+                    return;
+                }
+                let in_bucket: Vec<_> = cities.iter().filter(|c| place_initial(&c.name) == letter).copied().collect();
+                if let Some(city) = in_bucket.get(i - 1) {
+                    place_save(city);
+                }
+                return;
+            }
+        }
+    }
+    if let Some(city) = cities.get(i) {
+        place_save(city);
+    }
+}
+
+fn place_save(city: &winrust_common::cities::City) {
+    let sel = city.selection();
+    write_personal(&[
+        ("place-name", sel.name.clone()),
+        ("place-cc", sel.country_code.clone()),
+        ("place-country", sel.country.clone()),
+        ("place-region", sel.region.clone()),
+        ("place-lat-e5", sel.lat_e5.to_string()),
+        ("place-lon-e5", sel.lon_e5.to_string()),
+        ("place-tz", sel.timezone.clone()),
+        ("island-prayer-city", sel.name.clone()),
+        ("island-prayer-lat", sel.lat().to_string()),
+        ("island-prayer-lon", sel.lon().to_string()),
+    ]);
+    if let Ok(mut b) = PLACE_BROWSE.lock() {
+        b.cc = sel.country_code.clone();
+    }
+}
+
+fn tepi_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
+    let cur = |key: &str, vals: &[&str]| vals.iter().position(|v| *v == tepi_key(key));
+    Some(match id {
+        // sleep timer minutes (0 = off)
+        225 => (vec!["0".into(), "15".into(), "30".into(), "60".into(), "90".into()], cur("sleep-timer-min", &["0", "15", "30", "60", "90"])),
+        // compress target KB
+        226 => (vec!["200 KB".into(), "500 KB".into(), "1 MB".into(), "2 MB".into()],
+                cur("compress-target-kb", &["200", "500", "1000", "2000"])),
+        // QR receive from phone
+        227 => (vec!["Off".into(), "On".into()], cur("qr-receive", &["0", "1"])),
+        // dictation (Windows speech recognition; honest state in the row)
+        228 => (vec!["Off".into(), "On".into()], cur("dictation", &["0", "1"])),
+        // tiling zones
+        229 => (vec!["Halves".into(), "Thirds".into(), "Quarters".into()], cur("tiling-zones", &["halves", "thirds", "quarters"])),
+        // capsule profile
+        235 => {
+            let names: Vec<String> = winrust_common::capsule::builtin_profiles().iter().map(|p| p.name.clone()).collect();
+            let now = tepi_key("capsule-profile");
+            let at = names.iter().position(|n| *n == now);
+            (names, at)
+        }
+        // dock groups view
+        236 => (vec!["Grid".into(), "List".into()], cur("dock-group-view", &["grid", "list"])),
+        // reminder lead minutes
+        237 => (vec!["0".into(), "5".into(), "15".into(), "60".into()], cur("reminder-lead-min", &["0", "5", "15", "60"])),
+        // agent activity island card
+        238 => (vec!["Off".into(), "On".into()], cur("agent-activity", &["0", "1"])),
+        // help guide demo
+        239 => (vec!["Off".into(), "On".into()], cur("help-guide", &["0", "1"])),
+        // place picker, step one: every country in the GeoNames
+        // catalog (246), name order, with its city count
+        254 => {
+            let cat = winrust_common::cities::catalog();
+            let cc = place_browse_cc();
+            let at = cat.countries().iter().position(|c| c.code.eq_ignore_ascii_case(&cc));
+            (cat.countries().iter().map(|c| format!("{} ({}) · {}", c.name, c.code, c.city_count)).collect(), at)
+        }
+        // place picker, step two: the browsed country's full city list
+        // (letter buckets first when it is large)
+        255 => place_city_choices(),
+        _ => return None,
+    })
+}
+
+fn tepi_choose(id: u8, i: usize) {
+    let pair: (&str, String) = match (id, i) {
+        (225, i) => ("sleep-timer-min", ["0", "15", "30", "60", "90"].get(i).unwrap_or(&"0").to_string()),
+        (226, i) => ("compress-target-kb", ["200", "500", "1000", "2000"].get(i).unwrap_or(&"500").to_string()),
+        (227, i) => ("qr-receive", i.min(1).to_string()),
+        (228, i) => ("dictation", i.min(1).to_string()),
+        (229, i) => ("tiling-zones", ["halves", "thirds", "quarters"].get(i).unwrap_or(&"halves").to_string()),
+        (235, i) => ("capsule-profile", winrust_common::capsule::builtin_profiles().get(i).map(|p| p.name.clone()).unwrap_or_default()),
+        (236, i) => ("dock-group-view", ["grid", "list"].get(i).unwrap_or(&"grid").to_string()),
+        (237, i) => ("reminder-lead-min", ["0", "5", "15", "60"].get(i).unwrap_or(&"5").to_string()),
+        (238, i) => ("agent-activity", i.min(1).to_string()),
+        (239, i) => ("help-guide", i.min(1).to_string()),
+        (254, i) => {
+            // browsing a country saves nothing yet: the place changes
+            // only when a city under it is picked
+            if let Some(country) = winrust_common::cities::catalog().countries().get(i) {
+                if let Ok(mut b) = PLACE_BROWSE.lock() {
+                    b.cc = country.code.clone();
+                    b.letter = None;
+                }
+            }
+            return;
+        }
+        (255, i) => {
+            place_city_choose(i);
+            return;
+        }
+        _ => return,
+    };
+    write_personal(&[(pair.0, pair.1)]);
+}
+
+fn tepi_rows() -> Vec<Row> {
+    let cycle = |label: &str, id: u8| Row::Cycle(label.into(), value(id), Op::Personal(id));
+    let city = {
+        let place = tepi_key("place-name");
+        if place.is_empty() { "Jakarta".to_string() } else { place }
+    };
+    // country row value without building the 246-entry list: one
+    // catalog lookup (the catalog itself parses once, then is cached)
+    let cat = winrust_common::cities::catalog();
+    let cc = place_browse_cc();
+    let country = cat.country(&cc).map_or_else(|| cc.clone(), |c| format!("{} ({})", c.name, c.code));
+    let city_value = if cat.is_empty() {
+        t!("Данные городов не прочитались", "City data could not be read", ja: "都市データを読み取れませんでした", pt: "Não foi possível ler os dados de cidades", zh: "无法读取城市数据", cs: "Data měst se nepodařilo načíst", es: "No se pudieron leer los datos de ciudades", de: "Stadtdaten konnten nicht gelesen werden", fr: "Impossible de lire les données des villes", tr: "Şehir verileri okunamadı", tw: "無法讀取城市資料", ko: "도시 데이터를 읽을 수 없습니다", id: "Data kota tidak terbaca").to_string()
+    } else {
+        format!("{city} \u{b7} {}", winrust_common::cities::ATTRIBUTION)
+    };
+    let guide_hits = winrust_common::help_guide::search("azan", 8).len();
+    vec![
+        Row::Header(t!("Помощники", "Helpers", ja: "ヘルパー", pt: "Ajudantes", zh: "助手", cs: "Pomocníci", es: "Ayudantes", de: "Helfer", fr: "Assistants", tr: "Yardımcılar", tw: "助手", ko: "도우미", id: "Pembantu").into()),
+        Row::Cycle(t!("Страна (погода и молитва)", "Country (weather and prayer)", ja: "国（天気と祈り）", pt: "País (clima e oração)", zh: "国家（天气和祈祷）", cs: "Země (počasí a modlitba)", es: "País (clima y oración)", de: "Land (Wetter und Gebet)", fr: "Pays (météo et prière)", tr: "Ülke (hava ve namaz)", tw: "國家（天氣和祈禱）", ko: "국가(날씨와 기도)", id: "Negara (cuaca dan salat)").into(),
+                  country, Op::Personal(254)),
+        Row::Cycle(t!("Город (погода и молитва)", "City (weather and prayer)", ja: "都市（天気と祈り）", pt: "Cidade (clima e oração)", zh: "城市（天气和祈祷）", cs: "Město (počasí a modlitba)", es: "Ciudad (clima y oración)", de: "Stadt (Wetter und Gebet)", fr: "Ville (météo et prière)", tr: "Şehir (hava ve namaz)", tw: "城市（天氣和祈禱）", ko: "도시(날씨와 기도)", id: "Kota (cuaca dan salat)").into(),
+                  city_value, Op::Personal(255)),
+        Row::Info(t!("Справка по функциям", "Feature guide", ja: "機能ガイド", pt: "Guia de recursos", zh: "功能指南", cs: "Průvodce funkcemi", es: "Guía de funciones", de: "Funktionsführer", fr: "Guide des fonctions", tr: "Özellik kılavuzu", tw: "功能指南", ko: "기능 가이드", id: "Panduan fitur").into(),
+                  format!("{} · azan: {guide_hits}", winrust_common::help_guide::FEATURES.len())),
+        cycle(t!("Таймер сна (мин)", "Sleep timer (min)", ja: "スリープタイマー（分）", pt: "Timer de sono (min)", zh: "睡眠定时（分钟）", cs: "Časovač spánku (min)", es: "Temporizador de sueño (min)", de: "Schlaf-Timer (Min.)", fr: "Minuterie de sommeil (min)", tr: "Uyku zamanlayıcı (dk)", tw: "睡眠定時（分鐘）", ko: "수면 타이머(분)", id: "Timer tidur (menit)"), 225),
+        cycle(t!("Сжатие фото/PDF до", "Compress photo/PDF to", ja: "写真/PDFを圧縮", pt: "Comprimir foto/PDF para", zh: "压缩照片/PDF到", cs: "Komprimovat foto/PDF na", es: "Comprimir foto/PDF a", de: "Foto/PDF komprimieren auf", fr: "Compresser photo/PDF à", tr: "Fotoğraf/PDF sıkıştır", tw: "壓縮照片/PDF到", ko: "사진/PDF 압축", id: "Kompres foto/PDF ke"), 226),
+        cycle(t!("Приём с телефона по QR", "Receive from phone by QR", ja: "QRでスマホから受信", pt: "Receber do celular por QR", zh: "通过二维码从手机接收", cs: "Příjem z telefonu přes QR", es: "Recibir del teléfono por QR", de: "Vom Handy per QR empfangen", fr: "Recevoir du téléphone par QR", tr: "Telefondan QR ile al", tw: "透過 QR 從手機接收", ko: "QR로 휴대폰에서 받기", id: "Terima dari HP via QR"), 227),
+        cycle(t!("Диктовка (распознавание Windows)", "Dictation (Windows speech)", ja: "音声入力（Windows）", pt: "Ditado (voz do Windows)", zh: "听写（Windows语音）", cs: "Diktování (řeč Windows)", es: "Dictado (voz de Windows)", de: "Diktat (Windows-Sprache)", fr: "Dictée (voix Windows)", tr: "Dikte (Windows konuşma)", tw: "聽寫（Windows語音）", ko: "받아쓰기(Windows 음성)", id: "Dikte (suara Windows)"), 228),
+        cycle(t!("Зоны окон", "Window zones", ja: "ウィンドウゾーン", pt: "Zonas de janela", zh: "窗口区域", cs: "Zóny oken", es: "Zonas de ventana", de: "Fensterzonen", fr: "Zones de fenêtre", tr: "Pencere bölgeleri", tw: "視窗區域", ko: "창 영역", id: "Zona jendela"), 229),
+        cycle(t!("Профиль поиска", "Search profile", ja: "検索プロファイル", pt: "Perfil de busca", zh: "搜索配置", cs: "Profil hledání", es: "Perfil de búsqueda", de: "Suchprofil", fr: "Profil de recherche", tr: "Arama profili", tw: "搜尋設定檔", ko: "검색 프로필", id: "Profil pencarian"), 235),
+        cycle(t!("Папки дока", "Dock folders", ja: "Dockフォルダ", pt: "Pastas do dock", zh: "Dock文件夹", cs: "Složky docku", es: "Carpetas del dock", de: "Dock-Ordner", fr: "Dossiers du dock", tr: "Dock klasörleri", tw: "Dock資料夾", ko: "Dock 폴더", id: "Folder dock"), 236),
+        cycle(t!("Напоминать за (мин)", "Remind before (min)", ja: "リマインド（分前）", pt: "Lembrar antes (min)", zh: "提前提醒（分钟）", cs: "Připomenout před (min)", es: "Recordar antes (min)", de: "Erinnern vor (Min.)", fr: "Rappeler avant (min)", tr: "Önce hatırlat (dk)", tw: "提前提醒（分鐘）", ko: "미리 알림(분)", id: "Ingatkan sebelum (menit)"), 237),
+        cycle(t!("Активность агентов в острове", "Agent activity in island", ja: "島のエージェント活動", pt: "Atividade de agentes na ilha", zh: "岛上的代理活动", cs: "Aktivita agentů v ostrově", es: "Actividad de agentes en la isla", de: "Agentenaktivität in der Insel", fr: "Activité des agents dans l'île", tr: "Adada ajan etkinliği", tw: "島上的代理活動", ko: "섬의 에이전트 활동", id: "Aktivitas agen di island"), 238),
+        cycle(t!("Гид по функциям", "Feature guide demo", ja: "機能ガイドデモ", pt: "Demo do guia", zh: "功能指南演示", cs: "Demo průvodce", es: "Demo de la guía", de: "Führer-Demo", fr: "Démo du guide", tr: "Kılavuz demosu", tw: "指南演示", ko: "가이드 데모", id: "Demo panduan fitur"), 239),
+    ]
+}
+
 // ---------------------------------------------------------------- mood profiles
 //
 // Row ids 230..=233 are this section's (210..=216 belong to the free
@@ -3682,6 +4588,8 @@ pub(super) fn template_rows() -> Vec<Row> {
 use winrust_common::personal::MoodProfile;
 
 const MOOD_IDS: [u8; 4] = [230, 231, 232, 233];
+/// The explicit Off row under the four moods.
+const MOOD_OFF_ID: u8 = 234;
 
 fn mood_name(mood: MoodProfile) -> &'static str {
     match mood {
@@ -3713,12 +4621,13 @@ fn mood_playlist(mood: MoodProfile) -> (bool, u32, bool, bool) {
 }
 
 /// One mood as a whole template. The theme, style, opacity, icons and
-/// accent are the mood preset's own (light moods glass-terang, dark
-/// moods hutan-lumut): the topbar lays that preset over the desktop
-/// when `mood-profile` lands, so a mood built on any other theme would
-/// be stomped into the mixed state seconds after applying. The pet's
-/// species is not a mood key — applying a mood never swaps the user's
-/// cat for a dog; name, fur and accessory stay theirs too.
+/// accent follow the mood preset's light/dark and accent (light moods on
+/// the solid mint-segar, dark moods hutan-lumut): a mood must not force
+/// glass, so no glass theme, glass style, glass icons or material keys
+/// (see `drop_material_pairs`) — the bar/island material stays the
+/// user's own choice. The pet's species is not a mood key — applying a
+/// mood never swaps the user's cat for a dog; name, fur and accessory
+/// stay theirs too.
 fn mood_template(mood: MoodProfile) -> Tpl {
     let preset = winrust_common::personal::profile_preset(mood);
     // start from the built-in look each mood is a mood of
@@ -3736,17 +4645,19 @@ fn mood_template(mood: MoodProfile) -> Tpl {
         t.radius = 10;
         t.opacity = 94;
     } else {
-        t.theme = Some("builtin:glass-terang".into());
-        t.style = Style::Mac;
-        t.radius = 16;
-        t.opacity = 80;
+        t.theme = Some("builtin:mint-segar".into());
+        t.style = Style::Normal;
+        t.radius = 14;
+        t.opacity = 94;
     }
     t.side = Side::Bottom;
-    t.icon_variant = 1;
+    t.icon_variant = 0; // flat icons, never the glass set
     t.colors = [u32::MAX; 7];
     t.colors[4] = preset.accent.to_colorref();
     t.pet = None;
-    t.pairs.retain(|(k, _)| k != "pet-species");
+    // a mood over a cartoon theme must not clear its cursor/wallpaper
+    // packs, fur or dock mode: those belong to the theme layer below
+    t.pairs.retain(|(k, _)| !matches!(k.as_str(), "pet-species" | "pet-fur" | "dock-magnification-mode" | "sound-cursor-per-theme" | "cursor-pack" | "sound-pack" | "wallpaper-pack" | "wallpaper-variant"));
     // the mood itself, and the two switches that would otherwise fight
     // it on the next tick (the clock flipping the theme, the wallpaper
     // repainting the accent)
@@ -3756,7 +4667,11 @@ fn mood_template(mood: MoodProfile) -> Tpl {
     let (rotate, minutes, _, _) = mood_playlist(mood);
     tpl_set(&mut t, "playlist", if rotate { "1" } else { "0" });
     tpl_set(&mut t, "playlist-rotation", &minutes.to_string());
-    tpl_set(&mut t, "island-material", "1"); // one glass language
+    // whatever material the base look carried (Glass/Game acrylic, Coffee
+    // tint, Minimal transparent) is not the mood's to force: the material
+    // keys leave the template, so the user's own material is preserved
+    // before, during and after the profile
+    drop_material_pairs(&mut t);
     match mood {
         MoodProfile::Kerja => {
             t.autohide = st::AutoHide::Smart;
@@ -3836,55 +4751,97 @@ fn mood_active(mood: MoodProfile) -> bool {
     tpl_active(&mood_template(mood), &cfg(), &desk_states()) && mood_live_matches(mood)
 }
 
-/// Applies a mood in one click. The template half goes through
-/// `apply_template` (shared files first, read back, rolled back on any
-/// refusal); the wallpaper playlist lands after it, and a refusal
-/// there rolls the whole desktop — look and playlist file — back to
-/// what it was before the click.
+/// Applies a mood in one click, under the ownership model: the manual
+/// state from before the profile is recorded, manual edits made during a
+/// previous look are preserved over this one, and the wallpaper playlist
+/// lands with the template. Switching mood-to-mood keeps the original
+/// pre-profile state as the restore target.
 fn apply_mood(mood: MoodProfile) -> bool {
-    let before = look_before();
-    let live_path = winrust_common::live_wallpaper::file();
-    let live_before = winrust_common::live_wallpaper::Live::load();
-    let live_existed = live_path.as_ref().is_some_and(|p| p.is_file());
-    if !apply_template(&mood_template(mood)) {
-        return false; // already rolled back; the playlist was not touched
-    }
     let (rotate, minutes, shuffle, fav_only) = mood_playlist(mood);
-    let mut live = live_before.clone();
-    live.playlist = rotate;
-    live.interval_min = minutes;
-    live.shuffle = shuffle;
-    live.fav_only = fav_only;
-    if live.save().is_ok() && mood_active(mood) {
+    let extra: Values = vec![
+        ("@live-playlist".into(), (rotate as u8).to_string()),
+        ("@live-interval".into(), minutes.to_string()),
+        ("@live-shuffle".into(), (shuffle as u8).to_string()),
+        ("@live-fav-only".into(), (fav_only as u8).to_string()),
+    ];
+    apply_owned(&mood_template(mood), PROFILE_LAYER, &extra)
+        && cfg().mood_profile == Some(mood)
+}
+
+/// Turns the mood profile off: only the profile-owned keys (still at the
+/// values the profile applied) return to the manual state from before
+/// the profile, exactly. A key the user edited by hand during the
+/// profile is user-owned and stays; material keys were never the
+/// profile's, so no glass is left stuck by turning it off — and none is
+/// taken away either.
+fn mood_off() -> bool {
+    if cfg().mood_profile.is_none() {
+        return true; // already off: the Off row is a state, not an action
+    }
+    let snap = snapshot();
+    let mut ledger = ledger_load();
+    let ok = if ledger.has_layer(PROFILE_LAYER) {
+        // only the profile-owned unchanged keys restore; manual edits
+        // during the profile were pinned by observe() inside remove_layer.
+        // The profile's own name key always clears: Off is the instruction.
+        let _ = ledger.release_user_owned("mood-profile", &snap);
+        let changes = ledger.remove_layer(PROFILE_LAYER, &snap);
+        let mut write_back = changes_values(&changes);
+        values_set(&mut write_back, "mood-profile", String::new());
+        apply_values(&write_back)
+    } else {
+        // a mood applied before ownership records existed: clear the
+        // keys a mood sets to their plain values, material included,
+        // so no glass from that mood stays stuck
+        let pairs: Vec<(&str, String)> = [
+            ("mood-profile", ""), ("focus-mode", "0"), ("focus-minutes", "50"),
+            ("game-mode", "0"), ("playlist", "0"), ("playlist-rotation", "30"),
+            ("pet-focus-enabled", "0"), ("night-warm", "0"),
+            ("bar-effect-desktop", "off"), ("bar-effect-window", "off"),
+            ("bar-effect-start", "off"), ("macos-frosted-glass", "0"),
+            ("island-material", "0"),
+        ].iter().map(|(k, v)| (*k, v.to_string())).collect();
+        let mut live = winrust_common::live_wallpaper::Live::load();
+        live.playlist = false;
+        write_personal(&pairs) && live.save().is_ok()
+    };
+    if ok && cfg().mood_profile.is_none() {
+        // the profile layer is gone; user-owned pins and any theme layer
+        // underneath stay in the ledger
+        let _ = ledger_save(&ledger);
         look::refresh_snapshot();
         st::broadcast();
-        return true;
+        true
+    } else {
+        // keep the ownership record: Off can be clicked again to retry
+        look::write_denied_note();
+        false
     }
-    if live_existed {
-        let _ = live_before.save();
-    } else if let Some(path) = &live_path {
-        let _ = std::fs::remove_file(path);
-    }
-    look_rollback(&before);
-    look::write_denied_note();
-    false
 }
 
 /// The mood group under the Template Style gallery: four one-click
 /// moods with their exact state, and the honest current state.
 fn mood_rows() -> Vec<Row> {
+    // the switch shows the profile that is on; whether the desktop is
+    // exactly that mood or Mixed by manual edits is the current row below
+    let on = cfg().mood_profile;
     let exact = MoodProfile::ALL.iter().copied().find(|m| mood_active(*m));
     let mut rows = vec![
         Row::Header(t!("Настроение", "Mood profile", ja: "ムード プロファイル", pt: "Perfil de humor", zh: "心情模式", cs: "Profil nálady", es: "Perfil de ánimo", de: "Stimmungsprofil", fr: "Profil d'ambiance", tr: "Ruh hali profili", tw: "心情模式", ko: "무드 프로필", id: "Profil mood").into()),
-        Row::Note(t!("Один клик: шаблон, виджеты, остров, питомец, фокус и плейлист обоев вместе.", "One click: template, widgets, island, pet, focus and the wallpaper playlist together.", ja: "ワンクリックでテンプレート、ウィジェット、アイランド、ペット、集中、壁紙プレイリストをまとめて。", pt: "Um clique: modelo, widgets, ilha, animal, foco e playlist de papéis de parede juntos.", zh: "一键同时应用模板、小组件、灵动岛、宠物、专注和壁纸播放列表。", cs: "Jedno kliknutí: šablona, widgety, ostrov, mazlíček, soustředění a playlist tapet najednou.", es: "Un clic: plantilla, widgets, isla, mascota, foco y lista de fondos a la vez.", de: "Ein Klick: Vorlage, Widgets, Insel, Haustier, Fokus und Hintergrund-Playlist zusammen.", fr: "Un clic : modèle, widgets, île, animal, focus et playlist de fonds ensemble.", tr: "Tek tık: şablon, widget'lar, ada, evcil hayvan, odak ve duvar kağıdı listesi birlikte.", tw: "一鍵同時套用範本、小工具、靈動島、寵物、專注與桌布播放清單。", ko: "한 번의 클릭으로 템플릿, 위젯, 아일랜드, 반려동물, 집중, 배경화면 재생목록을 함께.", id: "Satu klik: template, widget, island, peliharaan, fokus, dan playlist wallpaper sekaligus.").into()),
+        Row::Note(t!("Один клик: шаблон, виджеты, остров, питомец, фокус и плейлист обоев вместе. Повторный клик по включённому профилю или «Выкл» возвращает прежний ручной вид; ручные изменения во время профиля сохраняются.", "One click: template, widgets, island, pet, focus and the wallpaper playlist together. Click the active profile again, or Off, to restore your previous manual look; changes you make by hand during a profile stay yours.", ja: "ワンクリックでテンプレート、ウィジェット、アイランド、ペット、集中、壁紙プレイリストをまとめて。有効なプロファイルをもう一度クリックするか「オフ」で以前の手動の見た目に戻ります。プロファイル中の手動変更は保持されます。", pt: "Um clique: modelo, widgets, ilha, animal, foco e playlist de papéis de parede juntos. Clique no perfil ativo de novo, ou em Desligado, para voltar ao seu visual manual anterior; mudanças manuais durante o perfil são mantidas.", zh: "一键同时应用模板、小组件、灵动岛、宠物、专注和壁纸播放列表。再次点击已启用的模式或“关”可恢复之前的手动外观；模式期间的手动更改会保留。", cs: "Jedno kliknutí: šablona, widgety, ostrov, mazlíček, soustředění a playlist tapet najednou. Dalším kliknutím na aktivní profil nebo na Vypnuto se vrátí váš předchozí ruční vzhled; ruční změny během profilu zůstanou vaše.", es: "Un clic: plantilla, widgets, isla, mascota, foco y lista de fondos a la vez. Haz clic de nuevo en el perfil activo, o en Desactivado, para volver a tu aspecto manual anterior; los cambios manuales durante el perfil se conservan.", de: "Ein Klick: Vorlage, Widgets, Insel, Haustier, Fokus und Hintergrund-Playlist zusammen. Erneutes Klicken auf das aktive Profil oder Aus stellt Ihr vorheriges manuelles Aussehen wieder her; manuelle Änderungen während eines Profils bleiben Ihre.", fr: "Un clic : modèle, widgets, île, animal, focus et playlist de fonds ensemble. Cliquez à nouveau sur le profil actif, ou sur Désactivé, pour retrouver votre apparence manuelle précédente ; vos changements manuels pendant un profil sont conservés.", tr: "Tek tık: şablon, widget'lar, ada, evcil hayvan, odak ve duvar kağıdı listesi birlikte. Etkin profile tekrar tıklamak veya Kapalı, önceki manuel görünümünüzü geri getirir; profil sırasındaki manuel değişiklikleriniz korunur.", tw: "一鍵同時套用範本、小工具、靈動島、寵物、專注與桌布播放清單。再次點擊已啟用的模式或「關」可恢復之前的手動外觀；模式期間的手動變更會保留。", ko: "한 번의 클릭으로 템플릿, 위젯, 아일랜드, 반려동물, 집중, 배경화면 재생목록을 함께. 활성 프로필을 다시 클릭하거나 끄기를 누르면 이전 수동 모양으로 돌아갑니다. 프로필 중 수동 변경은 유지됩니다.", id: "Satu klik: template, widget, island, peliharaan, fokus, dan playlist wallpaper sekaligus. Klik profil aktif lagi, atau Mati, untuk kembali ke tampilan manual sebelumnya; perubahan manual selama profil tetap milikmu.").into()),
     ];
     for (i, mood) in MoodProfile::ALL.iter().enumerate() {
-        rows.push(Row::Switch(mood_name(*mood).into(), Some(exact == Some(*mood)), Op::Personal(MOOD_IDS[i])));
+        rows.push(Row::Switch(mood_name(*mood).into(), Some(on == Some(*mood)), Op::Personal(MOOD_IDS[i])));
     }
-    let current = match exact {
-        Some(mood) => mood_name(mood).to_string(),
-        None if cfg().mood_profile.is_some() => t!("Смешанное — изменено вручную", "Mixed — changed by hand", ja: "混合 — 手動で変更済み", pt: "Misto — alterado à mão", zh: "混合 — 已手动更改", cs: "Smíšený — upraveno ručně", es: "Mixto — cambiado a mano", de: "Gemischt — von Hand geändert", fr: "Mixte — modifié à la main", tr: "Karışık — elle değiştirilmiş", tw: "混合 — 已手動變更", ko: "혼합 — 직접 변경됨", id: "Campuran — diubah manual").into(),
-        None => t!("Не выбрано", "None", ja: "なし", pt: "Nenhum", zh: "无", cs: "Žádný", es: "Ninguno", de: "Keines", fr: "Aucun", tr: "Yok", tw: "無", ko: "없음", id: "Tidak ada").into(),
+    rows.push(Row::Switch(
+        t!("Выкл", "Off", ja: "オフ", pt: "Desligado", zh: "关", cs: "Vypnuto", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關", ko: "끄기", id: "Mati").into(),
+        Some(on.is_none()),
+        Op::Personal(MOOD_OFF_ID),
+    ));
+    let current = match (on, exact) {
+        (Some(mood), Some(exact_mood)) if mood == exact_mood => mood_name(mood).to_string(),
+        (Some(mood), _) => format!("{} \u{00B7} {}", mood_name(mood), t!("Смешанное — ручные изменения сохранены", "Mixed — your manual changes are kept", ja: "混合 — 手動変更は保持されます", pt: "Misto — suas mudanças manuais são mantidas", zh: "混合 — 手动更改已保留", cs: "Smíšený — vaše ruční změny zůstávají", es: "Mixto — tus cambios manuales se conservan", de: "Gemischt — Ihre manuellen Änderungen bleiben", fr: "Mixte — vos changements manuels sont conservés", tr: "Karışık — manuel değişiklikleriniz korunur", tw: "混合 — 手動變更已保留", ko: "혼합 — 수동 변경이 유지됩니다", id: "Campuran — perubahan manualmu dipertahankan")),
+        (None, _) => t!("Выкл", "Off", ja: "オフ", pt: "Desligado", zh: "关", cs: "Vypnuto", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關", ko: "끄기", id: "Mati").into(),
     };
     rows.push(Row::Info(
         t!("Текущее настроение", "Current mood", ja: "現在のムード", pt: "Humor atual", zh: "当前心情", cs: "Aktuální nálada", es: "Ánimo actual", de: "Aktuelle Stimmung", fr: "Ambiance actuelle", tr: "Geçerli ruh hali", tw: "目前心情", ko: "현재 무드", id: "Mood saat ini").into(),
@@ -4047,6 +5004,7 @@ fn dock_rows(cfg: &PersonalConfig) -> Vec<Row> {
         note(t!("Значки растут под указателем, как в macOS.", "Icons grow under the pointer, as on macOS.", ja: "macOS のようにアイコンがポインターの下で大きくなります。", pt: "Os ícones crescem sob o ponteiro, como no macOS.", zh: "图标会在指针下放大，如同 macOS。", cs: "Ikony rostou pod ukazatelem jako v macOS.", es: "Los iconos crecen bajo el puntero, como en macOS.", de: "Symbole wachsen unter dem Zeiger, wie bei macOS.", fr: "Les icônes grandissent sous le pointeur, comme sur macOS.", tr: "Simgeler macOS'taki gibi işaretçinin altında büyür.", tw: "圖示會在指標下放大，如同 macOS。", ko: "macOS처럼 아이콘이 포인터 아래에서 커집니다.")),
         Row::Cycle(t!("Сила увеличения", "Magnification strength", ja: "拡大の強さ", pt: "Força da ampliação", zh: "放大强度", cs: "Síla zvětšení", es: "Fuerza de ampliación", de: "Stärke der Vergrößerung", fr: "Force du grossissement", tr: "Büyütme gücü", tw: "放大強度", ko: "확대 강도").into(), value(120), Op::Personal(120)),
         Row::Cycle(t!("Дальность увеличения", "Magnification reach", ja: "拡大の範囲", pt: "Alcance da ampliação", zh: "放大范围", cs: "Dosah zvětšení", es: "Alcance de la ampliación", de: "Reichweite der Vergrößerung", fr: "Portée du grossissement", tr: "Büyütme menzili", tw: "放大範圍", ko: "확대 범위").into(), value(121), Op::Personal(121)),
+        Row::Cycle(t!("Увеличение дока", "Dock magnification", ja: "Dock の拡大", pt: "Ampliação do dock", zh: "Dock 放大", cs: "Zvětšení docku", es: "Ampliación del dock", de: "Dock-Vergrößerung", fr: "Grossissement du dock", tr: "Dock büyütme", tw: "Dock 放大", ko: "Dock 확대", id: "Pembesaran dock").into(), value(123), Op::Personal(123)),
         Row::Switch(switch_label(1).into(), Some(cfg.macos_dock_stacks), Op::Personal(1)),
         note(t!("Папки в доке раскрываются веером файлов.", "Folders in the dock fan out into their files.", ja: "Dock のフォルダーがファイルの扇に開きます。", pt: "Pastas no dock se abrem em leque de arquivos.", zh: "Dock 中的文件夹会展开成文件扇。", cs: "Složky v docku se rozvinou do vějíře souborů.", es: "Las carpetas del dock se abren en abanico de archivos.", de: "Ordner im Dock fächern ihre Dateien auf.", fr: "Les dossiers du dock s’ouvrent en éventail de fichiers.", tr: "Dock'taki klasörler dosya yelpazesi gibi açılır.", tw: "Dock 中的資料夾會展開成檔案扇。", ko: "Dock의 폴더가 파일 부채꼴로 펼쳐집니다.")),
         Row::Cycle(t!("Отметка запущенных", "Running-app mark", ja: "実行中の印", pt: "Marca de execução", zh: "运行标记", cs: "Značka spuštěných", es: "Marca de ejecución", de: "Markierung laufender Apps", fr: "Marque des applications en cours", tr: "Çalışan uygulama işareti", tw: "執行標記", ko: "실행 표시").into(), value(122), Op::Personal(122)),
@@ -4090,11 +5048,18 @@ mod tests {
         for key in ["macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar"] {
             assert!(mac.pairs.iter().any(|(k, v)| k == key && v == "1"), "{key}");
         }
-        // every template controls the same keys, so none leaves half of
-        // the previous one behind
+        // every template controls the same keys (cartoon included: its
+        // pairs() are the theme layer, restored on leave, manual pins win)
         let keys: Vec<&str> = all[0].pairs.iter().map(|(k, _)| k.as_str()).collect();
         for tpl in &all {
             assert_eq!(tpl.pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), keys, "{}", tpl.name);
+        }
+        for (tpl, theme) in [(&all[8], &st::CARTOON_THEMES[0]), (&all[9], &st::CARTOON_THEMES[1])] {
+            assert_eq!(tpl.style, Style::Dock, "{}", tpl.name);
+            assert_eq!(tpl.opacity, theme.opacity, "{}", tpl.name);
+            for (k, v) in theme.pairs() {
+                assert!(tpl.pairs.iter().any(|(tk, tv)| tk == k && tv == &v), "{} {k}", tpl.name);
+            }
         }
     }
 
@@ -4370,7 +5335,7 @@ mod tests {
     #[test]
     fn free_widget_lines_merge_without_touching_the_rest() {
         // the fixed cards and unknown keys survive; old free lines go
-        let old = "desk.clock=1,1,0,0,1000,40,92\nphotos=C:\\pics\nfree-snap=1\nfree=9\tnote\tanalog\t1,1,0,0,0,0,100,0,92,0\told\nfuture=keep\n";
+        let old = "desk.clock=1,1,0,0,1000,40,92\nphotos=C:\\pics\nfree-snap=1\nfree-arrange=2\nfree=9\tnote\tanalog\t1,1,0,0,0,0,100,0,92,0\told\nfuture=keep\n";
         let mut layout = FreeLayout::default();
         let clock = layout.add(FreeKind::Clock).unwrap();
         let photo = layout.add(FreeKind::Photo).unwrap();
@@ -4381,6 +5346,10 @@ mod tests {
         assert!(merged.contains("photos=C:\\pics\n"));
         assert!(merged.contains("future=keep\n"));
         assert!(!merged.contains("old"), "the replaced widget is gone: {merged}");
+        // the arrange marker is written by the layout itself, once: an old
+        // marker line never accumulates beside the new one
+        assert_eq!(merged.matches("free-arrange=").count(), merged.matches("free-arrange=2").count(), "{merged}");
+        assert!(merged.matches("free-arrange=").count() <= 1, "{merged}");
         // what Settings wrote is exactly what the topbar parses back
         assert_eq!(FreeLayout::parse(&merged), layout);
         // every kind and clock face has a name in the row language
@@ -4400,7 +5369,12 @@ mod tests {
             let preset = winrust_common::personal::profile_preset(mood);
             // template half: the preset's own theme/style/accent, so the
             // topbar laying the preset over it changes nothing
-            assert_eq!(tpl.theme.as_deref(), Some(if preset.dark { "builtin:hutan-lumut" } else { "builtin:glass-terang" }), "{}", tpl.name);
+            assert_eq!(tpl.theme.as_deref(), Some(if preset.dark { "builtin:hutan-lumut" } else { "builtin:mint-segar" }), "{}", tpl.name);
+            // a mood never forces glass: solid style/icons and no material
+            // key set at all, whatever base look it started from
+            assert_eq!(tpl.style, Style::Normal, "{}", tpl.name);
+            assert_eq!(tpl.icon_variant, 0, "{}", tpl.name);
+            assert!(tpl.pairs.iter().all(|(k, v)| !MATERIAL_KEYS.contains(&k.as_str()) && v != "acrylic"), "{}", tpl.name);
             assert_eq!(tpl.colors[4], preset.accent.to_colorref(), "{}", tpl.name);
             assert_eq!(pair(&tpl, "mood-profile").as_deref(), Some(mood.as_str()));
             assert_eq!(pair(&tpl, "scheduled-theme").as_deref(), Some("0"));
@@ -4441,6 +5415,7 @@ mod tests {
         assert_ne!(santai.desk_on, malam.desk_on);
         // mood row ids are this section's own, clear of the free widgets
         assert!(MOOD_IDS.iter().all(|id| !(210..=216).contains(id)));
+        assert_eq!(MOOD_OFF_ID, 234); // clear of the moods and the tile picker
     }
 
     #[test]
@@ -4461,6 +5436,166 @@ mod tests {
     }
 
     #[test]
+    fn ledger_wiring_manual_before_during_after_theme_and_profile() {
+        use winrust_common::ownership::{apply_changes, Owner};
+        // the desktop as a snapshot map, seeded with manual choices made
+        // before any theme/profile: a tinted material and a pink island
+        let mut desktop: winrust_common::ownership::Values = current_seed();
+        desktop.insert("bar-effect-desktop".into(), "tinted".into());
+        desktop.insert("island-color".into(), "2".into());
+        let mut ledger = Ownership::new();
+
+        // theme on (Senja Oren): pairs() cover material (solid dock), the
+        // pre-theme manual tint is recorded and restored on theme off
+        let senja = builtin_templates().into_iter().nth(8).unwrap();
+        let desired = tpl_values(&senja);
+        assert_eq!(values_get(&desired, "bar-effect-desktop"), Some("off"));
+        assert_eq!(values_get(&desired, "island-material"), Some("1"));
+        assert_eq!(values_get(&desired, "cursor-pack"), Some("senja-oren"));
+        assert_eq!(values_get(&desired, "dock-magnification-mode"), Some("inplace"));
+        let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["bar-effect-desktop"], "off");
+
+        // profile on over the theme, then a manual edit during it
+        let kerja = tpl_values(&mood_template(MoodProfile::Kerja));
+        let refs: Vec<(&str, &str)> = kerja.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let changes = ledger.apply(PROFILE_LAYER, &desktop, &refs);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["mood-profile"], "kerja");
+        assert_eq!(desktop["bar-effect-desktop"], "off", "a mood never forces material; theme value stays");
+        desktop.insert("island-color".into(), "5".into());
+        assert!(ledger.note_manual_edit("island-color", Some("5")));
+
+        // profile switch: the manual island colour stays, the rest follows
+        let malam = tpl_values(&mood_template(MoodProfile::Malam));
+        let refs: Vec<(&str, &str)> = malam.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let changes = ledger.apply(PROFILE_LAYER, &desktop, &refs);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["mood-profile"], "malam");
+        assert_eq!(desktop["island-color"], "5");
+        assert_eq!(ledger.owner("island-color"), Owner::User);
+
+        // profile off: profile-owned keys restore to the theme/manual
+        // state underneath, the manual edit and material stay
+        let changes = ledger.remove_layer(PROFILE_LAYER, &desktop);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["mood-profile"], "");
+        assert_eq!(desktop["island-color"], "5");
+        assert_eq!(desktop["bar-effect-desktop"], "off");
+        assert_eq!(desktop["pet-enabled"], "1", "back to the Senja theme underneath");
+
+        // theme off: back to the manual state from before both layers,
+        // except the pinned manual edit, which is the user's to keep
+        let changes = ledger.remove_layer(THEME_LAYER, &desktop);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["pet-enabled"], "0");
+        assert_eq!(desktop["island-color"], "5");
+        assert_eq!(desktop["bar-effect-desktop"], "tinted");
+
+        // manual after: a new baseline edit is covered by the next
+        // profile and restored exactly when it goes off
+        desktop.insert("@opacity".into(), "66".into());
+        assert!(!ledger.note_manual_edit("@opacity", Some("66")));
+        let refs: Vec<(&str, &str)> = kerja.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let changes = ledger.apply(PROFILE_LAYER, &desktop, &refs);
+        apply_changes(&mut desktop, &changes);
+        assert_ne!(desktop["@opacity"], "66");
+        let changes = ledger.remove_layer(PROFILE_LAYER, &desktop);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["@opacity"], "66");
+        assert_eq!(desktop["island-color"], "5", "the pin outlives every layer");
+    }
+
+    /// A snapshot-shaped seed: every controlled key at its plain value,
+    /// without reading the real desktop (tests must not depend on it).
+    fn current_seed() -> winrust_common::ownership::Values {
+        let cfg = PersonalConfig::default();
+        let mut out: winrust_common::ownership::Values = tpl_pairs().into_iter().collect();
+        for extra in ["scheduled-theme", "accent-from-wallpaper"] {
+            if let Some(v) = pair_value(&cfg, "", extra) {
+                out.insert(extra.into(), v);
+            }
+        }
+        for (k, v) in tpl_values(&tpl_base("seed".into())) {
+            out.entry(k).or_insert(v);
+        }
+        out
+    }
+
+    #[test]
+    fn pet_wallpaper_variants_per_species_and_manual_pin_survives_theme() {
+        use winrust_common::ownership::{apply_changes, Owner};
+        let entries = pet_wallpaper_entries();
+        assert_eq!(entries.len(), 8);
+        let titles: Vec<&str> = entries.iter().map(|(_, v)| v.title).collect();
+        assert_eq!(titles, ["Senja di Bukit", "Sakura Sore", "Pagi Cerah", "Ungu Senja", "Gerimis di Teras", "Sore Cokelat", "Taman Basah", "Senja Kelabu"]);
+        assert!(PET_WALLPAPER_IDS.iter().all(|id| !(210..=216).contains(id) && !(230..=234).contains(id) && !(240..=249).contains(id)));
+        let all = builtin_templates();
+        for (tpl, first) in [(&all[8], "senja-bukit"), (&all[9], "gerimis-teras")] {
+            let values = tpl_values(tpl);
+            let path = values_get(&values, "@wallpaper").expect("pet theme carries a wallpaper");
+            assert!(path.contains(first), "{path}");
+            assert_eq!(values_get(&values, "wallpaper-variant"), Some(first));
+        }
+        assert!(values_get(&tpl_values(&all[0]), "@wallpaper").is_none());
+        let mood = tpl_values(&mood_template(MoodProfile::Kerja));
+        assert!(values_get(&mood, "@wallpaper").is_none());
+        for k in ["cursor-pack", "wallpaper-pack", "wallpaper-variant", "pet-fur", "dock-magnification-mode"] {
+            assert!(values_get(&mood, k).is_none(), "mood must not clear {k}");
+        }
+        let mut desktop = current_seed();
+        desktop.insert("@wallpaper".into(), "C:\\mine\\photo.jpg".into());
+        let mut ledger = Ownership::new();
+        assert!(ledger.mark_user_owned("@wallpaper", Some("C:\\mine\\photo.jpg")));
+        for tpl in [&all[8], &all[9], &all[0]] {
+            let desired = tpl_values(tpl);
+            let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
+            apply_changes(&mut desktop, &changes);
+            assert_eq!(desktop["@wallpaper"], "C:\\mine\\photo.jpg", "{}", tpl.name);
+            assert_eq!(ledger.owner("@wallpaper"), Owner::User);
+        }
+        let changes = ledger.remove_layer(THEME_LAYER, &desktop);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["@wallpaper"], "C:\\mine\\photo.jpg");
+        let mut desktop = current_seed();
+        desktop.insert("@wallpaper".into(), "C:\\mine\\photo.jpg".into());
+        let mut ledger = Ownership::new();
+        let desired = tpl_values(&all[8]);
+        let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
+        apply_changes(&mut desktop, &changes);
+        assert!(desktop["@wallpaper"].contains("senja-bukit"), "{}", desktop["@wallpaper"]);
+        let changes = ledger.remove_layer(THEME_LAYER, &desktop);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["@wallpaper"], "C:\\mine\\photo.jpg");
+    }
+
+    #[test]
+    fn widget_preview_samples_cover_every_card_and_kind() {
+        // 21 desk cards (twenty plus the pet), none blank
+        for name in DESK_NAMES.iter().copied().chain(["pet"]) {
+            let (head, sub) = desk_preview_sample(name);
+            assert!(!head.is_empty() && !sub.is_empty(), "{name}");
+        }
+        assert_eq!(desk_preview_sample("calendar"), ("23", "December 2026"));
+        assert_eq!(desk_preview_sample("weather").0, "28\u{b0}");
+        assert!(desk_preview_sample("network").1.contains("Wi-Fi"));
+        // 12 free kinds from the common preview, none blank
+        assert_eq!(FREE_KINDS.len(), 12);
+        for kind in FREE_KINDS {
+            let (head, sub) = winrust_common::widgetfree::preview_sample(kind);
+            assert!(!head.is_empty() && !sub.is_empty(), "{kind:?}");
+        }
+        // the rows themselves: header, note, 21 desk, 12 free
+        let rows = widget_preview_rows();
+        assert_eq!(rows.len(), 2 + 21 + 12);
+        assert!(rows.iter().all(|r| !matches!(r, Row::Info(_, v) if v.trim().is_empty() || v.trim() == "\u{00B7}")));
+    }
+
+    #[test]
     fn free_text_rows_sanitize_what_they_store() {
         assert_eq!(clean_pet_name("  Mochi\u{7}  "), "Mochi");
         assert_eq!(clean_pet_name(&"x".repeat(40)).len(), 24);
@@ -4471,5 +5606,29 @@ mod tests {
         );
         assert_eq!(clean_allow_list(""), "");
         assert!(clean_allow_list(&"a.exe,".repeat(100)).len() <= 300);
+    }
+
+    #[test]
+    fn place_picker_buckets_cover_a_whole_country() {
+        let cat = winrust_common::cities::catalog();
+        // country step: all 246, each with its real city count
+        let (countries, _) = tepi_choices(254).unwrap();
+        assert_eq!(countries.len(), 246);
+        assert!(countries.iter().any(|c| c == "Indonesia (ID) \u{b7} 306"));
+        assert!(countries.iter().any(|c| c.starts_with("Japan (JP)")));
+        // city step buckets: every Indonesian city files somewhere,
+        // Bandung under B, and no bucket is the whole country
+        let id = cat.cities_in_country("ID");
+        let buckets = place_buckets(&id);
+        assert_eq!(buckets.iter().map(|(_, n)| n).sum::<usize>(), 306);
+        assert!(buckets.iter().all(|(_, n)| *n < 306));
+        assert_eq!(place_initial("Bandung"), 'B');
+        assert_eq!(place_initial("São Paulo"), 'S');
+        assert_eq!(place_initial(""), '#');
+        let b: Vec<_> = id.iter().filter(|c| place_initial(&c.name) == 'B').collect();
+        assert!(b.iter().any(|c| c.name == "Bandung"));
+        // the largest country still buckets into bounded lists
+        let cn = cat.cities_in_country("CN");
+        assert_eq!(place_buckets(&cn).iter().map(|(_, n)| n).sum::<usize>(), 930);
     }
 }

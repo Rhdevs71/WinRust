@@ -27,7 +27,7 @@ fn targets(name: &str) -> Vec<PathBuf> {
         "Task manager.exe" => vec![tm_dir().join("rtaskmgr-win32.exe")],
         "rs-du.exe" => vec![tm_dir().join(name)],
         "debloat.exe" => vec![tm_dir().join(name), db_dir().join(name)],
-        "topbar.exe" | "reshell.exe" | "oxid-settings.exe" => vec![bar_dir().join(name)],
+        "topbar.exe" | "reshell.exe" | "oxid-settings.exe" | "winrust-agent.exe" => vec![bar_dir().join(name)],
         "rust-explorer.exe" => vec![rx_dir().join(name), files_dir().join(FILES_EXE)],
         "rs-shell.exe" | "rs-cloud.exe" => vec![rx_dir().join(name)],
         "rs-wallpaper.exe" => vec![st_dir().join(name)],

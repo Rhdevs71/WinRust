@@ -1,13 +1,22 @@
 //! One shared set of glass design tokens for every surface that draws a
 //! translucent or raised panel: the bar, the island and Settings.
 //!
-//! The values are the constants those surfaces already used, gathered in one
-//! place and derived from the current style, palette, corner radius and bar
-//! opacity, so the default look is unchanged. A glass style or theme only
-//! changes the tokens through that existing state: `enabled` mirrors
-//! [`Style::glass`], the radius follows the theme / `radius.txt`, the surface
-//! alpha follows the bar opacity, and the colours follow the palette (which
-//! already carries the active theme and the user's own colours).
+//! The glass definition these tokens encode (owner, mandatory): a white or
+//! light translucent fill (white alpha about 0.18-0.35 in a light look,
+//! readable), backdrop blur of 12-24 px with saturation, one 1 px brighter
+//! rim with a specular top highlight, a soft diffused tinted shadow only as
+//! depth, and a generous radius. One surface, one rim: no ghost, no double
+//! edge, no halo rectangle — the shadow is soft and offset, never a second
+//! outline. Exactly one layer owns the translucency (the painted fill);
+//! DWM acrylic behind it supplies blur and saturation with no tint of its
+//! own, so the two never stack into a washed-out double translucency.
+//!
+//! A glass style or theme only changes the tokens through existing state:
+//! `enabled` mirrors [`Style::glass`] (cartoon main surfaces stay solid;
+//! only its floating island/menu/notification use cream glass tokens), the
+//! radius follows the theme / `radius.txt` with a generous floor while
+//! glass is enabled, and the colours follow the palette (which already
+//! carries the active theme and the user's own colours).
 //!
 //! Token colours are blended with the same truncating mix the topbar and
 //! Settings painters use, not the rounding [`super::mix`], so a surface that
@@ -68,11 +77,13 @@ pub struct GlassSurface {
 /// accents. Solid with the theme accent is the identity. Pure.
 pub fn glass_surface(material: GlassMaterial, accent_chosen: bool, line: u32, text: u32, accent: u32) -> GlassSurface {
     match material {
-        // glass catches the light on its edge
-        GlassMaterial::Glass => GlassSurface { tint_mix: 0.10, border: blend(line, text, 0.35), alpha: 184 },
+        // glass: the one brighter rim catches the light; the fill alpha
+        // keeps text readable over a colourful wallpaper (the island has
+        // no DWM blur behind it, so it cannot go as clear as the bar)
+        GlassMaterial::Glass => GlassSurface { tint_mix: 0.10, border: blend(line, text, 0.55), alpha: 168 },
         GlassMaterial::Tinted => GlassSurface { tint_mix: 0.38, border: blend(line, accent, 0.45), alpha: 224 },
-        // clear needs its outline to read as a shape at all
-        GlassMaterial::Clear => GlassSurface { tint_mix: 0.06, border: blend(line, text, 0.55), alpha: 115 },
+        // clear needs its one rim to read as a shape at all
+        GlassMaterial::Clear => GlassSurface { tint_mix: 0.06, border: blend(line, text, 0.70), alpha: 104 },
         GlassMaterial::Solid => {
             if accent_chosen {
                 GlassSurface { tint_mix: 0.16, border: blend(line, accent, 0.30), alpha: 255 }
@@ -98,8 +109,30 @@ pub struct GlassTokens {
     pub surface_alpha: u8,
     /// The DWM tint alpha behind a blur accent (none: the blur is bare).
     pub blur_alpha: u8,
-    /// The DWM tint alpha behind an acrylic accent.
+    /// The DWM tint alpha behind an acrylic accent. Zero: acrylic supplies
+    /// blur and saturation only; the painted fill owns the translucency,
+    /// so the surface is never tinted twice.
     pub acrylic_alpha: u8,
+    /// The glass fill colour: white in a light look, the background lifted
+    /// toward white in a dark one (white text stays readable on it).
+    pub fill: u32,
+    /// The fill's alpha: 0.18-0.35 of white in a light look; a dark look
+    /// needs more body under white text over a bright wallpaper.
+    pub fill_alpha: u8,
+    /// Backdrop blur radius, logical px (12-24).
+    pub blur_px: u8,
+    /// Backdrop saturation multiplier the acrylic/liquid renderer applies.
+    pub saturation: f32,
+    /// The one 1 px rim: brighter than the fill, never a second outline.
+    pub rim: u32,
+    pub rim_alpha: u8,
+    /// Specular top highlight colour and alpha; painters fade it down the
+    /// top third and may brighten it under the pointer (the cheap liquid
+    /// reaction — no refraction pass needed).
+    pub specular: u32,
+    pub specular_alpha: u8,
+    /// Soft diffused shadow alpha (depth only, offset, never an outline).
+    pub shadow_alpha: u8,
     /// Corner radius of controls and list items (0 = square corners).
     pub radius: u8,
     /// Corner radius of panels and drop-downs: one step above `radius`.
@@ -142,16 +175,27 @@ impl GlassTokens {
     /// (`glass_tokens` reads the shared state). `radius` is clamped like
     /// `corner_radius` clamps it, and square styles stay square.
     pub fn derive(style: Style, pal: &Pal, light: bool, radius: u8, opacity_pct: u8) -> GlassTokens {
-        let radius = if style.square() { 0 } else { radius.min(24) };
+        let enabled = style.glass();
+        // generous radius while glass is on; other styles keep theirs
+        let radius = if style.square() { 0 } else if enabled { radius.clamp(16, 24) } else { radius.min(24) };
         GlassTokens {
-            enabled: style.glass(),
+            enabled,
             tint: blend(pal.bg, pal.accent, 0.35),
             tint_mix: 0.35,
             surface_alpha: alpha_for_opacity(opacity_pct),
             blur_alpha: 0,
-            acrylic_alpha: 120,
+            acrylic_alpha: 0,
+            fill: if light { super::rgb(255, 255, 255) } else { blend(pal.bg, super::rgb(255, 255, 255), 0.12) },
+            fill_alpha: if light { 89 } else { 190 }, // light: 0.35, the readable top of the range; dark: white text over a white/yellow wallpaper still clears 4.5:1
+            blur_px: 18,
+            saturation: 1.4,
+            rim: blend(pal.bg, super::rgb(255, 255, 255), if light { 0.65 } else { 0.45 }),
+            rim_alpha: if light { 200 } else { 150 },
+            specular: super::rgb(255, 255, 255),
+            specular_alpha: if light { 120 } else { 72 },
+            shadow_alpha: if light { 56 } else { 110 },
             radius,
-            radius_large: if radius == 0 { 0 } else { radius + 4 },
+            radius_large: if radius == 0 { 0 } else if enabled { (radius + 8).max(24) } else { radius + 4 },
             border: blend(pal.bg, pal.text, 0.10),
             border_width: 1,
             hover_mix: 0.045,
@@ -161,9 +205,9 @@ impl GlassTokens {
             shadow: blend(pal.bg, 0, if light { 0.08 } else { 0.35 }),
             shadow_mix_light: 0.08,
             shadow_mix_dark: 0.35,
-            shadow_spread_x: 2,
-            shadow_top: 4,
-            shadow_bottom: 10,
+            shadow_spread_x: 6,
+            shadow_top: 6,
+            shadow_bottom: 18,
             motion_fast_ms: 130,
             motion_ms: 180,
             motion_slow_ms: 320,
@@ -227,13 +271,13 @@ mod tests {
         let t = GlassTokens::derive(Style::Normal, &pal(), false, 8, 100);
         assert!(!t.enabled, "the normal style is not glass");
         assert_eq!(t.surface_alpha, 255);
-        assert_eq!((t.blur_alpha, t.acrylic_alpha), (0, 120));
+        assert_eq!((t.blur_alpha, t.acrylic_alpha), (0, 0), "acrylic adds no tint of its own");
         assert_eq!((t.radius, t.radius_large, t.border_width), (8, 12, 1));
         assert_eq!((t.tint_mix, t.hover_mix, t.highlight_mix, t.side_mix, t.off_mix), (0.35, 0.045, 0.08, 0.03, 0.20));
         // the truncating blend the painters already used, channel by channel
         assert_eq!(t.tint, rgb(17, 60, 104));
         assert_eq!(t.border, blend(pal().bg, pal().text, 0.10));
-        assert_eq!((t.shadow_spread_x, t.shadow_top, t.shadow_bottom), (2, 4, 10));
+        assert_eq!((t.shadow_spread_x, t.shadow_top, t.shadow_bottom), (6, 6, 18), "soft diffused shadow, offset only");
         assert_eq!((t.shadow_mix_light, t.shadow_mix_dark), (0.08, 0.35));
         assert_eq!((t.motion_fast_ms, t.motion_ms, t.motion_slow_ms), (130, 180, 320));
     }
@@ -242,6 +286,19 @@ mod tests {
     fn tokens_follow_the_style_theme_and_opacity() {
         // only the glass style enables the material; Win7's Aero look never did
         assert!(GlassTokens::derive(Style::Mac, &pal(), false, 8, 100).enabled);
+        // the owner glass definition, in tokens: white fill alpha inside
+        // 0.18-0.35 in a light look, blur 12-24 px with saturation, one
+        // brighter rim, a specular top highlight, a generous radius
+        let light_pal = Pal { bg: rgb(236, 238, 242), text: rgb(28, 28, 30), ..pal() };
+        let g = GlassTokens::derive(Style::Mac, &light_pal, true, 8, 100);
+        assert_eq!(g.fill, rgb(255, 255, 255));
+        assert!((46..=89).contains(&g.fill_alpha), "white alpha 0.18-0.35, got {}", g.fill_alpha);
+        assert!((12..=24).contains(&g.blur_px) && g.saturation > 1.0);
+        assert!(g.radius >= 16 && g.radius_large >= 24, "generous radius");
+        assert_eq!(g.border_width, 1, "one rim, 1 px");
+        assert!(g.specular_alpha > 0 && g.rim_alpha > g.fill_alpha, "rim and specular read over the fill");
+        let dark = GlassTokens::derive(Style::Mac, &pal(), false, 8, 100);
+        assert!(dark.fill_alpha > g.fill_alpha, "white text needs more body over a bright wallpaper");
         assert!(!GlassTokens::derive(Style::Win7, &pal(), false, 8, 100).enabled);
         // square styles stay square whatever radius the theme asks for
         let square = GlassTokens::derive(Style::Terminal, &pal(), false, 24, 100);
@@ -269,14 +326,14 @@ mod tests {
         assert_eq!((chosen.tint_mix, chosen.alpha), (0.16, 255));
         assert_eq!(chosen.border, blend(line, accent, 0.30));
         let glass = glass_surface(GlassMaterial::Glass, false, line, text, accent);
-        assert_eq!((glass.tint_mix, glass.alpha), (0.10, 184));
-        assert_eq!(glass.border, blend(line, text, 0.35));
+        assert_eq!((glass.tint_mix, glass.alpha), (0.10, 168));
+        assert_eq!(glass.border, blend(line, text, 0.55), "the one brighter rim");
         let tinted = glass_surface(GlassMaterial::Tinted, true, line, text, accent);
         assert_eq!((tinted.tint_mix, tinted.alpha), (0.38, 224));
         assert_eq!(tinted.border, blend(line, accent, 0.45));
         let clear = glass_surface(GlassMaterial::Clear, false, line, text, accent);
-        assert_eq!((clear.tint_mix, clear.alpha), (0.06, 115));
-        assert_eq!(clear.border, blend(line, text, 0.55));
+        assert_eq!((clear.tint_mix, clear.alpha), (0.06, 104));
+        assert_eq!(clear.border, blend(line, text, 0.70));
         assert!(clear.alpha < glass.alpha && glass.alpha < tinted.alpha, "clear is the most see-through");
         // the island's indices, unknown ones solid
         assert_eq!(GlassMaterial::from_index(0), GlassMaterial::Solid);

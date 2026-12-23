@@ -149,21 +149,25 @@ impl Style {
     /// Square corners everywhere.
     // only the terminal keeps the monospace, square look; tiling uses the same sans and rounded shapes as the rest
     pub fn square(self) -> bool {
-        matches!(self, Style::Terminal | Style::Win98)
+        active_cartoon().is_none() && matches!(self, Style::Terminal | Style::Win98)
     }
     /// Still unfinished: the menu marks it with a red BETA.
     pub fn beta(self) -> bool {
         matches!(self, Style::Win98 | Style::Win7 | Style::Mac)
     }
     /// Frosted glass: the bar and its panels blur what is behind them (DWM acrylic), drawn on black that DWM keys out.
+    /// A cartoon theme is never glass, whatever style a template left behind.
     pub fn glass(self) -> bool {
-        self == Style::Mac
+        self == Style::Mac && active_cartoon().is_none()
     }
     pub fn mono(self) -> bool {
         self == Style::Terminal
     }
     /// Dark text on a light background.
     pub fn light(self) -> bool {
+        if let Some(t) = active_cartoon() {
+            return t.light;
+        }
         if let Some(light) = crate::theme_file::active().and_then(|t| t.light()) {
             return light;
         }
@@ -491,7 +495,7 @@ pub fn msg() -> u32 {
 }
 
 /// Colours of one style, as COLORREF (0x00BBGGRR) like GDI wants them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pal {
     pub bg: u32,
     pub line: u32,
@@ -973,77 +977,240 @@ impl Theme {
     }
 }
 
-/// A built-in glass theme whose mascot is the pet itself: the palette, the
-/// species that lives in it, and the preview flag the Settings gallery
-/// reads to draw the mascot on the card (a theme with a pet in it, not
-/// just a name). Applying one also writes the pet keys (`pet_pairs`), so
-/// the cat/dog is actually there — dock, roaming and home corner — not
-/// only painted on the preview.
+/// A built-in cartoon animal theme (additional, opt-in only; never the
+/// default and never forced over the existing themes): the pet is the
+/// mascot of the whole UI. Main surfaces are flat opaque cream with a
+/// cartoon outline and paw accents; only floating surfaces (island, menus,
+/// notifications) use cream translucent glass with one bright rim, per the
+/// revised mockup. Applying one writes `pairs()` (pet present on dock,
+/// desktop and home corner, solid cream dock pill, glass island, the paw
+/// cursor/wallpaper packs named, sounds off) plus `style`, `colors()`,
+/// `opacity` (100), `radius` and `icon_variant` (flat) through the template
+/// that owns them.
 #[derive(Clone, Copy)]
-pub struct PetGlassTheme {
+pub struct CartoonTheme {
+    pub id: &'static str,
+    pub species: crate::pet::Species,
+    pub fur: crate::pet::Fur,
+    pub pal: Pal,
+    /// Always 100 for the dock pill; floating glass alpha lives in tokens.
+    pub opacity: u8,
+    pub radius: u8,
+    /// The floating pill (dock), never the Liquid Glass style.
+    pub style: Style,
+    /// Flat icons (0), never the glass variant (1).
+    pub icon_variant: u8,
+    pub light: bool,
+    /// The gallery preview draws the mascot on this card.
+    pub preview_pet: bool,
+    /// Thick cartoon outline around pills, cards and buttons.
+    pub outline: u32,
+    /// Raised card surface (explorer list, settings cards, widget tiles).
+    pub surface: u32,
+    /// Paw-print accent and its soft wash for backdrops and hovers.
+    pub paw: u32,
+    pub paw_soft: u32,
+    pub cheek: u32,
+    pub ear: u32,
+    pub on_accent: u32,
+    /// Hard offset shadow colour (no blur): drawn shifted, never faded.
+    pub shadow: u32,
+}
+
+/// The tokens every surface (taskbar, explorer, settings, island, widgets)
+/// reads for a cartoon theme, so the whole UI matches from one definition.
+/// Logical px; painters scale by their DPI factor.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CartoonTokens {
     pub id: &'static str,
     pub species: crate::pet::Species,
     pub pal: Pal,
-    pub opacity: u8,
-    pub radius: u8,
-    /// The gallery preview draws the mascot on this card.
-    pub preview_pet: bool,
+    pub light: bool,
+    pub outline: u32,
+    pub outline_width: i32,
+    pub radius: i32,
+    pub surface: u32,
+    pub paw: u32,
+    pub paw_soft: u32,
+    pub cheek: u32,
+    pub ear: u32,
+    pub on_accent: u32,
+    pub shadow: u32,
+    pub shadow_offset: i32,
+    /// Main surfaces (dock pill, cards, settings, explorer) are solid cream.
+    pub solid: bool,
+    /// Floating surfaces only: cream translucent glass fill (mockup slides
+    /// 2/4/5/7). Alpha is the island material's readable glass alpha; the
+    /// layered island has no DWM blur behind it, so it cannot use the bar's
+    /// 0.18-0.35 white fill without dark text sinking into the wallpaper.
+    pub glass_fill: u32,
+    pub glass_alpha: u8,
+    /// The one bright rim of a floating glass surface (never a second edge).
+    pub glass_rim: u32,
+    pub glass_blur_px: u8,
+    pub glass_shadow_alpha: u8,
 }
 
-impl PetGlassTheme {
+impl CartoonTheme {
     /// The palette as the seven user colours, in `Pal` field order.
     pub fn colors(&self) -> [u32; 7] {
         [self.pal.bg, self.pal.line, self.pal.hover, self.pal.active, self.pal.accent, self.pal.text, self.pal.dim]
+    }
+    pub fn tokens(&self) -> CartoonTokens {
+        CartoonTokens {
+            id: self.id,
+            species: self.species,
+            pal: self.pal,
+            light: self.light,
+            outline: self.outline,
+            outline_width: 2,
+            radius: self.radius as i32,
+            surface: self.surface,
+            paw: self.paw,
+            paw_soft: self.paw_soft,
+            cheek: self.cheek,
+            ear: self.ear,
+            on_accent: self.on_accent,
+            shadow: self.shadow,
+            shadow_offset: 2,
+            solid: true,
+            glass_fill: self.surface,
+            glass_alpha: 168,
+            glass_rim: mix(self.surface, rgb(255, 255, 255), 0.65),
+            glass_blur_px: 18,
+            glass_shadow_alpha: 56,
+        }
     }
     /// The personal.txt keys applying this theme writes for the pet.
     pub fn pet_pairs(&self) -> Vec<(&'static str, String)> {
         vec![
             ("pet-enabled", "1".into()),
             ("pet-species", self.species.as_str().into()),
+            ("pet-fur", self.fur.as_str().into()),
             ("pet-dock", "1".into()),
             ("pet-roam", "1".into()),
             ("pet-home", "1".into()),
         ]
     }
+    /// The whole one-click data: the pet, a solid cream dock pill (bar
+    /// effects off, no frosted glass forced on cards), a cream glass island
+    /// (`island-material=1`), enlarge-in-place dock magnification, the paw
+    /// cursor/wallpaper packs, and sounds off by default (opt-in only).
+    /// Both themes write the same key set, so switching between them — or
+    /// away, through the ownership ledger — leaves no residue; a manual
+    /// edit made while the theme is on is pinned and wins over these.
+    pub fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut v = self.pet_pairs();
+        v.extend([
+            ("bar-effect-desktop", "off".into()),
+            ("bar-effect-window", "off".into()),
+            ("bar-effect-start", "off".into()),
+            ("bar-effect-opacity", "100".into()),
+            ("island-material", "1".into()),
+            ("island-color", "0".into()),
+            ("macos-frosted-glass", "0".into()),
+            ("macos-menu-bar", "0".into()),
+            ("dock-magnification-mode", "inplace".into()),
+            ("sound-cursor-per-theme", "1".into()),
+            ("cursor-pack", self.id.into()),
+            ("sound-pack", "off".into()),
+            ("pet-focus-sound", "0".into()),
+            ("wallpaper-pack", self.id.into()),
+            ("wallpaper-variant", crate::cartoon_wallpaper::variants(self)[0].id.into()),
+        ]);
+        v
+    }
 }
 
-/// Senja Oren (warm cream, ginger accent — dusk over a ginger cat) and
-/// Gerimis Cokelat (cool blue-grey, warm brown accent — drizzle over a
-/// brown dog): one glass language, two mascots, Indonesian names.
-pub const PET_GLASS_THEMES: [PetGlassTheme; 2] = [
-    PetGlassTheme {
+/// Senja Oren (warm cream, ginger cat at dusk) and Gerimis Cokelat (deep
+/// blue-grey rain, caramel-brown dog): one cartoon language — flat colour,
+/// thick outline, paw accents — two mascots, Indonesian names.
+pub const CARTOON_THEMES: [CartoonTheme; 2] = [
+    CartoonTheme {
         id: "senja-oren",
         species: crate::pet::Species::Cat,
-        pal: Pal { bg: rgb(252, 244, 232), line: rgb(238, 220, 196), hover: rgb(248, 234, 214), active: rgb(244, 224, 196), accent: rgb(232, 145, 62), text: rgb(62, 42, 28), dim: rgb(150, 122, 96) },
-        opacity: 82,
-        radius: 16,
+        fur: crate::pet::Fur::Ginger,
+        pal: Pal { bg: rgb(255, 241, 220), line: rgb(235, 201, 160), hover: rgb(255, 227, 196), active: rgb(255, 214, 168), accent: rgb(245, 154, 61), text: rgb(74, 46, 20), dim: rgb(150, 116, 84) },
+        opacity: 100,
+        radius: 18,
+        style: Style::Dock,
+        icon_variant: 0,
+        light: true,
         preview_pet: true,
+        outline: rgb(222, 184, 138),
+        surface: rgb(255, 250, 240),
+        paw: rgb(245, 154, 61),
+        paw_soft: rgb(255, 223, 181),
+        cheek: rgb(255, 179, 160),
+        ear: rgb(255, 201, 168),
+        on_accent: rgb(74, 44, 24),
+        shadow: rgb(232, 185, 138),
     },
-    PetGlassTheme {
+    CartoonTheme {
         id: "gerimis-cokelat",
         species: crate::pet::Species::Dog,
-        pal: Pal { bg: rgb(30, 38, 48), line: rgb(54, 66, 82), hover: rgb(40, 50, 64), active: rgb(48, 60, 76), accent: rgb(201, 139, 94), text: rgb(240, 236, 228), dim: rgb(156, 166, 180) },
-        opacity: 85,
-        radius: 16,
+        fur: crate::pet::Fur::Brown,
+        pal: Pal { bg: rgb(247, 239, 227), line: rgb(222, 199, 172), hover: rgb(242, 228, 208), active: rgb(235, 214, 188), accent: rgb(169, 116, 63), text: rgb(66, 42, 22), dim: rgb(146, 118, 92) },
+        opacity: 100,
+        radius: 18,
+        style: Style::Dock,
+        icon_variant: 0,
+        light: true,
         preview_pet: true,
+        outline: rgb(205, 178, 148),
+        surface: rgb(255, 251, 244),
+        paw: rgb(169, 116, 63),
+        paw_soft: rgb(237, 220, 196),
+        cheek: rgb(240, 150, 130),
+        ear: rgb(150, 104, 70),
+        on_accent: rgb(26, 14, 6),
+        shadow: rgb(216, 192, 164),
     },
 ];
 
-pub fn pet_glass_theme(id: &str) -> Option<&'static PetGlassTheme> {
+pub fn cartoon_theme(id: &str) -> Option<&'static CartoonTheme> {
     // the pre-rename ids keep resolving, so a saved theme choice survives
     let id = match id.trim().to_ascii_lowercase().as_str() {
-        "kucing-glass" => "senja-oren",
-        "anjing-glass" => "gerimis-cokelat",
+        "kucing-glass" | "kucing" => "senja-oren",
+        "anjing-glass" | "anjing" => "gerimis-cokelat",
         _ => id.trim(),
     };
-    PET_GLASS_THEMES.iter().find(|t| t.id.eq_ignore_ascii_case(id))
+    CARTOON_THEMES.iter().find(|t| t.id.eq_ignore_ascii_case(id))
 }
 
-/// Which pet theme a palette belongs to, by its accent and species: the
-/// classify the gallery and the dock pet use to know the mascot matches
-/// the glass around it. Anything else is not a pet theme.
-pub fn classify_pet_glass(accent: u32, species: crate::pet::Species) -> Option<&'static PetGlassTheme> {
-    PET_GLASS_THEMES.iter().find(|t| t.pal.accent == accent && t.species == species)
+/// Which cartoon theme a palette belongs to, by its accent and species.
+/// Anything else is not a cartoon theme.
+pub fn classify_cartoon(accent: u32, species: crate::pet::Species) -> Option<&'static CartoonTheme> {
+    CARTOON_THEMES.iter().find(|t| t.pal.accent == accent && t.species == species)
+}
+
+/// The cartoon theme in force right now, recognised by the exact palette a
+/// template applied (background + accent + text). Painters ask this instead
+/// of trusting the style/material a template left behind: while it matches,
+/// the surface is solid cartoon whatever the leftover settings say.
+pub fn active_cartoon() -> Option<&'static CartoonTheme> {
+    let p = pal();
+    // the pre-mockup palettes too, so a theme applied before the palette
+    // was aligned to the mockup still paints cartoon until reapplied
+    let legacy = [(rgb(255, 243, 223), rgb(240, 125, 26)), (rgb(38, 56, 74), rgb(232, 164, 92))];
+    CARTOON_THEMES.iter().find(|t| (t.pal.bg == p.bg && t.pal.accent == p.accent && t.pal.text == p.text) || legacy.iter().any(|&(bg, accent)| bg == p.bg && accent == p.accent && t.pal.accent != accent && (bg == legacy[0].0) == (t.species == crate::pet::Species::Cat)))
+}
+
+/// The active cartoon tokens, when a cartoon theme is in force.
+pub fn cartoon_tokens() -> Option<CartoonTokens> {
+    active_cartoon().map(|t| t.tokens())
+}
+
+// The names this theme family had while it was (wrongly) built as glass.
+// Kept as aliases so saved choices and callers that have not moved yet keep
+// compiling and resolving; new code uses the cartoon names.
+pub type PetGlassTheme = CartoonTheme;
+pub const PET_GLASS_THEMES: [CartoonTheme; 2] = CARTOON_THEMES;
+pub fn pet_glass_theme(id: &str) -> Option<&'static CartoonTheme> {
+    cartoon_theme(id)
+}
+pub fn classify_pet_glass(accent: u32, species: crate::pet::Species) -> Option<&'static CartoonTheme> {
+    classify_cartoon(accent, species)
 }
 
 /// The saved templates, oldest first.
@@ -1074,11 +1241,17 @@ pub fn reset_all() {
 
 /// A raised surface (a card, a tile): pure white on the light style, a step up from the background on the dark ones.
 pub fn card() -> u32 {
+    if let Some(t) = active_cartoon() {
+        return t.surface;
+    }
     if style().light() { rgb(255, 255, 255) } else { mix(pal().bg, pal().text, 0.06) }
 }
 
 /// Text and glyphs drawn on an accent fill.
 pub fn on_accent() -> u32 {
+    if let Some(t) = active_cartoon() {
+        return t.on_accent;
+    }
     if style().light() || matches!(style(), Style::Ruby | Style::Mac) { rgb(255, 255, 255) } else { pal().bg }
 }
 
@@ -1091,6 +1264,53 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
+/// Paw prints walking across `r` in the theme's soft wash: one main pad and
+/// four toes, vector ellipses, alternating rows offset like a trail. The
+/// cartoon backdrop every surface that calls `backdrop` shares.
+unsafe fn paw_backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32, wash: u32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let mut g: *mut GpGraphics = std::ptr::null_mut();
+    if unsafe { GdipCreateFromHDC(dc, &mut g) } != 0 || g.is_null() {
+        return;
+    }
+    let argb = ((150u32) << 24) | (wash & 255) << 16 | (wash & 0xFF00) | (wash >> 16 & 255);
+    unsafe {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut br: *mut GpSolidFill = std::ptr::null_mut();
+        GdipCreateSolidFill(argb, &mut br);
+        let step = 92.0 * scale.max(0.5);
+        let (x0, y0) = (r.left as f32, r.top as f32);
+        let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let mut row = 0;
+        let mut y = y0 + step * 0.35;
+        while y < y0 + h + step {
+            let mut x = x0 + step * if row % 2 == 0 { 0.3 } else { 0.8 };
+            while x < x0 + w + step {
+                paw_print(g, br, x, y, step * 0.30);
+                x += step;
+            }
+            y += step * 0.82;
+            row += 1;
+        }
+        GdipDeleteBrush(br as *mut GpBrush);
+        GdipDeleteGraphics(g);
+    }
+}
+
+/// One paw print centred on (cx, cy), `size` across: a wide main pad with
+/// four toe ellipses fanned over it. Shared by the backdrop; painters that
+/// need a solid paw draw the same five ellipses in their own colours.
+///
+/// # Safety
+/// `g` and `br` must be live GDI+ objects for the whole call.
+pub unsafe fn paw_print(g: *mut windows_sys::Win32::Graphics::GdiPlus::GpGraphics, br: *mut windows_sys::Win32::Graphics::GdiPlus::GpSolidFill, cx: f32, cy: f32, size: f32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    // (dx, dy, w, h) in units of size: main pad, then four toes
+    for (dx, dy, w, h) in [(0.0, 0.16, 0.62, 0.50), (-0.36, -0.16, 0.24, 0.34), (-0.13, -0.30, 0.26, 0.38), (0.13, -0.30, 0.26, 0.38), (0.36, -0.16, 0.24, 0.34)] {
+        unsafe { GdipFillEllipse(g, br as *mut GpBrush, cx + (dx - w / 2.0) * size, cy + (dy - h / 2.0) * size, w * size, h * size) };
+    }
+}
+
 /// The White road background over `r`: faceted ivory triangles, a few of them traced in gold.
 /// Does nothing in the other styles. Needs GDI+ started (GdiplusStartup) by the program.
 ///
@@ -1098,6 +1318,10 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 /// `dc` must be a valid device context for the whole call.
 pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
+    if let Some(t) = active_cartoon() {
+        unsafe { paw_backdrop(dc, r, scale, t.paw_soft) };
+        return;
+    }
     let s = style();
     let ruby = s == Style::Ruby;
     if !matches!(s, Style::Road | Style::Win98) && !ruby {
@@ -1216,6 +1440,9 @@ pub fn load_private_fonts() {
 
 /// The UI font of the current style.
 pub fn ui_face() -> &'static str {
+    if active_cartoon().is_some() {
+        return sans_face(); // cartoon type is the system sans, never the glass style's Inter
+    }
     if let Some(f) = theme_face() {
         return f;
     }
@@ -1242,6 +1469,9 @@ fn theme_face() -> Option<&'static str> {
 
 /// The corner radius the active theme asks for, else radius.txt, else 8 logical px (0 = square).
 pub fn corner_radius() -> u8 {
+    if let Some(t) = active_cartoon() {
+        return t.radius;
+    }
     if let Some(t) = crate::theme_file::active() {
         return t.radius;
     }
@@ -1445,34 +1675,71 @@ mod tests {
     }
 
     #[test]
-    fn pet_glass_themes_carry_their_mascot() {
-        assert_eq!(PET_GLASS_THEMES.len(), 2);
-        let cat = pet_glass_theme("SENJA-OREN").unwrap();
-        let dog = pet_glass_theme("gerimis-cokelat").unwrap();
+    fn cartoon_themes_solid_main_cream_glass_floating() {
+        assert_eq!(CARTOON_THEMES.len(), 2);
+        let cat = cartoon_theme("SENJA-OREN").unwrap();
+        let dog = cartoon_theme("gerimis-cokelat").unwrap();
         assert_eq!(cat.species, crate::pet::Species::Cat);
         assert_eq!(dog.species, crate::pet::Species::Dog);
         assert!(cat.preview_pet && dog.preview_pet, "the preview must draw the mascot");
         assert_ne!(cat.pal.accent, dog.pal.accent);
         assert_eq!(cat.colors()[4], cat.pal.accent);
-        // applying writes a pet that is really there, of the theme's species
-        // both themes write the same pet key set, so switching between
-        // them (or away, through the template pairs) leaves no residue
-        for theme in PET_GLASS_THEMES {
-            let keys: Vec<&str> = theme.pet_pairs().iter().map(|(k, _)| *k).collect();
-            assert_eq!(keys, ["pet-enabled", "pet-species", "pet-dock", "pet-roam", "pet-home"]);
+        // main surfaces solid cream, floating island cream glass: opaque
+        // dock pill, flat icons, outline, one radius for every surface
+        for theme in CARTOON_THEMES {
+            assert_eq!(theme.opacity, 100, "{} must be opaque", theme.id);
+            assert_eq!(theme.style, Style::Dock);
+            assert!(!theme.style.glass() || active_cartoon().is_some());
+            assert_eq!(theme.icon_variant, 0, "flat icons, not the glass variant");
+            let t = theme.tokens();
+            assert!(t.solid && t.outline_width >= 1 && t.shadow_offset > 0);
+            assert_eq!(t.glass_fill, theme.surface);
+            assert!((100..=220).contains(&t.glass_alpha), "translucent but readable");
+            assert!((12..=24).contains(&t.glass_blur_px) && t.glass_shadow_alpha > 0);
+            assert_eq!((t.pal, t.surface, t.paw, t.on_accent), (theme.pal, theme.surface, theme.paw, theme.on_accent));
+            // one-click data: same key set for both, materials forced solid,
+            // paw cursor named, sounds off until the user opts in
+            let pairs = theme.pairs();
+            let get = |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+            assert_eq!(get("bar-effect-desktop"), Some("off"));
+            assert_eq!(get("bar-effect-window"), Some("off"));
+            assert_eq!(get("bar-effect-start"), Some("off"));
+            assert_eq!(get("bar-effect-opacity"), Some("100"));
+            assert_eq!(get("island-material"), Some("1"));
+            assert_eq!(get("dock-magnification-mode"), Some("inplace"));
+            assert_eq!(get("macos-frosted-glass"), Some("0"));
+            assert_eq!(get("cursor-pack"), Some(theme.id));
+            assert_eq!(get("sound-pack"), Some("off"));
+            assert_eq!(get("pet-focus-sound"), Some("0"));
+            assert_eq!(get("pet-species"), Some(theme.species.as_str()));
+            assert_eq!(get("pet-fur"), Some(theme.fur.as_str()));
         }
-        let pairs = dog.pet_pairs();
-        let text = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+        let keys = |t: &CartoonTheme| t.pairs().iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        assert_eq!(keys(cat), keys(dog), "switching themes leaves no residue");
+        // applying writes a pet that is really there, of the theme's species
+        let text = dog.pairs().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
         let cfg = crate::pet::PetConfig::from_personal_text(&text);
-        assert!(cfg.enabled && cfg.dock && cfg.roam && cfg.home && cfg.species == crate::pet::Species::Dog);
-        // classify by accent+species; a mismatch is not a pet theme
-        assert_eq!(classify_pet_glass(cat.pal.accent, crate::pet::Species::Cat).map(|t| t.id), Some("senja-oren"));
-        // the old names still resolve to the renamed themes
+        assert!(cfg.enabled && cfg.dock && cfg.roam && cfg.home && cfg.species == crate::pet::Species::Dog && cfg.fur == crate::pet::Fur::Brown);
+        // readable ink: text on bg and on-accent on accent both clear 4.5:1
+        let lum = |c: u32| {
+            let f = |v: u32| { let v = v as f32 / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * f(c & 255) + 0.7152 * f(c >> 8 & 255) + 0.0722 * f(c >> 16 & 255)
+        };
+        let ratio = |a: u32, b: u32| { let (x, y) = (lum(a), lum(b)); (x.max(y) + 0.05) / (x.min(y) + 0.05) };
+        for theme in CARTOON_THEMES {
+            assert!(ratio(theme.pal.text, theme.pal.bg) >= 4.5, "{} text/bg {}", theme.id, ratio(theme.pal.text, theme.pal.bg));
+            assert!(ratio(theme.on_accent, theme.pal.accent) >= 4.5, "{} on-accent {}", theme.id, ratio(theme.on_accent, theme.pal.accent));
+            assert!(ratio(theme.pal.text, theme.surface) >= 4.5, "{} text/surface", theme.id);
+        }
+        // classify by accent+species; a mismatch is not a cartoon theme
+        assert_eq!(classify_cartoon(cat.pal.accent, crate::pet::Species::Cat).map(|t| t.id), Some("senja-oren"));
+        assert!(classify_cartoon(cat.pal.accent, crate::pet::Species::Dog).is_none());
+        assert!(classify_cartoon(rgb(1, 2, 3), crate::pet::Species::Cat).is_none());
+        assert!(cartoon_theme("sakura").is_none());
+        // the old glass names still resolve to the cartoon themes
         assert_eq!(pet_glass_theme("kucing-glass").map(|t| t.id), Some("senja-oren"));
         assert_eq!(pet_glass_theme("Anjing-Glass").map(|t| t.id), Some("gerimis-cokelat"));
-        assert!(classify_pet_glass(cat.pal.accent, crate::pet::Species::Dog).is_none());
-        assert!(classify_pet_glass(rgb(1, 2, 3), crate::pet::Species::Cat).is_none());
-        assert!(pet_glass_theme("sakura").is_none());
+        assert_eq!(PET_GLASS_THEMES[0].id, "senja-oren");
     }
 
     #[test]

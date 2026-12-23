@@ -1,17 +1,23 @@
 //! Desktop widget cards: clock, month calendar, weather, sticky note, system monitor, a photo
 //! slideshow and the drawn scene cards (sun/moon, vinyl, orbit, polaroid, plant, aquarium,
 //! rocket, living weather), one small window each, only while switched on (a card that is off has no window and
-//! no timer). A locked card is parented to the desktop's WorkerW so it sits behind the icons and
-//! cannot be dragged; unlocking it (settings, or its right-click menu) brings it to the bottom of
-//! the normal z-order so it can be moved and, for the note, typed in. The place is saved as a share
+//! no timer). A card starts unlocked and drags by its whole body (music/vinyl
+//! keep their transport thirds below the title strip, the note its EDIT).
+//! Locking it (right-click menu) parents it to the desktop's WorkerW layer
+//! behind the icons, where it cannot be dragged; unlocking brings it back to
+//! the bottom of the normal z-order. The WorkerW is found once and cached:
+//! asking Progman to spawn it again on every sync (the old code, once per
+//! card) made Explorer re-lay the desktop and the shortcut icons glitched
+//! or vanished until a click forced a repaint. The place is saved as a share
 //! of its monitor, so it survives restarts and resolution changes. Cards follow the theme palette;
 //! opacity, click-through, scale (70..=150%), shape (rounded/pill/square/round) and accent
 //! (theme/blue/pink/green/amber/violet/mono) are per card.
 use super::*;
-use crate::widgetcfg::{Cfg, DESK_ALL, DeskState, DeskWidget, abs_to_rel, calendar_grid, next_photo, photo_files, rel_to_abs};
+use crate::widgetcfg::{Cfg, DESK_ALL, DeskState, DeskWidget, calendar_grid, next_photo, photo_files, rel_to_abs};
 use winrust_common::pet::{Accessory, Drink, Food, Mood, PetConfig, PetState, Pose, Species};
 
 const CLASS: &str = "WinRustDeskWidget";
+const KEY: u32 = 0x00FF_00FF; // magenta colour key = transparent corners, as the free widgets use
 static WORKERW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 struct Card {
@@ -160,11 +166,48 @@ unsafe fn fill_card(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
-/// Frosted-glass look for the cards: on with the frosted switch, or while any personal
-/// widget switch is on (those widgets are the glass ones by definition).
+/// A rounded-rect outline (the card's border), GDI+ path stroke, inset half
+/// a pixel so it sits on the card edge instead of outside it.
+unsafe fn ring_outline(dc: HDC, r: RECT, rad: i32, c: u32) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath;
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    let mut g: *mut GpGraphics = null_mut();
+    if w <= 2.0 || h <= 2.0 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let (x, y, d) = (r.left as f32 + 0.5, r.top as f32 + 0.5, (rad as f32).min(w).min(h).max(0.0));
+    let (w, h) = (w - 1.0, h - 1.0);
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    if d <= 0.0 {
+        GdipAddPathArc(path, x, y, 1.0, 1.0, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - 1.0, y, 1.0, 1.0, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - 1.0, y + h - 1.0, 1.0, 1.0, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - 1.0, 1.0, 1.0, 90.0, 90.0);
+    } else {
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    }
+    GdipClosePathFigure(path);
+    let mut pen: *mut GpPen = null_mut();
+    if GdipCreatePen1(argb(c), 1.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawPath(g, pen, path);
+        GdipDeletePen(pen);
+    }
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
+/// Frosted-glass look for the cards: only when the owner switched frosted
+/// glass on. Switching a widget on must not force glass on it (owner,
+/// run144: pale washed-out cards) — the default card is a solid rounded
+/// surface in the theme palette, readable on any wallpaper.
 fn glass_on() -> bool {
-    let cfg = crate::personal_ui::cfg();
-    cfg.macos_frosted_glass || cfg.any_widget()
+    crate::personal_ui::cfg().macos_frosted_glass
 }
 
 /// What the cards were built from. Per-card scale/shape/accent ride inside
@@ -214,7 +257,11 @@ pub(crate) unsafe fn sync() {
             (true, None) => create(kind, &c),
             (false, Some(i)) => {
                 let card = CARDS.with_borrow_mut(|v| v.remove(i));
+                let was_parented = !GetParent(card.hwnd).is_null();
                 DestroyWindow(card.hwnd);
+                if was_parented {
+                    refresh_icons(); // the icons repaint now, not on the next click
+                }
             }
             (true, Some(_)) => apply(kind, &st),
             (false, None) => {}
@@ -235,7 +282,7 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
     static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !REGISTERED.swap(true, Relaxed) {
         let class = wide(CLASS);
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: GetModuleHandleW(null()), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
+        RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: GetModuleHandleW(null()), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
     }
     let (w, h) = card_size(kind, c.desk(kind));
     let hwnd = CreateWindowExW(
@@ -262,8 +309,8 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
             wide("EDIT").as_ptr(),
             wide(&note_text()).as_ptr(),
             WS_CHILD | WS_VISIBLE | 0x0004 | 0x0040 | WS_VSCROLL /* ES_MULTILINE | ES_AUTOVSCROLL */,
-            sc(14 * card_pct(c.desk(kind)) / 100),
-            sc(44 * card_pct(c.desk(kind)) / 100),
+            sc(20 * card_pct(c.desk(kind)) / 100),
+            sc(50 * card_pct(c.desk(kind)) / 100),
             sc(w - 28 * card_pct(c.desk(kind)) / 100),
             sc(h - 58 * card_pct(c.desk(kind)) / 100),
             hwnd,
@@ -326,7 +373,7 @@ unsafe fn apply(kind: DeskWidget, st: &DeskState) {
     } else {
         i18n::style::alpha_for_opacity(st.opacity)
     };
-    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    SetLayeredWindowAttributes(hwnd, KEY, alpha, LWA_COLORKEY | LWA_ALPHA); // corners outside the rounded shape are transparent, never stale/black squares
     if kind == DeskWidget::Note {
         if let Some(edit) = CARDS.with_borrow(|v| v.iter().find(|k| k.kind == kind).map(|k| k.edit)) {
             if !edit.is_null() {
@@ -335,7 +382,7 @@ unsafe fn apply(kind: DeskWidget, st: &DeskState) {
                 ShowWindow(edit, if !st.locked && !st.click_through { SW_SHOW } else { SW_HIDE });
                 // the EDIT follows the card's scale, like the painted text under it
                 let pct = card_pct(st);
-                SetWindowPos(edit, null_mut(), sc(14 * pct / 100), sc(44 * pct / 100), (w - sc(28 * pct / 100)).max(1), (h - sc(58 * pct / 100)).max(1), SWP_NOACTIVATE | SWP_NOZORDER);
+                SetWindowPos(edit, null_mut(), sc(20 * pct / 100), sc(50 * pct / 100), (w - sc(28 * pct / 100)).max(1), (h - sc(58 * pct / 100)).max(1), SWP_NOACTIVATE | SWP_NOZORDER);
             }
         }
     }
@@ -359,43 +406,92 @@ fn kind_of(hwnd: HWND) -> Option<DeskWidget> {
     CARDS.with_borrow(|v| v.iter().find(|k| k.hwnd == hwnd).map(|k| k.kind))
 }
 
-/// The desktop window the icons live in front of (the WorkerW behind SHELLDLL_DefView), when
-/// Explorer's desktop is there. Without it (rust-explorer's desktop, no Explorer) there is no
-/// behind-the-icons layer to join and the card stays at the bottom of the normal z-order.
-unsafe fn workerw() -> HWND {
+/// The desktop icon view (SHELLDLL_DefView) and its list, wherever Explorer
+/// put them: child of Progman (Win11 24H2) or of a top-level WorkerW
+/// (classic). Nulls when there is no Explorer desktop.
+unsafe fn defview() -> HWND {
     let progman = FindWindowW(wide("Progman").as_ptr(), null());
-    if progman.is_null() {
-        return null_mut();
+    if !progman.is_null() {
+        let def = FindWindowExW(progman, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
+        if !def.is_null() {
+            return def;
+        }
     }
-    let mut result = 0usize;
-    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 200, &mut result);
-    WORKERW.store(0, Relaxed);
+    static FOUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    FOUND.store(0, Relaxed);
     unsafe extern "system" fn each(hwnd: HWND, _lp: LPARAM) -> i32 {
         let def = FindWindowExW(hwnd, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
         if !def.is_null() {
-            // Only the classic layout has a layer behind the icons: DefView
-            // inside a WorkerW, with the next WorkerW between wallpaper and
-            // icons. Under Progman (Windows 11) that WorkerW is behind
-            // Progman's wallpaper, so parenting there hides the card while
-            // its switch reads on; leave it unparented at the z-order bottom.
-            let mut cls = [0u16; 32];
-            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
-            if crate::widgetcfg::behind_icons_layer(&String::from_utf16_lossy(&cls[..n])) {
-                // the WorkerW right after the one holding the icons is the layer behind them
-                let mut next = FindWindowExW(null_mut(), hwnd, wide("WorkerW").as_ptr(), null());
-                if next.is_null() {
-                    next = hwnd;
-                }
-                if IsWindowVisible(next) != 0 {
-                    WORKERW.store(next as isize, Relaxed);
-                }
-            }
+            FOUND.store(def as isize, Relaxed);
             return 0;
         }
         1
     }
     EnumWindows(Some(each), 0);
-    WORKERW.load(Relaxed) as HWND
+    FOUND.load(Relaxed) as HWND
+}
+
+/// Repaint the desktop icons after a card joins/leaves the layer behind
+/// them, so they are correct at once instead of glitching or disappearing
+/// until the owner clicks the desktop (run144). Invalidate only, no erase:
+/// erasing is what flickers.
+unsafe fn refresh_icons() {
+    let def = defview();
+    if def.is_null() {
+        return;
+    }
+    RedrawWindow(def, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+/// The layer behind the desktop icons, found once and cached while it stays
+/// a live visible window. Asking Progman (0x052C) is what spawns/re-lays
+/// that layer, so it happens only on a cache miss — never once per card
+/// per sync, which was the icon-glitch root cause. Layouts are decided by
+/// `widgetcfg::desktop_layer`: classic next-WorkerW, or the WorkerW child
+/// of Progman on Win11 24H2. No layer (rust-explorer desktop) = null, and
+/// the card stays top-level at the z-order bottom.
+unsafe fn workerw() -> HWND {
+    let cached = WORKERW.load(Relaxed) as HWND;
+    if !cached.is_null() && IsWindow(cached) != 0 && IsWindowVisible(cached) != 0 {
+        return cached;
+    }
+    WORKERW.store(0, Relaxed);
+    let progman = FindWindowW(wide("Progman").as_ptr(), null());
+    if progman.is_null() {
+        return null_mut();
+    }
+    let mut result = 0usize;
+    // 0xD/1 is the documented-in-the-wild spawn request rs-wallpaper uses;
+    // 0/0 on 24H2 does not reliably create the child WorkerW.
+    SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_ABORTIFHUNG, 200, &mut result);
+    let child = FindWindowExW(progman, null_mut(), wide("WorkerW").as_ptr(), null());
+    let def = defview();
+    let host_class = if def.is_null() {
+        String::new()
+    } else {
+        let host = GetParent(def);
+        let mut cls = [0u16; 32];
+        let n = if host.is_null() { 0 } else { GetClassNameW(host, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize };
+        String::from_utf16_lossy(&cls[..n]).to_string()
+    };
+    let layer = match crate::widgetcfg::desktop_layer(&host_class, !child.is_null()) {
+        crate::widgetcfg::DesktopLayer::ProgmanChild => child,
+        crate::widgetcfg::DesktopLayer::Classic => {
+            // the WorkerW right after the one holding the icons
+            let host = GetParent(def);
+            let mut next = FindWindowExW(null_mut(), host, wide("WorkerW").as_ptr(), null());
+            if next.is_null() {
+                next = host;
+            }
+            next
+        }
+        crate::widgetcfg::DesktopLayer::None => null_mut(),
+    };
+    if !layer.is_null() && IsWindowVisible(layer) != 0 {
+        WORKERW.store(layer as isize, Relaxed);
+        return layer;
+    }
+    null_mut()
 }
 
 unsafe fn desktop_parent(hwnd: HWND) -> Option<HWND> {
@@ -403,43 +499,30 @@ unsafe fn desktop_parent(hwnd: HWND) -> Option<HWND> {
     (!p.is_null()).then_some(p)
 }
 
-/// Locked (or click-through) cards go behind the desktop icons; an unlocked card stays a normal
-/// window at the very bottom so it can be dragged and typed in without covering other windows.
+/// Locked (or click-through) cards go behind the desktop icons; an unlocked
+/// card is a normal window at the very bottom so it can be dragged and
+/// typed in without covering other windows. Only a real transition touches
+/// parenting/z-order and refreshes the icons: re-asserting HWND_BOTTOM and
+/// re-asking for the WorkerW on every sync shuffled the desktop layer and
+/// the icons with it.
 unsafe fn send_behind(hwnd: HWND, st: &DeskState) {
-    if st.locked || st.click_through {
-        let w = workerw();
-        if !w.is_null() && GetParent(hwnd) != w {
-            let mut r: RECT = zeroed();
-            GetWindowRect(hwnd, &mut r);
-            let mut pr: RECT = zeroed();
-            GetWindowRect(w, &mut pr);
-            SetParent(hwnd, w);
-            SetWindowPos(hwnd, HWND_BOTTOM, r.left - pr.left, r.top - pr.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-            return;
-        }
-        if !w.is_null() {
-            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-            return;
-        }
-        // no behind-icons layer on this desktop: a card an older layout
-        // parented into the wallpaper WorkerW comes back out, or it stays
-        // created and switched on and never seen
-        if !GetParent(hwnd).is_null() {
-            let mut r: RECT = zeroed();
-            GetWindowRect(hwnd, &mut r);
-            SetParent(hwnd, null_mut());
-            SetWindowPos(hwnd, HWND_BOTTOM, r.left, r.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            return;
-        }
-    } else if !GetParent(hwnd).is_null() {
-        let mut r: RECT = zeroed();
-        GetWindowRect(hwnd, &mut r);
-        SetParent(hwnd, null_mut());
-        SetWindowPos(hwnd, HWND_BOTTOM, r.left, r.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-        return;
+    let want = if st.locked || st.click_through { workerw() } else { null_mut() };
+    if GetParent(hwnd) == want {
+        return; // already in its layer: leave the desktop exactly as it is
     }
-    SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    let mut r: RECT = zeroed();
+    GetWindowRect(hwnd, &mut r);
+    SetParent(hwnd, want);
+    if want.is_null() {
+        SetWindowPos(hwnd, HWND_BOTTOM, r.left, r.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    } else {
+        let mut pr: RECT = zeroed();
+        GetWindowRect(want, &mut pr);
+        SetWindowPos(hwnd, HWND_BOTTOM, r.left - pr.left, r.top - pr.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    refresh_icons();
 }
 
 /// After a drag: the monitor the card ended on and its share of that monitor go back to the file.
@@ -450,8 +533,12 @@ unsafe fn save_place(kind: DeskWidget, hwnd: HWND) {
     let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
     let i = mons.iter().position(|m| cx >= m[0] && cx < m[2] && cy >= m[1] && cy < m[3]).unwrap_or(0);
     let m = mons.get(i).copied().unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]);
-    let (rx, ry) = abs_to_rel(m, (r.right - r.left, r.bottom - r.top), r.left, r.top);
     let mut c = crate::widgets::cfg();
+    // the shared snap choice (free-snap/free-grid, toggled in either card
+    // menu): off by default, so a drag lands exactly where it was dropped
+    let lay = winrust_common::widgetfree::Layout::parse(&c.free_lines.join("\n"));
+    let grid = if lay.snap { lay.grid } else { 0 };
+    let (rx, ry) = crate::widgetcfg::abs_to_rel_snapped(m, (r.right - r.left, r.bottom - r.top), r.left, r.top, grid);
     let st = c.desk_mut(kind);
     (st.monitor, st.rx, st.ry) = (i, rx, ry);
     crate::widgets::save_cfg(&c);
@@ -754,12 +841,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetWindowRect(hwnd, &mut r);
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32 - r.left, (lp >> 16) as i16 as i32 - r.top);
                 if st.locked || pet_hit(hwnd, x, y) { HTCLIENT as LRESULT } else { HTCAPTION as LRESULT }
-            } else if kind == DeskWidget::Note {
-                // the title strip drags the note; the EDIT below it keeps its clicks
+            } else if matches!(kind, DeskWidget::Note | DeskWidget::Music | DeskWidget::Vinyl) {
+                // the title strip drags; below it the EDIT (note) or the
+                // transport thirds (music/vinyl) keep their clicks. The
+                // whole card used to be HTCAPTION, so those clicks were
+                // eaten by the drag and never reached WM_LBUTTONUP.
                 let mut r: RECT = zeroed();
                 GetWindowRect(hwnd, &mut r);
                 let y = (lp >> 16) as i16 as i32;
-                if y - r.top < sc(42 * card_pct(&st) / 100) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT }
+                if y - r.top < sc(48 * card_pct(&st) / 100) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT }
             } else {
                 HTCAPTION as LRESULT // the whole card is its own handle
             }
@@ -791,6 +881,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_EXITSIZEMOVE => {
             save_place(kind, hwnd);
+            // a drag can raise the card over app windows; settle it back
+            // to the desktop bottom once, and repaint the icons it crossed
+            let st = *crate::widgets::cfg().desk(kind);
+            if !st.locked && !st.click_through {
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+            refresh_icons();
             0
         }
         WM_DISPLAYCHANGE => {
@@ -874,6 +971,8 @@ unsafe fn menu(hwnd: HWND, kind: DeskWidget) {
     item(3, t!("Прозрачнее", "More transparent", ja: "もっと透明に", pt: "Mais transparente", zh: "更透明", cs: "Průhlednější", es: "Más transparente", de: "Transparenter", fr: "Plus transparent", tr: "Daha saydam", tw: "更透明", ko: "더 투명하게"), false);
     item(4, t!("Плотнее", "Less transparent", ja: "もっと不透明に", pt: "Menos transparente", zh: "更不透明", cs: "Méně průhledné", es: "Menos transparente", de: "Weniger transparent", fr: "Moins transparent", tr: "Daha az saydam", tw: "更不透明", ko: "덜 투명하게"), false);
     AppendMenuW(m, MF_SEPARATOR, 0, null());
+    let snap_on = winrust_common::widgetfree::Layout::parse(&c.free_lines.join("\n")).snap;
+    item(6, t!("Прилипать к сетке", "Snap to grid when dragging", ja: "ドラッグ時にグリッドへ吸着", pt: "Encaixar na grade ao arrastar", zh: "拖动时对齐网格", cs: "Při tažení přichytit k mřížce", es: "Ajustar a la cuadrícula al arrastrar", de: "Beim Ziehen am Raster einrasten", fr: "Aligner sur la grille en glissant", tr: "Sürüklerken ızgaraya yapış", tw: "拖曳時對齊格線", ko: "드래그 시 격자에 맞추기", id: "Menempel ke kisi saat digeser"), snap_on);
     item(5, t!("Скрыть виджет", "Hide this widget", ja: "ウィジェットを隠す", pt: "Ocultar widget", zh: "隐藏小组件", cs: "Skrýt widget", es: "Ocultar widget", de: "Widget ausblenden", fr: "Masquer le widget", tr: "Widget'ı gizle", tw: "隱藏小工具", ko: "위젯 숨기기"), false);
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
@@ -888,6 +987,13 @@ unsafe fn menu(hwnd: HWND, kind: DeskWidget) {
         return;
     }
     let mut c = crate::widgets::cfg();
+    if id == 6 {
+        let mut lay = winrust_common::widgetfree::Layout::parse(&c.free_lines.join("\n"));
+        lay.snap = !lay.snap;
+        c.free_lines = lay.text().lines().map(str::to_string).collect();
+        crate::widgets::save_cfg(&c);
+        return;
+    }
     let st = c.desk_mut(kind);
     match id {
         1 => st.locked = !st.locked,
@@ -917,7 +1023,7 @@ unsafe fn load_photos(hwnd: HWND, kind: DeskWidget) {
         }
         card.photo_dir = dir.clone();
         card.photos = std::fs::read_dir(&dir)
-            .map(|rd| photo_files(rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned())))
+            .map(|rd| photo_files(rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string())))
             .unwrap_or_default();
         card.photo = 0;
         true
@@ -969,18 +1075,38 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     // A glass widget takes the frosted tint instead and a rounder corner; the layered
     // window's alpha (apply) is what lets the wallpaper through. A chosen accent
     // tints the surface toward itself; the theme accent leaves it as it was.
-    let glass = glass_on();
-    let base = if glass {
+    let cartoon = i18n::style::cartoon_tokens();
+    // cartoon widget cards are solid cream (mockup); frosted glass only
+    // when the user manually turned it on (template default is off)
+    let glass = glass_on() && cartoon.is_none();
+    let acc = if st.accent == 0 { cartoon.map_or(acc, |t| t.paw) } else { acc };
+    let base = if let Some(t) = cartoon {
+        t.surface
+    } else if glass {
         let frost = winrust_common::personal::frosted_glass(crate::personal_ui::cfg().frost_intensity_pct, !style().light(), Some(winrust_common::personal::Rgb::from_colorref(acc)));
         mix(frost.tint.to_colorref(), p.hover, 0.25)
     } else {
-        mix(p.bg, p.hover, 0.55)
+        // solid by default: a lifted theme surface, not pale forced glass
+        mix(p.bg, p.hover, 0.35)
     };
-    // a chosen accent tints the surface by the shared solid-glass amount
+    // a chosen accent tints the surface by the shared solid amount
     let tint = i18n::style::glass_surface(i18n::style::GlassMaterial::Solid, true, p.line, p.text, acc).tint_mix;
     let surface = if st.accent == 0 { base } else { mix(base, acc, tint) };
-    let rad = shape_rad(&st, cr, glass);
+    // transparent margin for a soft shadow; the card itself is inset, so
+    // corners outside the rounded shape show wallpaper, not a square edge
+    let key_brush = CreateSolidBrush(KEY);
+    FillRect(dc, &cr, key_brush);
+    DeleteObject(key_brush);
+    let m = s(6);
+    let cr = RECT { left: cr.left + m, top: cr.top + m, right: cr.right - m, bottom: cr.bottom - m };
+    let rad = cartoon.map_or_else(|| shape_rad(&st, cr, glass), |t| s(t.radius * 2));
+    if st.shape != 2 {
+        let shadow = cartoon.map_or_else(|| mix(p.bg, rgb(0, 0, 0), 0.45), |t| t.shadow);
+        let off = cartoon.map_or(s(3), |t| s(t.shadow_offset));
+        fill_card(dc, RECT { top: cr.top + off, bottom: cr.bottom + off, ..cr }, shadow, rad);
+    }
     fill_card(dc, cr, surface, rad);
+    ring_outline(dc, cr, rad, cartoon.map_or_else(|| mix(surface, p.text, if glass { 0.28 } else { 0.18 }), |t| t.outline));
     if glass {
         // a hairline rim, the way a glass card catches the light; inset past
         // the curve so a pill or round card does not paint it over the edge
@@ -1053,6 +1179,12 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
             let c = crate::widgets::cfg();
             match crate::weather::current() {
                 Some((w, stale)) => {
+                    // vector sun + cloud mark at the right, drawn, no emoji
+                    let (mx, my) = (body.right - s(34), body.top + s(26));
+                    disc(dc, mx - s(10), my - s(8), s(11), rgb(245, 180, 60));
+                    disc(dc, mx - s(6), my + s(6), s(12), mix(p.text, p.bg, 0.3));
+                    disc(dc, mx + s(10), my + s(6), s(10), mix(p.text, p.bg, 0.3));
+                    fill_card(dc, RECT { left: mx - s(18), right: mx + s(20), top: my + s(6), bottom: my + s(16) }, mix(p.text, p.bg, 0.3), s(10));
                     line(dc, &format!("{:.0}°", w.temp), RECT { bottom: body.top + s(52), ..body }, p.text, 40, 600, DT_LEFT);
                     let label = crate::widgetcfg::weather_label(w.code);
                     let sub = if stale {
@@ -1110,6 +1242,15 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
                 crate::Link::Offline => t!("Нет подключения", "Not connected", ja: "未接続", pt: "Sem conexão", zh: "未连接", cs: "Bez připojení", es: "Sin conexión", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線", ko: "연결 안 됨").into(),
             };
             line(dc, &head, RECT { bottom: body.top + s(30), ..body }, p.text, 15, 600, DT_LEFT);
+            // signal bars, vector: filled by strength, dim for the rest
+            if let crate::Link::Wifi(q) | crate::Link::NoInternet(q) = crate::net() {
+                let lit = ((q * 4 + 99) / 100).clamp(0, 4);
+                for i in 0..4 {
+                    let h = s(6 + i * 4);
+                    let x = body.right - s(44) + i * s(11);
+                    fill_card(dc, RECT { left: x, right: x + s(7), top: body.top + s(26) - h, bottom: body.top + s(26) }, if i < lit { acc } else { mix(p.bg, p.text, 0.2) }, s(3));
+                }
+            }
             let rates = network_text();
             let mut parts = rates.split('|');
             let _ = parts.next();
@@ -2414,12 +2555,24 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     let scolding = PET_WATCH.with_borrow(|w| w.scolding());
     crate::pet_roam::note_scolding(scolding);
     let angry_until = if scolding { now + 1 } else { 0 };
-    let pose = winrust_common::pet::pose_at(
-        now,
-        st.asleep,
-        st.needs.energy < 35.0,
-        winrust_common::pet::Reactions { eat_until_ms: eat_until, petted_until_ms: petted_until, play_until_ms: play_until, angry_until_ms: angry_until },
-    );
+    let reactions = winrust_common::pet::Reactions { eat_until_ms: eat_until, petted_until_ms: petted_until, play_until_ms: play_until, angry_until_ms: angry_until };
+    let sleepy = st.needs.energy < 35.0;
+    // the front repertoire: reactions win inside front_act, cycle acts
+    // (groom/look/roll/sniff/beg/shake) ease in/out with the envelope so
+    // the pet never pops between acts
+    let (act, act_progress) = winrust_common::pet::front_act(now, cfg.species, st.asleep, sleepy, reactions);
+    let act_amount = winrust_common::pet::envelope(act_progress, 0.22);
+    use winrust_common::pet::Act;
+    let pose = match act {
+        Act::Sleep => Pose::Sleep,
+        Act::Stretch => Pose::Stretch,
+        Act::Eat => Pose::Eat,
+        Act::Petted => Pose::Petted,
+        Act::Play => Pose::Play,
+        Act::Angry => Pose::Angry,
+        Act::Yawn => Pose::Yawn,
+        Act::Idle | Act::Groom | Act::Roll | Act::Look | Act::Sniff | Act::Beg | Act::Shake => Pose::Idle,
+    };
     let (fr, fg, fb) = cfg.fur.rgb();
     let fur = rgb(fr, fg, fb);
     let ink = PetInk {
@@ -2446,7 +2599,8 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     // play: the ball arcs across and the pet hops after it
     let (mut hop, mut shift) = (0i32, 0i32);
     if pose == Pose::Play {
-        let t = 1.0 - (play_until.saturating_sub(now) as f32 / 3_200.0).clamp(0.0, 1.0);
+        // reaction play counts down its window; cycle play uses progress
+        let t = if now < play_until { 1.0 - (play_until.saturating_sub(now) as f32 / 3_200.0).clamp(0.0, 1.0) } else { act_progress };
         shift = ((t * std::f32::consts::TAU).sin() * s(34) as f32) as i32;
         hop = -((t * std::f32::consts::TAU * 2.0).sin().abs() * s(20) as f32) as i32;
         let bx = cx + ((t * std::f32::consts::TAU).cos() * s(78) as f32) as i32;
@@ -2459,8 +2613,17 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
             seg(dc, bx - s(30), by + s(16), bx - s(44), by + s(8), acc, s(3).max(2));
         }
     }
-    let shake = if pose == Pose::Angry { ((now / 60) % 2) as i32 * s(3) - s(1) } else { 0 };
-    let (px, py) = ((cx + shift + shake) as f32, (ground + hop) as f32);
+    let shake = if pose == Pose::Angry {
+        ((now / 60) % 2) as i32 * s(3) - s(1)
+    } else if act == Act::Shake {
+        (((now as f32 / 55.0).sin() * s(5) as f32) * act_amount) as i32
+    } else if act == Act::Roll {
+        ((act_progress * std::f32::consts::TAU).sin() * s(26) as f32 * act_amount) as i32
+    } else {
+        0
+    };
+    let roll_hop = if act == Act::Roll { -((act_progress * std::f32::consts::PI).sin() * s(14) as f32 * act_amount) as i32 } else { 0 };
+    let (px, py) = ((cx + shift + shake) as f32, (ground + hop + roll_hop) as f32);
 
     // pupils follow the pointer while awake, when the user allows it
     let (mut look_x, mut look_y) = (0.0f32, 0.0f32);
@@ -2490,7 +2653,7 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
         Pose::Stretch => pet_stretch(dc, &ink, cfg.species, px, py, sway, cfg.accessory),
         _ => {
             pet_front(
-                dc, &ink, cfg.species, px, py, pose, st.mood(),
+                dc, &ink, cfg.species, px, py, pose, act, act_amount, st.mood(),
                 winrust_common::pet::blink_amount(now), breath, sway,
                 winrust_common::pet::head_tilt(now), winrust_common::pet::ear_twitch(now),
                 (look_x, look_y), st.needs.cleanliness < 35.0, cfg.accessory, now,
@@ -2703,16 +2866,28 @@ impl PetInk {
 
 /// The sitting pet from the front (idle and its reactions).
 #[allow(clippy::too_many_arguments)]
-unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, pose: Pose, mood: Mood, blink: f32, breath: f32, sway: f32, tilt: f32, twitch: f32, look: (f32, f32), dirty: bool, accessory: Accessory, now: u64) {
+unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, pose: Pose, act: winrust_common::pet::Act, amount: f32, mood: Mood, blink: f32, breath: f32, sway: f32, tilt: f32, twitch: f32, look: (f32, f32), dirty: bool, accessory: Accessory, now: u64) {
     let k = ink.k;
     let x = |v: f32| px + v * k;
     let y = |v: f32| py - v * k; // v = height above the ground
     let p = |dx: f32, up: f32| (x(dx), y(up));
     let cat = species == Species::Cat;
     let angry = pose == Pose::Angry;
+    use winrust_common::pet::Act;
     let eat_bob = if pose == Pose::Eat { 7.0 + (now as f32 / 150.0).sin() * 3.5 } else { 0.0 };
-    let hy = 104.0 + breath * 1.5 - eat_bob; // head centre height
-    let fx = tilt * 4.0; // the face shifts with the idle head tilt
+    // act modifiers, all scaled by the envelope amount (causal in/out):
+    // sniff dips the head, groom tilts it toward the raised paw, look
+    // turns the face aside, beg lifts it, roll leans the whole face over
+    let sniff_dip = if act == Act::Sniff { amount * (9.0 + (now as f32 / 180.0).sin() * 3.0) } else { 0.0 };
+    let hy = 104.0 + breath * 1.5 - eat_bob - sniff_dip + if act == Act::Beg { amount * 4.0 } else { 0.0 };
+    let fx = tilt * 4.0 + match act {
+        Act::Groom => amount * 7.0,
+        Act::Look => amount * 11.0,
+        Act::Roll => amount * 6.0,
+        Act::Shake => amount * (now as f32 / 55.0).sin() * 3.0,
+        _ => 0.0,
+    };
+    let look = if act == Act::Look { (amount, look.1) } else { look };
 
     // tail first, behind the body: the cat's curves out beside the
     // haunch and up, tip clear of the paws (a tail wrapped round the
@@ -2764,8 +2939,19 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
         for dx in [-4.0f32, 0.0, 4.0] {
             tube(dc, &[p(side * 43.0 + dx, 9.0), p(side * 43.0 + dx, 4.5)], ink.line, ink.w(1.4));
         }
-        let paw_up = if pose == Pose::Play { 20.0 } else { 6.0 };
-        let paw_x = side * if pose == Pose::Play { 17.0 } else { 11.0 };
+        // play bats with both paws; groom raises the right paw to the
+        // cheek; beg lifts both paws to the chest; roll waves them up
+        let (paw_up, paw_x) = if pose == Pose::Play {
+            (20.0, side * 17.0)
+        } else if act == Act::Groom && side > 0.0 {
+            (6.0 + amount * 62.0, side * (11.0 + amount * 13.0))
+        } else if act == Act::Beg {
+            (6.0 + amount * 38.0, side * (11.0 + amount * 3.0))
+        } else if act == Act::Roll {
+            (6.0 + amount * 26.0, side * (11.0 + amount * 8.0))
+        } else {
+            (6.0, side * 11.0)
+        };
         tube(dc, &[p(side * 11.0, 50.0), p(paw_x, paw_up + 4.0)], ink.fur, ink.w(15.0));
         tube(dc, &[p(paw_x - 7.5, paw_up + 26.0), p(paw_x - 7.5, paw_up + 6.0)], ink.line, ink.w(1.8));
         tube(dc, &[p(paw_x + 7.5, paw_up + 26.0), p(paw_x + 7.5, paw_up + 6.0)], ink.line, ink.w(1.8));
@@ -2817,7 +3003,7 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
     // eyes: the cat's are almond with an amber iris and a vertical pupil,
     // the dog's round and dark with a brow dot; the lid travels with the
     // eased blink, shut in a happy arc while petted
-    let shut = pose == Pose::Petted || pose == Pose::Yawn;
+    let shut = pose == Pose::Petted || pose == Pose::Yawn || (act == Act::Groom && amount > 0.55);
     for side in [-1.0f32, 1.0] {
         let ex = fx + side * if cat { 16.0 } else { 15.0 };
         let ey = hy + if cat { 3.0 } else { 6.0 };

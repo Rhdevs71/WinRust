@@ -172,8 +172,8 @@ pub struct Free {
 impl Free {
     pub fn new(id: u32, kind: Kind) -> Free {
         Free {
-            id, kind, clock: ClockStyle::AnalogClassic, on: true, locked: true,
-            click_through: false, monitor: 0, rx: 1000, ry: 40, scale: 100,
+            id, kind, clock: ClockStyle::AnalogClassic, on: true, locked: false, // draggable at once; lock is a choice, not a trap behind the icons
+            click_through: false, monitor: 0, rx: 960, ry: 40, scale: 100,
             rotation: 0, opacity: 92, shape: 0, accent: 0, z: 0, photo_mins: 0, text: String::new(),
         }
     }
@@ -318,7 +318,10 @@ impl Layout {
     }
 
     pub fn text(&self) -> String {
-        let mut s = format!("free-snap={}\nfree-grid={}\n", self.snap as u8, self.grid.clamp(5, 100));
+        // free-arrange=2 marks that locked= in the lines below is a choice.
+        // Older arrangements wrote locked=1 by default for every widget, and
+        // behind the desktop icons neither drag nor menu could reach them.
+        let mut s = format!("free-arrange=2\nfree-snap={}\nfree-grid={}\n", self.snap as u8, self.grid.clamp(5, 100));
         for w in &self.widgets {
             s += &format!(
                 "free={}\t{}\t{}\t{},{},{},{},{},{},{},{},{},{}\t{}\n",
@@ -347,9 +350,11 @@ impl Layout {
     /// enforced. A line that is not a widget at all is skipped, never fatal.
     pub fn parse(s: &str) -> Layout {
         let mut l = Layout::default();
+        let mut arrange_v2 = false;
         for line in s.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
+                "free-arrange" => arrange_v2 = v.trim() == "2",
                 "free-snap" => l.snap = v.trim() == "1",
                 "free-grid" => l.grid = v.trim().parse().map_or(l.grid, |n: i32| n.clamp(5, 100)),
                 "free" => {
@@ -406,7 +411,64 @@ impl Layout {
                 _ => {}
             }
         }
+        if !arrange_v2 {
+            // one-time migration, see text(): old defaults unlock once,
+            // a lock chosen after the marker is respected
+            for w in &mut l.widgets {
+                w.locked = false;
+            }
+        }
         l
+    }
+}
+
+/// Sample content for a desk card's Settings preview (the twenty desk
+/// cards plus the pet, by their personal.txt names): (headline, sub-line),
+/// language-neutral numbers and place names only, so a preview never shows
+/// a blank or invented-looking card; live data replaces it when it exists.
+/// Canonical copy: Settings and topbar both read this, never a duplicate.
+pub fn desk_preview_sample(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "clock" => ("09:41", "23.12.2026"),
+        "calendar" => ("23", "December 2026"),
+        "weather" => ("28\u{b0}", "Clear \u{b7} Jakarta"),
+        "note" => ("Buy coffee", "Call at 15:00"),
+        "system" => ("CPU 18%", "RAM 46%"),
+        "photo" => ("Photos", "Your folder, changing"),
+        "agenda" => ("15:00  Call", "18:30  Gym"),
+        "network" => ("\u{2193} 12.4 MB/s", "\u{2191} 1.2 MB/s \u{b7} Wi-Fi 86%"),
+        "analog-clock" => ("09:41", "Analog"),
+        "disk" => ("C: 62%", "180 GB free of 476 GB"),
+        "music" => ("Song title", "Artist"),
+        "countdown" => ("9 days", "New year \u{b7} 2027-01-01"),
+        "sun-moon" => ("Sunrise 05:42", "Sunset 18:04"),
+        "vinyl" => ("Song title", "Artist \u{b7} 1:23 / 3:45"),
+        "orbit" => ("CPU 18%", "RAM 46%"),
+        "polaroid" => ("Photos", "Your folder, changing"),
+        "plant" => ("Day 12", "Growing"),
+        "aquarium" => ("5 fish", "Bubbles rising"),
+        "rocket" => ("9 days", "To launch"),
+        "living-weather" => ("28\u{b0}", "Clear sky, moving"),
+        _ => ("Happy", "Fed \u{b7} rested \u{b7} clean"), // the pet card
+    }
+}
+
+/// Sample content for a Settings preview with no live data yet:
+/// (headline, sub-line), language-neutral, never a blank card.
+pub fn preview_sample(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::Clock => ("09:41", "23.12.2026"),
+        Kind::Calendar => ("23", "December 2026"),
+        Kind::Weather => ("28\u{b0}", "Clear \u{b7} Jakarta"),
+        Kind::Note => ("Buy coffee", "Call at 15:00"),
+        Kind::System => ("CPU 18%", "RAM 46%"),
+        Kind::Disk => ("C: 62%", "180 GB free of 476 GB"),
+        Kind::Network => ("\u{2193} 12.4 MB/s", "\u{2191} 1.2 MB/s \u{b7} Wi-Fi 86%"),
+        Kind::Music => ("Song title", "Artist"),
+        Kind::Lyrics => ("Sing along", "Line by line"),
+        Kind::Photo => ("Photos", "Your folder, changing"),
+        Kind::Agenda => ("15:00  Call", "18:30  Gym"),
+        Kind::Countdown => ("9 days", "New year \u{b7} 2027-01-01"),
     }
 }
 
@@ -714,6 +776,16 @@ mod tests {
         assert_eq!((w.scale, w.rotation, w.opacity, w.shape), (300, 45, 20, 3));
         assert_eq!((w.accent, w.z, w.text.as_str()), (0, 7, "hello")); // bad hex: theme accent, never a panic
         assert_eq!(Layout::parse("").widgets.len(), 0);
+        // pre-arrange-v2 locked=1 was the default: unlocks once...
+        assert!(!l.widgets[0].locked);
+        // ...and a lock written with the marker is respected
+        let locked = Layout::parse("free-arrange=2\nfree=1\tcalendar\tanalog\t1,1,0,0,960,170,100,0,92,0\t\n");
+        assert!(locked.widgets[0].locked);
+        assert!(!Free::new(9, Kind::Calendar).locked);
+        for k in KINDS {
+            let (a, b) = preview_sample(k);
+            assert!(!a.is_empty() && !b.is_empty(), "{} preview", k.name());
+        }
     }
 
     #[test]

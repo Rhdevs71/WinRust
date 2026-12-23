@@ -393,6 +393,8 @@ plugin-launcher autoupdate               (проверить обновлени�
 
 Код распространяется по выбору пользователя на условиях [MIT](LICENSE-MIT) или [Apache-2.0](LICENSE-APACHE).
 
+Поведение острова вдохновлено Tepi от odlaver (MIT) только как образец поведения; код и ресурсы Tepi не включены. Данные городов — [GeoNames](https://www.geonames.org/), лицензия CC BY 4.0.
+
 ---
 
 <p align="center">

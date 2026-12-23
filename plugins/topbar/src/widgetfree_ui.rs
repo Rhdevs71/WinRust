@@ -2,8 +2,11 @@
 //! `winrust_common::widgetfree::Layout`. One window per switched-on widget,
 //! placed anywhere on any monitor (permille place, per-monitor index), at
 //! its own scale, tilt, shape, accent, opacity and stacking order. A locked
-//! widget is parented to the desktop's WorkerW behind the icons and cannot
-//! be dragged; an unlocked one drags by its card and saves its place back
+//! widget is parented to the desktop's WorkerW layer behind the icons and
+//! cannot be dragged; an unlocked one (the default) drags by its whole card
+//! and saves its place back. The WorkerW is cached: re-asking Progman to
+//! spawn it on every sync made the desktop icons glitch/vanish until a
+//! click forced DefView to repaint (owner, run144).
 //! into the same `free=` lines of topbar-widgets.txt it was read from.
 //!
 //! Cost rule: a widget that is off has no window and no timer; a still
@@ -81,7 +84,11 @@ pub(crate) unsafe fn sync() {
         gone
     });
     for hwnd in gone {
+        let was_parented = !GetParent(hwnd).is_null();
         DestroyWindow(hwnd);
+        if was_parented {
+            refresh_icons();
+        }
     }
     // paint order is stacking order: each window goes in front of the one
     // before it in its own layer (behind the icons, or at the desktop's
@@ -142,7 +149,7 @@ unsafe fn create(w: &Free) -> Option<HWND> {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
     if !REGISTERED.swap(true, Relaxed) {
         let class = wide(CLASS);
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: GetModuleHandleW(null()), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
+        RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: GetModuleHandleW(null()), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
     }
     let (bw, bh) = rotated_bounds(w.px_size().0, w.px_size().1, w.rotation);
     let hwnd = CreateWindowExW(
@@ -167,40 +174,82 @@ unsafe fn create(w: &Free) -> Option<HWND> {
     Some(hwnd)
 }
 
-/// The desktop window behind the icons (the WorkerW after the one holding
-/// SHELLDLL_DefView), when Explorer's desktop is there. Without it a locked
-/// widget stays at the bottom of the normal z-order instead.
-unsafe fn workerw() -> HWND {
+/// The desktop icon view (SHELLDLL_DefView), wherever Explorer put it.
+unsafe fn defview() -> HWND {
     let progman = FindWindowW(wide("Progman").as_ptr(), null());
-    if progman.is_null() {
-        return null_mut();
+    if !progman.is_null() {
+        let def = FindWindowExW(progman, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
+        if !def.is_null() {
+            return def;
+        }
     }
-    let mut result = 0usize;
-    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 200, &mut result);
-    WORKERW.store(0, Relaxed);
+    static FOUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    FOUND.store(0, Relaxed);
     unsafe extern "system" fn each(hwnd: HWND, _lp: LPARAM) -> i32 {
         let def = FindWindowExW(hwnd, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
         if !def.is_null() {
-            // classic layout only (see widgetcfg::behind_icons_layer): under
-            // Progman the spawned WorkerW is behind the wallpaper, and a
-            // widget parented there is switched on and never seen
-            let mut cls = [0u16; 32];
-            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
-            if crate::widgetcfg::behind_icons_layer(&String::from_utf16_lossy(&cls[..n])) {
-                let mut next = FindWindowExW(null_mut(), hwnd, wide("WorkerW").as_ptr(), null());
-                if next.is_null() {
-                    next = hwnd;
-                }
-                if IsWindowVisible(next) != 0 {
-                    WORKERW.store(next as isize, Relaxed);
-                }
-            }
+            FOUND.store(def as isize, Relaxed);
             return 0;
         }
         1
     }
     EnumWindows(Some(each), 0);
-    WORKERW.load(Relaxed) as HWND
+    FOUND.load(Relaxed) as HWND
+}
+
+/// Repaint the desktop icons after a widget joins/leaves the layer behind
+/// them: correct at once, no click needed, invalidate-only so no flicker.
+unsafe fn refresh_icons() {
+    let def = defview();
+    if !def.is_null() {
+        RedrawWindow(def, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+}
+
+/// The layer behind the icons, found once and cached while live+visible;
+/// Progman is asked to spawn it (0x052C, 0xD/1) only on a cache miss.
+/// Layout decision is `widgetcfg::desktop_layer` (classic next-WorkerW or
+/// the Win11 24H2 WorkerW child of Progman); no layer = null and the
+/// widget stays top-level at the z-order bottom.
+unsafe fn workerw() -> HWND {
+    let cached = WORKERW.load(Relaxed) as HWND;
+    if !cached.is_null() && IsWindow(cached) != 0 && IsWindowVisible(cached) != 0 {
+        return cached;
+    }
+    WORKERW.store(0, Relaxed);
+    let progman = FindWindowW(wide("Progman").as_ptr(), null());
+    if progman.is_null() {
+        return null_mut();
+    }
+    let mut result = 0usize;
+    SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_ABORTIFHUNG, 200, &mut result);
+    let child = FindWindowExW(progman, null_mut(), wide("WorkerW").as_ptr(), null());
+    let def = defview();
+    let host_class = if def.is_null() {
+        String::new()
+    } else {
+        let host = GetParent(def);
+        let mut cls = [0u16; 32];
+        let n = if host.is_null() { 0 } else { GetClassNameW(host, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize };
+        String::from_utf16_lossy(&cls[..n]).to_string()
+    };
+    let layer = match crate::widgetcfg::desktop_layer(&host_class, !child.is_null()) {
+        crate::widgetcfg::DesktopLayer::ProgmanChild => child,
+        crate::widgetcfg::DesktopLayer::Classic => {
+            let host = GetParent(def);
+            let mut next = FindWindowExW(null_mut(), host, wide("WorkerW").as_ptr(), null());
+            if next.is_null() {
+                next = host;
+            }
+            next
+        }
+        crate::widgetcfg::DesktopLayer::None => null_mut(),
+    };
+    if !layer.is_null() && IsWindowVisible(layer) != 0 {
+        WORKERW.store(layer as isize, Relaxed);
+        return layer;
+    }
+    null_mut()
 }
 
 /// Size, place, layer, opacity, click-through and timer from the model.
@@ -214,7 +263,8 @@ unsafe fn apply(w: &Free, hwnd: HWND, after: HWND) {
     // locked (or click-through) goes behind the icons; unlocked is a normal
     // window at the desktop's bottom so it can be dragged
     let parent = if w.locked || w.click_through { workerw() } else { null_mut() };
-    if GetParent(hwnd) != parent {
+    let reparented = GetParent(hwnd) != parent;
+    if reparented {
         SetParent(hwnd, parent);
     }
     let (x, y) = if parent.is_null() {
@@ -254,11 +304,14 @@ unsafe fn apply(w: &Free, hwnd: HWND, after: HWND) {
     if IsWindowVisible(hwnd) == 0 {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
+    if reparented {
+        refresh_icons(); // icons repaint now, not on the next desktop click
+    }
     InvalidateRect(hwnd, null(), 0);
 }
 
 fn accent_of(w: &Free) -> u32 {
-    if w.accent == 0 { pal().accent } else { rgb((w.accent >> 16) as u8, (w.accent >> 8) as u8, w.accent as u8) }
+    if w.accent == 0 { winrust_common::style::cartoon_tokens().map_or(pal().accent, |t| t.paw) } else { rgb((w.accent >> 16) as u8, (w.accent >> 8) as u8, w.accent as u8) }
 }
 
 fn widget_of(hwnd: HWND) -> Option<Free> {
@@ -346,23 +399,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 HTTRANSPARENT as LRESULT
             } else if w.locked {
                 HTCLIENT as LRESULT // locked: no drag, the menu still works
-            } else if matches!(w.kind, Kind::Music | Kind::Photo | Kind::Note) {
-                // the title strip drags; the rest takes the click (transport
-                // thirds on music, next picture on photo)
+            } else if w.kind == Kind::Music {
+                // the whole card drags except the bottom transport strip,
+                // whose thirds keep their clicks (prev / play / next)
                 let mut r: RECT = zeroed();
                 GetWindowRect(hwnd, &mut r);
                 let y = (lp >> 16) as i16 as i32;
                 PAINT_PCT.with(|p| p.set(w.scale as i32));
-                if y - r.top < s(42) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT }
+                if y > r.bottom - s(44) { HTCLIENT as LRESULT } else { HTCAPTION as LRESULT }
             } else {
-                HTCAPTION as LRESULT // the whole card is its own handle
+                // every other kind drags by its whole card, photo and note
+                // included: double-click is next-picture / edit-note, so
+                // arranging never fights the card's own action
+                HTCAPTION as LRESULT
             }
         }
         WM_LBUTTONUP => {
-            if w.kind == Kind::Note && !w.click_through {
-                // a click on the note opens its editor, locked or not: the
-                // words are the point of the card, and editing must not
-                // need an unlock-drag-relock round trip first
+            if w.kind == Kind::Note && w.locked && !w.click_through {
+                // locked behind the icons a click still edits; unlocked the
+                // card drags and double-click (or the menu) edits instead
                 edit_note(hwnd, &w);
                 return 0;
             }
@@ -394,12 +449,37 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             0
         }
+        WM_LBUTTONDBLCLK => {
+            if !w.click_through {
+                match w.kind {
+                    Kind::Note => edit_note(hwnd, &w),
+                    Kind::Photo => {
+                        let changed = WINS.with_borrow_mut(|v| match v.iter_mut().find(|win| win.id == w.id) {
+                            Some(win) if win.photos.len() > 1 => {
+                                win.photo = (win.photo + 1) % win.photos.len();
+                                true
+                            }
+                            _ => false,
+                        });
+                        if changed {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
         WM_RBUTTONUP => {
             menu(hwnd, &w);
             0
         }
         WM_EXITSIZEMOVE => {
             save_place(hwnd);
+            if !w.locked && !w.click_through {
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+            refresh_icons();
             0
         }
         WM_DISPLAYCHANGE => {
@@ -436,6 +516,7 @@ unsafe fn menu(hwnd: HWND, w: &Free) {
     item(6, t!("Выше остальных", "Bring forward", ja: "前面へ", pt: "Trazer para a frente", zh: "移到前面", cs: "Přesunout dopředu", es: "Traer al frente", de: "Nach vorne", fr: "Mettre devant", tr: "Öne getir", tw: "移到前面", ko: "앞으로 가져오기"), false);
     item(7, t!("Ниже остальных", "Send back", ja: "背面へ", pt: "Enviar para trás", zh: "移到后面", cs: "Přesunout dozadu", es: "Enviar atrás", de: "Nach hinten", fr: "Mettre derrière", tr: "Arkaya gönder", tw: "移到後面", ko: "뒤로 보내기"), false);
     AppendMenuW(m, MF_SEPARATOR, 0, null());
+    item(9, t!("Прилипать к сетке", "Snap to grid when dragging", ja: "ドラッグ時にグリッドへ吸着", pt: "Encaixar na grade ao arrastar", zh: "拖动时对齐网格", cs: "Při tažení přichytit k mřížce", es: "Ajustar a la cuadrícula al arrastrar", de: "Beim Ziehen am Raster einrasten", fr: "Aligner sur la grille en glissant", tr: "Sürüklerken ızgaraya yapış", tw: "拖曳時對齊格線", ko: "드래그 시 격자에 맞추기", id: "Menempel ke kisi saat digeser"), layout().snap);
     item(5, t!("Скрыть виджет", "Hide this widget", ja: "ウィジェットを隠す", pt: "Ocultar widget", zh: "隐藏小组件", cs: "Skrýt widget", es: "Ocultar widget", de: "Widget ausblenden", fr: "Masquer le widget", tr: "Widget'ı gizle", tw: "隱藏小工具", ko: "위젯 숨기기"), false);
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
@@ -450,6 +531,11 @@ unsafe fn menu(hwnd: HWND, w: &Free) {
         return;
     }
     let mut lay = layout();
+    if id == 9 {
+        lay.snap = !lay.snap;
+        save(&lay);
+        return;
+    }
     let Some(widget) = lay.widgets.iter_mut().find(|x| x.id == w.id) else { return };
     match id {
         1 => widget.locked = !widget.locked,
@@ -798,7 +884,7 @@ unsafe fn load_photos(w: &Free, hwnd: HWND) {
         }
         win.photo_dir = dir.clone();
         win.photos = std::fs::read_dir(&dir)
-            .map(|rd| photo_files(rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned())))
+            .map(|rd| photo_files(rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string())))
             .unwrap_or_default();
         win.photo = 0;
         true
@@ -1114,9 +1200,17 @@ unsafe fn paint_card(dc: HDC, cr: RECT, w: &Free) {
     let tokens = glass_tokens();
     let material = if tokens.enabled { GlassMaterial::Glass } else { GlassMaterial::Solid };
     let surf = glass_surface(material, w.accent != 0, p.line, p.text, acc);
-    let base = if tokens.enabled { mix(tokens.tint, p.hover, 0.25) } else { mix(p.bg, p.hover, 0.55) };
-    let surface = mix(base, acc, surf.tint_mix);
+    // solid rounded card by default; glass only when the glass tokens are
+    // actually on (the owner's chosen look), never forced by the widget
+    let cartoon = winrust_common::style::cartoon_tokens();
+    let base = if tokens.enabled { mix(tokens.tint, p.hover, 0.25) } else { mix(p.bg, p.hover, 0.35) };
+    let surface = cartoon.map_or(mix(base, acc, surf.tint_mix), |t| t.surface);
+    let m = s(6);
+    let cr = RECT { left: cr.left + m, top: cr.top + m, right: cr.right - m, bottom: cr.bottom - m };
     let rad = shape_rad(w, cr);
+    if w.shape != 2 {
+        fill_shape(dc, RECT { top: cr.top + s(3), bottom: cr.bottom + s(3), ..cr }, mix(p.bg, rgb(0, 0, 0), 0.45), rad);
+    }
     // clip to the shape so a photo or a bar never paints square corners
     let clip = if rad <= 0 {
         CreateRectRgn(cr.left, cr.top, cr.right, cr.bottom)
@@ -1142,12 +1236,14 @@ unsafe fn paint_card(dc: HDC, cr: RECT, w: &Free) {
     paint_kind(dc, body, w, acc, surface);
     SelectClipRgn(dc, null_mut());
     DeleteObject(clip);
-    // the shape's own outline, in the glass tokens' border colour
-    if surf.border != surface {
+    // the shape's own outline: always a hairline so the card edge reads on
+    // any wallpaper, glass border colour when glass, lifted surface else
+    let border = cartoon.map_or(if tokens.enabled { surf.border } else { mix(surface, p.text, 0.18) }, |t| t.outline);
+    if border != surface {
         if w.shape == 3 {
-            ring(dc, (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2, (cr.right - cr.left).min(cr.bottom - cr.top) / 2 - 1, surf.border, 1);
+            ring(dc, (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2, (cr.right - cr.left).min(cr.bottom - cr.top) / 2 - 1, border, 1);
         } else {
-            ring_outline(dc, cr, rad, surf.border);
+            ring_outline(dc, cr, rad, border);
         }
     }
 }
@@ -1795,7 +1891,30 @@ unsafe fn paint_lyrics_card(dc: HDC, body: RECT, w: &Free, acc: u32) {
         Some(m) => (m.title.clone(), media_pos(m).max(0) as u32),
         None => (String::new(), 0),
     };
-    let view = lrc.at(pos);
+    // live lyrics window model: word sweep over the same local .lrc,
+    // fixed shape (layout from config, never from line length)
+    // translation row: a sibling "<name>.id.lrc" (or .translation.lrc)
+    // beside the lyrics file, when the user keeps one; never fetched
+    let translation = if text.to_lowercase().ends_with(".lrc") {
+        let stem = &text[..text.len() - 4];
+        [format!("{stem}.id.lrc"), format!("{stem}.translation.lrc")]
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())
+            .map(|t| Lrc::parse(&t))
+    } else {
+        None
+    };
+    let source = crate::lyrics_window::from_lrc(&lrc, translation.as_ref());
+    let frame = crate::lyrics_window::frame_at(&source, pos);
+    use winrust_common::live_wallpaper::LyricView;
+    let view = match frame.state {
+        crate::lyrics_window::FrameState::Empty => LyricView::None,
+        crate::lyrics_window::FrameState::Plain => LyricView::Plain(&source.plain),
+        crate::lyrics_window::FrameState::BeforeFirst => LyricView::BeforeFirst { next: &frame.current, starts_in_ms: frame.starts_in_ms },
+        // the translation sits under the line (the next-line slot);
+        // without one the next line shows, as before
+        _ => LyricView::Line { index: frame.index.unwrap_or(0), current: &frame.current, next: frame.translation.as_deref().or(frame.next.as_deref()), progress: frame.sweep_frac },
+    };
     crate::lyricwall::paint_lyrics(dc, body, &view, &title, acc);
 }
 

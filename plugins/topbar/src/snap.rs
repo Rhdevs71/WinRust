@@ -230,6 +230,13 @@ pub(super) unsafe fn win_arrow(key: usize, shift: bool) {
     windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(ctx);
 }
 
+/// Settings' tiling-zones choice (personal.txt); absent = halves.
+fn tiling_thirds() -> bool {
+    i18n::style::data_file("personal.txt")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|t| t.lines().any(|l| l.trim().eq_ignore_ascii_case("tiling-zones=thirds")))
+}
+
 unsafe fn arrow(key: usize, shift: bool) {
     use crate::winkeys::{Arrow, State, Step, neighbour, slot_rect, state_of};
     let Some(key) = [Arrow::Left, Arrow::Right, Arrow::Up, Arrow::Down].get(key).copied() else { return };
@@ -254,6 +261,22 @@ unsafe fn arrow(key: usize, shift: bool) {
             State::Snapped(s) => place_frame(w, slot_rect(s, next)),
             State::Normal => place_frame(w, crate::winkeys::move_to(arr(frame(w)), work, next)),
         }
+        return;
+    }
+    // Tepi tiling zones: with tiling-zones=thirds (Settings), repeated
+    // Win+Left/Right walks the column half -> third -> two-thirds via
+    // the shared tiling model instead of restoring; default halves keep
+    // the exact winkeys behaviour below.
+    if sizable && matches!(key, Arrow::Left | Arrow::Right) && tiling_thirds() {
+        use winrust_common::{personal::Rect, tiling};
+        let fr = arr(frame(w));
+        let work_r = Rect::new(work[0], work[1], work[2] - work[0], work[3] - work[1]);
+        let cur = tiling::zone_of(Rect::new(fr[0], fr[1], fr[2] - fr[0], fr[3] - fr[1]), work_r, 0, 16 * dpi / 96);
+        if state == State::Normal {
+            remember(w);
+        }
+        let z = tiling::zone_rect(work_r, tiling::cycle_column(cur, key == Arrow::Right), 0);
+        place_frame(w, [z.x, z.y, z.x + z.w, z.y + z.h]);
         return;
     }
     match crate::winkeys::step(state, key) {

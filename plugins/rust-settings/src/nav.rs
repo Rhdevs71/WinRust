@@ -81,6 +81,9 @@ pub(super) struct SearchHit {
 /// Search results, one per page a click would open (a sub-page hit opens its
 /// parent, so two hits landing on the same page collapse to the better one).
 pub(super) fn search_hits(query: &str, titles: &[String], history: &PageHistory) -> Vec<SearchHit> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
     let mut seen: Vec<usize> = Vec::new();
     let mut out = Vec::new();
     for hit in sn::search(query, 64) {
@@ -96,6 +99,35 @@ pub(super) fn search_hits(query: &str, titles: &[String], history: &PageHistory)
         };
         let fav = history.is_favorite(hit.page) || sn::legacy_page(page).is_some_and(|id| history.is_favorite(id));
         out.push(SearchHit { page, title: hit.label, sub, fav });
+    }
+    // Tepi help guide: everyday words ("azan", "kucing di layar") find
+    // the feature and open the page that controls it. Guide hits rank
+    // after exact page hits and never duplicate a page already shown.
+    for hit in winrust_common::help_guide::search(query, 8) {
+        use winrust_common::help_guide::Target as T;
+        let slug = match hit.feature.route {
+            T::Settings(slug) => slug,
+            T::Wallpaper => "wallpaper",
+            T::Island | T::IslandTab(_) | T::Dock | T::Bar | T::Desktop | T::Start | T::Tray => "personalization",
+            T::None => continue,
+        };
+        let Some(info) = sn::PAGES.iter().find(|p| p.slug == slug) else { continue };
+        let Some(page) = legacy_of(info.id) else { continue };
+        if seen.contains(&page) {
+            continue;
+        }
+        seen.push(page);
+        let title = if winrust_common::lang!() == winrust_common::Lang::Id {
+            hit.feature.title_id
+        } else {
+            hit.feature.title_en
+        };
+        let sub = if winrust_common::lang!() == winrust_common::Lang::Id {
+            hit.feature.summary_id
+        } else {
+            hit.feature.summary_en
+        };
+        out.push(SearchHit { page, title: title.into(), sub: sub.into(), fav: false });
     }
     out
 }
@@ -113,8 +145,21 @@ pub(super) fn rebuild_search(a: &mut App) {
 pub(super) const SIDE_W: i32 = 232;
 pub(super) const SIDE_ROW: i32 = 34;
 pub(super) const SIDE_HEAD: i32 = 28;
-/// Where the sidebar lines start, below the search box.
-pub(super) const SIDE_TOP: i32 = 76;
+/// The search box's reserved band at the top of the sidebar (logical px):
+/// its top inset, its height, and the clear gap under it. The sidebar
+/// lines' scroll viewport starts below the whole band, so a scrolled row
+/// can never slide under (or be half-covered by) the search box.
+pub(super) const SEARCH_TOP: i32 = 16;
+pub(super) const SEARCH_H: i32 = 40;
+pub(super) const SEARCH_GAP: i32 = 20;
+/// Where the sidebar lines start: below the reserved search band.
+pub(super) const SIDE_TOP: i32 = SEARCH_TOP + SEARCH_H + SEARCH_GAP;
+
+/// The top of the sidebar scroll viewport (device px): the first pixel a
+/// sidebar line may paint or take a click on.
+pub(super) fn side_viewport_top(dpi: i32) -> i32 {
+    SIDE_TOP * dpi / 96
+}
 
 /// The sidebar's width for a client width: full size, narrower in a small
 /// window so the content keeps room to work in.
@@ -127,8 +172,8 @@ pub(super) fn side_width(cw: i32, dpi: i32) -> i32 {
 /// The global search box at the top of the sidebar, and the text field in it.
 pub(super) fn search_rect(cw: i32, dpi: i32) -> (RECT, RECT) {
     let p = |v: i32| v * dpi / 96;
-    let r = RECT { left: p(12), top: p(16), right: side_width(cw, dpi) - p(12), bottom: p(56) };
-    (r, RECT { left: r.left + p(34), top: p(26), right: r.right - p(8), bottom: p(48) })
+    let r = RECT { left: p(12), top: p(SEARCH_TOP), right: side_width(cw, dpi) - p(12), bottom: p(SEARCH_TOP + SEARCH_H) };
+    (r, RECT { left: r.left + p(34), top: p(SEARCH_TOP + 10), right: r.right - p(8), bottom: p(SEARCH_TOP + SEARCH_H - 8) })
 }
 
 /// The rectangle of every sidebar line, not scrolled.
@@ -180,7 +225,9 @@ pub(super) fn side_rect(items: &[SideItem], cw: i32, dpi: i32, i: usize) -> Opti
 
 /// The sidebar line under the pointer, if it is a page line.
 pub(super) fn side_at(a: &App, cw: i32, x: i32, y: i32) -> Option<usize> {
-    if x < 0 || x >= side_width(cw, a.dpi) {
+    // the reserved search band is not part of the scroll viewport: a click
+    // or hover there never lands on a row scrolled up under the search box
+    if x < 0 || x >= side_width(cw, a.dpi) || y < side_viewport_top(a.dpi) {
         return None;
     }
     let y = y + a.side_scroll * a.dpi / 96;
@@ -335,6 +382,31 @@ mod tests {
         assert!(matches!(&items[1], SideItem::Page { page: 5, fav: true, .. }));
         // Apps still has its own line under its group, marked as a favorite
         assert_eq!(pages_of(&items).iter().filter(|&&p| p == 5).count(), 2);
+    }
+
+    #[test]
+    fn search_band_is_reserved_above_the_sidebar_viewport() {
+        // at every scale the search box (and its field) ends a clear gap
+        // above the first sidebar line, and the scroll viewport the paint
+        // clips to starts at that line, never inside the search band: the
+        // first row can not be half-covered by the search box, at rest or
+        // scrolled (the viewport top does not move with the scroll)
+        let items = sidebar_items(&titles(), &PageHistory::default());
+        for (cw, dpi) in [(940, 96), (700, 96), (1410, 144), (1175, 120), (1880, 192), (480, 96)] {
+            let (box_r, edit) = search_rect(cw, dpi);
+            let first = side_layout(&items, cw, dpi)[0];
+            assert_eq!(first.top, side_viewport_top(dpi), "dpi {dpi}");
+            assert!(box_r.bottom + SEARCH_GAP * dpi / 96 <= first.top, "dpi {dpi}: box {} first {}", box_r.bottom, first.top);
+            assert!(edit.top >= box_r.top && edit.bottom <= box_r.bottom, "dpi {dpi}");
+            // scrolling the active page into view aligns it at or below
+            // the viewport top, never under the search band
+            for page in [0, 16, 21] {
+                let scroll = side_scroll_for(&items, cw, 620 * dpi / 96, dpi, 0, page);
+                let rects = side_layout(&items, cw, dpi);
+                let at = items.iter().rposition(|i| matches!(i, SideItem::Page { page: pg, .. } if *pg == page)).unwrap();
+                assert!(rects[at].top - scroll * dpi / 96 >= side_viewport_top(dpi), "dpi {dpi} page {page}");
+            }
+        }
     }
 
     #[test]

@@ -7,6 +7,13 @@ use super::*;
 
 /// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
 pub(super) unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
+    if let Some(t) = winrust_common::style::cartoon_tokens() {
+        // cartoon floating surface: soft shadow, one outline rim, cream fill
+        fill(dc, RECT { top: rc.top + sc(t.shadow_offset), bottom: rc.bottom + sc(t.shadow_offset), ..rc }, t.shadow, rad);
+        fill(dc, rc, t.outline, rad);
+        fill(dc, RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 }, t.surface, rad - 2);
+        return;
+    }
     let light = style().light();
     if light {
         fill(dc, RECT { top: rc.top + sc(1), bottom: rc.bottom + sc(2), ..rc }, mix(pal().bg, pal().dim, 0.16), rad);
@@ -17,12 +24,21 @@ pub(super) unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
 
 /// The hairline edge of a card: the light style draws a line, the dark one lifts the base a little.
 pub(super) fn edge(base: u32) -> u32 {
+    if let Some(t) = winrust_common::style::cartoon_tokens() {
+        return t.outline;
+    }
     if style().light() { mix(pal().bg, pal().line, 0.9) } else { mix(base, pal().text, 0.07) }
 }
 
 /// A raised rounded surface with an explicit edge: the tiles of the quick panel turn their edge accent-coloured
 /// when the switch is on.
 pub(super) unsafe fn panel(dc: HDC, rc: RECT, base: u32, edge: u32, rad: i32) {
+    if let Some(t) = winrust_common::style::cartoon_tokens() {
+        fill(dc, RECT { top: rc.top + sc(t.shadow_offset), bottom: rc.bottom + sc(t.shadow_offset), ..rc }, t.shadow, rad);
+        fill(dc, rc, t.outline, rad);
+        fill(dc, inset(rc, 1), t.glass_fill, (rad - 2).max(2));
+        return;
+    }
     if style().light() {
         fill(dc, RECT { top: rc.top + sc(1), bottom: rc.bottom + sc(2), ..rc }, mix(pal().bg, pal().dim, 0.16), rad);
     }
@@ -96,12 +112,16 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     let _pb = crate::liquid::Span::new("  p-base");
     if style().glass() {
         crate::liquid::base(hw, bits, cr.right, cr.bottom, glass_radius(k), crate::liquid::Mat::Panel, false);
+    } else if let Some(t) = winrust_common::style::cartoon_tokens() {
+        // start/menu/notification panel: cream glass identity, one rim
+        fill(dc, cr, t.outline, sc(16));
+        fill(dc, inset(cr, 1), t.glass_fill, sc(16));
     } else {
         fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
         fill(dc, inset(cr, 1), pal().bg, sc(16));
     }
-    if !style().glass() {
-        winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0); // the style's pattern; glass has its own surface
+    if !style().glass() && winrust_common::style::cartoon_tokens().is_none() {
+        winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0); // the style's pattern; glass/cartoon have their own surface
     }
     drop(_pb);
     let _pc = crate::liquid::Span::new("  p-content");

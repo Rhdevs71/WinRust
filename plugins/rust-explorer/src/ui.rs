@@ -12,8 +12,16 @@ use winrust_common::{lang, Lang, t, tf};
 // sunk surfaces: darker than the window on the dark styles, white on the light one
 // a background the user picked is used as is: darkened, a white one turned grey (#355)
 fn own_bg() -> bool { winrust_common::style::custom_colors().is_some_and(|c| c[0] != u32::MAX) }
-pub fn listbg() -> u32 { if own_bg() { pal().bg } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
-pub fn pill() -> u32 { if own_bg() { mix(pal().bg, pal().text, 0.06) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
+pub fn listbg() -> u32 {
+    // a cartoon theme's list is its flat card surface, the same token the
+    // taskbar, island and settings read — never a darkened glass tint
+    if let Some(t) = winrust_common::style::cartoon_tokens() { return t.surface; }
+    if own_bg() { pal().bg } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) }
+}
+pub fn pill() -> u32 {
+    if let Some(t) = winrust_common::style::cartoon_tokens() { return mix(t.surface, t.paw_soft, 0.55); }
+    if own_bg() { mix(pal().bg, pal().text, 0.06) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) }
+}
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
 pub const CHROME_H: i32 = 88;
@@ -165,7 +173,8 @@ pub fn dark_title(h: HWND) {
         set(33, if winrust_common::style::style().square() { 1 } else { 2 }); // round corners, square in the terminal and tiling styles
         set(35, pal().bg as i32); // caption
         set(36, pal().text as i32); // caption text
-        set(34, pal().line as i32); // border
+        // the cartoon outline is the window border too: one thick edge
+        set(34, winrust_common::style::cartoon_tokens().map_or(pal().line, |t| t.outline) as i32); // border
     }
 }
 
@@ -625,7 +634,21 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mid = cr.bottom / 3;
                 let of = SelectObject(dc, f_big);
-                text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
+                if let Some(t) = winrust_common::style::cartoon_tokens() {
+                    // an empty folder gets a paw print, not a glyph
+                    use windows_sys::Win32::Graphics::GdiPlus::*;
+                    let mut g: *mut GpGraphics = ptr::null_mut();
+                    if GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
+                        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                        let mut br: *mut GpSolidFill = ptr::null_mut();
+                        GdipCreateSolidFill(0xFF00_0000 | (t.paw & 255) << 16 | (t.paw & 0xFF00) | (t.paw >> 16 & 255), &mut br);
+                        winrust_common::style::paw_print(g, br, cr.right as f32 / 2.0, (mid - sc(15)) as f32, sc(64) as f32);
+                        GdipDeleteBrush(br as *mut GpBrush);
+                        GdipDeleteGraphics(g);
+                    }
+                } else {
+                    text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
+                }
                 SelectObject(dc, f_txt);
                 let msg = if SEARCHING.with_borrow(|s| s.is_some()) { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다") } else { t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다") };
                 text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
@@ -668,18 +691,25 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let hot = ROWHOT.get() == i as isize;
             let focus = GetFocus() == list;
             let pill = rc(sc(CARD_X), r.top + sc(CARD_TOP), right - sc(CARD_X), r.bottom - sc(CARD_BOTTOM));
+            let cartoon = winrust_common::style::cartoon_tokens();
             let bg = match (sel, focus) {
-                (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
-                (true, false) => mix(listbg(), pal().text, 0.10),
-                _ if hot => mix(listbg(), pal().text, 0.055),
+                // mockup selection is a full accent pill; its white text
+                // fails contrast on both accents (cat #F59A3D 2.19:1, dog
+                // #A9743F 3.99:1, both < 4.5:1), so text uses on_accent
+                (true, true) => cartoon.map_or_else(|| mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }), |t| t.paw),
+                (true, false) => cartoon.map_or_else(|| mix(listbg(), pal().text, 0.10), |t| mix(t.surface, t.paw_soft, 0.7)),
+                _ if hot => cartoon.map_or_else(|| mix(listbg(), pal().text, 0.055), |t| mix(t.surface, t.paw_soft, 0.45)),
                 _ => listbg(),
             };
             if clip == clipcue::COPY {
                 // a copied file waiting to be pasted: a thin accent outline round the row
                 fill(dc, pill, mix(listbg(), pal().accent, 0.55), sc(10));
                 fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), bg, sc(10) - 2);
-            } else if bg != listbg() { fill(dc, pill, bg, sc(10)); }
-            if sel { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3)); }
+            } else if bg != listbg() {
+                // a selected cartoon row is a sticker: paw wash, thick outline
+                if sel && cartoon.is_some() { sticker(dc, pill, bg, sc(16)); } else { fill(dc, pill, bg, sc(10)); }
+            }
+            if sel && cartoon.is_none() { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3)); }
             // columns from the header widths (left of the row = minus the horizontal scroll)
             let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
             let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
@@ -705,10 +735,11 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 fill(dc, rc(frame.left + 1, frame.top + 1, frame.right - 1, frame.bottom - 1), self::pill(), sc(4));
                 fill(dc, rc(frame.left + 1, frame.bottom - sc(2), frame.right - 1, frame.bottom), pal().accent, sc(2));
             } else {
-                text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), pill.top, x[1] - sc(8), pill.bottom), pal().text, DT_LEFT);
+                let name_ink = if sel && focus { cartoon.map_or(pal().text, |t| t.on_accent) } else { pal().text };
+                text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), pill.top, x[1] - sc(8), pill.bottom), name_ink, DT_LEFT);
             }
             SelectObject(dc, f_det as HFONT);
-            let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
+            let dim = if sel && focus && let Some(t) = cartoon { t.on_accent } else if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
             text(dc, &details, rc(x[1] + sc(10), pill.top, x[2] - sc(8), pill.bottom), dim, DT_LEFT);
             let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
@@ -1718,6 +1749,35 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
+/// A rounded fill that, in a cartoon theme, is a flat sticker: solid colour
+/// inside the theme's thick outline. Other looks get the plain fill.
+pub(crate) unsafe fn sticker(dc: HDC, r: RECT, c: u32, rad: i32) {
+    fill(dc, r, c, rad);
+    if let Some(t) = winrust_common::style::cartoon_tokens() {
+        use windows_sys::Win32::Graphics::GdiPlus::*;
+        let (wd, ht) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let mut g: *mut GpGraphics = ptr::null_mut();
+        if wd <= 0.0 || ht <= 0.0 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let width = sc(t.outline_width - 1).max(2) as f32;
+        let (x, y, d) = (r.left as f32 + width / 2.0, r.top as f32 + width / 2.0, (rad as f32).min(wd).min(ht));
+        let (wd, ht) = (wd - width, ht - width);
+        let mut path: *mut GpPath = ptr::null_mut();
+        GdipCreatePath(FillModeAlternate, &mut path);
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + wd - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + wd - d, y + ht - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + ht - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+        let mut pen: *mut GpPen = ptr::null_mut();
+        GdipCreatePen1(0xFF00_0000 | (t.outline & 255) << 16 | (t.outline & 0xFF00) | (t.outline >> 16 & 255), width, UnitPixel, &mut pen);
+        GdipDrawPath(g, pen, path);
+        GdipDeletePen(pen);
+        GdipDeletePath(path);
+        GdipDeleteGraphics(g);
+    }
+}
+
 pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     DrawTextW(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -1726,7 +1786,7 @@ pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
 /// A rounded highlight that eases in on hover and flashes in the accent colour on click; `base` is what it sits on.
 unsafe fn glow(dc: HDC, key: i32, r: RECT, base: u32, to: u32, rad: i32, on: bool) {
     let (t, p) = (hv(key, on), press_t(key));
-    if t > 0.01 || p > 0.0 { fill(dc, r, mix(mix(base, to, t), pal().accent, 0.45 * p), rad); }
+    if t > 0.01 || p > 0.0 { sticker(dc, r, mix(mix(base, to, t), pal().accent, 0.45 * p), rad); }
 }
 
 unsafe fn paint_chrome(hwnd: HWND) {
@@ -1755,7 +1815,8 @@ unsafe fn paint_chrome(hwnd: HWND) {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
-        fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p), sc(8));
+        let tab_c = mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p);
+        if on || th > 0.5 { sticker(dc, *t, tab_c, sc(12)); } else { fill(dc, *t, tab_c, sc(8)); }
         if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
         SelectObject(dc, f_txt);
         text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);

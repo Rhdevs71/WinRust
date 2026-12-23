@@ -393,6 +393,8 @@ WinRust 작업 표시줄과 도구는 유지하면서 Windows가 바탕 화면 �
 
 원하는 라이선스를 선택해 [MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE)으로 사용할 수 있습니다.
 
+아일랜드 동작은 odlaver의 Tepi(MIT)를 동작 참고로만 삼았습니다. Tepi의 코드나 자산은 포함되어 있지 않습니다. 도시 데이터는 [GeoNames](https://www.geonames.org/)(CC BY 4.0)에서 가져왔습니다.
+
 ---
 
 <p align="center">

@@ -423,11 +423,9 @@ unsafe fn grab_for(hwnd: HWND, shown: bool, r: Area) -> Vec<u32> {
 /// Copies the screen behind a window that is on screen: the window is left out of screen copies
 /// (WDA_EXCLUDEFROMCAPTURE) for just this copy, so screenshots and screen sharing still show it.
 unsafe fn grab_behind(hwnd: HWND, r: Area) -> Vec<u32> {
-    SetWindowDisplayAffinity(hwnd, 0x11);
-    windows_sys::Win32::Graphics::Dwm::DwmFlush();
-    let px = grab(r);
-    SetWindowDisplayAffinity(hwnd, 0);
-    px
+    // RAII capture exclusion: affinity restored on every path out
+    let _excluded = crate::tepi_glass::CaptureExclusion::new(hwnd);
+    grab(r)
 }
 
 /// Timings for tuning: set WINRUST_GLASS_TRACE to a file name and every capture and render is written there.

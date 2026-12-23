@@ -175,6 +175,11 @@ pub(super) fn magnification() -> Option<(f32, f32)> {
     STATE.with_borrow(|st| st.cfg.macos_dock_magnification.then(|| (st.cfg.dock_max_scale_pct as f32 / 100.0, st.cfg.dock_radius_px as f32)))
 }
 
+/// Enlarge-in-place magnification (neighbours stay) vs the wave.
+pub(super) fn magnification_inplace() -> bool {
+    STATE.with_borrow(|st| st.cfg.macos_dock_magnification && st.cfg.dock_magnification_inplace)
+}
+
 /// Writes `accent=RRGGBB` into colors.txt, keeping every other line (the oxid-settings
 /// write_accent pattern), and tells the other windows. Already that colour: no write at all.
 fn write_accent(c: Rgb) {

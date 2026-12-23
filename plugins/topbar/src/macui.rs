@@ -71,6 +71,7 @@ struct Ui {
     results: Vec<Spot>,
     // a dock stack
     stack_folder: PathBuf,
+    stack_list: bool, // dock-group-view=list (Settings): one wide row per file
     files: Vec<(String, PathBuf)>,
     // Stage Manager groups: (app name, its windows)
     groups: Vec<(String, Vec<HWND>)>,
@@ -919,9 +920,20 @@ pub(super) unsafe fn toggle_stack(_index: usize, folder: PathBuf, cx: i32) {
     files.sort_by(|a, b| b.2.cmp(&a.2)); // newest first, like a Mac stack
     files.truncate(48);
     let files: Vec<(String, PathBuf)> = files.into_iter().map(|(n, p, _)| (n, p)).collect();
-    let cols = 6i32;
-    let rows = ((files.len() as i32 + cols - 1) / cols).clamp(1, 8);
-    let (w, h) = (cols * sc(104) + sc(24), rows * sc(108) + sc(76));
+    // Tepi dock groups: the Settings view choice drives the shared
+    // group_layout model; grid keeps the classic 6-column stack.
+    let list = i18n::style::data_file("personal.txt")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|t| t.lines().any(|l| l.trim().eq_ignore_ascii_case("dock-group-view=list")));
+    let (w, h) = if list {
+        let lay = winrust_common::dock_groups::group_layout(
+            winrust_common::dock_groups::GroupView::List, files.len().min(12), sc(360), sc(44), 0, sc(12), 1, 12);
+        (lay.w, lay.h + sc(52))
+    } else {
+        let cols = 6i32;
+        let rows = ((files.len() as i32 + cols - 1) / cols).clamp(1, 8);
+        (cols * sc(104) + sc(24), rows * sc(108) + sc(76))
+    };
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let x = (cx - w / 2).clamp(sc(8), (sw - w - sc(8)).max(sc(8)));
     let y = (bar_top() - mac::grow_px() - h - sc(14)).max(sc(8));
@@ -935,6 +947,7 @@ pub(super) unsafe fn toggle_stack(_index: usize, folder: PathBuf, cx: i32) {
         .map(|(_, path)| if path.is_dir() { null_mut() } else { item_icon(&path.to_string_lossy(), sc(48)) })
         .collect();
     UI.with_borrow_mut(|ui| {
+        ui.stack_list = list;
         ui.stack_folder = folder;
         ui.files = files;
         ui.file_icons = file_icons;
@@ -943,6 +956,17 @@ pub(super) unsafe fn toggle_stack(_index: usize, folder: PathBuf, cx: i32) {
 }
 
 fn stack_cell(index: usize) -> RECT {
+    if UI.with_borrow(|ui| ui.stack_list) {
+        let (col, row) = winrust_common::dock_groups::cell_of(
+            winrust_common::dock_groups::GroupView::List, index, 1);
+        let _ = col;
+        return RECT {
+            left: sc(12),
+            top: sc(52) + row as i32 * sc(44),
+            right: sc(372),
+            bottom: sc(52) + (row as i32 + 1) * sc(44),
+        };
+    }
     let (col, row) = ((index % 6) as i32, (index / 6) as i32);
     RECT {
         left: sc(12) + col * sc(104),
@@ -991,6 +1015,20 @@ unsafe fn paint_stack(hwnd: HWND) {
             let r = stack_cell(i);
             if ui.hover == Some(i) || ui.sel == i {
                 fill(dc, RECT { left: r.left + sc(4), top: r.top + sc(2), right: r.right - sc(4), bottom: r.bottom - sc(2) }, mix(p.bg, p.text, 0.14), sc(14));
+            }
+            if ui.stack_list {
+                if path.is_dir() {
+                    mac::folder_mark(dc, (r.left + sc(24)) as f32, ((r.top + r.bottom) / 2) as f32, sc(30) as f32, rgb(96, 165, 250));
+                } else {
+                    let ic = ui.file_icons.get(i).copied().unwrap_or(null_mut());
+                    if ic.is_null() {
+                        placeholder(dc, r.left + sc(24), (r.top + r.bottom) / 2, sc(30), name);
+                    } else {
+                        mac::draw_icon(dc, ic, (r.left + sc(8)) as f32, (r.top + sc(6)) as f32, sc(32) as f32, 0.0);
+                    }
+                }
+                line(dc, name, RECT { left: r.left + sc(52), top: r.top + sc(10), right: r.right - sc(8), bottom: r.bottom - sc(8) }, p.text, 13, 400, DT_LEFT);
+                continue;
             }
             let cx = (r.left + r.right) / 2;
             if path.is_dir() {

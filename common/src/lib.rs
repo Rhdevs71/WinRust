@@ -12,11 +12,18 @@ use std::{
 
 #[cfg(feature = "audio")]
 pub mod audio;
+pub mod agent_activity;
 pub mod apps;
 pub mod bar_displays;
+pub mod capsule;
+pub mod cities;
+pub mod cartoon_wallpaper;
 pub mod clipboard;
+pub mod compress_target;
 pub mod control;
+pub mod cursor;
 pub mod desktop;
+pub mod dock_groups;
 pub mod dock_widgets;
 #[cfg(feature = "dwrite")]
 pub mod dwrite;
@@ -26,6 +33,7 @@ pub mod files;
 pub mod icons;
 pub mod install;
 pub mod journal;
+pub mod help_guide;
 pub mod hud;
 pub mod launch;
 pub mod island_tabs;
@@ -36,6 +44,7 @@ pub mod mem;
 pub mod mft;
 pub mod mft_runs;
 pub mod mods;
+pub mod ownership;
 pub mod personal;
 pub mod pet;
 pub mod place;
@@ -44,15 +53,19 @@ pub mod proc;
 #[cfg(feature = "radios")]
 pub mod radios;
 pub mod reg;
+pub mod reminders;
 pub mod content;
 pub mod extract;
 pub mod search;
 pub mod settings;
 pub mod settings_nav;
 pub mod shortcuts;
+pub mod sleep_timer;
 pub mod style;
 pub mod tables;
 pub mod theme_file;
+pub mod tepi_glass;
+pub mod tiling;
 pub mod tweaks;
 pub mod usage;
 pub mod utf16;

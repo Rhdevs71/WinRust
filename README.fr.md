@@ -395,6 +395,8 @@ Il conserve la barre et les outils WinRust tandis que Windows gère les icônes 
 
 Sous licence au choix, [MIT](LICENSE-MIT) ou [Apache-2.0](LICENSE-APACHE).
 
+Le comportement de l'île s'inspire de Tepi d'odlaver (MIT), à titre de référence de comportement uniquement ; aucun code ni ressource de Tepi n'est inclus. Les données des villes viennent de [GeoNames](https://www.geonames.org/), sous licence CC BY 4.0.
+
 ---
 
 <p align="center">

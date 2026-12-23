@@ -3114,14 +3114,14 @@ mod tests {
             assert!(!tpl.maker.on, "{}", tpl.name);
         }
         // pet glass keeps the pet present; every other template settles it off
-        for tpl in &all[8..] {
+        for tpl in &all[8..10] {
             for (k, v) in [("pet-enabled", "1"), ("pet-dock", "1"), ("pet-roam", "1"), ("pet-home", "1")] {
                 assert!(tpl.pairs.iter().any(|(pk, pv)| pk == k && pv == v), "{} {k}", tpl.name);
             }
         }
         assert!(all[8].pairs.iter().any(|(k, v)| k == "pet-species" && v == "cat"));
         assert!(all[9].pairs.iter().any(|(k, v)| k == "pet-species" && v == "dog"));
-        for tpl in &all[..8] {
+        for tpl in all[..8].iter().chain(&all[10..]) {
             assert!(tpl.pairs.iter().any(|(k, v)| k == "pet-enabled" && v == "0"), "{}", tpl.name);
         }
         // a saved template round-trips the free-widget and maker switches

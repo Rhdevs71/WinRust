@@ -344,7 +344,7 @@ fn restore_personal(text: &str) -> bool {
 }
 
 pub(super) fn toggle(id: u8) {
-    if matches!(id, 130 | 135 | 140 | 144) {
+    if matches!(id, 130 | 135 | 140 | 144 | 146 | 147 | 148) {
         pet_toggle(id);
         return;
     }
@@ -680,7 +680,7 @@ fn position_names() -> [&'static str; 4] {
 }
 
 pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
-    if matches!(id, 131..=134 | 141..=143 | 145) {
+    if matches!(id, 131..=134 | 141..=143 | 145 | 149) {
         return pet_choices(id);
     }
     let cfg = cfg();
@@ -755,7 +755,7 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
 }
 
 pub(super) fn choose(id: u8, i: usize) {
-    if matches!(id, 131..=134 | 141..=143 | 145) {
+    if matches!(id, 131..=134 | 141..=143 | 145 | 149) {
         pet_choose(id, i);
         return;
     }
@@ -1005,6 +1005,15 @@ fn pet_allow_names() -> [&'static str; 4] {
     ]
 }
 
+fn pet_weather_names() -> [&'static str; 4] {
+    [
+        t!("Выключена", "Off", ja: "オフ", pt: "Desligada", zh: "关闭", cs: "Vypnuta", es: "Apagada", de: "Aus", fr: "Désactivée", tr: "Kapalı", tw: "關閉", ko: "꺼짐"),
+        t!("Как настоящая погода", "Following the real weather", ja: "実際の天気に合わせる", pt: "Seguindo o tempo real", zh: "跟随真实天气", cs: "Podle skutečného počasí", es: "Según el tiempo real", de: "Nach dem echten Wetter", fr: "Selon la météo réelle", tr: "Gerçek havaya göre", tw: "跟隨真實天氣", ko: "실제 날씨에 맞춰"),
+        t!("Снег", "Snow", ja: "雪", pt: "Neve", zh: "雪", cs: "Sníh", es: "Nieve", de: "Schnee", fr: "Neige", tr: "Kar", tw: "雪", ko: "눈"),
+        t!("Дождь", "Rain", ja: "雨", pt: "Chuva", zh: "雨", cs: "Déšť", es: "Lluvia", de: "Regen", fr: "Pluie", tr: "Yağmur", tw: "雨", ko: "비"),
+    ]
+}
+
 fn pet_toggle(id: u8) {
     match id {
         130 => {
@@ -1032,6 +1041,30 @@ fn pet_toggle(id: u8) {
             let mut focus = pet_focus_cfg();
             focus.sound = !focus.sound;
             write_pet_focus(&focus);
+        }
+        // where the pet lives: dock, roaming, home corner. Switching a
+        // surface on brings the pet itself too, like focus does; off
+        // means that window and its timer are gone entirely.
+        146..=148 => {
+            let mut cfg = pet_cfg();
+            let on = match id {
+                146 => {
+                    cfg.dock = !cfg.dock;
+                    cfg.dock
+                }
+                147 => {
+                    cfg.roam = !cfg.roam;
+                    cfg.roam
+                }
+                _ => {
+                    cfg.home = !cfg.home;
+                    cfg.home
+                }
+            };
+            if on {
+                cfg.enabled = true;
+            }
+            write_pet(&cfg);
         }
         _ => {}
     }
@@ -1087,6 +1120,10 @@ fn pet_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
         145 => (
             pet_allow_names().iter().map(|s| s.to_string()).collect(),
             PET_ALLOW_PRESETS.iter().position(|p| *p == focus.allow.trim()),
+        ),
+        149 => (
+            pet_weather_names().iter().map(|s| s.to_string()).collect(),
+            winrust_common::pet::WeatherFx::ALL.iter().position(|w| *w == cfg.weather),
         ),
         _ => return None,
     })
@@ -1149,6 +1186,15 @@ fn pet_choose(id: u8, i: usize) {
                 write_pet_focus(&focus);
             }
         }
+        149 => {
+            if let Some(w) = winrust_common::pet::WeatherFx::ALL.get(i) {
+                cfg.weather = *w;
+                if cfg.weather != winrust_common::pet::WeatherFx::Off {
+                    cfg.enabled = true;
+                }
+                write_pet(&cfg);
+            }
+        }
         _ => {}
     }
 }
@@ -1174,6 +1220,22 @@ fn pet_rows() -> Vec<Row> {
             Some(cfg.eyes_follow),
             Op::Personal(135),
         ),
+        Row::Switch(
+            t!("Питомец рядом с доком", "Pet beside the dock", ja: "Dock のそばのペット", pt: "Animal ao lado do dock", zh: "Dock 旁的宠物", cs: "Mazlíček vedle docku", es: "Mascota junto al dock", de: "Haustier neben dem Dock", fr: "Animal près du dock", tr: "Dock'un yanında evcil hayvan", tw: "Dock 旁的寵物", ko: "Dock 옆의 반려동물").into(),
+            Some(cfg.dock),
+            Op::Personal(146),
+        ),
+        Row::Switch(
+            t!("Гуляет по рабочему столу", "Roams the desktop", ja: "デスクトップを歩く", pt: "Passeia pela área de trabalho", zh: "在桌面上漫步", cs: "Prochází se po ploše", es: "Pasea por el escritorio", de: "Streift über den Desktop", fr: "Se promène sur le bureau", tr: "Masaüstünde dolaşır", tw: "在桌面上漫步", ko: "바탕 화면을 돌아다님").into(),
+            Some(cfg.roam),
+            Op::Personal(147),
+        ),
+        Row::Switch(
+            t!("Домик в углу", "A home in the corner", ja: "隅のおうち", pt: "Uma casinha no canto", zh: "角落里的小窝", cs: "Domeček v rohu", es: "Una casita en la esquina", de: "Ein Zuhause in der Ecke", fr: "Une maison dans le coin", tr: "Köşede bir yuva", tw: "角落裡的小窩", ko: "구석의 집").into(),
+            Some(cfg.home),
+            Op::Personal(148),
+        ),
+        cycle(t!("Погода на рабочем столе", "Desktop weather", ja: "デスクトップの天気", pt: "Tempo na área de trabalho", zh: "桌面天气", cs: "Počasí na ploše", es: "Tiempo en el escritorio", de: "Wetter auf dem Desktop", fr: "Météo sur le bureau", tr: "Masaüstü havası", tw: "桌面天氣", ko: "바탕 화면 날씨"), 149),
         Row::Header(t!("Фокус", "Focus", ja: "集中", pt: "Foco", zh: "专注", cs: "Soustředění", es: "Concentración", de: "Fokus", fr: "Concentration", tr: "Odak", tw: "專注", ko: "집중").into()),
         Row::Switch(
             t!("Питомец охраняет фокус", "Pet guards my focus", ja: "ペットが集中を見守る", pt: "O animal guarda meu foco", zh: "宠物守护专注", cs: "Mazlíček hlídá soustředění", es: "La mascota cuida mi concentración", de: "Haustier bewacht meinen Fokus", fr: "L'animal veille sur ma concentration", tr: "Evcil hayvan odağımı korur", tw: "寵物守護專注", ko: "반려동물이 집중을 지켜줌").into(),
@@ -1387,6 +1449,10 @@ struct Tpl {
     full_desk: bool,
     /// The user's own colours: all unset for a built-in template.
     colors: [u32; 7],
+    /// The pet glass themes' mascot: applying one brings that species to
+    /// the dock, the desktop and its home corner. Other templates leave
+    /// the pet exactly as the user keeps it.
+    pet: Option<winrust_common::pet::Species>,
 }
 
 /// The personal.txt keys a template controls, with the plain-desktop
@@ -1453,6 +1519,7 @@ fn tpl_base(name: String) -> Tpl {
         desk_on: [false; 20],
         full_desk: false,
         colors: [u32::MAX; 7],
+        pet: None,
     }
 }
 
@@ -1465,7 +1532,7 @@ fn tpl_widgets(tpl: &mut Tpl, names: &[&str]) {
     }
 }
 
-/// The eight built-in templates. A template with a colour theme carries
+/// The ten built-in templates. A template with a colour theme carries
 /// that theme's own style, radius, opacity and icons, so what the gallery
 /// shows is exactly what applying it leaves behind.
 fn builtin_templates() -> Vec<Tpl> {
@@ -1584,6 +1651,31 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-start", "transparent");
     tpl_set(&mut t, "bar-effect-opacity", "15");
     out.push(t);
+    // Kucing Glass / Anjing Glass: the pet is the mascot of the theme —
+    // its colours, its preview card and the living pet on dock + desktop
+    for (theme, name) in [
+        (st::PET_GLASS_THEMES[0], t!("Стеклянная кошка", "Kucing Glass", ja: "Kucing Glass", pt: "Kucing Glass", zh: "Kucing Glass", cs: "Kucing Glass", es: "Kucing Glass", de: "Kucing Glass", fr: "Kucing Glass", tr: "Kucing Glass", tw: "Kucing Glass", ko: "Kucing Glass")),
+        (st::PET_GLASS_THEMES[1], t!("Стеклянная собака", "Anjing Glass", ja: "Anjing Glass", pt: "Anjing Glass", zh: "Anjing Glass", cs: "Anjing Glass", es: "Anjing Glass", de: "Anjing Glass", fr: "Anjing Glass", tr: "Anjing Glass", tw: "Anjing Glass", ko: "Anjing Glass")),
+    ] {
+        let mut t = tpl_base(name.into());
+        t.style = Style::Mac;
+        t.radius = theme.radius;
+        t.opacity = theme.opacity;
+        t.icon_variant = 1;
+        t.icon_size = 70;
+        t.indicator = 1;
+        t.island = [1, 0, 2, 0];
+        t.colors = theme.colors();
+        t.pet = Some(theme.species);
+        tpl_on(&mut t, &["macos-dock-magnification", "macos-menu-bar", "macos-frosted-glass", "macos-rounded-icons", "island-expression"]);
+        tpl_set(&mut t, "bar-effect-desktop", "acrylic");
+        tpl_set(&mut t, "bar-effect-window", "acrylic");
+        tpl_set(&mut t, "bar-effect-start", "acrylic");
+        tpl_set(&mut t, "bar-effect-opacity", "45");
+        tpl_set(&mut t, "island-material", "1");
+        tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
+        out.push(t);
+    }
     out
 }
 
@@ -1822,6 +1914,10 @@ fn tpl_active(tpl: &Tpl, cfg: &PersonalConfig, desk: &[DeskState; 20]) -> bool {
         && indicator_value() == tpl.indicator
         && st::custom_colors().unwrap_or([u32::MAX; 7]) == tpl.colors
         && tpl.pairs.iter().all(|(k, v)| pair_value(cfg, k).as_deref() == Some(v.as_str()))
+        && tpl.pet.is_none_or(|species| {
+            let pet = pet_cfg();
+            pet.enabled && pet.dock && pet.roam && pet.home && pet.species == species
+        })
         && desk_ok
 }
 
@@ -1937,7 +2033,12 @@ fn apply_template(tpl: &Tpl) -> bool {
     ok = ok && st::try_set_corner_radius(tpl.radius).is_ok() && st::corner_radius() == tpl.radius;
     ok = ok && st::try_set_bar_opacity(tpl.opacity).is_ok() && st::bar_opacity() == tpl.opacity;
     if ok {
-        let pairs: Vec<(&str, String)> = tpl.pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let mut pairs: Vec<(&str, String)> = tpl.pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        if let Some(species) = tpl.pet {
+            if let Some(theme) = st::PET_GLASS_THEMES.iter().find(|t| t.species == species) {
+                pairs.extend(theme.pet_pairs());
+            }
+        }
         ok = write_personal(&pairs);
     }
     if ok {
@@ -2050,6 +2151,10 @@ pub(super) struct TemplateCard {
     pub dock: bool,
     pub menu_bar: bool,
     pub island: bool,
+    /// The pet glass themes: paint draws this species as the card's
+    /// mascot. None for every other template.
+    #[allow(dead_code)] // read by the gallery paint hook in look.rs
+    pub pet: Option<winrust_common::pet::Species>,
 }
 
 pub(super) fn template_cards() -> Vec<TemplateCard> {
@@ -2067,6 +2172,7 @@ pub(super) fn template_cards() -> Vec<TemplateCard> {
             dock: matches!(tpl.style, Style::Mac | Style::Dock) || tpl.floating,
             menu_bar: tpl.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"),
             island: tpl.island[0] != 0,
+            pet: tpl.pet,
         }
     }).collect()
 }
@@ -2272,11 +2378,16 @@ mod tests {
     #[test]
     fn builtin_templates_are_eight_whole_looks() {
         let all = builtin_templates();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 10);
         let mut names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 10);
+        // the two pet glass themes carry their mascot and its colours
+        assert_eq!(all[8].pet, Some(winrust_common::pet::Species::Cat));
+        assert_eq!(all[9].pet, Some(winrust_common::pet::Species::Dog));
+        assert_eq!(all[8].colors, st::PET_GLASS_THEMES[0].colors());
+        assert!(all[..8].iter().all(|t| t.pet.is_none()));
         // macOS is the whole package, not a lone switch
         let mac = &all[1];
         assert_eq!(mac.style, Style::Mac);

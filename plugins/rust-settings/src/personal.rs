@@ -440,6 +440,18 @@ fn switch_on(cfg: &PersonalConfig, id: u8) -> bool {
     }
 }
 
+/// Whether a desktop card is really on screen: the topbar shows it when
+/// either switch is on — the personal.txt `widget-*` key these rows write,
+/// or the card's own `desk.<name>` on flag (the bar settings and templates
+/// write that one). A row that read only its own key showed off for a card
+/// standing on the desktop, and toggling it then flipped the key without
+/// hiding the card. The row state and the toggle both use this, and the
+/// toggle writes both switches to the same value.
+fn widget_visible(cfg: &PersonalConfig, states: &[DeskState; 20], id: u8) -> bool {
+    switch_on(cfg, id)
+        || DESK_SWITCH_IDS.iter().position(|&s| s == id).is_some_and(|i| states[i].on)
+}
+
 fn switch_label(id: u8) -> &'static str {
     match id {
         0 => t!("Увеличение дока", "Dock magnification", ja: "Dock の拡大", pt: "Ampliação do dock", zh: "Dock 放大", cs: "Zvětšování docku", es: "Ampliación del dock", de: "Dock-Vergrößerung", fr: "Grossissement du dock", tr: "Dock büyütme", tw: "Dock 放大", ko: "Dock 확대"),
@@ -552,6 +564,18 @@ pub(super) fn toggle(id: u8) {
         _ => {}
     }
     let Some(key) = switch_key(id) else { return };
+    // a desktop card has two switches (this key and its desk.<name> flag)
+    // and the topbar honours either: flip from the visible state and write
+    // both, or the row and the desktop disagree about the same card
+    if let Some(i) = DESK_SWITCH_IDS.iter().position(|&s| s == id) {
+        let on = !widget_visible(&cfg(), &desk_states(), id);
+        let mut states = desk_states();
+        states[i].on = on;
+        if write_desk(&states) {
+            write_personal(&[(key, if on { "1".into() } else { "0".into() })]);
+        }
+        return;
+    }
     let on = !switch_on(&cfg(), id);
     write_personal(&[(key, if on { "1".into() } else { "0".into() })]);
 }
@@ -2059,7 +2083,8 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     let states = desk_states();
     let targets = layout_targets(&cfg, &states);
     let head = |s: &str| Row::Header(s.into());
-    let switch = |id: u8| Row::Switch(switch_label(id).into(), Some(switch_on(&cfg, id)), Op::Personal(id));
+    // widget rows read the visible state (either switch), the rest their key
+    let switch = |id: u8| Row::Switch(switch_label(id).into(), Some(widget_visible(&cfg, &states, id)), Op::Personal(id));
     let cycle = |label: &str, id: u8| Row::Cycle(label.into(), value(id), Op::Personal(id));
     let mut taskbar = dock_rows(&cfg);
     taskbar.extend([
@@ -2238,10 +2263,8 @@ struct Tpl {
     indicator: u32,
     /// The personal.txt keys this template controls, with their values.
     pairs: Vec<(String, String)>,
-    /// Which desk cards are on: the five package cards, or all twenty for
-    /// a template the user saved from their own desktop.
+    /// Which of the twenty desk cards are on (both switches together).
     desk_on: [bool; 20],
-    full_desk: bool,
     /// The user's own colours: all unset for a built-in template.
     colors: [u32; 7],
     /// The pet glass themes' mascot: applying one brings that species to
@@ -2268,7 +2291,14 @@ fn tpl_pairs() -> Vec<(String, String)> {
         "macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar", "macos-frosted-glass",
         "macos-mission-control", "macos-launchpad", "macos-spotlight", "macos-stage-manager",
         "macos-genie", "macos-rounded-icons", "hot-corners",
-        "widget-clock", "widget-calendar", "widget-weather", "widget-system", "widget-music",
+        // every desktop card, not only the five package ones: a template
+        // that settled five left the other fifteen standing from the
+        // previous look, so the visible set was never the template's set
+        "widget-clock", "widget-calendar", "widget-weather", "widget-note",
+        "widget-system", "widget-photo", "widget-agenda", "widget-network",
+        "widget-analog-clock", "widget-disk", "widget-music", "widget-countdown",
+        "widget-sun-moon", "widget-vinyl", "widget-orbit", "widget-polaroid",
+        "widget-plant", "widget-aquarium", "widget-rocket", "widget-living-weather",
         "island-expression",
     ].iter().map(|k| (k.to_string(), "0".to_string())).collect();
     for (k, v) in [
@@ -2346,7 +2376,6 @@ fn tpl_base(name: String) -> Tpl {
         indicator: 0,
         pairs: tpl_pairs(),
         desk_on: [false; 20],
-        full_desk: false,
         colors: [u32::MAX; 7],
         pet: None,
         free_snap: false,
@@ -2491,11 +2520,11 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-start", "transparent");
     tpl_set(&mut t, "bar-effect-opacity", "15");
     out.push(t);
-    // Kucing Glass / Anjing Glass: the pet is the mascot of the theme —
+    // Senja Oren / Gerimis Cokelat: the pet is the mascot of the theme —
     // its colours, its preview card and the living pet on dock + desktop
     for (theme, name) in [
-        (st::PET_GLASS_THEMES[0], t!("Стеклянная кошка", "Kucing Glass", ja: "Kucing Glass", pt: "Kucing Glass", zh: "Kucing Glass", cs: "Kucing Glass", es: "Kucing Glass", de: "Kucing Glass", fr: "Kucing Glass", tr: "Kucing Glass", tw: "Kucing Glass", ko: "Kucing Glass")),
-        (st::PET_GLASS_THEMES[1], t!("Стеклянная собака", "Anjing Glass", ja: "Anjing Glass", pt: "Anjing Glass", zh: "Anjing Glass", cs: "Anjing Glass", es: "Anjing Glass", de: "Anjing Glass", fr: "Anjing Glass", tr: "Anjing Glass", tw: "Anjing Glass", ko: "Anjing Glass")),
+        (st::PET_GLASS_THEMES[0], t!("Senja Oren", "Senja Oren", ja: "Senja Oren", pt: "Senja Oren", zh: "Senja Oren", cs: "Senja Oren", es: "Senja Oren", de: "Senja Oren", fr: "Senja Oren", tr: "Senja Oren", tw: "Senja Oren", ko: "Senja Oren")),
+        (st::PET_GLASS_THEMES[1], t!("Gerimis Cokelat", "Gerimis Cokelat", ja: "Gerimis Cokelat", pt: "Gerimis Cokelat", zh: "Gerimis Cokelat", cs: "Gerimis Cokelat", es: "Gerimis Cokelat", de: "Gerimis Cokelat", fr: "Gerimis Cokelat", tr: "Gerimis Cokelat", tw: "Gerimis Cokelat", ko: "Gerimis Cokelat")),
     ] {
         let mut t = tpl_base(name.into());
         t.style = Style::Mac;
@@ -2567,15 +2596,6 @@ fn saved_templates() -> Vec<Tpl> {
 
 fn tpl_parse(text: &str, stem: &str) -> Tpl {
     let mut tpl = tpl_base(stem.to_string());
-    tpl.full_desk = true;
-    // a saved template also controls every widget switch, not just the five
-    for (i, name) in DESK_NAMES.iter().enumerate() {
-        let key = format!("widget-{name}");
-        if !tpl.pairs.iter().any(|(k, _)| *k == key) {
-            tpl.pairs.push((key, "0".into()));
-        }
-        let _ = i;
-    }
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -2630,6 +2650,15 @@ fn tpl_parse(text: &str, stem: &str) -> Tpl {
     }
     if tpl.name.is_empty() {
         tpl.name = stem.to_string();
+    }
+    // an older saved template may carry only one of a card's two switches;
+    // either one meant the card was up, so both settle on together
+    for (i, name) in DESK_NAMES.iter().enumerate() {
+        let key = format!("widget-{name}");
+        let pair_on = tpl.pairs.iter().any(|(k, v)| *k == key && v == "1");
+        tpl.desk_on[i] = tpl.desk_on[i] || pair_on;
+        let on = tpl.desk_on[i];
+        tpl_set(&mut tpl, &key, if on { "1" } else { "0" });
     }
     tpl
 }
@@ -2860,13 +2889,9 @@ fn write_indicator(v: u32) -> bool {
 /// Whether the desktop is exactly this template right now, field by field.
 fn tpl_active(tpl: &Tpl, cfg: &PersonalConfig, desk: &[DeskState; 20]) -> bool {
     let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
-    let desk_ok = if tpl.full_desk {
-        (0..20).all(|i| desk[i].on == tpl.desk_on[i])
-    } else {
-        ["clock", "calendar", "weather", "system", "music"].iter().all(|name| {
-            DESK_NAMES.iter().position(|n| n == name).is_some_and(|i| desk[i].on == tpl.desk_on[i])
-        })
-    };
+    // every card: a template controls all twenty switches now, so the
+    // active mark is honest about the whole visible set, not five of it
+    let desk_ok = (0..20).all(|i| desk[i].on == tpl.desk_on[i]);
     st::style() == tpl.style
         && st::side() == tpl.side
         && st::bar_size() == tpl.bar_size
@@ -3041,17 +3066,13 @@ fn apply_template(tpl: &Tpl) -> bool {
         }
     }
     if ok {
+        // both switches of every card settle together (the widget-* keys
+        // above, the desk.<name> flags here), so the set the template
+        // enables is the set on the desktop — and a card it does not
+        // enable cannot stay up on the other switch
         let mut states = desk_states();
-        if tpl.full_desk {
-            for i in 0..20 {
-                states[i].on = tpl.desk_on[i];
-            }
-        } else {
-            for name in ["clock", "calendar", "weather", "system", "music"] {
-                if let Some(i) = DESK_NAMES.iter().position(|n| *n == name) {
-                    states[i].on = tpl.desk_on[i];
-                }
-            }
+        for i in 0..20 {
+            states[i].on = tpl.desk_on[i];
         }
         ok = write_desk(&states);
     }
@@ -3100,10 +3121,11 @@ pub(super) fn save_current_template(name: &str) -> bool {
     tpl.island = [island_value(0), island_value(1), island_rest(), island_value(3)];
     tpl.indicator = indicator_value();
     tpl.colors = st::custom_colors().unwrap_or([u32::MAX; 7]);
-    tpl.full_desk = true;
     for i in 0..20 {
-        tpl.desk_on[i] = desk[i].on;
-        tpl_set(&mut tpl, &format!("widget-{}", DESK_NAMES[i]), if switch_on(&cfg, DESK_SWITCH_IDS[i]) { "1" } else { "0" });
+        // the visible set, whichever switch put each card there
+        let on = widget_visible(&cfg, &desk, DESK_SWITCH_IDS[i]);
+        tpl.desk_on[i] = on;
+        tpl_set(&mut tpl, &format!("widget-{}", DESK_NAMES[i]), if on { "1" } else { "0" });
     }
     let (snap, grid) = free_now();
     tpl.free_snap = snap;
@@ -3377,12 +3399,12 @@ mod tests {
     #[test]
     fn builtin_templates_are_eight_whole_looks() {
         let all = builtin_templates();
-        assert_eq!(all.len(), 13); // eight looks, two pet glass, three retro
+        assert_eq!(all.len(), 13); // eight looks, Senja Oren + Gerimis Cokelat, three retro
         let mut names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), 13);
-        // the two pet glass themes carry their mascot and its colours
+        // Senja Oren + Gerimis Cokelat carry their mascot and its colours
         assert_eq!(all[8].pet, Some(winrust_common::pet::Species::Cat));
         assert_eq!(all[9].pet, Some(winrust_common::pet::Species::Dog));
         assert_eq!(all[8].colors, st::PET_GLASS_THEMES[0].colors());
@@ -3401,6 +3423,49 @@ mod tests {
         for tpl in &all {
             assert_eq!(tpl.pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), keys, "{}", tpl.name);
         }
+    }
+
+    #[test]
+    fn template_widget_set_is_one_visible_set() {
+        // both switches of every card agree in every template, so applying
+        // one enables exactly its set — no card left up on the other switch,
+        // none enabled in one file and off in the other
+        for tpl in builtin_templates() {
+            for (i, name) in DESK_NAMES.iter().enumerate() {
+                let key = format!("widget-{name}");
+                let pair = tpl.pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+                assert_eq!(pair, Some(if tpl.desk_on[i] { "1" } else { "0" }), "{} {key}", tpl.name);
+            }
+        }
+        // the templates that promise widgets really enable a set
+        let all = builtin_templates();
+        let enabled = |tpl: &Tpl| tpl.desk_on.iter().filter(|on| **on).count();
+        assert_eq!(enabled(&all[1]), 5); // macOS package
+        assert_eq!(enabled(&all[3]), 3); // Coffee
+        assert_eq!(enabled(&all[5]), 2); // Game
+        assert_eq!(enabled(&all[6]), 5); // Glass
+        // and the quiet ones enable none, on either switch
+        for tpl in [&all[0], &all[2], &all[4], &all[7]] {
+            assert_eq!(enabled(tpl), 0, "{}", tpl.name);
+        }
+    }
+
+    #[test]
+    fn widget_row_state_is_the_visible_state() {
+        let mut cfg = PersonalConfig::default();
+        let mut states: [DeskState; 20] = std::array::from_fn(desk_default);
+        // neither switch: off; the desk flag alone (template/bar settings): on
+        assert!(!widget_visible(&cfg, &states, 21));
+        states[0].on = true;
+        assert!(widget_visible(&cfg, &states, 21));
+        // the personal key alone: on
+        states[0].on = false;
+        cfg.widget_clock = true;
+        assert!(widget_visible(&cfg, &states, 21));
+        // a non-widget switch still reads its own key only
+        assert!(!widget_visible(&cfg, &states, 2));
+        cfg.macos_menu_bar = true;
+        assert!(widget_visible(&cfg, &states, 2));
     }
 
     #[test]
@@ -3423,7 +3488,7 @@ mod tests {
         assert_eq!(back.island, [1, 0, 2, 1]);
         assert_eq!(back.indicator, 2);
         assert_eq!(back.colors[4], 0x0011_2233);
-        assert!(back.desk_on[0] && back.full_desk);
+        assert!(back.desk_on[0]);
         assert!(back.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"));
         assert!(back.pairs.iter().any(|(k, v)| k == "widget-vinyl" && v == "1"));
     }

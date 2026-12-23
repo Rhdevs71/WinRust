@@ -205,8 +205,9 @@ pub(super) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             // drawn off screen first: painting every animation frame straight to the window flickered (#199)
             let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, r.right, r.bottom));
             let screen_bmp = SelectObject(dc, bmp);
-            fill(dc, r, pal().line, sc(12));
-            fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(12));
+            let (rim, fill_c) = winrust_common::style::cartoon_tokens().map_or((pal().line, pal().bg), |t| (t.outline, t.glass_fill));
+            fill(dc, r, rim, sc(12));
+            fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, fill_c, sc(12));
             let over = over_idx();
             let cols = fly_cols(over.len());
             let f = tip_font();
@@ -383,10 +384,11 @@ unsafe fn paint_vol_osd(hwnd: HWND, wdc: HDC, r: RECT) {
     let bmp = CreateCompatibleBitmap(wdc, r.right, r.bottom);
     let dc = CreateCompatibleDC(wdc);
     let old = SelectObject(dc, bmp);
-    let border = if style().light() { mix(pal().bg, pal().dim, 0.28) } else { mix(pal().bg, pal().text, 0.14) };
+    let cartoon = winrust_common::style::cartoon_tokens();
+    let border = cartoon.map_or_else(|| if style().light() { mix(pal().bg, pal().dim, 0.28) } else { mix(pal().bg, pal().text, 0.14) }, |t| t.outline);
     let rad = rr(16);
     fill(dc, r, border, rad);
-    fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, (rad - 2).max(0));
+    fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, cartoon.map_or(pal().bg, |t| t.glass_fill), (rad - 2).max(0));
     paint_vol_osd_content(dc, r.right, r.bottom);
     BitBlt(wdc, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
@@ -451,8 +453,9 @@ pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
     }
     let dc = wdc;
     {
-        fill(dc, r, pal().line, sc(8));
-        fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(8));
+        let (rim, fill_c) = winrust_common::style::cartoon_tokens().map_or((pal().line, pal().bg), |t| (t.outline, t.glass_fill));
+        fill(dc, r, rim, sc(8));
+        fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, fill_c, sc(8));
     }
     let f = tip_font();
     let of = SelectObject(dc, f);

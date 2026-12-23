@@ -163,18 +163,30 @@ pub(crate) struct DeskState {
 
 impl DeskState {
     fn default_for(i: usize) -> DeskState {
-        // a quiet column down the right side, locked behind the icons until the user unlocks to move it;
-        // the later cards start down the left so a fresh set does not stack in one corner
-        // the first twelve keep their old places; the newer cards take the two
-        // middle columns instead of stacking past the bottom of the screen
+        // A quiet column down the right side with a real margin (rx 960, not
+        // flush to the edge), UNLOCKED: a fresh card must be draggable the
+        // moment it is switched on. Locked-by-default put every card behind
+        // the desktop icons, where DefView swallows the pointer, so neither
+        // dragging nor the right-click menu to unlock it could ever reach it
+        // (owner, run144: Calendar/Weather/Network on, impossible to arrange).
+        // Locking stays one right-click away and is respected once chosen.
+        // Spacing follows each card's height so the first column does not
+        // overlap (Calendar is tall, Weather short) or pile at the bottom.
         let (rx, ry) = match i {
-            0..=7 => (1000, (40 + i as i32 * 150).min(900)),
-            8..=11 => (0, 40 + (i as i32 - 8) * 220),
-            12..=15 => (333, 40 + (i as i32 - 12) * 220),
-            20 => (1000, 1000), // the pet sits in the bottom-right corner
-            _ => (666, 40 + (i as i32 - 16) * 220),
+            0 => (960, 30),   // clock
+            1 => (960, 170),  // calendar (tall)
+            2 => (960, 500),  // weather
+            3 => (960, 650),  // note
+            4 => (960, 850),  // system
+            5 => (30, 30),    // photo: second column starts top-left
+            6 => (30, 300),   // agenda
+            7 => (960, 500),  // network shares weather's slot: rarely both on
+            8..=11 => (30, 40 + (i as i32 - 8) * 240),
+            12..=15 => (340, 40 + (i as i32 - 12) * 240),
+            20 => (960, 960), // the pet sits in the bottom-right corner
+            _ => (650, 40 + (i as i32 - 16) * 240),
         };
-        DeskState { on: false, locked: true, click_through: false, monitor: 0, rx, ry, opacity: 92, scale: 100, shape: 0, accent: 0 }
+        DeskState { on: false, locked: false, click_through: false, monitor: 0, rx, ry, opacity: 92, scale: 100, shape: 0, accent: 0 }
     }
 }
 
@@ -223,6 +235,12 @@ impl Default for Cfg {
 impl Cfg {
     pub(crate) fn parse(s: &str) -> Cfg {
         let mut c = Cfg::default();
+        // Files written before arrange-v2 carry locked=1 on every card line:
+        // serialize() wrote all 21 lines, so that 1 was the old default, not
+        // a choice, and behind the icons it could never be undone by pointer.
+        // Without the marker the cards start unlocked once; serialize()
+        // writes the marker, so a lock chosen from then on is respected.
+        let mut arrange_v2 = false;
         for line in s.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -242,7 +260,8 @@ impl Cfg {
                 "weather-auto" => c.weather_auto = v == "1",
                 "photos" => c.photo_dir = v.chars().take(260).collect(),
                 "thirdparty" => c.thirdparty = v == "1",
-                "free" | "free-snap" | "free-grid" | "free-look" => {
+                "desk-arrange" => arrange_v2 = v == "2",
+                "free" | "free-snap" | "free-grid" | "free-look" | "free-photo" | "free-arrange" => {
                     // one arrangement, bounded: a hand-edited flood is trimmed, not kept
                     if c.free_lines.len() < 256 {
                         c.free_lines.push(line.trim_end().to_string());
@@ -261,11 +280,16 @@ impl Cfg {
                 }
             }
         }
+        if !arrange_v2 {
+            for d in &mut c.desk {
+                d.locked = false;
+            }
+        }
         c
     }
 
     pub(crate) fn serialize(&self) -> String {
-        let mut s = String::new();
+        let mut s = String::from("desk-arrange=2\n");
         if self.bar_chosen {
             s += &format!("bar={}\n", self.bar.iter().map(|w| w.name()).collect::<Vec<_>>().join(","));
         }
@@ -483,16 +507,50 @@ pub(crate) fn rel_to_abs(m: [i32; 4], size: (i32, i32), rx: i32, ry: i32) -> (i3
     (at(m[0], m[2], size.0, rx), at(m[1], m[3], size.1, ry))
 }
 
-/// Whether parenting a locked card to the WorkerW behind the icons can
-/// actually show it. That layer exists only in the classic layout, where
-/// the window holding SHELLDLL_DefView is itself a WorkerW and the next
-/// WorkerW sits between the wallpaper and the icons. When DefView hangs
-/// under Progman instead (Windows 11), the spawned WorkerW is behind
-/// Progman's own wallpaper surface, so a card parented there is created,
-/// shown and painted — and never seen. Then the card must stay a normal
-/// bottom-of-the-z-order window, above the wallpaper and below the apps.
-pub(crate) fn behind_icons_layer(defview_host_class: &str) -> bool {
-    defview_host_class.eq_ignore_ascii_case("WorkerW")
+/// Which behind-the-icons layer this desktop actually has.
+/// - Classic (Win10 / early Win11): DefView lives inside a top-level
+///   WorkerW; the NEXT top-level WorkerW is between wallpaper and icons.
+/// - ProgmanChild (Win11 24H2): DefView and a WorkerW are both children of
+///   Progman, DefView above the WorkerW; parenting into that child WorkerW
+///   is the layer behind the icons (the same host rs-wallpaper uses).
+///   Rejecting this layout (the old rule) left locked cards as top-level
+///   HWND_BOTTOM windows, shuffled under/over Progman on every sync, which
+///   is what made the desktop icons glitch and vanish until a click forced
+///   DefView to repaint.
+/// - None: no Explorer desktop (rust-explorer, no shell): stay top-level at
+///   the bottom of the z-order, above the wallpaper, below the apps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DesktopLayer {
+    Classic,
+    ProgmanChild,
+    None,
+}
+
+pub(crate) fn desktop_layer(defview_host_class: &str, progman_has_workerw_child: bool) -> DesktopLayer {
+    if defview_host_class.eq_ignore_ascii_case("WorkerW") {
+        DesktopLayer::Classic
+    } else if defview_host_class.eq_ignore_ascii_case("Progman") && progman_has_workerw_child {
+        DesktopLayer::ProgmanChild
+    } else {
+        DesktopLayer::None
+    }
+}
+
+/// Snaps a permille place to a grid step (0/1 = no snap), clamped inside.
+pub(crate) fn snap_permille(rx: i32, ry: i32, grid: i32) -> (i32, i32) {
+    let snap = |v: i32| {
+        let v = v.clamp(0, 1000);
+        if grid <= 1 { v } else { ((v + grid / 2) / grid * grid).clamp(0, 1000) }
+    };
+    (snap(rx), snap(ry))
+}
+
+/// `abs_to_rel`, snapped when the arrangement asks for it (the same
+/// free-snap/free-grid choice the free widgets use, so one toggle in either
+/// card menu governs every desktop card).
+pub(crate) fn abs_to_rel_snapped(m: [i32; 4], size: (i32, i32), x: i32, y: i32, grid: i32) -> (i32, i32) {
+    let (rx, ry) = abs_to_rel(m, size, x, y);
+    snap_permille(rx, ry, grid)
 }
 
 /// The permille place of a card dragged to (x, y) on monitor `m`: the inverse of `rel_to_abs`.
@@ -788,15 +846,49 @@ mod tests {
     }
 
     #[test]
-    fn behind_icons_layer_only_in_the_classic_workerw_layout() {
-        // classic: DefView inside a WorkerW, the next WorkerW is the layer
-        assert!(behind_icons_layer("WorkerW"));
-        assert!(behind_icons_layer("workerw"));
-        // Windows 11: DefView under Progman, the spawned WorkerW is behind
-        // Progman's wallpaper — parenting there hides the card for good
-        assert!(!behind_icons_layer("Progman"));
-        assert!(!behind_icons_layer(""));
-        assert!(!behind_icons_layer("SHELLDLL_DefView"));
+    fn desktop_layer_classic_progman_and_none() {
+        // the full decision both painters use
+        assert_eq!(desktop_layer("WorkerW", false), DesktopLayer::Classic);
+        assert_eq!(desktop_layer("WorkerW", true), DesktopLayer::Classic);
+        // Win11 24H2: DefView + WorkerW both children of Progman
+        assert_eq!(desktop_layer("Progman", true), DesktopLayer::ProgmanChild);
+        assert_eq!(desktop_layer("progman", true), DesktopLayer::ProgmanChild);
+        // Progman without the child WorkerW: no layer, never parent blind
+        assert_eq!(desktop_layer("Progman", false), DesktopLayer::None);
+        assert_eq!(desktop_layer("", true), DesktopLayer::None);
+        assert_eq!(desktop_layer("RustExplorer", true), DesktopLayer::None);
+    }
+
+    #[test]
+    fn old_files_unlock_once_and_chosen_locks_stick() {
+        // a pre-arrange-v2 file: locked=1 everywhere was the old default
+        let old = Cfg::parse("desk.calendar=1,1,0,0,960,170,92\ndesk.weather=1,1,0,0,960,500,92\ndesk.network=1,1,0,0,960,650,92\n");
+        for w in [DeskWidget::Calendar, DeskWidget::Weather, DeskWidget::Network] {
+            assert!(old.desk(w).on && !old.desk(w).locked, "{} arrangeable", w.name());
+        }
+        // fresh defaults are unlocked and inside the monitor with a margin
+        for w in DESK_ALL {
+            let d = *Cfg::default().desk(w);
+            assert!(!d.locked, "{} default unlocked", w.name());
+            assert!(d.rx <= 960 && d.ry <= 960, "{} margin", w.name());
+        }
+        // a lock chosen after the marker round-trips untouched
+        let mut c = old.clone();
+        c.desk_mut(DeskWidget::Calendar).locked = true;
+        let text = c.serialize();
+        assert!(text.starts_with("desk-arrange=2\n"));
+        assert_eq!(Cfg::parse(&text), c);
+        assert!(Cfg::parse(&text).desk(DeskWidget::Calendar).locked);
+        // snap is optional and exact
+        assert_eq!(snap_permille(512, 488, 25), (500, 500));
+        assert_eq!(snap_permille(512, 488, 0), (512, 488));
+        assert_eq!(abs_to_rel_snapped([0, 0, 1920, 1080], (260, 252), 99999, -50, 25), (1000, 0));
+        // every card has non-empty preview data for Settings (canonical
+        // samples live in common, shared with Settings)
+        for w in DESK_ALL {
+            let (a, b) = winrust_common::widgetfree::desk_preview_sample(w.name());
+            assert!(!a.is_empty() && !b.is_empty(), "{} preview", w.name());
+        }
     }
 
     #[test]
@@ -890,7 +982,7 @@ mod tests {
     fn free_widget_lines_survive_a_save() {
         // an arrangement written by the free-widget model rides through this
         // file untouched, even though this parser does not interpret it
-        let text = "bar=cpu\nfree-snap=1\nfree-grid=25\nfree=1\tclock\tword\t1,1,0,0,250,40,175,-12,60,3\t\nfree-look=1\tE8793E\t2\nfree=2\tlyrics\tanalog\t0,1,0,1,500,500,100,0,92,0\t\n";
+        let text = "bar=cpu\nfree-snap=1\nfree-grid=25\nfree=1\tclock\tword\t1,1,0,0,250,40,175,-12,60,3\t\nfree-look=1\tE8793E\t2\nfree-photo=1\t30\nfree-arrange=2\nfree=2\tlyrics\tanalog\t0,1,0,1,500,500,100,0,92,0\t\n";
         let c = Cfg::parse(text);
         assert_eq!(c.free_count(), 2);
         assert_eq!(Cfg::parse(&c.serialize()), c);

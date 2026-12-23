@@ -45,7 +45,30 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeySt
 const CLASS: &str = "topbar_island";
 const TIMER: usize = 1;
 const SNIP_TIMER: usize = 2; // the screenshot starts once the island is off the screen
-const FRAME_MS: u32 = 16;
+const FRAME_MS: u32 = 16; // vsync-ish; the spring integrates real dt, so a late tick does not slow the motion
+
+thread_local! {
+    /// The interval the timer is currently armed with. Re-arming the
+    /// same interval every tick resets its phase and makes frame times
+    /// jitter against vsync; arm only on change.
+    static ARMED: Cell<u32> = const { Cell::new(0) };
+    static BUDGET: RefCell<winrust_common::pet::AdaptiveTimer> = RefCell::new(winrust_common::pet::AdaptiveTimer::default());
+}
+
+unsafe fn arm_timer(h: HWND, ms: u32) {
+    if ARMED.replace(ms) != ms {
+        SetTimer(h, TIMER, ms, None);
+    }
+}
+/// Arm now regardless (an event wants the next frame immediately).
+unsafe fn arm_timer_now(h: HWND, ms: u32) {
+    ARMED.set(ms);
+    SetTimer(h, TIMER, ms, None);
+}
+fn budget_log(level: u8, cost_ms: u32, interval: u32) {
+    let msg = wide(&format!("winrust island frame budget: level {level}, frame {cost_ms} ms, interval {interval} ms\n"));
+    unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(msg.as_ptr()) };
+}
 const WATCH_MS: u32 = 100; // at rest: the pointer, the volume and the timer are looked at this often; nothing is drawn
 const POLL_MS: u64 = 1500; // an open island reads the media at least this often, whatever moves (the events below are faster)
 const POLL_REST_MS: u64 = 6000; // a closed one only as a net under those events: each read costs some 10 ms of processor
@@ -283,6 +306,9 @@ pub(crate) struct Activity {
     title: String,
     detail: String,
     pct: Option<u32>,
+    /// The QR receive card (its thumbnail and cancel/open/resend verb
+    /// come from the receive state, not from a file-job source).
+    recv: bool,
 }
 
 /// The activity the compact pill shows: the highest priority, the first of equals. Pure.
@@ -338,6 +364,7 @@ struct State {
     cloud: Vec<Activity>,                // TeleDrive's top transfer and its auto backup, from the activity file
     filejob: Option<Activity>,           // the explorer's running file job, from its own file beside it
     download: Option<Activity>,          // a partial file still growing in Downloads
+    agent: Option<Activity>,             // coding-agent activity file (winrust-agent), opt-in
     note: Option<(String, u64)>,         // the last notification (or reminder) and when it came
     ram: Option<u32>,                    // memory load, percent
     update: bool,                        // a Windows update waits for a restart (mac::update_waits)
@@ -362,7 +389,7 @@ thread_local! {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, block: false, enter: 0, left: 0, pt: (0, 0), moved: 0,
         hot: None, hud: None, track: String::new(), phase: 0.0, shown: false, through: true, dirty: false, last_frame: 0, last_draw: 0,
         last_poll: 0, last_watch: 0, last_top: 0, burst: 0, timer_end: 0, vol: None, out: String::new(), ac: None, bright: None,
-        no_lcd: false, last_bright: 0, cloud: Vec::new(), filejob: None, download: None, note: None, ram: None, update: false, top: None, strip: Vec::new(),
+        no_lcd: false, last_bright: 0, cloud: Vec::new(), filejob: None, download: None, agent: None, note: None, ram: None, update: false, top: None, strip: Vec::new(),
         last_act_file: 0, last_dl_scan: 0, dl_seen: Vec::new(), prefs: Prefs { pos: 0, size_pct: 100, material: 0, color: 0, anim: 0, expr: false, show_transfer: true, show_music: true, show_timer: true, show_notes: true, show_system: true, priority: 0, fullscreen: 0, maximized: 0, click: 0 }, prefs_at: 0,
     }) };
 }
@@ -429,7 +456,27 @@ fn hud_on() -> bool {
     on() && crate::opt(Opt::IslandQuiet) == 0
 }
 fn media() -> Option<crate::quick::Media> {
-    crate::quick::MEDIA.lock().ok().and_then(|m| m.clone())
+    // Cloning Media (title/artist/app strings) every 16 ms frame was
+    // pure churn: cache the clone, refresh only when the session's
+    // identity or play state changed, or its position went stale.
+    thread_local! { static CACHE: RefCell<Option<crate::quick::Media>> = const { RefCell::new(None) }; }
+    let fresh = crate::quick::MEDIA.lock().ok().and_then(|m| {
+        let cur = m.as_ref()?;
+        let stale = CACHE.with_borrow(|c| match c.as_ref() {
+            None => true,
+            Some(old) => {
+                old.title != cur.title || old.artist != cur.artist || old.playing != cur.playing || old.len != cur.len
+                    || cur.at.saturating_sub(old.at) >= 1000
+            }
+        });
+        stale.then(|| cur.clone())
+    });
+    if let Some(m) = fresh {
+        CACHE.with_borrow_mut(|c| *c = Some(m));
+    } else if crate::quick::MEDIA.lock().ok().is_some_and(|m| m.is_none()) {
+        CACHE.with_borrow_mut(|c| *c = None);
+    }
+    CACHE.with_borrow(|c| c.clone())
 }
 fn now() -> u64 {
     unsafe { GetTickCount64() }
@@ -683,7 +730,7 @@ fn parse_activity_line(line: &str, now_unix_ms: u64) -> Option<Activity> {
         None if kind.file_job() => String::new(),
         None => kind_text(kind).to_string(),
     };
-    Some(Activity { kind, title: title.to_string(), detail, pct })
+    Some(Activity { kind, title: title.to_string(), detail, pct, recv: false })
 }
 
 /// A published activity file: a line per activity (TeleDrive's transfer and its backup share one
@@ -768,7 +815,7 @@ fn system_activity(ram: Option<u32>) -> (Activity, bool) {
         (false, Some(r)) => format!("RAM {r}%"),
         (false, None) => t!("Система", "System", ja: "システム", pt: "Sistema", zh: "系统", cs: "Systém", es: "Sistema", de: "System", fr: "Système", tr: "Sistem", tw: "系統", ko: "시스템").to_string(),
     };
-    (Activity { kind: ActKind::System, title, detail: String::new(), pct: ram }, warn)
+    (Activity { kind: ActKind::System, title, detail: String::new(), pct: ram, recv: false }, warn)
 }
 
 /// Scans Downloads for a partial file still growing (the caller keeps this to every two
@@ -795,7 +842,7 @@ fn scan_downloads(s: &mut State, t: u64) -> Option<Activity> {
         let changed_ago = (changed != 0).then(|| t.saturating_sub(changed));
         if download_live(changed_ago, written_ago) {
             let at = changed.max(t.saturating_sub(written_ago.unwrap_or(u64::MAX)));
-            let act = Activity { kind: ActKind::LocalDownload, title, detail: fmt_size(size), pct: None };
+            let act = Activity { kind: ActKind::LocalDownload, title, detail: fmt_size(size), pct: None, recv: false };
             if best.as_ref().is_none_or(|(bat, bsize, _)| (at, size) > (*bat, *bsize)) {
                 best = Some((at, size, act));
             }
@@ -816,6 +863,105 @@ fn read_activity_file(name: &str) -> Vec<Activity> {
 /// once a second, the Downloads scan at most every two, the update key at most every ten (its own
 /// cache). A source whose show switch is off is not read at all. Nothing here polls hard, and with
 /// the island off its timer is dead, so none of this runs at all.
+/// One personal.txt value (Settings writes it; absent = empty = off).
+static REMINDER_LEAD_MIN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn personal_value(key: &str) -> String {
+    i18n::style::data_file("personal.txt")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| t.lines().filter_map(|l| l.split_once('='))
+            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim().to_string()))
+        .unwrap_or_default()
+}
+
+/// Newest unanswered coding-agent permission request (winrust-agent
+/// writes agent-permission-<id>.txt; the decision file answers it).
+/// Expired requests read as nothing: the agent falls back to its own
+/// prompt, never to an allow.
+fn read_agent_permission() -> Option<winrust_common::agent_activity::PermissionRequest> {
+    if personal_value("agent-activity") != "1" {
+        return None;
+    }
+    let base = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("WinRust").join("agent");
+    let mut best: Option<winrust_common::agent_activity::PermissionRequest> = None;
+    for entry in std::fs::read_dir(&base).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("agent-permission-") || !name.ends_with(".txt") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        if text.len() > 128 * 1024 {
+            continue;
+        }
+        if let Some(req) = winrust_common::agent_activity::permission_from_text(&text) {
+            let answered = base.join(winrust_common::agent_activity::decision_file_name(&req.id)).is_file();
+            let fresh = unix_ms().saturating_sub(req.asked_at_ms) <= req.timeout_ms.max(1);
+            if !answered && fresh && best.as_ref().is_none_or(|b| req.asked_at_ms > b.asked_at_ms) {
+                best = Some(req);
+            }
+        }
+    }
+    best
+}
+
+fn decide_agent(decision: winrust_common::agent_activity::Decision) {
+    let Some(req) = read_agent_permission() else { return };
+    // risky commands never get Always (the model locks it; honour here)
+    let decision = if decision == winrust_common::agent_activity::Decision::AlwaysAllow
+        && req.risk.risk == winrust_common::agent_activity::Risk::Risky {
+        winrust_common::agent_activity::Decision::AllowOnce
+    } else {
+        decision
+    };
+    let base = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("WinRust").join("agent");
+    let _ = std::fs::create_dir_all(&base);
+    let text = winrust_common::agent_activity::decision_to_text(&req.id, decision, unix_ms());
+    match std::fs::write(base.join(winrust_common::agent_activity::decision_file_name(&req.id)), text) {
+        Ok(()) => set_status(format!("{}: {}", req.tool, req.summary)),
+        Err(e) => set_status(format!("{e}")),
+    }
+}
+
+/// Newest coding-agent activity file, when the Settings switch is on.
+/// Stale files read as nothing (the model decides), never as live work.
+fn read_agent_activity() -> Option<Activity> {
+    let base = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("WinRust");
+    if personal_value("agent-activity") != "1" {
+        return None;
+    }
+    let mut best: Option<(u64, winrust_common::agent_activity::AgentEvent)> = None;
+    for entry in std::fs::read_dir(base.join("agent")).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("agent-activity-") || !name.ends_with(".txt") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        if text.len() > 64 * 1024 {
+            continue;
+        }
+        if let Some(ev) = winrust_common::agent_activity::event_from_text(&text) {
+            if best.as_ref().is_none_or(|(at, _)| ev.at_ms > *at) {
+                best = Some((ev.at_ms, ev));
+            }
+        }
+    }
+    let (_, ev) = best?;
+    if unix_ms().saturating_sub(ev.at_ms) > winrust_common::agent_activity::STALE_AFTER_MS {
+        return None;
+    }
+    Some(Activity {
+        kind: ActKind::Note,
+        title: ev.summary(),
+        detail: match &ev.quota {
+            Some(q) => format!("{} · {}%", ev.detail, q.used_pct),
+            None => ev.detail.clone(),
+        },
+        pct: ev.fraction().map(|f| (f * 100.0).round() as u32),
+        recv: false,
+    })
+}
+
 fn refresh_activities(t: u64) {
     ST.with_borrow_mut(|s| {
         if s.last_act_file == 0 || t.saturating_sub(s.last_act_file) >= 1000 {
@@ -831,6 +977,12 @@ fn refresh_activities(t: u64) {
             }
             if s.filejob != filejob {
                 s.filejob = filejob;
+                s.dirty = true;
+            }
+            REMINDER_LEAD_MIN.store(personal_value("reminder-lead-min").parse().unwrap_or(0), Relaxed);
+            let agent = read_agent_activity();
+            if s.agent != agent {
+                s.agent = agent;
                 s.dirty = true;
             }
             let (ram, update) = if s.prefs.show_system { (ram_pct(), crate::mac::update_waits()) } else { (None, false) };
@@ -866,28 +1018,62 @@ fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs
         title: timer_text().to_string(),
         detail: mmss(s.timer_end.saturating_sub(t) as i64 + 999),
         pct: None,
+        recv: false,
     });
     let music = m.filter(|m| m.playing).map(|m| Activity {
         kind: ActKind::Music,
         title: m.title.clone(),
         detail: m.artist.clone(),
         pct: (m.len > 0).then(|| (pos_now(m) * 100 / m.len).clamp(0, 100) as u32),
+        recv: false,
     });
-    let note = s.note.as_ref().map(|(text, _)| Activity { kind: ActKind::Note, title: text.clone(), detail: String::new(), pct: None });
+    let note = s.note.as_ref().map(|(text, _)| Activity { kind: ActKind::Note, title: text.clone(), detail: String::new(), pct: None, recv: false });
     let rec = crate::record::status();
     let recording = rec.recording.then(|| Activity {
         kind: ActKind::Record,
         title: format!("REC {}", winrust_common::record::fmt_elapsed(t.saturating_sub(rec.started_tick))),
         detail: format!("{}x{}", rec.width, rec.height),
         pct: None,
+        recv: false,
     });
     let note_fresh = s.note.as_ref().is_some_and(|(_, at)| t.saturating_sub(*at) <= NOTE_FRESH_MS);
+    // QR receive card (send_server writes the shared receive state;
+    // progress while bytes land, the saved image's thumbnail once done,
+    // click = cancel / open / resend by state) and the reminder lead
+    // banner (Settings reminder-lead-min; the common reminders model
+    // decides due-ness from the calendar store's next occurrence).
+    let recv = receive_snapshot();
+    let receive = recv.state.shows(t.saturating_sub(recv.at)).then(|| Activity {
+        kind: ActKind::Download,
+        title: receive_title(recv.state),
+        detail: if recv.name.is_empty() { recv.state.pct().map_or_else(String::new, |p| format!("{p}%")) } else { recv.name.clone() },
+        pct: recv.state.pct().map(u32::from),
+        recv: true,
+    });
+    let lead_min: i64 = REMINDER_LEAD_MIN.load(Relaxed);
+    let reminder_due = (lead_min > 0).then(|| {
+        let n = crate::rem::now();
+        crate::rem::on_day((n.0, n.1, n.2)).into_iter()
+            .filter(|r| {
+                let mins = (r.at.3 * 60 + r.at.4) - (n.3 * 60 + n.4);
+                (0..=lead_min as i32).contains(&mins)
+            })
+            .min_by_key(|r| r.at)
+            .map(|r| Activity {
+                kind: ActKind::Note,
+                title: r.text.clone(),
+                detail: format!("{:02}:{:02}", r.at.3, r.at.4),
+                pct: None,
+                recv: false,
+            })
+    }).flatten();
     let (system, warn) = system_activity(s.ram);
     let update = s.update.then(|| Activity {
         kind: ActKind::Update,
         title: kind_text(ActKind::Update).to_string(),
         detail: update_detail().to_string(),
         pct: None,
+        recv: false,
     });
     // the show switches filter here, once: a hidden kind reaches neither the pill nor the strip
     // (the timer still rings and the player still opens; only the activity rows go)
@@ -895,6 +1081,9 @@ fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs
     cands.extend(s.filejob.iter().cloned());
     cands.extend(s.cloud.iter().cloned());
     cands.extend(s.download.iter().cloned());
+    cands.extend(s.agent.iter().cloned());
+    cands.extend(receive.iter().cloned());
+    cands.extend(reminder_due.iter().cloned());
     cands.extend(recording.iter().cloned());
     cands.extend(timer.iter().cloned());
     cands.extend(music);
@@ -911,6 +1100,9 @@ fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs
     strip.extend(s.filejob.iter().cloned());
     strip.extend(s.cloud.iter().cloned());
     strip.extend(s.download.iter().cloned());
+    strip.extend(s.agent.iter().cloned());
+    strip.extend(receive);
+    strip.extend(reminder_due);
     strip.extend(recording);
     strip.extend(timer);
     strip.extend(note);
@@ -957,7 +1149,7 @@ pub(crate) unsafe fn update() {
         s.dirty = true;
         s.hwnd
     });
-    SetTimer(h, TIMER, FRAME_MS, None); // step() fades it in or out and slows the timer when it rests
+    arm_timer_now(h, FRAME_MS); // step() fades it in or out and slows the timer when it rests
 }
 
 /// Reads the media session on a worker thread (WinRT calls wait); one at a time.
@@ -1033,18 +1225,22 @@ fn watch_media() {
 /// A maximized window is under the island (on this screen, in front). Our own menus and the bar do not count:
 /// the answer stays what it was while one of them has the focus.
 unsafe fn covered() -> bool {
-    thread_local! { static LAST: Cell<bool> = const { Cell::new(false) }; }
+    thread_local! { static LAST: Cell<(u64, bool)> = const { Cell::new((0, false)) }; }
+    let (at, was) = LAST.get();
+    if at != 0 && now().saturating_sub(at) < 100 {
+        return was; // foreground geometry at 10 Hz is plenty; per-frame was Win32 churn
+    }
     let fg = GetForegroundWindow();
     let mut pid = 0;
     GetWindowThreadProcessId(fg, &mut pid);
     if fg.is_null() || pid == std::process::id() {
-        return LAST.get();
+        return was;
     }
     let mut r: RECT = zeroed();
     GetWindowRect(fg, &mut r);
     let cx = zone_cx(); // under the island where it actually rests, not always the screen's middle
     let v = IsZoomed(fg) != 0 && r.left <= cx && r.right > cx && r.top <= top_y() && r.bottom > top_y() + sc(16);
-    LAST.set(v);
+    LAST.set((now(), v));
     v
 }
 
@@ -1061,7 +1257,7 @@ fn announce(icon: VecIcon, text: &str, ms: u64) {
         s.hwnd
     });
     if !h.is_null() {
-        unsafe { SetTimer(h, TIMER, FRAME_MS, None) };
+        unsafe { arm_timer_now(h, FRAME_MS) };
     }
 }
 
@@ -1216,7 +1412,17 @@ unsafe fn step(fs: bool) -> bool {
         // the live activities: the pill's top one and the open island's strip. Quiet keeps the
         // pill from popping up by itself (the timer the user set still shows, as before), but
         // an island already showing the clock pill names the top activity instead of the time.
-        let (top, strip) = build_activities(s, m.as_ref(), t, s.prefs);
+        // Rebuilt at most four times a second (it allocates strings and
+        // rows): the spring needs 60 fps, the activity list does not.
+        // A dirty flag (new note, media event, prefs change) rebuilds now.
+        thread_local! { static LAST_BUILD: Cell<u64> = const { Cell::new(0) }; }
+        let rebuild = s.dirty || t.saturating_sub(LAST_BUILD.get()) >= 250;
+        let (top, strip) = if rebuild {
+            LAST_BUILD.set(t);
+            build_activities(s, m.as_ref(), t, s.prefs)
+        } else {
+            (s.top.clone(), s.strip.clone())
+        };
         let act_changed = s.top != top || s.strip != strip;
         let (strong, weak) = match top.as_ref().filter(|_| show) {
             Some(a) if a.kind.strong() => (true, false),
@@ -1254,11 +1460,13 @@ unsafe fn step(fs: bool) -> bool {
             Size::Nub => NUB_ALPHA,
             _ => 1.0,
         };
-        // the fade follows the animation choice too: instant means instant, smooth glides
+        // the fade follows the animation choice too: instant means instant, smooth glides.
+        // By elapsed time, not per frame: a fixed fraction per tick made
+        // the fade speed depend on the timer cadence (framey in/out).
         s.alpha = match s.prefs.anim {
             2 => ta,
-            1 => s.alpha + (ta - s.alpha) * 0.18,
-            _ => s.alpha + (ta - s.alpha) * 0.3,
+            1 => s.alpha + (ta - s.alpha) * (1.0 - (-dt * 9.0).exp()),
+            _ => s.alpha + (ta - s.alpha) * (1.0 - (-dt * 16.0).exp()),
         };
         if (s.alpha - ta).abs() < 0.01 {
             s.alpha = ta;
@@ -1398,7 +1606,10 @@ unsafe fn draw_face(dc: HDC, cx: i32, cy: i32, r: i32, face: Face, ink: u32, acc
         GdipSetPenStartCap(pen, LineCapRound);
         GdipSetPenEndCap(pen, LineCapRound);
     }
-    let blink = matches!(face, Face::Calm | Face::Focus) && now() % 3400 < 130;
+    // Tepi eyes: blink/gaze/mood from the common model, drawn as vector
+    let mood = match face { Face::Happy => winrust_common::tepi_glass::EyeMood::Music, Face::Alert => winrust_common::tepi_glass::EyeMood::Alert, _ => winrust_common::tepi_glass::EyeMood::Idle };
+    let eyes = winrust_common::tepi_glass::eyes(now(), mood, None, None, false);
+    let blink = matches!(face, Face::Calm | Face::Focus) && eyes.openness[0] < 0.35;
     let (ex, ey) = (r * 0.4, cy - r * 0.18);
     for s in [-1.0f32, 1.0] {
         let x = cx + s * ex;
@@ -1463,49 +1674,100 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let sx = island_x(GetSystemMetrics(SM_CXSCREEN), w, pr.pos, sc(12));
     let sy = top_y();
 
+    // Cached surface: DC, DIB, mask and bg-factor buffers are made once
+    // per size and reused. Recreating them every 16 ms frame was the
+    // island's allocator/GDI churn while it moved.
+    struct Surf {
+        dc: HDC,
+        bmp: HBITMAP,
+        old: HGDIOBJ,
+        bits: *mut u32,
+        w: i32,
+        h: i32,
+        mask: Vec<u8>,
+        bg_factor: Vec<u8>,
+    }
+    thread_local! { static SURF: RefCell<Option<Surf>> = const { RefCell::new(None) }; }
     let screen = GetDC(null_mut());
-    let dc = CreateCompatibleDC(screen);
-    let mut bi: BITMAPINFO = zeroed();
-    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
-    let mut bits: *mut std::ffi::c_void = null_mut();
-    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if bmp.is_null() || bits.is_null() {
-        DeleteDC(dc);
+    let (dc, bits, mut mask, mut bg_factor) = SURF.with_borrow_mut(|slot| {
+        let stale = slot.as_ref().is_none_or(|s| s.w != w || s.h != h || s.dc.is_null());
+        if stale {
+            if let Some(old) = slot.take() {
+                SelectObject(old.dc, old.old);
+                DeleteObject(old.bmp);
+                DeleteDC(old.dc);
+            }
+            let dc = CreateCompatibleDC(screen);
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return (null_mut(), null_mut(), Vec::new(), Vec::new());
+            }
+            let old = SelectObject(dc, bmp);
+            *slot = Some(Surf { dc, bmp, old, bits: bits as *mut u32, w, h, mask: Vec::new(), bg_factor: Vec::new() });
+        }
+        let s = slot.as_mut().unwrap();
+        (s.dc, s.bits, std::mem::take(&mut s.mask), std::mem::take(&mut s.bg_factor))
+    });
+    if dc.is_null() {
         ReleaseDC(null_mut(), screen);
         return;
     }
-    let old = SelectObject(dc, bmp);
-    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+    let px = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
 
     // 1. the mask: the pill (or the notch, its top corners square under the screen edge) in white, anti-aliased
     px.fill(0);
     let radius = (h as f32).min(sc(if notch() { 40 } else { 52 }) as f32); // corner diameter: a capsule while small, soft corners when open
     pill_mask(dc, w, h, radius, notch());
-    let mask: Vec<u8> = px.iter().map(|p| (p >> 8 & 0xFF) as u8).collect(); // green channel = coverage
+    mask.clear();
+    mask.extend(px.iter().map(|p| (p >> 8 & 0xFF) as u8)); // green channel = coverage
 
-    // 2. the content: black in the macOS style (the island is, whatever the dock's glass), else the bar's colours
+    // 2. the content: a cartoon theme's island is cream translucent glass
+    // (mockup: floating surface, one bright rim, no ghost); black in the
+    // macOS style, else the bar's colours
     let p = pal();
-    let (bg, line, white, dim, accent) = if crate::mac() { (rgb(6, 6, 8), rgb(46, 46, 50), rgb(255, 255, 255), rgb(152, 152, 160), p.accent) } else { (p.bg, p.line, p.text, p.dim, p.accent) };
-    let (white, dim) = if pr.color == 6 { (rgb(245, 245, 248), rgb(172, 172, 180)) } else { (white, dim) }; // mono's pill is dark on any theme
-    // the chosen material and colour over that (solid + theme leaves it exactly as it was)
-    let (bg, line, accent, bg_alpha) = look(pr, bg, line, accent, white, dim);
+    let cartoon = i18n::style::cartoon_tokens();
+    let (bg, line, white, dim, accent) = if let Some(t) = cartoon {
+        (t.glass_fill, t.glass_rim, t.pal.text, t.pal.dim, t.paw)
+    } else if crate::mac() {
+        (rgb(6, 6, 8), rgb(46, 46, 50), rgb(255, 255, 255), rgb(152, 152, 160), p.accent)
+    } else {
+        (p.bg, p.line, p.text, p.dim, p.accent)
+    };
+    let (white, dim) = if pr.color == 6 && cartoon.is_none() { (rgb(245, 245, 248), rgb(172, 172, 180)) } else { (white, dim) }; // mono's pill is dark on any theme
+    // the chosen material and colour over that. Cartoon defaults to glass
+    // material (template pair island-material=1) with its own accent; a
+    // manual material/colour edit during the theme is pinned by ownership
+    // and honoured here, never forced back to solid.
+    let look_prefs = if cartoon.is_some() { Prefs { color: 0, ..pr } } else { pr };
+    let (bg, line, accent, bg_alpha) = look(look_prefs, bg, line, accent, white, dim);
+    // cartoon glass: cream fill at the token alpha, one rim colour. The
+    // layered window has no DWM blur, so alpha stays readable (see tokens).
+    let (bg, line, bg_alpha) = match cartoon {
+        Some(t) if pr.material == 1 => (t.glass_fill, t.glass_rim, t.glass_alpha),
+        _ => (bg, line, bg_alpha),
+    };
     // the line at rest is a neutral grey, seen on a light and on a dark screen alike; it turns into the pill as it grows
+    // (a cartoon outline stays itself at rest: it is the shape's edge)
     let grown = ((lh - NUB.1) / (COMPACT.1 - NUB.1)).clamp(0.0, 1.0);
     let (bg, line) = (mix(mix(bg, white, 0.5), bg, grown), mix(mix(bg, white, 0.5), line, grown));
     let wash = |k: f32| mix(bg, white, k);
     let dib = |c: u32| (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255); // COLORREF -> DIB pixel
     px.fill(dib(line));
+    // one rim only: a single scaled hairline, never outline+inset double edge
     let inset = sc(1).max(1) as f32;
     let (iy, ih) = if notch() { (0.0, h as f32 - inset) } else { (inset, h as f32 - 2.0 * inset) };
     gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(bg));
     // which pixels are still plain background: only those take the material's alpha, so glass and
     // clear fade the pill, not its text (anti-aliased text edges blend over the bg and stay opaque)
-    let bg_factor: Vec<u8> = if bg_alpha == 255 {
-        Vec::new() // solid: no map needed, the final pass skips it
-    } else {
+    bg_factor.clear();
+    if bg_alpha != 255 {
         let (bg_px, line_px) = (dib(bg), dib(line));
-        px.iter().map(|&q| if q == bg_px || q == line_px { bg_alpha } else { 255 }).collect()
-    };
+        bg_factor.extend(px.iter().map(|&q| if q == bg_px || q == line_px { bg_alpha } else { 255 }));
+    } // solid: empty map, the final pass skips it
     SetBkMode(dc, TRANSPARENT as i32);
     let fonts = island_fonts();
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
@@ -1659,10 +1921,22 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 if is_hot {
                     round_fill(dc, r, mix(bg, wash(0.16), fade), (r.bottom - r.top) as f32);
                 }
-                draw_vec_icon(dc, a.kind.icon(), r.left + sc(17), (r.top + r.bottom) / 2, sc(17), mix(bg, accent, fade));
+                // the QR receive card previews the saved image itself;
+                // every other row keeps its vector icon
+                let thumb_x = if a.recv && receive_thumb().is_some_and(|c| {
+                    let side = (r.bottom - r.top - sc(6)).clamp(sc(16), sc(24));
+                    let thumb = RECT { left: r.left + sc(5), top: (r.top + r.bottom - side) / 2, right: r.left + sc(5) + side, bottom: (r.top + r.bottom + side) / 2 };
+                    round_fill(dc, thumb, mix(bg, accent, 0.28), sc(5) as f32);
+                    crate::quick::draw_cover(dc, &c, thumb, sc(5))
+                }) {
+                    sc(34)
+                } else {
+                    draw_vec_icon(dc, a.kind.icon(), r.left + sc(17), (r.top + r.bottom) / 2, sc(17), mix(bg, accent, fade));
+                    sc(32)
+                };
                 let detail_w = if a.detail.is_empty() { 0 } else { sc(88) };
                 SelectObject(dc, fonts.semi);
-                text(dc, &a.title, RECT { left: r.left + sc(32), right: r.right - detail_w - sc(6), ..r }, mix(bg, white, fade), DT_LEFT);
+                text(dc, &a.title, RECT { left: r.left + thumb_x, right: r.right - detail_w - sc(6), ..r }, mix(bg, white, fade), DT_LEFT);
                 if !a.detail.is_empty() {
                     SelectObject(dc, fonts.small);
                     text(dc, &a.detail, RECT { left: r.right - detail_w, right: r.right - sc(8), ..r }, mix(bg, dim, fade), DT_RIGHT);
@@ -1670,7 +1944,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 if a.pct.is_some() || a.kind.loading() {
                     // progress along the row's bottom edge, clear of the text
                     let th = sc(3).max(2);
-                    let bar = RECT { left: r.left + sc(32), top: r.bottom - th, right: r.right - sc(8), bottom: r.bottom };
+                    let bar = RECT { left: r.left + thumb_x, top: r.bottom - th, right: r.right - sc(8), bottom: r.bottom };
                     progress_bar(dc, bar, mix(bg, wash(0.18), fade), mix(bg, accent, fade), a, phase);
                 }
             }
@@ -1702,20 +1976,39 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             SelectObject(dc, fonts.small);
             text(dc, &m.title, RECT { left: fx + sc(38), top: top_pad, right: w - sc(12), bottom: h }, white, DT_LEFT);
         } else if let Some(a) = top_act.as_ref() {
-            // the top live activity: its glyph, a short title, the detail, progress under it
-            draw_vec_icon(dc, a.kind.icon(), fx + sc(20), mid, sc(17), accent);
+            // the top live activity: its glyph (or the received image's
+            // thumbnail), a short title, the detail, progress under it
+            let thumb_x = if a.recv && receive_thumb().is_some_and(|c| {
+                let side = sc(22);
+                let thumb = RECT { left: fx + sc(7), top: mid - side / 2, right: fx + sc(7) + side, bottom: mid + side / 2 };
+                round_fill(dc, thumb, mix(bg, accent, 0.28), sc(6) as f32);
+                crate::quick::draw_cover(dc, &c, thumb, sc(6))
+            }) {
+                sc(36)
+            } else {
+                draw_vec_icon(dc, a.kind.icon(), fx + sc(20), mid, sc(17), accent);
+                sc(34)
+            };
             let detail_w = if a.detail.is_empty() { 0 } else { sc(76) };
             let text_bottom = if a.pct.is_some() || a.kind.loading() { h - sc(3) } else { h };
             SelectObject(dc, fonts.semi);
-            text(dc, &a.title, RECT { left: fx + sc(34), top: top_pad, right: w - detail_w - sc(6), bottom: text_bottom }, white, DT_LEFT);
+            text(dc, &a.title, RECT { left: fx + thumb_x, top: top_pad, right: w - detail_w - sc(6), bottom: text_bottom }, white, DT_LEFT);
             if !a.detail.is_empty() {
                 SelectObject(dc, fonts.small);
                 text(dc, &a.detail, RECT { left: w - detail_w, top: top_pad, right: w - sc(10), bottom: text_bottom }, dim, DT_RIGHT);
             }
             if a.pct.is_some() || a.kind.loading() {
                 let th = sc(3).max(2);
-                let bar = RECT { left: fx + sc(34), top: h - th - sc(2), right: w - sc(12), bottom: h - sc(2) };
+                let bar = RECT { left: fx + thumb_x, top: h - th - sc(2), right: w - sc(12), bottom: h - sc(2) };
                 progress_bar(dc, bar, wash(0.18), accent, a, phase);
+                // Tepi edge progress: the same percent runs along the
+                // pill's own rim (one shape, no extra popup/bar)
+                if let Some(pct) = a.pct {
+                    for (ex, ey) in winrust_common::tepi_glass::progress_edge(1.0, top_pad as f32 + 1.0, (w - 2) as f32, (h - top_pad - 2) as f32, ((h - top_pad) / 2) as f32, pct as f32 / 100.0) {
+                        let d = sc(3).max(2);
+                        round_fill(dc, RECT { left: ex as i32 - d / 2, top: ey as i32 - d / 2, right: ex as i32 - d / 2 + d, bottom: ey as i32 - d / 2 + d }, accent, d as f32);
+                    }
+                }
             }
         } else {
             SelectObject(dc, fonts.semi);
@@ -1744,9 +2037,13 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ST.with_borrow_mut(|s| s.shown = true);
     }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    // hand the buffers back to the cached surface for the next frame
+    SURF.with_borrow_mut(|slot| {
+        if let Some(s) = slot.as_mut() {
+            s.mask = mask;
+            s.bg_factor = bg_factor;
+        }
+    });
     ReleaseDC(null_mut(), screen);
 }
 
@@ -1903,8 +2200,7 @@ unsafe fn pointer_in(hwnd: HWND, open: bool) -> Option<(i32, i32)> {
 /// Clicks go through the island (on) or reach it (off).
 unsafe fn set_through(h: HWND, on: bool) {
     if ST.with_borrow_mut(|s| std::mem::replace(&mut s.through, on)) != on {
-        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-        SetWindowLongW(h, GWL_EXSTYLE, (if on { ex | WS_EX_TRANSPARENT } else { ex & !WS_EX_TRANSPARENT }) as i32);
+        crate::tepi_glass::set_click_through(h, on);
     }
 }
 
@@ -1948,7 +2244,25 @@ unsafe fn strip_click(i: u8) {
         2 => return,
         _ => {}
     }
-    let Some(kind) = ST.with_borrow(|s| s.strip.get(i as usize).map(|a| a.kind)) else { return };
+    let Some(act) = ST.with_borrow(|s| s.strip.get(i as usize).cloned()) else { return };
+    let kind = act.kind;
+    if act.recv {
+        // the receive card's one verb by state: cancel while it lands,
+        // open the saved image, resend after a cancel/refusal
+        match receive_snapshot().state.verb() {
+            Some("cancel") => cancel_receive(),
+            Some("resend") => resend_receive(),
+            Some("open") => {
+                ST.with_borrow_mut(|s| {
+                    (s.hover, s.pinned, s.block) = (false, false, true);
+                    s.hud = None;
+                });
+                open_received();
+            }
+            _ => {}
+        }
+        return;
+    }
     if kind == ActKind::Record {
         // the pill is the recording indicator; its row is also the stop
         // button, so a recording can end without reopening the Tools tab
@@ -2080,7 +2394,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 ST.with_borrow_mut(|s| s.last_watch = t);
                 watch(t);
             }
+            let frame_t0 = now();
             let moving = step(fs) || changed;
+            let frame_cost = now().saturating_sub(frame_t0) as u32;
             // full frame rate only while the shape moves; the equalizer alone gets 20 fps; at rest ten looks a second
             let (hover, alpha, burst) = ST.with_borrow(|s| (s.hover, s.alpha, t < s.burst));
             let shape_moves = ST.with_borrow(|s| s.vw.abs() > 1.0 || s.vh.abs() > 1.0 || (s.alpha > 0.0 && s.alpha < 1.0 && s.alpha != NUB_ALPHA));
@@ -2111,8 +2427,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             if !on() && alpha == 0.0 {
                 KillTimer(h, TIMER); // switched off: nothing runs until update() is called again
+                ARMED.set(0);
             } else {
-                SetTimer(h, TIMER, ms, None);
+                // frame budget: if step+render keeps overrunning, the
+                // cadence steps down instead of queueing late ticks
+                // (the spring is dt-based, so motion stays correct)
+                let (ms, changed_level) = if ms == FRAME_MS {
+                    BUDGET.with_borrow_mut(|b| b.interval(ms, frame_cost))
+                } else {
+                    (ms, false)
+                };
+                if changed_level {
+                    budget_log(BUDGET.with_borrow(|b| b.level), frame_cost, ms);
+                }
+                arm_timer(h, ms);
             }
             0
         }
@@ -2123,7 +2451,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_MEDIA => {
             ST.with_borrow_mut(|s| s.dirty = true);
-            SetTimer(h, TIMER, FRAME_MS, None); // the new track at once
+            arm_timer_now(h, FRAME_MS); // the new track at once
             0
         }
         WM_KEYS => {
@@ -2138,7 +2466,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     });
                 } else {
                     ST.with_borrow_mut(|s| s.burst = now() + 500);
-                    SetTimer(h, TIMER, FRAME_MS * 2, None);
+                    arm_timer_now(h, FRAME_MS * 2);
                 }
             }
             0
@@ -2146,7 +2474,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_CAPS => {
             if hud_on() {
                 ST.with_borrow_mut(|s| s.flash(VecIcon::Keys, if wp == 1 { t!("Caps Lock включён", "Caps Lock on", ja: "Caps Lock オン", pt: "Caps Lock ligado", zh: "Caps Lock 已开启", cs: "Caps Lock zapnutý", es: "Bloq Mayús activado", de: "Feststelltaste an", fr: "Verr. maj. activé", tr: "Caps Lock açık", tw: "Caps Lock 已開啟", ko: "Caps Lock 켜짐") } else { t!("Caps Lock выключен", "Caps Lock off", ja: "Caps Lock オフ", pt: "Caps Lock desligado", zh: "Caps Lock 已关闭", cs: "Caps Lock vypnutý", es: "Bloq Mayús desactivado", de: "Feststelltaste aus", fr: "Verr. maj. désactivé", tr: "Caps Lock kapalı", tw: "Caps Lock 已關閉", ko: "Caps Lock 꺼짐") }.to_string(), -1, 1500));
-                SetTimer(h, TIMER, FRAME_MS, None);
+                arm_timer_now(h, FRAME_MS);
             }
             0
         }
@@ -2195,7 +2523,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 None => ST.with_borrow_mut(|s| s.pinned = !s.pinned),
             }
             ST.with_borrow_mut(|s| (s.dirty, s.moved) = (true, now())); // a click is the pointer at work, like a move
-            SetTimer(h, TIMER, FRAME_MS, None);
+            arm_timer_now(h, FRAME_MS);
             0
         }
         WM_RBUTTONUP => {
@@ -2208,7 +2536,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 s.dirty = true;
             });
-            SetTimer(h, TIMER, FRAME_MS, None);
+            arm_timer_now(h, FRAME_MS);
             0
         }
         WM_MOUSEWHEEL => {
@@ -2249,7 +2577,7 @@ pub(crate) unsafe fn wake() {
     let h = ST.with_borrow(|s| s.hwnd);
     if !h.is_null() {
         retop(h);
-        SetTimer(h, TIMER, FRAME_MS, None);
+        arm_timer_now(h, FRAME_MS);
     }
 }
 
@@ -2511,7 +2839,7 @@ mod tests {
     }
 
     fn act(kind: ActKind, title: &str) -> Activity {
-        Activity { kind, title: title.to_string(), detail: String::new(), pct: None }
+        Activity { kind, title: title.to_string(), detail: String::new(), pct: None, recv: false }
     }
 
     #[test]
@@ -2816,13 +3144,15 @@ struct Row {
     /// The track's real cover before the label (the music row), when the
     /// session gave one; the vector note stands in when it did not.
     cover: bool,
+    /// The QR-received image's real thumbnail before the label.
+    thumb: bool,
     lit: bool,
     bar: Option<f32>,
 }
 
 impl Row {
     fn new(label: String, value: String) -> Row {
-        Row { label, value, btn: None, icon: None, btn_icon: None, cover: false, lit: false, bar: None }
+        Row { label, value, btn: None, icon: None, btn_icon: None, cover: false, thumb: false, lit: false, bar: None }
     }
     fn btn(mut self, text: &str, act: u16) -> Row {
         self.btn = Some((text.to_string(), act));
@@ -2839,6 +3169,10 @@ impl Row {
     }
     fn cover(mut self, on: bool) -> Row {
         self.cover = on;
+        self
+    }
+    fn thumb(mut self, on: bool) -> Row {
+        self.thumb = on;
         self
     }
     fn lit(mut self) -> Row {
@@ -3163,6 +3497,27 @@ fn tools_rows() -> Vec<Row> {
         rec_row = rec_row.lit();
     }
     rows.push(rec_row);
+    // Tepi compress: first shelf photo/PDF to the Settings target,
+    // beside the original, never over it (common compress_target).
+    let target_kb: u64 = personal_value("compress-target-kb").parse().unwrap_or(500);
+    rows.push(Row::new(
+        t!("Сжать фото/PDF с полки", "Compress shelf photo/PDF", ja: "棚の写真/PDFを圧縮", pt: "Comprimir foto/PDF da prateleira", zh: "压缩暂存架照片/PDF", cs: "Komprimovat foto/PDF z police", es: "Comprimir foto/PDF del estante", de: "Foto/PDF vom Regal komprimieren", fr: "Compresser photo/PDF de l'étagère", tr: "Raftaki foto/PDF'yi sıkıştır", tw: "壓縮暫存架照片/PDF", ko: "선반 사진/PDF 압축", id: "Kompres foto/PDF di rak").to_string(),
+        format!("{target_kb} KB"),
+    ).btn(t!("Сжать", "Compress", ja: "圧縮", pt: "Comprimir", zh: "压缩", cs: "Komprimovat", es: "Comprimir", de: "Komprimieren", fr: "Compresser", tr: "Sıkıştır", tw: "壓縮", ko: "압축", id: "Kompres"), 511));
+    // Coding-agent permission: the whole request with its diff head,
+    // one primary action row (Allow / Always / Deny write the decision
+    // file winrust-agent waits on).
+    if let Some(req) = read_agent_permission() {
+        let diff_head = req.diff.first().map(|d| d.text.clone()).unwrap_or_default();
+        rows.push(Row::new(
+            format!("{} · {}", req.tool, req.summary),
+            if diff_head.is_empty() { req.command.clone() } else { diff_head },
+        ).btn(t!("Разрешить", "Allow", ja: "許可", pt: "Permitir", zh: "允许", cs: "Povolit", es: "Permitir", de: "Erlauben", fr: "Autoriser", tr: "İzin ver", tw: "允許", ko: "허용", id: "Izinkan"), 530).lit());
+        rows.push(Row::new(String::new(), String::new())
+            .btn(t!("Всегда", "Always", ja: "常に許可", pt: "Sempre", zh: "总是允许", cs: "Vždy", es: "Siempre", de: "Immer", fr: "Toujours", tr: "Her zaman", tw: "總是允許", ko: "항상 허용", id: "Selalu"), 531));
+        rows.push(Row::new(String::new(), String::new())
+            .btn(t!("Запретить", "Deny", ja: "拒否", pt: "Negar", zh: "拒绝", cs: "Odmítnout", es: "Denegar", de: "Ablehnen", fr: "Refuser", tr: "Reddet", tw: "拒絕", ko: "거부", id: "Tolak"), 532));
+    }
     if shelf.is_empty() {
         rows.push(Row::new(t!("Полка пуста: перетащите файл или добавьте из буфера", "Shelf empty: drop a file or add from the clipboard", ja: "棚は空です：ファイルをドロップするかクリップボードから追加", pt: "Prateleira vazia: solte um arquivo ou adicione da área de transferência", zh: "暂存架为空：拖入文件或从剪贴板添加", cs: "Police je prázdná: přetáhněte soubor nebo přidejte ze schránky", es: "Estante vacío: suelta un archivo o añade desde el portapapeles", de: "Regal leer: Datei ablegen oder aus der Zwischenablage hinzufügen", fr: "Étagère vide : déposez un fichier ou ajoutez depuis le presse-papiers", tr: "Raf boş: dosya bırakın veya panodan ekleyin", tw: "暫存架為空：拖入檔案或從剪貼簿加入", ko: "선반이 비어 있습니다: 파일을 놓거나 클립보드에서 추가하세요").to_string(), String::new()));
     } else {
@@ -3179,6 +3534,38 @@ fn tools_rows() -> Vec<Row> {
     rows.push(Row::new(t!("Добавить из буфера обмена", "Add from clipboard", ja: "クリップボードから追加", pt: "Adicionar da área de transferência", zh: "从剪贴板添加", cs: "Přidat ze schránky", es: "Añadir desde el portapapeles", de: "Aus Zwischenablage hinzufügen", fr: "Ajouter depuis le presse-papiers", tr: "Panodan ekle", tw: "從剪貼簿加入", ko: "클립보드에서 추가").to_string(), String::new()).btn("+", 501));
     rows.push(Row::new(t!("Отправить на телефон (Wi-Fi)", "Send to phone (Wi-Fi)", ja: "スマホへ送信 (Wi-Fi)", pt: "Enviar ao telefone (Wi-Fi)", zh: "发送到手机 (Wi-Fi)", cs: "Odeslat do telefonu (Wi-Fi)", es: "Enviar al teléfono (Wi-Fi)", de: "Ans Handy senden (Wi-Fi)", fr: "Envoyer au téléphone (Wi-Fi)", tr: "Telefona gönder (Wi-Fi)", tw: "傳送到手機 (Wi-Fi)", ko: "휴대폰으로 보내기 (Wi-Fi)").to_string(), if send_url.is_empty() { on_off(false).to_string() } else { send_url.clone() })
         .btn(if send_url.is_empty() { t!("Старт", "Start", ja: "スタート", pt: "Iniciar", zh: "开始", cs: "Start", es: "Inicio", de: "Start", fr: "Démarrer", tr: "Başlat", tw: "開始", ko: "시작") } else { t!("Стоп", "Stop", ja: "停止", pt: "Parar", zh: "停止", cs: "Zastavit", es: "Detener", de: "Stopp", fr: "Arrêter", tr: "Durdur", tw: "停止", ko: "중지") }, 503));
+    // QR receive card: progress + cancel while an upload lands, the
+    // saved image's thumbnail + Open (and send-another) once done,
+    // resend after a cancel/refusal. The state is the shared one the
+    // pill/strip read, so every surface agrees.
+    let recv = receive_snapshot();
+    if recv.state.shows(now().saturating_sub(recv.at)) {
+        use winrust_common::tepi_glass::ReceiveState;
+        let value = match recv.state {
+            ReceiveState::Receiving { pct } => format!("{pct}%"),
+            _ if !recv.name.is_empty() => recv.name.clone(),
+            _ => String::new(),
+        };
+        let (verb, act) = match recv.state.verb() {
+            Some("cancel") => (t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", cs: "Zrušit", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消", ko: "취소", id: "Batal"), 512),
+            Some("open") => (t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", cs: "Otevřít", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기", id: "Buka"), 513),
+            _ => (t!("Ещё раз", "Resend", ja: "再送", pt: "Reenviar", zh: "重新发送", cs: "Poslat znovu", es: "Reenviar", de: "Erneut senden", fr: "Renvoyer", tr: "Tekrar gönder", tw: "重新傳送", ko: "다시 보내기", id: "Kirim lagi"), 514),
+        };
+        let mut row = Row::new(receive_title(recv.state), value).thumb(recv.state.has_thumb()).btn(verb, act);
+        if matches!(recv.state, ReceiveState::Receiving { .. } | ReceiveState::Done) {
+            row = row.lit();
+        }
+        rows.push(row);
+        if recv.state == ReceiveState::Done {
+            rows.push(Row::new(String::new(), String::new())
+                .btn(t!("Отправить ещё", "Send another", ja: "もう1つ送る", pt: "Enviar outro", zh: "再发送一个", cs: "Poslat další", es: "Enviar otro", de: "Noch eins senden", fr: "En envoyer un autre", tr: "Bir tane daha gönder", tw: "再傳送一個", ko: "하나 더 보내기", id: "Kirim lagi"), 514));
+        }
+        if let ReceiveState::Receiving { pct } = recv.state {
+            if let Some(r) = rows.last_mut() {
+                r.bar = Some(f32::from(pct) / 100.0);
+            }
+        }
+    }
     rows.push(Row::new(t!("Снимок экрана", "Screenshot", ja: "スクリーンショット", pt: "Captura de tela", zh: "截图", cs: "Snímek obrazovky", es: "Captura de pantalla", de: "Screenshot", fr: "Capture d'écran", tr: "Ekran görüntüsü", tw: "截圖", ko: "스크린샷").to_string(), String::new()).btn_icon(VecIcon::Camera, 504));
     rows.push(Row::new(t!("История буфера обмена", "Clipboard history", ja: "クリップボード履歴", pt: "Histórico da área de transferência", zh: "剪贴板历史", cs: "Historie schránky", es: "Historial del portapapeles", de: "Zwischenablageverlauf", fr: "Historique du presse-papiers", tr: "Pano geçmişi", tw: "剪貼簿記錄", ko: "클립보드 기록").to_string(), String::new()).btn(t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", cs: "Otevřít", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"), 505));
     rows.push(Row::new(t!("Резервная копия настроек", "Settings backup", ja: "設定のバックアップ", pt: "Backup das configurações", zh: "设置备份", cs: "Záloha nastavení", es: "Copia de ajustes", de: "Einstellungen sichern", fr: "Sauvegarde des réglages", tr: "Ayar yedeği", tw: "設定備份", ko: "설정 백업").to_string(), String::new()).btn(t!("Экспорт", "Export", ja: "エクスポート", pt: "Exportar", zh: "导出", cs: "Exportovat", es: "Exportar", de: "Exportieren", fr: "Exporter", tr: "Dışa aktar", tw: "匯出", ko: "내보내기"), 506));
@@ -3189,7 +3576,7 @@ fn tools_rows() -> Vec<Row> {
         if cfg.update_url.is_empty() { update_not_set_text().to_string() } else { update_status() },
     ).btn(t!("Проверить", "Check", ja: "確認", pt: "Verificar", zh: "检查", cs: "Zkontrolovat", es: "Comprobar", de: "Prüfen", fr: "Vérifier", tr: "Denetle", tw: "檢查", ko: "확인"), 508));
     rows.push(Row::new(String::new(), String::new()).btn(t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", cs: "Instalovat", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치"), 509));
-    rows.truncate(TAB_ROWS_MAX + 4);
+    rows.truncate(TAB_ROWS_MAX + 8);
     rows
 }
 
@@ -3234,7 +3621,15 @@ fn control_rows() -> Vec<Row> {
         t!("Режим совещания (микрофон)", "Meeting mode (microphone)", ja: "会議モード（マイク）", pt: "Modo reunião (microfone)", zh: "会议模式（麦克风）", cs: "Režim schůzky (mikrofon)", es: "Modo reunión (micrófono)", de: "Besprechungsmodus (Mikrofon)", fr: "Mode réunion (micro)", tr: "Toplantı modu (mikrofon)", tw: "會議模式（麥克風）", ko: "회의 모드(마이크)").to_string(),
         format!("{} · {}", on_off(cfg.meeting_mode), if meeting { t!("микрофон занят", "mic in use", ja: "マイク使用中", pt: "microfone em uso", zh: "麦克风使用中", cs: "mikrofon se používá", es: "micrófono en uso", de: "Mikrofon aktiv", fr: "micro en cours", tr: "mikrofon kullanımda", tw: "麥克風使用中", ko: "마이크 사용 중") } else { t!("микрофон свободен", "mic free", ja: "マイク空き", pt: "microfone livre", zh: "麦克风空闲", cs: "mikrofon volný", es: "micrófono libre", de: "Mikrofon frei", fr: "micro libre", tr: "mikrofon boşta", tw: "麥克風閒置", ko: "마이크 사용 가능") }),
     ).btn(toggle_text(), 612));
-    rows.truncate(TAB_ROWS_MAX + 3);
+    rows.push(Row::new(t!("Диктовка", "Dictation", ja: "音声入力", pt: "Ditado", zh: "听写", cs: "Diktování", es: "Dictado", de: "Diktat", fr: "Dictée", tr: "Dikte", tw: "聽寫", ko: "받아쓰기", id: "Dikte").to_string(),
+        match crate::tepi_glass::dictation_state(true) {
+            crate::tepi_glass::DictationState::Ready => "Win+H".to_string(),
+            crate::tepi_glass::DictationState::NeedsConsent => t!("нужно согласие в параметрах речи", "needs consent in speech settings", ja: "音声設定で同意が必要", pt: "precisa de consentimento", zh: "需要在语音设置中同意", cs: "vyžaduje souhlas", es: "necesita consentimiento", de: "Zustimmung nötig", fr: "consentement requis", tr: "onay gerekli", tw: "需要在語音設定中同意", ko: "음성 설정 동의 필요", id: "perlu persetujuan di pengaturan suara").to_string(),
+            crate::tepi_glass::DictationState::Off => on_off(false).to_string(),
+        }).btn("Win+H", 613));
+    rows.push(Row::new(t!("Таймер сна", "Sleep timer", ja: "スリープタイマー", pt: "Timer de sono", zh: "睡眠定时", cs: "Časovač spánku", es: "Temporizador de sueño", de: "Schlaf-Timer", fr: "Minuterie de sommeil", tr: "Uyku zamanlayıcı", tw: "睡眠定時", ko: "수면 타이머", id: "Timer tidur").to_string(),
+        "15/30/60/90".to_string()).btn("+15", 614));
+    rows.truncate(TAB_ROWS_MAX + 5);
     rows
 }
 
@@ -3408,6 +3803,9 @@ unsafe fn tab_action(act: u16) {
             save_shelf();
         }
         503 => toggle_send(),
+        512 => cancel_receive(),
+        513 => open_received(),
+        514 => resend_receive(),
         504 => {
             // out of the picture first, like the old screenshot button
             let h = ST.with_borrow(|s| s.hwnd);
@@ -3433,6 +3831,10 @@ unsafe fn tab_action(act: u16) {
                 Err(e) => set_status(tf!("Не удалось начать запись: {e}", "Could not start recording: {e}", ja: "録画を開始できませんでした: {e}", pt: "Não foi possível iniciar a gravação: {e}", zh: "无法开始录制：{e}", cs: "Nahrávání se nepodařilo spustit: {e}", es: "No se pudo iniciar la grabación: {e}", de: "Aufnahme konnte nicht starten: {e}", fr: "Impossible de démarrer l'enregistrement : {e}", tr: "Kayıt başlatılamadı: {e}", tw: "無法開始錄製：{e}", ko: "녹화를 시작할 수 없음: {e}")),
             }
         }
+        511 => compress_shelf(),
+        530 => decide_agent(winrust_common::agent_activity::Decision::AllowOnce),
+        531 => decide_agent(winrust_common::agent_activity::Decision::AlwaysAllow),
+        532 => decide_agent(winrust_common::agent_activity::Decision::Deny),
         505 => {
             let bar = BAR.load(Relaxed) as HWND;
             if !bar.is_null() {
@@ -3491,6 +3893,21 @@ unsafe fn tab_action(act: u16) {
             }
         }
         612 => set_personal_key("island-meeting", if cfg.meeting_mode { "0" } else { "1" }),
+        613 => {
+            // dictation via Windows speech recognition, honest consent state
+            match crate::tepi_glass::dictation_state(true) {
+                crate::tepi_glass::DictationState::Ready => unsafe { crate::tepi_glass::dictation_start() },
+                _ => set_status(t!("Диктовка: включите онлайн-распознавание речи в параметрах Windows", "Dictation: turn on online speech recognition in Windows settings", ja: "音声入力：Windows設定でオンライン音声認識を有効化", pt: "Ditado: ative o reconhecimento de voz online", zh: "听写：在Windows设置中开启在线语音识别", cs: "Diktování: zapněte online rozpoznávání řeči", es: "Dictado: activa el reconocimiento de voz en línea", de: "Diktat: Online-Spracherkennung aktivieren", fr: "Dictée : activez la reconnaissance vocale en ligne", tr: "Dikte: çevrimiçi konuşma tanımayı açın", tw: "聽寫：在Windows設定中開啟線上語音辨識", ko: "받아쓰기: 온라인 음성 인식 켜기", id: "Dikte: aktifkan pengenalan suara online di pengaturan Windows").to_string()),
+            }
+        }
+        614 => {
+            // sleep timer: +15 min on the island timer; at zero the timer
+            // ring is the warning card, Cancel is the timer's own stop
+            let mins: u64 = personal_value("sleep-timer-min").parse().unwrap_or(15);
+            let mut timer = winrust_common::sleep_timer::SleepTimer::new(); timer.start(now(), mins.max(1) as u32, winrust_common::sleep_timer::SleepAction::PauseMusic);
+            ST.with_borrow_mut(|s| s.timer_end = now() + timer.remaining_ms(now()));
+            set_status(format!("{} {mins}", t!("Таймер сна (мин):", "Sleep timer (min):", ja: "スリープタイマー（分）:", pt: "Timer de sono (min):", zh: "睡眠定时（分钟）:", cs: "Časovač spánku (min):", es: "Temporizador de sueño (min):", de: "Schlaf-Timer (Min.):", fr: "Minuterie de sommeil (min) :", tr: "Uyku zamanlayıcı (dk):", tw: "睡眠定時（分鐘）:", ko: "수면 타이머(분):", id: "Timer tidur (menit):")));
+        }
         701 => TAB.with_borrow_mut(|s| s.sys_at = 0),
         _ => {}
     }
@@ -3615,10 +4032,54 @@ fn save_pomo() {
 
 static SEND_STOP: AtomicBool = AtomicBool::new(true);
 
+/// Compress the first shelf photo/PDF to the Settings target on a
+/// worker; the footer banner is the honest result (met or not, where
+/// the copy landed). The original is never overwritten.
+fn compress_shelf() {
+    load_shelf();
+    let shelf = TAB.with_borrow(|s| s.shelf.clone());
+    let Some(path) = shelf.iter().find(|p| {
+        let l = p.to_ascii_lowercase();
+        [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".pdf"].iter().any(|x| l.ends_with(x))
+    }).cloned() else {
+        set_status(t!("На полке нет фото или PDF", "No photo or PDF on the shelf", ja: "棚に写真もPDFもありません", pt: "Sem foto ou PDF na prateleira", zh: "暂存架上没有照片或 PDF", cs: "Na polici není foto ani PDF", es: "Sin foto ni PDF en el estante", de: "Kein Foto oder PDF im Regal", fr: "Aucune photo ni PDF sur l'étagère", tr: "Rafta foto veya PDF yok", tw: "暫存架上沒有照片或 PDF", ko: "선반에 사진이나 PDF가 없음", id: "Tidak ada foto atau PDF di rak").to_string());
+        return;
+    };
+    let kb: u64 = personal_value("compress-target-kb").parse().unwrap_or(500);
+    let target = winrust_common::compress_target::CompressTarget::Custom(kb.saturating_mul(1000));
+    set_status(format!("{} {kb} KB", t!("Сжатие до", "Compressing to", ja: "圧縮中", pt: "Comprimindo para", zh: "正在压缩到", cs: "Komprimuji na", es: "Comprimiendo a", de: "Komprimiere auf", fr: "Compression vers", tr: "Sıkıştırılıyor", tw: "正在壓縮到", ko: "압축 중", id: "Mengompres ke")));
+    std::thread::spawn(move || {
+        use winrust_common::compress_target as ct;
+        let src = PathBuf::from(&path);
+        let done = if path.to_ascii_lowercase().ends_with(".pdf") {
+            std::fs::read(&src).map_err(|_| ct::CompressError::Io)
+                .and_then(|bytes| ct::compress_pdf(&bytes, target))
+                .map(|out| (ct::CompressBanner::from_pdf(&out), out.bytes, "pdf"))
+        } else {
+            ct::compress_photo_file(&src, target)
+                .map(|out| (ct::CompressBanner::from_photo(&out), out.bytes, "jpg"))
+        };
+        let text = match done {
+            Ok((banner, bytes, ext)) => {
+                let out_path = ct::output_path(&src, target, ext);
+                match std::fs::write(&out_path, &bytes) {
+                    Ok(()) => format!("{} · {}{}", banner.summary(), out_path.display(),
+                        banner.note.map(|n| format!(" · {n}")).unwrap_or_default()),
+                    Err(e) => format!("{e}"),
+                }
+            }
+            Err(_) => t!("Не удалось сжать этот файл", "Could not compress this file", ja: "このファイルを圧縮できませんでした", pt: "Não foi possível comprimir este arquivo", zh: "无法压缩此文件", cs: "Tento soubor nelze komprimovat", es: "No se pudo comprimir este archivo", de: "Diese Datei konnte nicht komprimiert werden", fr: "Impossible de compresser ce fichier", tr: "Bu dosya sıkıştırılamadı", tw: "無法壓縮此檔案", ko: "이 파일을 압축할 수 없음", id: "Berkas ini tidak bisa dikompres").to_string(),
+        };
+        TAB.with_borrow_mut(|s| s.status = text);
+        ST.with_borrow_mut(|s| s.dirty = true);
+    });
+}
+
 fn toggle_send() {
     let on = TAB.with_borrow(|s| !s.send_url.is_empty());
     if on {
         SEND_STOP.store(true, Relaxed);
+        receive_end(winrust_common::tepi_glass::ReceiveState::Cancelled);
         TAB.with_borrow_mut(|s| {
             s.send_url.clear();
             s.send_qr = None;
@@ -3628,7 +4089,8 @@ fn toggle_send() {
     }
     load_shelf();
     let files = TAB.with_borrow(|s| s.shelf.clone());
-    if files.is_empty() {
+    let receive_on = personal_value("qr-receive") == "1";
+    if files.is_empty() && !receive_on {
         set_status(t!("Полка пуста: сначала добавьте файл", "Shelf is empty: add a file first", ja: "棚は空です：先にファイルを追加", pt: "Prateleira vazia: adicione um arquivo primeiro", zh: "暂存架为空：先添加文件", cs: "Police je prázdná: nejdřív přidejte soubor", es: "Estante vacío: añade un archivo primero", de: "Regal leer: erst eine Datei hinzufügen", fr: "Étagère vide : ajoutez d'abord un fichier", tr: "Raf boş: önce dosya ekleyin", tw: "暫存架為空：先加入檔案", ko: "선반이 비어 있습니다: 먼저 파일을 추가하세요").to_string());
         return;
     }
@@ -3655,6 +4117,7 @@ fn toggle_send() {
     };
     let _ = listener.set_nonblocking(true);
     SEND_STOP.store(false, Relaxed);
+    receive_idle_if_ended();
     let url = format!("http://{ip}:{}/{token}", cfg.send_port);
     TAB.with_borrow_mut(|s| {
         s.send_qr = tabs::qr_encode(&url);
@@ -3668,15 +4131,220 @@ fn toggle_send() {
 /// request at a time is plenty for a phone on the same Wi-Fi; a wrong token
 /// gets a bare 404 and nothing else. The listener exists only while the
 /// session is on: off means no port is open at all.
+/// The QR receive card's shared state: written by the LAN server thread,
+/// read by the pill, the strip and the Tools tab. One mutex, one state
+/// machine (`winrust_common::tepi_glass::ReceiveState`), so no surface
+/// can disagree about progress, the thumbnail, or the verb on offer.
+#[derive(Clone)]
+struct ReceiveInfo {
+    state: winrust_common::tepi_glass::ReceiveState,
+    name: String,
+    path: String,
+    at: u64, // tick of the last change (the card's show window runs from it)
+    thumb: Option<std::sync::Arc<crate::quick::Cover>>,
+}
+
+static RECEIVE: std::sync::Mutex<ReceiveInfo> = std::sync::Mutex::new(ReceiveInfo {
+    state: winrust_common::tepi_glass::ReceiveState::Idle,
+    name: String::new(),
+    path: String::new(),
+    at: 0,
+    thumb: None,
+});
+
+fn receive_snapshot() -> ReceiveInfo {
+    RECEIVE.lock().map(|v| v.clone()).unwrap_or(ReceiveInfo {
+        state: winrust_common::tepi_glass::ReceiveState::Idle,
+        name: String::new(),
+        path: String::new(),
+        at: 0,
+        thumb: None,
+    })
+}
+
+/// The saved image's thumbnail, only in the Done state: a partial or
+/// refused upload never previews bytes that are not on disk.
+fn receive_thumb() -> Option<std::sync::Arc<crate::quick::Cover>> {
+    let info = receive_snapshot();
+    if info.state.has_thumb() { info.thumb } else { None }
+}
+
+fn receive_title(state: winrust_common::tepi_glass::ReceiveState) -> String {
+    use winrust_common::tepi_glass::ReceiveState;
+    match state {
+        ReceiveState::Receiving { .. } => t!("Приём с телефона", "Receiving from phone", ja: "スマホから受信中", pt: "Recebendo do telefone", zh: "正在从手机接收", cs: "Příjem z telefonu", es: "Recibiendo del teléfono", de: "Empfang vom Handy", fr: "Réception du téléphone", tr: "Telefondan alınıyor", tw: "正在從手機接收", ko: "휴대폰에서 받는 중", id: "Menerima dari HP").to_string(),
+        ReceiveState::Done => t!("Получено с телефона", "Received from phone", ja: "スマホから受信しました", pt: "Recebido do telefone", zh: "已从手机接收", cs: "Přijato z telefonu", es: "Recibido del teléfono", de: "Vom Handy empfangen", fr: "Reçu du téléphone", tr: "Telefondan alındı", tw: "已從手機接收", ko: "휴대폰에서 받음", id: "Diterima dari HP").to_string(),
+        ReceiveState::Cancelled => t!("Приём отменён", "Receive cancelled", ja: "受信をキャンセルしました", pt: "Recebimento cancelado", zh: "接收已取消", cs: "Příjem zrušen", es: "Recepción cancelada", de: "Empfang abgebrochen", fr: "Réception annulée", tr: "Alım iptal edildi", tw: "接收已取消", ko: "받기 취소됨", id: "Penerimaan dibatalkan").to_string(),
+        ReceiveState::Failed => t!("Не удалось принять файл", "Could not receive the file", ja: "ファイルを受信できませんでした", pt: "Não foi possível receber o arquivo", zh: "无法接收文件", cs: "Soubor se nepodařilo přijmout", es: "No se pudo recibir el archivo", de: "Datei konnte nicht empfangen werden", fr: "Impossible de recevoir le fichier", tr: "Dosya alınamadı", tw: "無法接收檔案", ko: "파일을 받지 못함", id: "Berkas tidak bisa diterima").to_string(),
+        ReceiveState::Idle => String::new(),
+    }
+}
+
+/// Move the state machine; illegal moves (progress running backwards, a
+/// cancel after Done) are dropped, never forced.
+fn receive_to(to: winrust_common::tepi_glass::ReceiveState) -> bool {
+    if let Ok(mut info) = RECEIVE.lock() {
+        if let Some(next) = info.state.next(to) {
+            info.state = next;
+            info.at = now();
+            return true;
+        }
+    }
+    false
+}
+
+fn receive_progress(pct: u64) {
+    receive_to(winrust_common::tepi_glass::ReceiveState::Receiving { pct: pct.min(100) as u8 });
+}
+
+fn receive_done(name: &str, path: &PathBuf, bytes: &[u8]) {
+    // decode on the server thread, bounded like the media cover: the
+    // island paint only ever blits the finished tile
+    let lower = name.to_ascii_lowercase();
+    let thumb = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|x| lower.ends_with(x))
+        .then(|| decode_receive_thumb(bytes))
+        .flatten()
+        .map(std::sync::Arc::new);
+    if let Ok(mut info) = RECEIVE.lock() {
+        if info.state.next(winrust_common::tepi_glass::ReceiveState::Done).is_some()
+            || matches!(info.state, winrust_common::tepi_glass::ReceiveState::Idle)
+        {
+            info.state = winrust_common::tepi_glass::ReceiveState::Done;
+            info.name = format!("{} ({} KB)", name, bytes.len() / 1024);
+            info.path = path.to_string_lossy().into_owned();
+            info.thumb = thumb;
+            info.at = now();
+        }
+    }
+}
+
+/// Cancelled/Failed only land from Receiving; stopping an idle session
+/// leaves a Done card (and its thumbnail) alone.
+fn receive_end(state: winrust_common::tepi_glass::ReceiveState) {
+    receive_to(state);
+}
+
+fn receive_idle_if_ended() {
+    receive_to(winrust_common::tepi_glass::ReceiveState::Idle);
+}
+
+/// Cancel the running receive: the session stops, the partial upload is
+/// refused by the server loop, nothing half-written is saved.
+fn cancel_receive() {
+    if receive_snapshot().state.verb() != Some("cancel") {
+        return;
+    }
+    SEND_STOP.store(true, Relaxed);
+    TAB.with_borrow_mut(|s| {
+        s.send_url.clear();
+        s.send_qr = None;
+    });
+    receive_end(winrust_common::tepi_glass::ReceiveState::Cancelled);
+    set_status(receive_title(winrust_common::tepi_glass::ReceiveState::Cancelled));
+}
+
+/// Resend: with the session still up the phone form is the resend (say
+/// so, keep the QR); after a cancel the session itself restarts.
+fn resend_receive() {
+    if TAB.with_borrow(|s| !s.send_url.is_empty()) {
+        receive_idle_if_ended();
+        set_status(t!("Откройте форму на телефоне и отправьте ещё раз", "Open the form on the phone and send again", ja: "スマホのフォームを開いて再送してください", pt: "Abra o formulário no telefone e envie de novo", zh: "在手机上打开表单重新发送", cs: "Otevřete formulář v telefonu a pošlete znovu", es: "Abre el formulario en el teléfono y envía de nuevo", de: "Formular am Handy öffnen und erneut senden", fr: "Ouvrez le formulaire sur le téléphone et renvoyez", tr: "Telefonda formu açıp tekrar gönderin", tw: "在手機上開啟表單重新傳送", ko: "휴대폰에서 양식을 열어 다시 보내세요", id: "Buka formulir di HP dan kirim lagi").to_string());
+    } else {
+        toggle_send();
+    }
+}
+
+fn open_received() {
+    let info = receive_snapshot();
+    if !info.path.is_empty() {
+        unsafe { open(&wide(&info.path)) };
+    }
+}
+
+/// Bounded thumbnail decode, the quick cover pattern: WIC reads the
+/// bytes, dimensions are checked before any pixel buffer exists, the
+/// shared tested downscale makes the tile, alpha is premultiplied for
+/// `quick::draw_cover`. Oversized or unreadable images get no thumb,
+/// never a fake one.
+fn decode_receive_thumb(bytes: &[u8]) -> Option<crate::quick::Cover> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::core::Interface;
+    use winrust_common::media_extras as mx;
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let pixels = (w as usize).checked_mul(h as usize)?;
+        if w == 0 || h == 0 || w > 2048 || h > 2048 || pixels > mx::COVER_MAX_PIXELS {
+            return None;
+        }
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let src: IWICBitmapSource = conv.cast().ok()?;
+        let mut bgra = vec![0u8; pixels * 4];
+        src.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+        let (mut tile, tw, th) = mx::cover_downscale(&bgra, w, h)?;
+        for px in tile.chunks_exact_mut(4) {
+            let a = u32::from(px[3]);
+            if a < 255 {
+                for c in &mut px[..3] {
+                    *c = (u32::from(*c) * a / 255) as u8;
+                }
+            }
+        }
+        Some(crate::quick::Cover { w: tw, h: th, bgra: tile })
+    }
+}
+
+fn receive_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads").join("WinRustReceive"))
+        .unwrap_or_else(|| PathBuf::from("WinRustReceive"))
+}
+
 fn send_server(listener: std::net::TcpListener, token: String, files: Vec<String>) {
     use std::io::{Read, Write};
     while !SEND_STOP.load(Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            let head = String::from_utf8_lossy(&raw).into_owned();
+                            if let Some(at) = head.find("\r\n\r\n") {
+                                let want: usize = head[..at].lines()
+                                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                                    .and_then(|l| l.split(':').nth(1)).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                                // progress state for the card; cancel = stop session
+                                if head.lines().next().is_some_and(|l| l.contains("/upload")) {
+                                    receive_progress((raw.len().saturating_sub(at + 4) * 100 / want.max(1)).min(100) as u64);
+                                }
+                                if raw.len() >= at + 4 + want || want > 64 * 1024 * 1024 {
+                                    break;
+                                }
+                            } else if raw.len() > 65536 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                    if SEND_STOP.load(Relaxed) {
+                        break; // cancel: session stopped mid-upload, nothing saved
+                    }
+                }
+                let first = String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_string();
                 match tabs::parse_send_request(&first, &token) {
                     tabs::SendRequest::List => {
                         let mut body = String::from("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Island</title><ul>");
@@ -3685,6 +4353,17 @@ fn send_server(listener: std::net::TcpListener, token: String, files: Vec<String
                             body.push_str(&format!("<li><a href='/{token}/{i}'>{}</a>", tabs::html_escape(name)));
                         }
                         body.push_str("</ul>");
+                        // receive from phone: upload form (resend = pick again)
+                        body.push_str(&format!("<form method=post enctype='multipart/form-data' action='/{token}/upload'><input type=file name=f accept='image/*,*/*'><button>Send</button></form>"));
+                        if let Ok(rd) = std::fs::read_dir(receive_dir()) {
+                            for e in rd.flatten().take(24) {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                let lower = name.to_ascii_lowercase();
+                                if [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|x| lower.ends_with(x)) {
+                                    body.push_str(&format!("<div><img src='/{token}/recv/{}' style='max-width:160px'><br>{}</div>", tabs::html_escape(&name), tabs::html_escape(&name)));
+                                }
+                            }
+                        }
                         let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                         let _ = stream.write_all(head.as_bytes());
                         let _ = stream.write_all(body.as_bytes());
@@ -3704,6 +4383,50 @@ fn send_server(listener: std::net::TcpListener, token: String, files: Vec<String
                             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         }
                     },
+                    tabs::SendRequest::Upload => {
+                        let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(raw.len());
+                        let headers = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                        let saved = tabs::parse_multipart_file(&headers, &raw[head_end..]).and_then(|(name, bytes)| {
+                            if bytes.len() > 64 * 1024 * 1024 || SEND_STOP.load(Relaxed) {
+                                return None;
+                            }
+                            let dir = receive_dir();
+                            std::fs::create_dir_all(&dir).ok()?;
+                            let path = dir.join(&name);
+                            std::fs::write(&path, &bytes).ok()?;
+                            receive_done(&name, &path, &bytes);
+                            Some(name)
+                        });
+                        if saved.is_none() {
+                            // refused: a cancel the user asked for, or a
+                            // real failure (oversized, unwritable) — the
+                            // card says which, with resend on offer
+                            receive_end(if SEND_STOP.load(Relaxed) {
+                                winrust_common::tepi_glass::ReceiveState::Cancelled
+                            } else {
+                                winrust_common::tepi_glass::ReceiveState::Failed
+                            });
+                        }
+                        let body = match &saved {
+                            Some(name) => format!("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><p>OK: {}</p><a href='/{token}'>Send another</a>", tabs::html_escape(name)),
+                            None => "<!doctype html><p>Upload refused or cancelled.</p>".to_string(),
+                        };
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(body.as_bytes());
+                    }
+                    tabs::SendRequest::Received(name) => {
+                        match std::fs::read(receive_dir().join(&name)) {
+                            Ok(bytes) => {
+                                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", tabs::mime_of(&name), bytes.len());
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(&bytes);
+                            }
+                            Err(_) => {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            }
+                        }
+                    }
                     tabs::SendRequest::Refuse => {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     }
@@ -4344,7 +5067,14 @@ unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: 
             round_fill(dc, *rr, wash(0.10), sc(10) as f32);
         }
         let value_w = if row.btn.is_some() { sc(88) } else { sc(4) }; // the 84 px button + its air
-        let label_x = if row.cover && m.and_then(|m| m.cover.as_ref()).is_some_and(|c| {
+        let label_x = if row.thumb && receive_thumb().is_some_and(|c| {
+            let side = (rr.bottom - rr.top - sc(6)).clamp(sc(18), sc(30));
+            let thumb = RECT { left: rr.left + sc(6), top: (rr.top + rr.bottom - side) / 2, right: rr.left + sc(6) + side, bottom: (rr.top + rr.bottom + side) / 2 };
+            round_fill(dc, thumb, mix(bg, accent, 0.28), sc(6) as f32);
+            crate::quick::draw_cover(dc, &c, thumb, sc(6))
+        }) {
+            rr.left + sc(42)
+        } else if row.cover && m.and_then(|m| m.cover.as_ref()).is_some_and(|c| {
             let side = (rr.bottom - rr.top - sc(6)).clamp(sc(18), sc(30));
             let thumb = RECT { left: rr.left + sc(6), top: (rr.top + rr.bottom - side) / 2, right: rr.left + sc(6) + side, bottom: (rr.top + rr.bottom + side) / 2 };
             round_fill(dc, thumb, mix(bg, accent, 0.28), sc(6) as f32);

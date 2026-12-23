@@ -27,7 +27,9 @@ mod widgetcfg; // widget choices/order/placement: pure, host-tested
 mod weather; // Open-Meteo over WinHTTP, cached half-hourly
 mod desk; // desktop widget cards behind the icons
 mod widgetfree_ui; // free-form desktop widgets: any kind, anywhere, any tilt (widgetfree::Layout)
+mod tepi_glass; // compositor glass backdrop, dock cards, click-through (common tepi_glass decides)
 mod lyricwall; // karaoke lyrics card paint
+mod lyrics_window; // synced-lyrics window model: word sweep, translation row, no shape shake (pure, host-tested)
 mod pet_roam; // roaming/dock pet, home corner, desktop weather
 mod dock_widgets; // countdown + habit pills and wallpaper glow beside the dock icons
 mod morphbar; // morphing widget bar: corner pill <-> full-width frosted tiles, profiles
@@ -933,7 +935,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 thumbs::hide_preview(); // another app's
                 let cx = tip_cx(&bar_layout(hwnd), h);
-                show_tip(if h >= 0 { mac::label(h) } else { tip_text(h) }, cx);
+                show_tip(if h >= 0 { mac::tooltip(h) } else { tip_text(h) }, cx);
                 if h >= 1 {
                     SetTimer(hwnd, 42, 900, None);
                 }
@@ -1028,11 +1030,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ALT_UP => alt_done(wp == 1),
         TOAST => {
             let fresh: Vec<notif::Note> = notif::FRESH.lock().unwrap().drain(..).collect();
-            if let Some(n) = fresh.last() {
-                island::note(&n.app, &n.text);
+            // island off: notification card above the dock (Tepi route);
+            // island on: the island pill, exactly one surface flashes
+            let dock_card = fresh.last().and_then(|n| tepi_glass::dock_notif_card(opt(Opt::Island) != 0, &n.app, &n.text, now_ms()));
+            if dock_card.is_none() {
+                if let Some(n) = fresh.last() {
+                    island::note(&n.app, &n.text);
+                }
             }
-            let text = fresh.iter().map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
-            if !text.is_empty() && !fly::any_open() && show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK)) {
+            let card_cx = dock_card.as_ref().and_then(|_| {
+                // card geometry from the shared layout: centred on the dock,
+                // stacked above it, the dock itself never moves
+                let mut dock: RECT = zeroed();
+                if GetWindowRect(hwnd, &mut dock) == 0 {
+                    return None;
+                }
+                let n = fresh.last()?;
+                let cards = [winrust_common::tepi_glass::DockNotif { id: 1, app: n.app.clone(), title: n.app.clone(), body: n.text.clone(), kind: winrust_common::tepi_glass::NotifKind::Text, priority: 1, born_ms: now_ms(), ttl_ms: 6000, count: 1, action: None }];
+                tepi_glass::card_rects(&cards, dock, GetSystemMetrics(SM_CXSCREEN), sc(100) as f32 / 100.0, false).first().map(|(_, r)| (r.left + r.right) / 2)
+            });
+            let text = dock_card.unwrap_or_else(|| fresh.iter().map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n"));
+            if !text.is_empty() && !fly::any_open() && show_tip(text, card_cx.unwrap_or_else(|| tip_cx(&bar_layout(hwnd), CLOCK))) {
                 SetTimer(hwnd, 6, 6000, None);
             }
         }
@@ -1249,6 +1267,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
         }
         WM_DESTROY => {
+            tepi_glass::forget(hwnd); // hwnd may be recycled; drop its accent record
             lang::stop();
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;

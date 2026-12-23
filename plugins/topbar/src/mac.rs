@@ -263,10 +263,14 @@ pub(crate) fn stacks() -> Vec<(std::path::PathBuf, String)> {
         static CACHE: RefCell<Option<((bool, Vec<String>), Vec<(std::path::PathBuf, String)>)>> = const { RefCell::new(None) };
     }
     let cfg = personal_ui::cfg();
-    let key = (cfg.macos_dock_stacks, cfg.stack_folders.clone());
-    if let Some(hit) = CACHE.with_borrow(|c| c.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+    if let Some(hit) = CACHE.with_borrow(|c| {
+        c.as_ref()
+            .filter(|(k, _)| k.0 == cfg.macos_dock_stacks && k.1 == cfg.stack_folders)
+            .map(|(_, v)| v.clone())
+    }) {
         return hit;
     }
+    let key = (cfg.macos_dock_stacks, cfg.stack_folders.clone());
     let out: Vec<(std::path::PathBuf, String)> = personal_ui::stack_folders()
         .into_iter()
         .map(|f| {
@@ -280,7 +284,9 @@ pub(crate) fn stacks() -> Vec<(std::path::PathBuf, String)> {
 
 /// Width the stack cells take, divider included (0 = no stacks).
 pub(crate) fn stacks_w() -> i32 {
-    let n = stacks().len() as i32;
+    // layout asks every frame: count from the config, no Vec clone
+    let cfg = personal_ui::cfg();
+    let n = if cfg.macos_dock_stacks { cfg.stack_folders.len() as i32 } else { 0 };
     if n == 0 { 0 } else { n * cell() + divider_room() }
 }
 
@@ -374,19 +380,16 @@ pub(crate) fn mag_scale_at(cx: i32, cap: f32) -> f32 {
     // the pointer is tracked in resting coordinates; a window centre maps
     // back by half the spread the grown window gained
     let rest_cx = cx as f32 - LAST_SPREAD.get() / 2.0;
+    if personal_ui::magnification_inplace() {
+        // Tepi in-place: the shared magnify_row model, centre fixed
+        let cell = winrust_common::tepi_glass::DockCell { cx: rest_cx, cell_w: radius, icon: 1.0, baseline_y: 0.0 };
+        let params = winrust_common::tepi_glass::MagnifyParams { max_scale: max, radius_px: radius, min_gap_px: 0.0, overlap_px: radius, headroom_px: radius };
+        if let Some(icon) = crate::tepi_glass::magnify_icons(&[cell], Some(px), strength.clamp(0.0, 1.0), params).first() {
+            return icon.scale.clamp(1.0, cap.max(1.0));
+        }
+    }
     let scale = 1.0 + (winrust_common::personal::dock_scale(px - rest_cx, max, radius) - 1.0) * strength.clamp(0.0, 1.0);
     scale.clamp(1.0, cap.max(1.0))
-}
-
-/// The running-app indicator under a cell: (x, width, alpha) for a cell
-/// centred at `cx` of width `cell_w`. The app in front gets a longer,
-/// brighter line; a minimized one a faint dot; attention is the caller's
-/// accent colour at full alpha. Pure, so the geometry is host-tested.
-pub(crate) fn indicator(cx: f32, cell_w: i32, active: bool, minimized: bool, attention: bool, unit: i32) -> (f32, f32, f32) {
-    let u = unit.max(1) as f32;
-    let w = if active { (14.0 * u).min((cell_w as f32 - 4.0 * u).max(5.0 * u)) } else { (5.0 * u).min((cell_w as f32 - 2.0 * u).max(3.0 * u)) };
-    let alpha = if attention { 1.0 } else if active { 0.78 } else if minimized { 0.3 } else { 0.46 };
-    (cx - w / 2.0, w, alpha)
 }
 
 /// Auto-hide reveal: whether a hidden dock should come back for a pointer at
@@ -440,11 +443,24 @@ unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: 
         MAG.set((0.0, 0.0, 0));
         return rest_cells();
     }
-    // where the pointer wants the magnification: over the apps themselves (not the clock, tray or stacks)
-    let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
-    GetCursorPos(&mut pt);
-    let bar = BAR.load(Relaxed) as HWND;
-    let over_bar = !bar.is_null() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom && pt.x >= wr.left && pt.x < wr.right;
+    // where the pointer wants the magnification: over the apps themselves (not the clock, tray or stacks).
+    // Pointer and bar rect are cached for 8 ms: layout, paint and hit
+    // test ask within the same frame and must agree, not re-ask Win32.
+    thread_local! { static PTR: Cell<(u64, i32, i32, [i32; 4], bool)> = const { Cell::new((0, 0, 0, [0; 4], false)) }; }
+    let now0 = now_ms();
+    let (pt, wr, over_bar) = {
+        let (at, px0, py0, r, over) = PTR.get();
+        if now0.saturating_sub(at) < 8 && at != 0 {
+            (POINT { x: px0, y: py0 }, RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }, over)
+        } else {
+            let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
+            GetCursorPos(&mut pt);
+            let bar = BAR.load(Relaxed) as HWND;
+            let over = !bar.is_null() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom && pt.x >= wr.left && pt.x < wr.right;
+            PTR.set((now0, pt.x, pt.y, [wr.left, wr.top, wr.right, wr.bottom], over));
+            (pt, wr, over)
+        }
+    };
     // pointer in resting coordinates: the grown window's left edge moved by half the spread
     let want_px = (pt.x - wr.left) as f32 - LAST_SPREAD.get() / 2.0;
     let apps_end = (a0 + (n - 2).max(0) * (bw + gap) + bw) as f32;
@@ -478,9 +494,18 @@ unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: 
         return rest_cells();
     }
     let (btn_x, btn_w, tallest) = dock_cells(a0, bw, gap, edge0, n, start_w, start_x, app_rest, air, px, strength, max, radius);
+    MAG_GROW.set((tallest - app_rest + sc(4) as f32).max(0.0));
+    if personal_ui::magnification_inplace() {
+        // enlarge in place: cells (layout + hit test) stay at rest, only
+        // the painted icon grows (mag_scale_at) into the extra height;
+        // neighbours never shift
+        LAST_SPREAD.set(0.0);
+        let (xs, ws) = rest_cells();
+        MAG_GROW.set((tallest - app_rest + sc(4) as f32).max(0.0));
+        return (xs, ws);
+    }
     // the spread the window really gained (rounded cells), so resting coordinates stay exact
     LAST_SPREAD.set(btn_w.iter().skip(1).map(|&w| (w - bw) as f32).sum());
-    MAG_GROW.set((tallest - app_rest + sc(4) as f32).max(0.0));
     (btn_x, btn_w)
 }
 
@@ -506,20 +531,48 @@ pub(crate) unsafe fn width() -> i32 {
     target_w()
 }
 
+thread_local! {
+    static WIDTH_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
 /// The bar takes its new width when what is on it changed (asked for after the frame, not inside it).
+/// Armed at most once and on a vsync-ish 16 ms, not a 1 ms spin that
+/// re-ran layout between frames and made the resize land mid-paint.
 pub(crate) unsafe fn follow_width(hwnd: HWND) {
+    if WIDTH_PENDING.get() {
+        return;
+    }
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     if cr.right != target_w() || cr.bottom != bar_h() + grow_px() {
-        SetTimer(hwnd, 41, 1, None);
+        WIDTH_PENDING.set(true);
+        SetTimer(hwnd, 41, 16, None);
     }
 }
 
 pub(crate) unsafe fn width_step(hwnd: HWND) {
     KillTimer(hwnd, 41);
+    WIDTH_PENDING.set(false);
+    let mut old: RECT = zeroed();
+    GetClientRect(hwnd, &mut old);
     let (x, w) = bar_x_w();
-    SetWindowPos(hwnd, null_mut(), x, bar_y(), w, bar_h() + grow_px(), SWP_NOZORDER | SWP_NOACTIVATE);
-    InvalidateRect(hwnd, null(), 0);
+    let h = bar_h() + grow_px();
+    SetWindowPos(hwnd, null_mut(), x, bar_y(), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    // dirty only what the resize actually changed: the strip past the
+    // old width/height (or the whole bar when it shrank, since content
+    // reflows left). A full invalidate repainted every icon per resize.
+    if w >= old.right && h >= old.bottom {
+        let strip = RECT { left: old.right.min(w), top: 0, right: w, bottom: h };
+        if strip.right > strip.left {
+            InvalidateRect(hwnd, &strip, 0);
+        }
+        let strip = RECT { left: 0, top: old.bottom.min(h), right: w, bottom: h };
+        if strip.bottom > strip.top {
+            InvalidateRect(hwnd, &strip, 0);
+        }
+    } else {
+        InvalidateRect(hwnd, null(), 0);
+    }
     corner_place(hwnd);
 }
 
@@ -771,7 +824,11 @@ pub(crate) unsafe fn bounce(key: isize, attention: bool) {
         m.entry(key).or_insert((now_ms(), attention));
     });
     let bar = BAR.load(Relaxed) as HWND;
-    InvalidateRect(bar, null(), 0);
+    // coalesce: a bounce during an already-queued repaint needs no
+    // second full-bar invalidate
+    if !bar.is_null() && GetUpdateRect(bar, null_mut(), 0) == 0 {
+        InvalidateRect(bar, null(), 0);
+    }
 }
 
 /// How high the icon of `key` is in its bounce now (0 = resting). `running`: its window is up, the launch bounce ends
@@ -1153,6 +1210,18 @@ pub(crate) unsafe fn label(i: i32) -> String {
     }
 }
 
+/// The hover tooltip of dock button `i`: the name plus its state
+/// ("Terminal · Open", "Files · 3 windows", "Music · Pinned"), in the
+/// current language. `label` stays the plain name for group titles.
+pub(crate) unsafe fn tooltip(i: i32) -> String {
+    let name = label(i);
+    if i <= 0 || name.is_empty() {
+        return name;
+    }
+    let (windows, pinned) = BTNS.with_borrow(|b| b.get(i as usize).map(|b| (b.wins.len(), b.pin.is_some())).unwrap_or((0, false)));
+    winrust_common::dock_groups::tooltip_text(&name, windows, pinned)
+}
+
 /// The time and the date on one line.
 pub(crate) unsafe fn clock_line() -> String {
     let mut t: SYSTEMTIME = zeroed();
@@ -1253,7 +1322,11 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             // one baseline every icon shares; capped only by the room the window has this frame,
             // so its top never leaves the window while the shelf is still growing
             let air = (l.bw as f32 - app_rest).max(sc(4) as f32);
-            let full = (bw_i as f32 - air).max(app_rest);
+            let full = if personal_ui::magnification_inplace() {
+                app_rest * mag_scale_at(cx.round() as i32, personal_ui::magnification().map_or(1.0, |(m, _)| m))
+            } else {
+                (bw_i as f32 - air).max(app_rest)
+            };
             let room = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - sc(1) as f32).max(app_rest);
             let s = (full.min(room) * (0.7 + 0.3 * appear(key))).round();
             let tile_top = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(3) as f32).max(0.0) as i32;
@@ -1269,11 +1342,12 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 draw_icon(dc, ic, (cx - s / 2.0).round(), (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(1) as f32 - lift).round(), s, tp);
             }
             if !b.wins.is_empty() && (i18n::style::glass_cfg().dots || magnify.is_some() || l.stacks.1 > 0) {
-                let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let (ix, w, a) = indicator(cx, l.bw, act, min, att, sc(1));
-                let t = (sc(4) as f32 * 0.5).max(2.0);
+                // Tepi: one dot per window, at most three, focused brightest
                 let c = if att { pal().accent } else { ink };
-                fill_round(dc, ix, (oy + h) as f32 - sc(5) as f32 * 0.5 - t, w, t, t / 2.0, c, a);
+                for (dx, r, a) in winrust_common::tepi_glass::window_dots(b.wins.len(), act, cx, sc(1) as f32) {
+                    let d = (r * 2.0).max(2.0);
+                    fill_round(dc, dx - d / 2.0, (oy + h) as f32 - sc(5) as f32 * 0.5 - d, d, d, d / 2.0, c, if att { 0.95 } else { a });
+                }
             }
         }
     });
@@ -1549,7 +1623,7 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod dock_tests {
-    use super::{dock_cells, indicator, reveal_wanted, wave_row, WaveCell};
+    use super::{dock_cells, reveal_wanted, wave_row, WaveCell};
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
@@ -1627,14 +1701,10 @@ mod dock_tests {
 
     #[test]
     fn indicator_and_reveal_geometry() {
-        let (x, w, a) = indicator(100.0, 56, true, false, false, 1);
-        assert_eq!((x, w, a), (93.0, 14.0, 0.78));
-        let (_, w, a) = indicator(100.0, 56, false, true, false, 1);
-        assert_eq!((w, a), (5.0, 0.3)); // minimized: faint dot
-        let (_, _, a) = indicator(100.0, 56, false, false, true, 1);
-        assert_eq!(a, 1.0); // attention
-        let (_, w, _) = indicator(100.0, 20, true, false, false, 1);
-        assert_eq!(w, 14.0_f32.min(16.0)); // never wider than its cell allows
+        // Tepi dots: one per window, max three, focused brightest
+        let dots = winrust_common::tepi_glass::window_dots(5, true, 100.0, 1.0);
+        assert_eq!(dots.len(), 3);
+        assert!(dots[0].2 > dots[1].2);
         // reveal: only hidden, only the bottom strip, never over fullscreen/menu
         assert!(reveal_wanted(true, false, false, 1079, 1080, 1020, 4));
         assert!(!reveal_wanted(true, false, false, 1000, 1080, 1020, 4));

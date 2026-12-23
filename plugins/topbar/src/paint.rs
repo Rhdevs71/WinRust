@@ -53,6 +53,100 @@ pub(super) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
+/// A rounded-rectangle stroke (the one rim of a glass pill, the thick
+/// outline of a cartoon cell), anti-aliased through GDI+. `rad` is the
+/// corner diameter like `fill`; `alpha` 255 is solid.
+pub(super) unsafe fn stroke_round(dc: HDC, r: RECT, c: u32, rad: i32, width: f32, alpha: u8) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath;
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let (x, y, d) = (r.left as f32 + width / 2.0, r.top as f32 + width / 2.0, (rad as f32).min(w).min(h));
+    let (w, h) = (w - width, h - width);
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(path);
+    let mut pen: *mut GpPen = null_mut();
+    GdipCreatePen1((alpha as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), width, UnitPixel, &mut pen);
+    GdipDrawPath(g, pen, path);
+    GdipDeletePen(pen);
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
+/// The specular top highlight of a glass surface: white fading down the top
+/// third, clipped to the surface's own rounded shape so it never draws a
+/// straight band (a second edge) across the pill's corners.
+pub(super) unsafe fn specular(dc: HDC, r: RECT, rad: i32, alpha: u8) {
+    use windows_sys::Win32::Graphics::GdiPlus::{CombineModeReplace, GdipCreateLineBrush, GdipFillRectangle, GdipSetClipPath, GpLineGradient, PointF, WrapModeTileFlipXY};
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if w <= 0.0 || h <= 0.0 || alpha == 0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let (x, y, d) = (r.left as f32, r.top as f32, (rad as f32).min(w).min(h));
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(path);
+    GdipSetClipPath(g, path, CombineModeReplace);
+    let band = (h * 0.45).max(1.0);
+    let mut br: *mut GpLineGradient = null_mut();
+    GdipCreateLineBrush(&PointF { X: x, Y: y }, &PointF { X: x, Y: y + band }, (alpha as u32) << 24 | 0x00FF_FFFF, 0x00FF_FFFF, WrapModeTileFlipXY, &mut br);
+    GdipFillRectangle(g, br as *mut GpBrush, x, y, w, band);
+    GdipDeleteBrush(br as *mut GpBrush);
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
+/// A paw print mark (the cartoon Start button): pad and toes in one colour
+/// over a slightly larger outline-coloured print, vector ellipses only.
+pub(super) unsafe fn paw_mark(dc: HDC, cx: i32, cy: i32, size: i32, c: u32, outline: u32) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipSetSolidFillColor;
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let argb = |c: u32| 0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
+    let mut br: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(argb(outline), &mut br);
+    winrust_common::style::paw_print(g, br, cx as f32, cy as f32, size as f32 * 1.22);
+    GdipSetSolidFillColor(br, argb(c));
+    winrust_common::style::paw_print(g, br, cx as f32, cy as f32, size as f32);
+    GdipDeleteBrush(br as *mut GpBrush);
+    GdipDeleteGraphics(g);
+}
+
+/// A button cell's fill: plain in most looks; in a cartoon theme the cell
+/// is a flat sticker — solid fill, thick outline, generous radius.
+pub(super) unsafe fn cell_fill(dc: HDC, r: RECT, c: u32, rad: i32) {
+    if let Some(t) = i18n::style::cartoon_tokens() {
+        fill(dc, r, c, sc(28));
+        stroke_round(dc, r, t.outline, sc(28), sc(t.outline_width - 1).max(2) as f32, 255);
+    } else {
+        fill(dc, r, c, rad);
+    }
+}
+
 /// Bars lit at time `ms` while charging: 0, 1 … 4, over again.
 pub(super) fn charge_bars(ms: u64) -> i32 {
     (ms / CHARGE_STEP_MS % (CHARGE_BARS as u64 + 1)) as i32
@@ -219,13 +313,17 @@ pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
             if th > 0.01 || ta > 0.01 || tp > 0.0 {
-                fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+                cell_fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }
             if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+                cell_fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
                 if crate::retro::paint_start(dc, r, mid, th, tp, f_bold) {
+                    continue;
+                }
+                if let Some(tk) = i18n::style::cartoon_tokens() {
+                    paw_mark(dc, cx, mid, sc(26), tk.paw, tk.outline);
                     continue;
                 }
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
@@ -331,6 +429,15 @@ pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    // the one edge facing the windows: cartoon outline or glass rim
+    if let Some(t) = i18n::style::cartoon_tokens() {
+        let w = sc(t.outline_width).max(2);
+        let x = if left { cr.right - w } else { 0 };
+        fill(dc, RECT { left: x, top: 0, right: x + w, bottom: cr.bottom }, t.outline, 0);
+    } else if bar_glass_fill().is_some() {
+        let x = if left { cr.right - 1 } else { 0 };
+        fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: cr.bottom }, i18n::style::glass_tokens().rim, 0);
+    }
 }
 
 pub(super) fn key_of(v: impl std::hash::Hash) -> u64 {
@@ -348,7 +455,7 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     // alpha snapshot is taken, so the tint fades with the background instead
     // of painting over it solid
     let base = if tint_pct > 0 { mix(p.bg, p.accent, tint_pct as f32 / 100.0) } else { p.bg };
-    let key = key_of((cr.right, h, vert(), at_top(), dock(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, crate::retro::active().map(|r| r.key)));
+    let key = key_of((cr.right, h, vert(), at_top(), dock(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, (crate::retro::active().map(|r| r.key), i18n::style::active_cartoon().map(|t| t.id), bar_glass_fill())));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -369,6 +476,28 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     }
     // a retro template paints its own ground: gradient and bevel, solid
     if crate::retro::paint_ground(dc, cr) {
+        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+        return dc;
+    }
+    // a cartoon theme: flat opaque colour with paw prints walking over it.
+    // No gradient, no hairline, no highlight band — those straight lines
+    // across a rounded pill were the ghost second edge.
+    if i18n::style::active_cartoon().is_some() {
+        fill(dc, cr, base, 0);
+        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+        return dc;
+    }
+    // a glass effect: one flat white/light fill; the rim and the specular
+    // top highlight are drawn over it in paint (they react to the pointer),
+    // and DWM acrylic behind supplies blur and saturation with no tint.
+    if let Some(fill_c) = bar_glass_fill() {
+        fill(dc, cr, fill_c, 0);
+        return dc;
+    }
+    // the floating pill is flat too: a gradient band across its full width
+    // cut through the rounded corners and read as a ghost outline inside it
+    if dock() && !vert() {
+        fill(dc, cr, base, 0);
         winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
         return dc;
     }
@@ -506,46 +635,99 @@ pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: 
     UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0
 }
 
+thread_local! {
+    /// The glass fill colour in force for this paint, when a Blur/Acrylic
+    /// bar effect is on: bg_layer paints it flat and paint draws the one
+    /// rim and specular over it. None for every other material.
+    static GLASS_FILL: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// The glass fill in force (see GLASS_FILL).
+pub(crate) fn bar_glass_fill() -> Option<u32> {
+    GLASS_FILL.get()
+}
+
 /// The material in force for this paint: (background alpha, tint percent for
 /// the background layer). Off keeps the bar opacity setting; an effect's own
 /// opacity rules while it is on. The DWM blur/acrylic accent is applied here
 /// too, only when it actually changes.
+///
+/// One layer owns the translucency. A Blur/Acrylic effect is glass by the
+/// owner definition: DWM acrylic behind supplies backdrop blur and
+/// saturation with no tint of its own (accent alpha 0), and the painted
+/// white/light fill carries the alpha (0.18-0.35 in a light look, more body
+/// in a dark one so white text stays readable). The old shape stacked a
+/// near-opaque painted background over a strongly tinted acrylic, and the
+/// pill washed pale with a ghost rectangle around it. A cartoon theme is
+/// the opposite: fully opaque, accent off, whatever effect a template left.
 pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
     use winrust_common::personal::BarEffect;
     // the accent call only on a change: paint runs at the display's rate. The cache covers the
     // glass style too: returning early there left a Blur/Acrylic accent from the previous style
     // alive behind the Liquid Glass shape (a pale halo rectangle around the pill, washing the
     // glass out) and left LAST claiming that accent was still applied on the way back.
-    thread_local! { static LAST: Cell<(isize, u32, u32, u8)> = const { Cell::new((0, u32::MAX, 0, 0)) } }
+    thread_local! { static SURFACE: std::cell::RefCell<crate::tepi_glass::BackdropSurface> = const { std::cell::RefCell::new(crate::tepi_glass::BackdropSurface::new()) } }
     let tokens = i18n::style::glass_tokens();
+    // compositor glass (Tepi): BackdropSurface decides + applies the DWM
+    // accent, plain while the dock is growing/sliding so it never smears
+    let apply = |state: u32, accent_alpha: u8| {
+        let want = match state {
+            3 => winrust_common::tepi_glass::BackdropWant::Blur,
+            4 => winrust_common::tepi_glass::BackdropWant::Acrylic,
+            _ => winrust_common::tepi_glass::BackdropWant::Plain,
+        };
+        SURFACE.with_borrow_mut(|surface| {
+            if crate::mac::grow_px() > 0 {
+                surface.note_moving(now_ms());
+            } else {
+                surface.settle();
+            }
+            let clarity = winrust_common::tepi_glass::Clarity::Balanced;
+            let _ = accent_alpha;
+            surface.frame(hwnd, want, clarity, tokens.tint, style().light(), now_ms());
+        });
+    };
+    if i18n::style::active_cartoon().is_some() {
+        GLASS_FILL.set(None);
+        apply(0, 0);
+        return (255, 0);
+    }
     if tokens.enabled {
         // Liquid Glass draws its own material; the DWM accent must be off, not merely ignored
-        let want = (hwnd as isize, 0, tokens.tint, 0);
-        if LAST.get() != want {
-            LAST.set(want);
-            i18n::style::set_bar_material(hwnd, 0, tokens.tint, 0);
-        }
+        GLASS_FILL.set(None);
+        apply(0, 0);
         return (tokens.surface_alpha, 0);
     }
     let window_open = BTNS.with_borrow(|btns| btns.iter().any(|b| b.wins.iter().any(|&w| IsIconic(w) == 0)));
     let (effect, opacity, tint) = crate::personal_ui::bar_effect(fly::is_open(fly::Kind::Start), window_open);
     let effect_alpha = i18n::style::alpha_for_opacity(opacity);
-    // Frosted means the tint carries the surface: the painted background and the DWM tint were
-    // both translucent (55 % preset opacity over a 120/255 acrylic tint), so on a light wallpaper
-    // the pill washed pale and its text lost contrast. Blur/Acrylic keep a floor under both
-    // alphas; Transparent/Tinted/Off keep the user's opacity exactly.
-    let (state, alpha, tint_pct, accent_alpha) = match effect {
-        BarEffect::Off => (0, tokens.surface_alpha, 0, 0),
-        BarEffect::Transparent => (0, effect_alpha, 0, 0),
-        BarEffect::Blur => (3, effect_alpha.max(196), 0, tokens.blur_alpha.max(96)),
-        BarEffect::Acrylic => (4, effect_alpha.max(204), 0, tokens.acrylic_alpha.max(184)),
-        BarEffect::Tinted => (0, effect_alpha, tint, 0),
+    let light = style().light();
+    let (state, alpha, tint_pct, accent_alpha, glass_fill) = match effect {
+        BarEffect::Off => (0, tokens.surface_alpha, 0, 0, None),
+        BarEffect::Transparent => (0, effect_alpha, 0, 0, None),
+        // glass: acrylic blur + saturation behind, white/light fill in front
+        BarEffect::Blur | BarEffect::Acrylic => {
+            // compositor-drawn glass (Tepi): DWM acrylic behind, tint
+            // alpha 0, one translucent painted fill in front, no screen
+            // capture; plain when DWM/reduced-transparency says so
+            let want = if effect == BarEffect::Acrylic { winrust_common::tepi_glass::BackdropWant::Acrylic } else { winrust_common::tepi_glass::BackdropWant::Blur };
+            let backdrop = winrust_common::tepi_glass::decide(winrust_common::tepi_glass::BackdropInputs {
+                want,
+                dwm_available: crate::tepi_glass::dwm_available(),
+                reduced_transparency: crate::tepi_glass::reduced_transparency(),
+                moving: false,
+            });
+            if backdrop == winrust_common::tepi_glass::Backdrop::Plain {
+                (0, tokens.surface_alpha, 0, 0, None)
+            } else {
+                let alpha = if light { effect_alpha.clamp(46, 89) } else { effect_alpha.clamp(tokens.fill_alpha, 204) };
+                (backdrop.accent_state(), alpha, 0, 0, Some(tokens.fill))
+            }
+        }
+        BarEffect::Tinted => (0, effect_alpha, tint, 0, None),
     };
-    let want = (hwnd as isize, state, tokens.tint, accent_alpha);
-    if LAST.get() != want {
-        LAST.set(want);
-        i18n::style::set_bar_material(hwnd, state, tokens.tint, accent_alpha);
-    }
+    GLASS_FILL.set(glass_fill);
+    apply(state, accent_alpha);
     (alpha, tint_pct)
 }
 
@@ -650,16 +832,21 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             let (th, ta, tp) = (if lifted { 1.0 } else { hv(i as i32, hot == i as i32) }, hv(2000 + i as i32, act), press_t(i as i32));
             if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 let base = if labeled { mix(pal().bg, pal().text, 0.05) } else { pal().bg };
-                fill(dc, r, mix(mix(mix(base, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+                cell_fill(dc, r, mix(mix(mix(base, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             } else if labeled {
-                fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
+                cell_fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
             }
             if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+                cell_fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
                 // a retro template: its Start plate, bevel and word
                 if crate::retro::paint_start(dc, r, mid, th, tp, f_bold) {
+                    continue;
+                }
+                if let Some(tk) = i18n::style::cartoon_tokens() {
+                    // the cartoon Start button is a paw print, not four tiles
+                    paw_mark(dc, (r.left + r.right) / 2, mid, sc(28), tk.paw, tk.outline);
                     continue;
                 }
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
@@ -694,7 +881,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 // anchored on the resting baseline so neighbours rise and
                 // fall around the pointer like a wave
                 let rest = icon_px().min(l.bw - sc(6)).min(bar_h() - sc(12));
-                let isz = if wave {
+                let isz = if wave && crate::personal_ui::magnification_inplace() {
+                    // enlarge in place: cell stays, icon grows from centre
+                    let cap = crate::personal_ui::magnification().map_or(1.0, |(m, _)| m);
+                    ((rest as f32 * crate::mac::mag_scale_at(x + bw / 2, cap)).min((bot - sc(2)) as f32) * (1.0 - 0.10 * tp)) as i32
+                } else if wave {
                     ((rest as f32 * bw as f32 / l.bw.max(1) as f32).min((bot - sc(2)) as f32) * (1.0 - 0.10 * tp)) as i32
                 } else {
                     (rest as f32 * (1.0 - 0.10 * tp)) as i32
@@ -801,6 +992,35 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+
+    // the one surface edge, drawn last so nothing paints over it: a cartoon
+    // pill's thick outline, or a glass pill's single brighter rim with its
+    // specular top highlight (brightening under the pointer is the cheap
+    // liquid reaction). A full-width bar gets the edge that faces the
+    // windows only. DWM's rounding shadow is the one soft shadow source;
+    // no second outline is painted anywhere.
+    let pill = dock() || floating_bar();
+    let surf = RECT { left: 1, top: oy + 1, right: cr.right - 1, bottom: h - 1 };
+    if let Some(t) = i18n::style::cartoon_tokens() {
+        if pill {
+            stroke_round(dc, surf, t.outline, h - oy - 2, sc(t.outline_width).max(2) as f32, 255);
+        } else {
+            let w = sc(t.outline_width).max(2);
+            let y = if at_top() { h - w } else { 0 };
+            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + w }, t.outline, 0);
+        }
+    } else if bar_glass_fill().is_some() {
+        let tokens = i18n::style::glass_tokens();
+        let boost = if HOT.get() >= 0 { 44 } else { 0 };
+        if pill {
+            specular(dc, surf, h - oy - 2, tokens.specular_alpha.saturating_add(boost));
+            stroke_round(dc, surf, tokens.rim, h - oy - 2, 1.0, tokens.rim_alpha);
+        } else {
+            specular(dc, RECT { left: 0, top: oy, right: cr.right, bottom: h }, 0, tokens.specular_alpha.saturating_add(boost));
+            let y = if at_top() { h - 1 } else { oy };
+            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, tokens.rim, 0);
+        }
+    }
     }
 
     if style().glass() {

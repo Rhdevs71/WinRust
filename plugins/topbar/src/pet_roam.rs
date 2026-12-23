@@ -14,8 +14,10 @@
 
 use super::*;
 use winrust_common::pet::{
-    Accessory, DockAction, DockMood, DockSignals, ParticleField, ParticleKind, PetConfig, PetState, Roam, RoamBounds, RoamMode, Species,
+    Accessory, AdaptiveTimer, DockAction, DockMood, DockSignals, ParticleField, ParticleKind, PetConfig, PetState, Reaction, Roam, RoamBounds, RoamMode, Species,
 };
+use windows_sys::Win32::Graphics::GdiPlus::{GdipDrawLines, GdipSetPenLineJoin, LineJoinRound, PointF};
+use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 
 const CLASS: &str = "WinRustPetRoam";
 const TIMER: usize = 1;
@@ -40,12 +42,18 @@ struct RoamWin {
     eat_until_ms: u64,
     saved_ms: u64,
     home_painted_ms: u64,
+    adaptive: AdaptiveTimer,
+    last_cost_ms: u32,
+    work: RECT,
+    work_ms: u64,
 }
 
 thread_local! {
     static WIN: RefCell<Option<RoamWin>> = const { RefCell::new(None) };
-    static CFG: RefCell<Option<(Option<(std::time::SystemTime, u64)>, PetConfig)>> = const { RefCell::new(None) };
-    static STATE: RefCell<Option<(Option<(std::time::SystemTime, u64)>, PetState)>> = const { RefCell::new(None) };
+    // (file stamp, value, last stat ms): the files are stat'ed at most
+    // four times a second, never per animation frame
+    static CFG: RefCell<Option<(Option<(std::time::SystemTime, u64)>, PetConfig, u64)>> = const { RefCell::new(None) };
+    static STATE: RefCell<Option<(Option<(std::time::SystemTime, u64)>, PetState, u64)>> = const { RefCell::new(None) };
     static SCOLDING: Cell<bool> = const { Cell::new(false) };
     static DOCK_EAT_UNTIL: Cell<u64> = const { Cell::new(0) };
     static DOCK_PET_UNTIL: Cell<u64> = const { Cell::new(0) };
@@ -64,17 +72,22 @@ fn stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
 
 /// The pet-* keys, re-read only when personal.txt itself changed.
 fn cfg() -> PetConfig {
+    let now = crate::quick::wall_ms();
+    if let Some(c) = CFG.with_borrow(|slot| slot.as_ref().filter(|(_, _, at)| now.saturating_sub(*at) < 250).map(|(_, c, _)| c.clone())) {
+        return c;
+    }
     let path = winrust_common::style::data_file("personal.txt");
     let now_stamp = path.as_ref().and_then(|p| stamp(p));
     CFG.with_borrow_mut(|slot| {
-        if let Some((was, cfg)) = slot.as_ref() {
+        if let Some((was, cfg, at)) = slot.as_mut() {
+            *at = now;
             if *was == now_stamp {
                 return cfg.clone();
             }
         }
         let text = path.as_ref().map(|p| std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default();
         let cfg = PetConfig::from_personal_text(&text);
-        *slot = Some((now_stamp, cfg.clone()));
+        *slot = Some((now_stamp, cfg.clone(), now));
         cfg
     })
 }
@@ -90,15 +103,24 @@ fn now_unix() -> u64 {
 /// The shared pet state (the desktop card owns the same file): re-read
 /// when the file moved, decayed to now either way.
 fn state() -> PetState {
+    let now = crate::quick::wall_ms();
+    let due = STATE.with_borrow(|slot| slot.as_ref().is_none_or(|(_, _, at)| now.saturating_sub(*at) >= 250));
     let path = state_file();
-    let now_stamp = stamp(&path);
+    let now_stamp = if due { stamp(&path) } else { None };
     STATE.with_borrow_mut(|slot| {
-        let fresh = match slot.as_ref() {
-            Some((was, _)) if *was == now_stamp => None,
-            _ => Some(PetState::from_text(&std::fs::read_to_string(&path).unwrap_or_default())),
-        };
-        if let Some(st) = fresh {
-            *slot = Some((now_stamp, st));
+        if due {
+            let fresh = match slot.as_ref() {
+                Some((was, _, _)) if *was == now_stamp => None,
+                _ => Some(PetState::from_text(&std::fs::read_to_string(&path).unwrap_or_default())),
+            };
+            match fresh {
+                Some(st) => *slot = Some((now_stamp, st, now)),
+                None => {
+                    if let Some((_, _, at)) = slot.as_mut() {
+                        *at = now;
+                    }
+                }
+            }
         }
         let st = &mut slot.as_mut().unwrap().1;
         st.decay(now_unix());
@@ -112,7 +134,7 @@ fn save_state(st: PetState) {
         let _ = std::fs::create_dir_all(dir);
     }
     if std::fs::write(&path, st.to_text()).is_ok() {
-        STATE.with_borrow_mut(|slot| *slot = Some((stamp(&path), st)));
+        STATE.with_borrow_mut(|slot| *slot = Some((stamp(&path), st, crate::quick::wall_ms())));
     }
 }
 
@@ -159,19 +181,31 @@ fn home_rect(work: RECT) -> RECT {
     RECT { left: work.left + sc(10), top: work.bottom - h, right: work.left + sc(10) + w, bottom: work.bottom }
 }
 
-/// Frame interval by what the pet is doing: walking at 20 fps so the
-/// gait and tail travel instead of stepping, sitting at 10, sleeping
-/// slowest. Nothing here runs while off.
+/// Base frame interval by what the pet is doing, before the adaptive
+/// budget stretches it: locomotion and acts at vsync-ish 16 ms so gait,
+/// leap and envelope travel instead of stepping (the old 50/100/250 ms
+/// cadence was the framey look), sitting at 33 for blink/breath, sleep
+/// lazy. The painter is cheap enough now (cached DIB, one GDI+ graphics
+/// per pass); if a frame still overruns, AdaptiveTimer steps this up.
 fn frame_interval(mode: RoamMode, weather: bool, hidden_fs: bool) -> u32 {
     if hidden_fs {
         1000
-    } else if matches!(mode, RoamMode::Walk | RoamMode::ReturnHome | RoamMode::Dragged) {
-        50
-    } else if weather || mode != RoamMode::Sleep {
-        100
+    } else if mode.locomoting() || mode == RoamMode::Dragged || mode.acting() {
+        16
+    } else if weather {
+        33
+    } else if mode == RoamMode::Sleep {
+        120
     } else {
-        250
+        33 // sitting: blink, breath, ear and tail stay smooth
     }
+}
+
+/// One line to the debugger when the frame budget changes level: proof
+/// of cost on the real machine, never a per-frame log.
+fn budget_log(level: u8, cost_ms: u32, interval: u32) {
+    let msg = wide(&format!("winrust pet frame budget: level {level}, frame {cost_ms} ms, interval {interval} ms\n"));
+    unsafe { OutputDebugStringW(msg.as_ptr()) };
 }
 
 // ---------- windows ----------
@@ -215,6 +249,7 @@ pub(crate) unsafe fn sync() {
                     DestroyWindow(h);
                 }
             }
+            surf_clear();
         }
         return;
     }
@@ -237,6 +272,10 @@ pub(crate) unsafe fn sync() {
                 eat_until_ms: 0,
                 saved_ms: 0,
                 home_painted_ms: 0,
+                adaptive: AdaptiveTimer::default(),
+                last_cost_ms: 0,
+                work,
+                work_ms: 0,
             });
             created = true;
         }
@@ -276,17 +315,25 @@ unsafe fn frame(force: bool) {
     let fs = quns_fullscreen();
     let st = state();
     let tired = st.asleep || st.needs.energy < 30.0;
-    let mut paint: Vec<(HWND, i32, i32, i32, i32, u8)> = Vec::new(); // hwnd, x, y, w, h, which
+    let mut paint: [(HWND, i32, i32, i32, i32, u8); 3] = [(null_mut(), 0, 0, 0, 0, 0); 3];
+    let mut paint_n = 0usize;
     WIN.with_borrow_mut(|slot| {
         let Some(w) = slot.as_mut() else { return };
         let dt = now.saturating_sub(w.last_ms);
         w.last_ms = now;
         w.hidden_fs = fs;
         // the monitor the pet is on now (its own centre, so a drag onto
-        // the next screen re-homes the walk span there)
-        let work = work_area_at(POINT { x: w.roam.x as i32, y: 0 });
+        // the next screen re-homes the walk span there); re-asked once a
+        // second, not per frame: monitors do not move at 60 fps
+        if force || now.saturating_sub(w.work_ms) >= 1000 {
+            w.work = work_area_at(POINT { x: w.roam.x as i32, y: 0 });
+            w.work_ms = now;
+        }
+        let work = w.work;
         let bounds = bounds_of(work);
-        let home = if c.home { Some(((home_rect(work).left + home_rect(work).right) / 2) as f32) } else { None };
+        let home_r = home_rect(work);
+        let home = if c.home { Some(((home_r.left + home_r.right) / 2) as f32) } else { None };
+        w.roam.set_context(c.species, st.needs);
         if c.roam {
             w.roam.step(now, dt, bounds, tired, home);
         } else if c.home {
@@ -326,7 +373,10 @@ unsafe fn frame(force: bool) {
         // timer cadence follows the pet; the timer lives on whichever
         // window exists, and dies with it
         let host = [w.pet, w.weather, w.home].into_iter().find(|h| !h.is_null()).unwrap_or(null_mut());
-        let interval = frame_interval(w.roam.mode, kind.is_some(), fs);
+        let (interval, level_changed) = w.adaptive.interval(frame_interval(w.roam.mode, kind.is_some(), fs), w.last_cost_ms);
+        if level_changed {
+            budget_log(w.adaptive.level, w.last_cost_ms, interval);
+        }
         if !host.is_null() && (force || interval != w.interval) {
             w.interval = interval;
             SetTimer(host, TIMER, interval, None);
@@ -341,7 +391,8 @@ unsafe fn frame(force: bool) {
         }
         if !w.weather.is_null() {
             if kind.is_some() {
-                paint.push((w.weather, work.left, work.top, work.right - work.left, work.bottom - work.top, 2));
+                paint[paint_n] = (w.weather, work.left, work.top, work.right - work.left, work.bottom - work.top, 2);
+                paint_n += 1;
             } else {
                 ShowWindow(w.weather, SW_HIDE);
             }
@@ -351,18 +402,26 @@ unsafe fn frame(force: bool) {
         // at the pet's frame rate
         if !w.home.is_null() && (force || now.saturating_sub(w.home_painted_ms) >= 2_000) {
             w.home_painted_ms = now;
-            let r = home_rect(work);
-            paint.push((w.home, r.left, r.top, r.right - r.left, r.bottom - r.top, 1));
+            paint[paint_n] = (w.home, home_r.left, home_r.top, home_r.right - home_r.left, home_r.bottom - home_r.top, 1);
+            paint_n += 1;
         }
         if !w.pet.is_null() {
             let (pw, ph) = (sc(PET_W), sc(PET_H));
             let x = (w.roam.x as i32 - pw / 2).clamp(work.left, (work.right - pw).max(work.left));
-            paint.push((w.pet, x, work.bottom - ph, pw, ph, 0));
+            paint[paint_n] = (w.pet, x, work.bottom - ph, pw, ph, 0);
+            paint_n += 1;
         }
     });
-    for (hwnd, x, y, wdt, hgt, which) in paint {
-        present(hwnd, x, y, wdt, hgt, which, &c, now);
+    let t0 = crate::quick::wall_ms();
+    for &(hwnd, x, y, wdt, hgt, which) in &paint[..paint_n] {
+        present(hwnd, x, y, wdt, hgt, which, &c, &st, now);
     }
+    let cost = crate::quick::wall_ms().saturating_sub(t0) as u32;
+    WIN.with_borrow_mut(|slot| {
+        if let Some(w) = slot.as_mut() {
+            w.last_cost_ms = cost;
+        }
+    });
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -412,7 +471,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let c = cfg();
                 let mut wr: RECT = zeroed();
                 GetWindowRect(hwnd, &mut wr);
-                present(hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, 0, &c, crate::quick::wall_ms());
+                present(hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, 0, &c, &state(), crate::quick::wall_ms());
             }
             0
         }
@@ -454,6 +513,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WIN.with_borrow_mut(|slot| {
                 if let Some(w) = slot.as_mut() {
                     w.eat_until_ms = crate::quick::wall_ms() + 2_400;
+                    w.roam.react(Reaction::Fed, crate::quick::wall_ms());
                 }
             });
             frame(true);
@@ -536,18 +596,66 @@ impl Ink {
     }
 }
 
-unsafe fn oval(dc: HDC, r: RECT, c: u32) {
+
+thread_local! {
+    /// The current pass's GDI+ graphics. Creating one per shape (and per
+    /// tube segment) was the painter's biggest per-frame cost; a pass
+    /// creates exactly one and every primitive borrows it.
+    static GFX: Cell<*mut GpGraphics> = const { Cell::new(null_mut()) };
+}
+
+unsafe fn gfx_begin(dc: HDC) {
     let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
-        fill(dc, r, c, (r.right - r.left).min(r.bottom - r.top));
-        return;
+    if GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GFX.set(g);
     }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+}
+unsafe fn gfx_end() {
+    let g = GFX.replace(null_mut());
+    if !g.is_null() {
+        GdipDeleteGraphics(g);
+    }
+}
+/// Run `f` with the pass graphics, making a temporary one only when a
+/// caller paints outside a pass (the dock pet on the bar's DC).
+unsafe fn with_gfx(dc: HDC, f: impl FnOnce(*mut GpGraphics)) {
+    let g = GFX.get();
+    if !g.is_null() {
+        f(g);
+    } else {
+        gfx_begin(dc);
+        let g = GFX.get();
+        if !g.is_null() {
+            f(g);
+        }
+        gfx_end();
+    }
+}
+unsafe fn brush(c: u32) -> *mut GpSolidFill {
     let mut br: *mut GpSolidFill = null_mut();
     GdipCreateSolidFill(argb(c), &mut br);
-    GdipFillEllipse(g, br as *mut GpBrush, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
-    GdipDeleteBrush(br as *mut GpBrush);
-    GdipDeleteGraphics(g);
+    br
+}
+unsafe fn pen(c: u32, w: f32) -> *mut GpPen {
+    let mut pen: *mut GpPen = null_mut();
+    if GdipCreatePen1(argb(c), w.max(1.0), UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+        pen
+    } else {
+        null_mut()
+    }
+}
+
+unsafe fn oval(dc: HDC, r: RECT, c: u32) {
+    with_gfx(dc, |g| {
+        let br = brush(c);
+        if !br.is_null() {
+            GdipFillEllipse(g, br as *mut GpBrush, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+            GdipDeleteBrush(br as *mut GpBrush);
+        }
+    });
 }
 
 unsafe fn disc(dc: HDC, cx: i32, cy: i32, r: i32, c: u32) {
@@ -557,42 +665,37 @@ unsafe fn disc(dc: HDC, cx: i32, cy: i32, r: i32, c: u32) {
 }
 
 unsafe fn seg(dc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, c: u32, w: i32) {
-    let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
-        return;
-    }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    let mut pen: *mut GpPen = null_mut();
-    if GdipCreatePen1(argb(c), (w as f32).max(1.0), UnitPixel, &mut pen) == 0 && !pen.is_null() {
-        GdipSetPenStartCap(pen, LineCapRound);
-        GdipSetPenEndCap(pen, LineCapRound);
-        GdipDrawLine(g, pen, x1 as f32, y1 as f32, x2 as f32, y2 as f32);
-        GdipDeletePen(pen);
-    }
-    GdipDeleteGraphics(g);
+    with_gfx(dc, |g| {
+        let pen = pen(c, w as f32);
+        if !pen.is_null() {
+            GdipDrawLine(g, pen, x1 as f32, y1 as f32, x2 as f32, y2 as f32);
+            GdipDeletePen(pen);
+        }
+    });
 }
 
 unsafe fn arc(dc: HDC, cx: i32, cy: i32, rx: i32, ry: i32, from: f32, sweep: f32, c: u32, w: i32) {
-    let mut g: *mut GpGraphics = null_mut();
-    if rx <= 0 || ry <= 0 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+    if rx <= 0 || ry <= 0 {
         return;
     }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    let mut pen: *mut GpPen = null_mut();
-    if GdipCreatePen1(argb(c), (w as f32).max(1.0), UnitPixel, &mut pen) == 0 && !pen.is_null() {
-        GdipSetPenStartCap(pen, LineCapRound);
-        GdipSetPenEndCap(pen, LineCapRound);
-        GdipDrawArc(g, pen, (cx - rx) as f32, (cy - ry) as f32, (rx * 2) as f32, (ry * 2) as f32, from, sweep);
-        GdipDeletePen(pen);
-    }
-    GdipDeleteGraphics(g);
+    with_gfx(dc, |g| {
+        let pen = pen(c, w as f32);
+        if !pen.is_null() {
+            GdipDrawArc(g, pen, (cx - rx) as f32, (cy - ry) as f32, (rx * 2) as f32, (ry * 2) as f32, from, sweep);
+            GdipDeletePen(pen);
+        }
+    });
 }
 
 unsafe fn poly(dc: HDC, pts: &[(i32, i32)], c: u32) {
-    let pts: Vec<POINT> = pts.iter().map(|&(x, y)| POINT { x, y }).collect();
+    let mut buf = [POINT { x: 0, y: 0 }; 8];
+    let n = pts.len().min(buf.len());
+    for (dst, &(x, y)) in buf.iter_mut().zip(pts) {
+        *dst = POINT { x, y };
+    }
     let b = CreateSolidBrush(c);
     let (ob, op) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(NULL_PEN)));
-    Polygon(dc, pts.as_ptr(), pts.len() as i32);
+    Polygon(dc, buf.as_ptr(), n as i32);
     SelectObject(dc, ob);
     SelectObject(dc, op);
     DeleteObject(b);
@@ -662,33 +765,46 @@ fn join(segs: Vec<Vec<Pt>>) -> Vec<Pt> {
 
 /// A filled polygon, antialiased (the GDI `poly` is not, and ears showed it).
 unsafe fn shape(dc: HDC, pts: &[Pt], c: u32) {
-    let mut g: *mut GpGraphics = null_mut();
-    if pts.len() < 3 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+    if pts.len() < 3 {
         return;
     }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    let p: Vec<windows_sys::Win32::Graphics::GdiPlus::PointF> =
-        pts.iter().map(|&(x, y)| windows_sys::Win32::Graphics::GdiPlus::PointF { X: x, Y: y }).collect();
-    let mut br: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(argb(c), &mut br);
-    if !br.is_null() {
-        windows_sys::Win32::Graphics::GdiPlus::GdipFillPolygon(g, br as *mut GpBrush, p.as_ptr(), p.len() as i32, FillModeAlternate);
-        GdipDeleteBrush(br as *mut GpBrush);
-    }
-    GdipDeleteGraphics(g);
+    with_gfx(dc, |g| {
+        let mut buf = [PointF { X: 0.0, Y: 0.0 }; 48];
+        let n = pts.len().min(buf.len());
+        for (dst, &(x, y)) in buf.iter_mut().zip(pts) {
+            *dst = PointF { X: x, Y: y };
+        }
+        let br = brush(c);
+        if !br.is_null() {
+            windows_sys::Win32::Graphics::GdiPlus::GdipFillPolygon(g, br as *mut GpBrush, buf.as_ptr(), n as i32, FillModeAlternate);
+            GdipDeleteBrush(br as *mut GpBrush);
+        }
+    });
 }
 
 /// A round-capped, round-jointed thick line through sampled curve points.
 unsafe fn tube(dc: HDC, pts: &[Pt], c: u32, w: f32) {
-    for pair in pts.windows(2) {
-        seg(dc, pair[0].0.round() as i32, pair[0].1.round() as i32, pair[1].0.round() as i32, pair[1].1.round() as i32, c, (w.round() as i32).max(1));
+    if pts.is_empty() {
+        return;
     }
-    if let Some(&(x, y)) = pts.first() {
-        disc(dc, x.round() as i32, y.round() as i32, ((w / 2.0).round() as i32).max(1), c);
-    }
-    if let Some(&(x, y)) = pts.last() {
-        disc(dc, x.round() as i32, y.round() as i32, ((w / 2.0).round() as i32).max(1), c);
-    }
+    with_gfx(dc, |g| {
+        let pen = pen(c, w);
+        if pen.is_null() {
+            return;
+        }
+        GdipSetPenLineJoin(pen, LineJoinRound);
+        let mut buf = [PointF { X: 0.0, Y: 0.0 }; 48];
+        let n = pts.len().min(buf.len());
+        for (dst, &(x, y)) in buf.iter_mut().zip(pts) {
+            *dst = PointF { X: x, Y: y };
+        }
+        if n == 1 {
+            GdipDrawLine(g, pen, buf[0].X, buf[0].Y, buf[0].X, buf[0].Y);
+        } else {
+            GdipDrawLines(g, pen, buf.as_ptr(), n as i32);
+        }
+        GdipDeletePen(pen);
+    });
 }
 
 unsafe fn ell(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, c: u32) {
@@ -709,18 +825,19 @@ unsafe fn rell(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, deg: f32, c: u32, li
         (cx + x * a.cos() - y * a.sin(), cy + x * a.sin() + y * a.cos())
     }).collect();
     shape(dc, &pts, c);
-    let mut closed = pts.clone();
-    closed.push(pts[0]);
+    let mut closed = pts;
+    closed.push(closed[0]);
     tube(dc, &closed, line, ow);
 }
 
 unsafe fn shape_o(dc: HDC, pts: &[Pt], c: u32, line: u32, ow: f32) {
     shape(dc, pts, c);
-    let mut closed = pts.to_vec();
-    if let Some(&first) = pts.first() {
-        closed.push(first);
+    if pts.len() >= 2 && pts.len() < 48 {
+        let mut buf = [(0.0f32, 0.0f32); 48];
+        buf[..pts.len()].copy_from_slice(pts);
+        buf[pts.len()] = pts[0];
+        tube(dc, &buf[..pts.len() + 1], line, ow);
     }
-    tube(dc, &closed, line, ow);
 }
 
 /// One two-segment leg: hip, knee, paw. `swing`/`lift` are the walk
@@ -824,7 +941,7 @@ unsafe fn accessory_side(dc: HDC, fr: &Frame, ink: Ink, kind: Accessory, hx: f32
 /// at scale `k` (1.0 = the design's ~175x122 units). `look` is the pupil
 /// pull toward the pointer, -1..=1 each way.
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, facing: i32, cx: i32, ground: i32, k: f32, now: u64, look: (f32, f32), petted: bool, eating: bool, ink: Ink) {
+unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, facing: i32, turn: f32, gait: f32, amount: f32, progress: f32, cx: i32, ground: i32, k: f32, now: u64, look: (f32, f32), petted: bool, eating: bool, ink: Ink) {
     let cat = c.species == Species::Cat;
     let breath = winrust_common::pet::breath(now, mode == RoamMode::Sleep);
     let sway = winrust_common::pet::tail_sway(now, c.species, st.needs.happiness, mode == RoamMode::Sleep);
@@ -832,15 +949,39 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
     let twitch = winrust_common::pet::ear_twitch(now);
     let tilt = winrust_common::pet::head_tilt(now);
     let walking = mode == RoamMode::Walk || mode == RoamMode::ReturnHome;
-    let phase = now as f32 / 150.0;
-    let bob = if walking { phase.sin().abs() * 2.5 } else if eating { (now as f32 / 150.0).sin().abs() * 2.0 } else { 0.0 };
-    let fr = Frame { cx: cx as f32, ground: ground as f32 - bob * k, k, f: facing as f32 };
+    // gait phase comes from distance travelled, so legs never skate or
+    // step when the timer jitters; act amount/progress are the eased
+    // envelope the brain computed, so poses grow and settle
+    let phase = gait;
+    let (a, pr) = (amount, progress);
+    let tsec = now as f32 / 1000.0;
+    let leap = if mode == RoamMode::Pounce { (pr * std::f32::consts::PI).sin() * 36.0 } else { 0.0 };
+    let crouch = match mode {
+        RoamMode::Play => a * 5.0 + (tsec * 9.0).sin().abs() * 2.0 * a,
+        RoamMode::Pounce => a * 7.0 * (1.0 - (pr * std::f32::consts::PI).sin()),
+        RoamMode::Land => a * 6.0,
+        RoamMode::ChaseTail => (tsec * 10.0).sin().abs() * 3.0 * a,
+        _ => 0.0,
+    };
+    let shake_x = if mode == RoamMode::Shake { (tsec * 46.0).sin() * 4.5 * a * (1.0 - pr * 0.5) } else { 0.0 };
+    let wiggle_x = if matches!(mode, RoamMode::Play | RoamMode::Pounce) { (tsec * 13.0).sin() * 2.0 * a } else { 0.0 };
+    let bob = if walking { phase.sin().abs() * 2.5 } else if eating { (tsec * 6.0).sin().abs() * 2.0 } else { 0.0 };
+    // eased turn: the body squashes through the flip instead of mirroring
+    let f = if turn.abs() < 0.35 { 0.35 * facing as f32 } else { turn };
+    let fr = Frame { cx: cx as f32 + (shake_x + wiggle_x) * k, ground: ground as f32 - (bob + leap - crouch) * k, k, f };
+    // acts share the sit/stand anatomy and differ by posture, paws and
+    // props, all scaled by the envelope so they blend in and out
+    let base = match mode {
+        RoamMode::Groom | RoamMode::Yawn | RoamMode::Look | RoamMode::Beg => RoamMode::Sit,
+        RoamMode::Play | RoamMode::Pounce | RoamMode::ChaseTail | RoamMode::Sniff | RoamMode::Shake | RoamMode::Land => RoamMode::Walk,
+        m => m,
+    };
     // soft shadow on the ground (not while dragged through the air)
     if mode != RoamMode::Dragged {
         ell(dc, cx as f32, ground as f32 - 2.0 * k, 62.0 * k, 7.0 * k, mix(ink.bg, ink.dim, 0.35));
     }
 
-    match mode {
+    match base {
         RoamMode::Sleep => {
             // curled into a comma, head on its paws at the front, tail
             // wrapped round, breath slow and deep
@@ -889,9 +1030,9 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             arc(dc, fr.x(hx + 8.0).round() as i32, fr.y(hy + 2.0).round() as i32, (7.0 * k).round() as i32, (5.5 * k).round() as i32, 15.0, 150.0, ink.ink, (fr.w(2.4)).round() as i32);
             accessory_side(dc, &fr, ink, c.accessory, hx, hy);
             for i in 0..3u64 {
-                let t = ((now / 700 + i) % 3) as f32;
-                let (zx, zy, zs) = (fr.x(hx + 6.0 + t * 10.0), fr.y(hy + 44.0 + t * 14.0), (5.0 + t * 2.5) * k);
-                let col = mix(ink.dim, ink.bg, t * 0.3);
+                let t = (tsec / 2.1 + i as f32 / 3.0) % 1.0;
+                let (zx, zy, zs) = (fr.x(hx + 6.0 + t * 30.0), fr.y(hy + 44.0 + t * 42.0), (5.0 + t * 7.5) * k);
+                let col = mix(ink.dim, ink.bg, t * 0.85);
                 seg(dc, (zx - zs) as i32, (zy - zs) as i32, (zx + zs) as i32, (zy - zs) as i32, col, (fr.w(2.6)).round() as i32);
                 seg(dc, (zx + zs) as i32, (zy - zs) as i32, (zx - zs) as i32, (zy + zs) as i32, col, (fr.w(2.6)).round() as i32);
                 seg(dc, (zx - zs) as i32, (zy + zs) as i32, (zx + zs) as i32, (zy + zs) as i32, col, (fr.w(2.6)).round() as i32);
@@ -926,6 +1067,36 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             }
             head_side(dc, &fr, ink, c.species, 48.0, 48.0, blink, true, look, twitch);
             accessory_side(dc, &fr, ink, c.accessory, 48.0, 48.0);
+        }
+        RoamMode::Roll => {
+            // on its back: belly up, paws paddling the air, tail thumping
+            // the ground; the envelope rolls it over and back
+            let wrig = (tsec * 7.0).sin() * 4.0 * a;
+            let pts = join(vec![
+                bez3(fr.p(-48.0, 14.0), fr.p(-58.0, 2.0), fr.p(-24.0, 1.0), fr.p(10.0, 3.0)),
+                bez3(fr.p(10.0, 3.0), fr.p(34.0, 4.0), fr.p(44.0, 8.0 + sway * 6.0), fr.p(42.0, 16.0 + sway * 7.0)),
+            ]);
+            tube(dc, &pts, ink.line, fr.w(14.0));
+            tube(dc, &pts, if cat { ink.fur } else { ink.dark }, fr.w(11.5));
+            ell_o(dc, fr.x(-4.0 + wrig * 0.4), fr.y(24.0), 54.0 * k, 24.0 * k, ink.fur, ink.line, fr.w(1.6));
+            ell(dc, fr.x(-2.0 + wrig * 0.4), fr.y(30.0 + breath * 1.2), 36.0 * k, 16.0 * k, ink.belly);
+            if cat {
+                for i in 0..3 {
+                    let dx = -34.0 + i as f32 * 22.0;
+                    tube(dc, &bez2(fr.p(dx, 42.0), fr.p(dx + 3.0, 34.0), fr.p(dx + 2.0, 27.0)), ink.dark, fr.w(4.0));
+                }
+            } else {
+                ell(dc, fr.x(-30.0), fr.y(34.0), 13.0 * k, 10.0 * k, ink.dark);
+            }
+            // four paws up, paddling out of phase
+            for (i, (px, py)) in [(-38.0f32, 40.0f32), (-24.0, 46.0), (18.0, 46.0), (32.0, 40.0)].into_iter().enumerate() {
+                let pad = (tsec * 8.0 + i as f32 * 1.7).sin() * 6.0 * a;
+                tube(dc, &[fr.p(px, py - 12.0), fr.p(px + pad, py + 8.0)], if i % 2 == 0 { ink.dark } else { ink.fur }, fr.w(10.0));
+                ell_o(dc, fr.x(px + pad + 2.0), fr.y(py + 11.0), 8.0 * k, 5.5 * k, ink.light, ink.line, fr.w(1.2));
+            }
+            let (hx, hy) = (44.0, 26.0 + wrig * 0.5);
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, a > 0.6, look, twitch);
+            accessory_side(dc, &fr, ink, c.accessory, hx, hy);
         }
         RoamMode::Sit => {
             // sitting in profile: haunch down, chest up, front leg
@@ -964,9 +1135,44 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             tube(dc, &[fr.p(17.5, 40.0), fr.p(17.5, 12.0)], ink.line, fr.w(1.8));
             tube(dc, &[fr.p(30.5, 40.0), fr.p(30.5, 12.0)], ink.line, fr.w(1.8));
             ell_o(dc, fr.x(26.0), fr.y(6.0), 10.5 * k, 6.0 * k, ink.light, ink.line, fr.w(1.6));
-            let (hx, hy) = (26.0 + tilt * 3.0, 92.0 + breath * 1.2);
-            head_side(dc, &fr, ink, c.species, hx, hy, blink, petted, look, twitch);
+            let groom_bob = if mode == RoamMode::Groom { (tsec * 5.2).sin() * 3.0 * a } else { 0.0 };
+            let (hx, hy) = match mode {
+                RoamMode::Groom => (26.0 - 4.0 * a, 92.0 - 7.0 * a + groom_bob),
+                RoamMode::Yawn => (26.0 + 3.0 * a, 92.0 + 5.0 * a),
+                RoamMode::Look => (26.0 + tilt * 7.0 * a + 3.0, 92.0 + 3.0 * a + breath * 1.2),
+                RoamMode::Beg => (26.0, 92.0 + 8.0 * a + (tsec * 6.0).sin() * 1.5 * a),
+                _ => (26.0 + tilt * 3.0, 92.0 + breath * 1.2),
+            };
+            let shut = petted || mode == RoamMode::Yawn && a > 0.5 || mode == RoamMode::Groom && a > 0.7;
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, shut, look, if mode == RoamMode::Look { twitch.max(a * 0.7) } else { twitch });
             accessory_side(dc, &fr, ink, c.accessory, hx, hy);
+            match mode {
+                RoamMode::Groom => {
+                    // near paw raised to the face, licking in rhythm
+                    let lick = (tsec * 5.2).sin() * 4.0 * a;
+                    tube(dc, &[fr.p(24.0, 42.0), fr.p(34.0, 66.0 + lick)], ink.fur, fr.w(11.0));
+                    ell_o(dc, fr.x(37.0), fr.y(72.0 + lick), 8.5 * k, 6.0 * k, ink.light, ink.line, fr.w(1.2));
+                    // tongue flicks out to meet the paw
+                    if a > 0.4 {
+                        ell(dc, fr.x(hx + 22.0), fr.y(hy - 12.0 + lick * 0.5), 5.0 * k * a, 3.0 * k * a, ink.pink);
+                    }
+                }
+                RoamMode::Beg => {
+                    // both front paws up, paddling hopefully
+                    for (i, dx) in [14.0f32, 30.0].into_iter().enumerate() {
+                        let pad = (tsec * 7.0 + i as f32 * 2.2).sin() * 5.0 * a;
+                        tube(dc, &[fr.p(dx, 44.0), fr.p(dx + 4.0, 68.0 + pad)], ink.fur, fr.w(10.5));
+                        ell_o(dc, fr.x(dx + 6.0), fr.y(72.0 + pad), 8.0 * k, 5.5 * k, ink.light, ink.line, fr.w(1.2));
+                    }
+                }
+                RoamMode::Yawn => {
+                    // mouth opens wide, tongue curled, then closes
+                    let open = a;
+                    ell_o(dc, fr.x(hx + 20.0), fr.y(hy - 12.0), 8.0 * k * open, 10.0 * k * open, ink.door, ink.line, fr.w(1.2));
+                    ell(dc, fr.x(hx + 20.0), fr.y(hy - 16.0), 5.0 * k * open, 4.0 * k * open, ink.pink);
+                }
+                _ => {}
+            }
             if eating {
                 bowl(dc, &fr, ink, 52.0);
             }
@@ -994,7 +1200,17 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 if walking {
                     (ph.sin() * 17.0, ph.cos().max(0.0) * 9.0)
                 } else if mode == RoamMode::Dragged {
-                    ((now as f32 / 180.0 + ph).sin() * 6.0, 7.0)
+                    ((tsec * 5.5 + ph).sin() * 6.0, 7.0)
+                } else if mode == RoamMode::ChaseTail {
+                    let p = tsec * 11.0 + ph;
+                    (p.sin() * 13.0 * a, p.cos().max(0.0) * 8.0 * a)
+                } else if mode == RoamMode::Pounce {
+                    // tucked under in the leap, reaching at the ends
+                    let reach = (pr * std::f32::consts::PI).cos() * 14.0;
+                    (reach, 6.0 * (pr * std::f32::consts::PI).sin())
+                } else if mode == RoamMode::Play {
+                    let p = tsec * 8.0 + ph;
+                    (p.sin() * 8.0 * a, p.cos().max(0.0) * 6.0 * a)
                 } else {
                     (0.0, 0.0)
                 }
@@ -1027,10 +1243,35 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             leg(dc, &fr, ink, (32.0, 36.0), s2, l2, 12.0, ink.fur); // near front
             leg(dc, &fr, ink, (-36.0, 36.0), s1, l1, 13.0, ink.fur); // near hind
             // neck into the head; eating lowers it to the bowl
-            let (hx, hy) = (50.0 + tilt * 2.0, (if cat { 71.0 } else { 73.0 }) + breath * 0.8 - if eating { 16.0 + (now as f32 / 150.0).sin() * 3.0 } else { 0.0 });
+            let (hx, hy) = match mode {
+                RoamMode::Sniff => (58.0, 71.0 - 38.0 * a + (tsec * 9.0).sin() * 2.0 * a),
+                RoamMode::ChaseTail => (50.0 - 34.0 * a, 71.0 - 10.0 * a),
+                RoamMode::Play => (50.0 + 4.0 * a, 71.0 - 8.0 * a + (tsec * 8.0).sin() * 2.0 * a),
+                RoamMode::Pounce => (52.0, 71.0 - 6.0 * a + (pr * std::f32::consts::PI).sin() * 4.0),
+                RoamMode::Shake => (50.0 + (tsec * 46.0 + 1.2).sin() * 5.0 * a, 71.0),
+                RoamMode::Land => (50.0, 71.0 - 7.0 * a),
+                _ => (50.0 + tilt * 2.0, (if cat { 71.0 } else { 73.0 }) + breath * 0.8 - if eating { 16.0 + (tsec * 6.0).sin() * 3.0 } else { 0.0 }),
+            };
             shape(dc, &[fr.p(30.0, 68.0), fr.p(hx - 6.0, hy + 14.0), fr.p(hx - 8.0, hy - 16.0), fr.p(34.0, 34.0)], ink.fur);
-            head_side(dc, &fr, ink, c.species, hx, hy, blink, petted, look, if walking { phase.sin().abs() * 0.4 } else { twitch });
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, petted, look, if walking { phase.sin().abs() * 0.4 } else if mode == RoamMode::Shake { a } else { twitch });
             accessory_side(dc, &fr, ink, c.accessory, hx, hy);
+            if mode == RoamMode::Play {
+                // the toy: yarn ball for the cat, plain ball for the dog,
+                // batted back and forth in front of the paws
+                let bat = (tsec * 4.0).sin() * 10.0 * a;
+                let (tx, ty) = (72.0 + bat, 10.0 + (tsec * 8.0).sin().abs() * 6.0 * a);
+                ell_o(dc, fr.x(tx), fr.y(ty), 11.0 * k, 11.0 * k, ink.red, ink.line, fr.w(1.4));
+                if cat {
+                    arc(dc, fr.x(tx).round() as i32, fr.y(ty).round() as i32, (8.0 * k).round() as i32, (5.0 * k).round() as i32, 20.0, 300.0, ink.line, (fr.w(1.6)).round() as i32);
+                    arc(dc, fr.x(tx).round() as i32, fr.y(ty).round() as i32, (5.0 * k).round() as i32, (8.0 * k).round() as i32, 200.0, 300.0, ink.line, (fr.w(1.6)).round() as i32);
+                    tube(dc, &bez2(fr.p(tx - 10.0, ty - 6.0), fr.p(tx - 26.0, ty - 10.0), fr.p(tx - 38.0, 2.0)), ink.red, fr.w(2.2));
+                } else {
+                    arc(dc, fr.x(tx).round() as i32, fr.y(ty).round() as i32, (11.0 * k).round() as i32, (11.0 * k).round() as i32, 300.0, 120.0, ink.white, (fr.w(3.0)).round() as i32);
+                }
+                // near paw reaches for it
+                tube(dc, &[fr.p(34.0, 30.0), fr.p(58.0 + bat * 0.6, 16.0)], ink.fur, fr.w(10.5));
+                ell_o(dc, fr.x(62.0 + bat * 0.6), fr.y(14.0), 8.0 * k, 5.5 * k, ink.light, ink.line, fr.w(1.2));
+            }
             if eating {
                 bowl(dc, &fr, ink, 66.0);
             }
@@ -1050,8 +1291,8 @@ unsafe fn bowl(dc: HDC, fr: &Frame, ink: Ink, bx: f32) {
 /// Hearts rising over the head while it is being stroked.
 unsafe fn hearts(dc: HDC, fr: &Frame, ink: Ink, hx: f32, hy: f32, now: u64) {
     for i in 0..3u64 {
-        let t = ((now / 450 + i) % 3) as f32;
-        heart(dc, fr.x(hx - 18.0 + i as f32 * 18.0).round() as i32, fr.y(hy + 36.0 + t * 12.0).round() as i32, ((8.0 - t * 1.5) * fr.k).round() as i32, ink.red);
+        let t = (now as f32 / 1350.0 + i as f32 / 3.0) % 1.0;
+        heart(dc, fr.x(hx - 18.0 + i as f32 * 18.0 + (t * 6.0).sin() * 2.0).round() as i32, fr.y(hy + 36.0 + t * 36.0).round() as i32, ((8.0 - t * 4.5) * fr.k).round() as i32, mix(ink.red, ink.bg, t * 0.7));
     }
 }
 
@@ -1109,72 +1350,132 @@ unsafe fn draw_weather(dc: HDC, field: &ParticleField, ink: Ink) {
     }
 }
 
+/// A cached offscreen surface for one layered window: DC, DIB and mask
+/// buffer are made once per size and reused every frame. Recreating
+/// them per frame (plus a fresh mask Vec) was pure allocator/GDI churn
+/// at animation cadence; the weather surface is full-screen, worst of all.
+struct Surf {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+    mask: Vec<u8>,
+}
+
+thread_local! {
+    static SURF: RefCell<[Option<Surf>; 3]> = const { RefCell::new([None, None, None]) };
+}
+
+unsafe fn surf_free(s: &mut Surf) {
+    SelectObject(s.dc, s.old);
+    DeleteObject(s.bmp);
+    DeleteDC(s.dc);
+    s.dc = null_mut();
+    s.bmp = null_mut();
+    s.bits = null_mut();
+}
+
+/// Drop every cached surface (all pet windows destroyed: off means off,
+/// including the full-screen weather DIB).
+unsafe fn surf_clear() {
+    SURF.with_borrow_mut(|slots| {
+        for slot in slots.iter_mut() {
+            if let Some(mut s) = slot.take() {
+                surf_free(&mut s);
+            }
+        }
+    });
+}
+
 /// Draws one window's content (`which`: 0 pet, 1 home, 2 weather) into a
 /// layered window at (x, y): mask pass for coverage, colour pass, then
-/// premultiplied alpha to UpdateLayeredWindow.
-unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &PetConfig, now: u64) {
+/// premultiplied alpha to UpdateLayeredWindow. Both passes share one
+/// GDI+ graphics each and draw into the cached surface.
+unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &PetConfig, st: &PetState, now: u64) {
     if hwnd.is_null() || w <= 0 || h <= 0 {
         return;
     }
-    let st = state();
-    let (mode, facing, petted, eating, field) = WIN.with_borrow(|slot| match slot.as_ref() {
-        Some(win) => (win.roam.mode, win.roam.facing, win.roam.petted(now), now < win.eat_until_ms, win.field.clone()),
-        None => (RoamMode::Sit, 1, false, false, None),
+    let (mode, facing, turn, gait, amount, progress, petted, eating) = WIN.with_borrow(|slot| match slot.as_ref() {
+        Some(win) => (
+            win.roam.mode,
+            win.roam.facing,
+            win.roam.turn(),
+            win.roam.gait(),
+            win.roam.act_amount(now),
+            win.roam.act_progress(now),
+            win.roam.petted(now),
+            now < win.eat_until_ms,
+        ),
+        None => (RoamMode::Sit, 1, 1.0, 0.0, 0.0, 0.0, false, false),
     });
-    let mut pt: POINT = zeroed();
-    GetCursorPos(&mut pt);
-    let look = if c.eyes_follow {
-        let (dx, dy) = winrust_common::pet::eye_offset(pt.x - (x + w / 2), pt.y - (y + h / 3));
-        (dx, dy)
+    let look = if which == 0 && c.eyes_follow {
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        winrust_common::pet::eye_offset(pt.x - (x + w / 2), pt.y - (y + h / 3))
     } else {
         (0.0, 0.0)
     };
     let draw = |dc: HDC, ink: Ink| match which {
         1 => draw_home(dc, c, w, h, ink),
-        2 => {
-            if let Some(field) = field.as_ref() {
+        2 => WIN.with_borrow(|slot| {
+            if let Some(field) = slot.as_ref().and_then(|win| win.field.as_ref()) {
                 draw_weather(dc, field, ink);
             }
-        }
+        }),
         _ => {
             // design scale 0.8: the roaming pet stands ~98 logical px
             // tall, ear tip to paw, inside its 190x150 window
             let k = sc(80) as f32 / 100.0;
-            draw_pet_side(dc, c, &st, mode, facing, w / 2, h - sc(8), k, now, look, petted, eating, ink);
+            draw_pet_side(dc, c, st, mode, facing, turn, gait, amount, progress, w / 2, h - sc(8), k, now, look, petted, eating, ink);
         }
     };
     let screen = GetDC(null_mut());
-    let dc = CreateCompatibleDC(screen);
-    let mut bi: BITMAPINFO = zeroed();
-    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
-    let mut bits: *mut std::ffi::c_void = null_mut();
-    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if bmp.is_null() || bits.is_null() {
-        DeleteDC(dc);
-        ReleaseDC(null_mut(), screen);
-        return;
-    }
-    let old = SelectObject(dc, bmp);
-    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-    // mask pass: white shapes on black, green channel is the coverage
-    px.fill(0);
-    draw(dc, Ink::mask());
-    let mask: Vec<u8> = px.iter().map(|p| (p >> 8 & 0xFF) as u8).collect();
-    // colour pass, then coverage becomes premultiplied alpha
-    px.fill(0);
-    draw(dc, Ink::of(c));
-    for (p, &cov) in px.iter_mut().zip(mask.iter()) {
-        let a = cov as u32;
-        let (r, g, b) = (((*p >> 16) & 255) * a / 255, ((*p >> 8) & 255) * a / 255, (*p & 255) * a / 255);
-        *p = a << 24 | r << 16 | g << 8 | b;
-    }
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    let (dst, size, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
-    UpdateLayeredWindow(hwnd, screen, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
+    SURF.with_borrow_mut(|slots| {
+        let slot = &mut slots[(which % 3) as usize];
+        let stale = slot.as_ref().is_none_or(|s| s.w != w || s.h != h || s.dc.is_null());
+        if stale {
+            if let Some(mut old) = slot.take() {
+                surf_free(&mut old);
+            }
+            let dc = CreateCompatibleDC(screen);
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return;
+            }
+            let old = SelectObject(dc, bmp);
+            *slot = Some(Surf { dc, bmp, old, bits: bits as *mut u32, w, h, mask: vec![0; (w * h) as usize] });
+        }
+        let s = slot.as_mut().unwrap();
+        let px = std::slice::from_raw_parts_mut(s.bits, (w * h) as usize);
+        // mask pass: white shapes on black, green channel is the coverage
+        px.fill(0);
+        gfx_begin(s.dc);
+        draw(s.dc, Ink::mask());
+        gfx_end();
+        for (dst, p) in s.mask.iter_mut().zip(px.iter()) {
+            *dst = (p >> 8 & 0xFF) as u8;
+        }
+        // colour pass, then coverage becomes premultiplied alpha
+        px.fill(0);
+        gfx_begin(s.dc);
+        draw(s.dc, Ink::of(c));
+        gfx_end();
+        for (p, &cov) in px.iter_mut().zip(s.mask.iter()) {
+            let a = cov as u32;
+            let (r, g, b) = (((*p >> 16) & 255) * a / 255, ((*p >> 8) & 255) * a / 255, (*p & 255) * a / 255);
+            *p = a << 24 | r << 16 | g << 8 | b;
+        }
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let (dst, size, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+        UpdateLayeredWindow(hwnd, screen, &dst, &size, s.dc, &src, 0, &blend, ULW_ALPHA);
+    });
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
     ReleaseDC(null_mut(), screen);
 }
 
@@ -1248,14 +1549,46 @@ pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
     } else {
         (0.0, 0.0)
     };
-    let mode = match mood {
-        DockMood::Sleep => RoamMode::Sleep,
-        DockMood::Dance => RoamMode::Walk,
-        _ => RoamMode::Sit,
+    // the dock pet runs the same repertoire as the roaming one, from
+    // the pure front_act cycle; mood still wins (sleep, dance, scold)
+    let reactions = winrust_common::pet::Reactions {
+        eat_until_ms: DOCK_EAT_UNTIL.get(),
+        petted_until_ms: DOCK_PET_UNTIL.get(),
+        play_until_ms: 0,
+        angry_until_ms: 0,
+    };
+    let (act, progress) = winrust_common::pet::front_act(now, c.species, st.asleep, st.needs.energy < 30.0, reactions);
+    let (mode, amount) = match mood {
+        DockMood::Sleep => (RoamMode::Sleep, 0.0),
+        DockMood::Dance => (RoamMode::Play, 1.0),
+        DockMood::Angry | DockMood::LowBattery | DockMood::Hungry => (RoamMode::Sit, 0.0),
+        _ => {
+            let m = match act {
+                winrust_common::pet::Act::Groom => RoamMode::Groom,
+                winrust_common::pet::Act::Yawn => RoamMode::Yawn,
+                winrust_common::pet::Act::Play => RoamMode::Play,
+                winrust_common::pet::Act::Roll => RoamMode::Roll,
+                winrust_common::pet::Act::Look => RoamMode::Look,
+                winrust_common::pet::Act::Sniff => RoamMode::Sniff,
+                winrust_common::pet::Act::Beg => RoamMode::Beg,
+                winrust_common::pet::Act::Shake => RoamMode::Shake,
+                winrust_common::pet::Act::Stretch => RoamMode::Stretch,
+                _ => RoamMode::Sit,
+            };
+            (m, winrust_common::pet::envelope(progress, 0.22))
+        }
     };
     let facing = if look.0 < -0.15 { -1 } else { 1 };
-    let dance_bob = if mood == DockMood::Dance { ((now as f32 / 160.0).sin().abs() * (u / 3) as f32) as i32 } else { 0 };
-    draw_pet_side(dc, &c, &st, mode, facing, cx, ground - dance_bob, k, now, look, now < DOCK_PET_UNTIL.get(), now < DOCK_EAT_UNTIL.get(), ink);
+    // eased turn toward the pointer side, kept between paints
+    thread_local! { static DOCK_TURN: Cell<f32> = const { Cell::new(1.0) }; }
+    let turn = DOCK_TURN.with(|t| {
+        let v = t.get() + (facing as f32 - t.get()) * 0.18;
+        t.set(if (facing as f32 - v).abs() < 0.02 { facing as f32 } else { v });
+        t.get()
+    });
+    let gait = now as f32 / 1000.0 * 6.0;
+    gfx_begin(dc);
+    draw_pet_side(dc, &c, &st, mode, facing, turn, gait, amount, progress, cx, ground, k, now, look, now < DOCK_PET_UNTIL.get(), now < DOCK_EAT_UNTIL.get(), ink);
     // the mood's little sign, vector only
     match mood {
         DockMood::Angry => {
@@ -1267,8 +1600,8 @@ pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
         DockMood::Dance => {
             // two notes bouncing with the music: head disc and stem
             for i in 0..2u64 {
-                let t = ((now / 320 + i) % 2) as i32;
-                let (nx, ny) = (cx + u + i as i32 * u / 2, r.top + u - t * u / 4);
+                let bounce = ((now as f32 / 320.0 + i as f32 * 0.5) * std::f32::consts::PI).sin().abs();
+                let (nx, ny) = (cx + u + i as i32 * u / 2, r.top + u - (bounce * (u / 2) as f32) as i32);
                 disc(dc, nx, ny, (u / 4).max(2), ink.acc);
                 seg(dc, nx + u / 4, ny, nx + u / 4, ny - u, ink.acc, (u / 8).max(2));
                 seg(dc, nx + u / 4, ny - u, nx + u / 2, ny - u + u / 4, ink.acc, (u / 8).max(2));
@@ -1298,6 +1631,7 @@ pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
         }
         _ => {}
     }
+    gfx_end();
 }
 
 #[cfg(test)]
@@ -1306,10 +1640,12 @@ mod tests {
 
     #[test]
     fn frame_interval_slows_down_and_fullscreen_crawls() {
-        assert_eq!(frame_interval(RoamMode::Walk, false, false), 50);
-        assert_eq!(frame_interval(RoamMode::Sit, true, false), 100);
-        assert_eq!(frame_interval(RoamMode::Sit, false, false), 100);
-        assert_eq!(frame_interval(RoamMode::Sleep, false, false), 250);
+        assert_eq!(frame_interval(RoamMode::Walk, false, false), 16);
+        assert_eq!(frame_interval(RoamMode::Pounce, false, false), 16);
+        assert_eq!(frame_interval(RoamMode::Groom, false, false), 16);
+        assert_eq!(frame_interval(RoamMode::Sit, true, false), 33);
+        assert_eq!(frame_interval(RoamMode::Sit, false, false), 33);
+        assert_eq!(frame_interval(RoamMode::Sleep, false, false), 120);
         assert_eq!(frame_interval(RoamMode::Walk, true, true), 1000);
     }
 

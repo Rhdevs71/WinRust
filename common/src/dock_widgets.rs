@@ -124,6 +124,17 @@ impl Habit {
         }
         (count, best)
     }
+    /// Month calendar for `today`: (year, month, weekday of the 1st with
+    /// Monday=0, days in month, checked days this month up to today).
+    pub fn month(&self, today: i64) -> (i64, u32, u32, u32, u32) {
+        let (y, m, _) = civil_from_days(today);
+        let first = days_from_civil(y, m, 1);
+        let next = if m == 12 { days_from_civil(y + 1, 1, 1) } else { days_from_civil(y, m + 1, 1) };
+        // 1970-01-01 was a Thursday; Monday=0 offset
+        let weekday = (first + 3).rem_euclid(7) as u32;
+        let checked = (first..=today).filter(|d| self.done.contains(d)).count() as u32;
+        (y, m, weekday, (next - first) as u32, checked)
+    }
     pub fn toggle(&mut self, today: i64) {
         if !self.done.remove(&today) {
             self.done.insert(today);
@@ -177,6 +188,107 @@ impl DisplayMode {
     pub fn shows_on(self, primary: bool) -> bool { match self { DisplayMode::All => true, DisplayMode::Primary => primary, DisplayMode::Others => !primary } }
 }
 
+
+// ---------------------------------------------------------------- morph bar
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner { BottomRight, BottomLeft, TopRight, TopLeft }
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::BottomRight, Corner::BottomLeft, Corner::TopRight, Corner::TopLeft];
+    pub fn as_str(self) -> &'static str { match self { Corner::BottomRight => "br", Corner::BottomLeft => "bl", Corner::TopRight => "tr", Corner::TopLeft => "tl" } }
+    pub fn parse(s: &str) -> Corner { match s.trim() { "bl" => Corner::BottomLeft, "tr" => Corner::TopRight, "tl" => Corner::TopLeft, _ => Corner::BottomRight } }
+    pub fn right(self) -> bool { matches!(self, Corner::BottomRight | Corner::TopRight) }
+    pub fn bottom(self) -> bool { matches!(self, Corner::BottomRight | Corner::BottomLeft) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MorphToggle { Click, Hover }
+impl MorphToggle {
+    pub const ALL: [MorphToggle; 2] = [MorphToggle::Click, MorphToggle::Hover];
+    pub fn as_str(self) -> &'static str { match self { MorphToggle::Click => "click", MorphToggle::Hover => "hover" } }
+    pub fn parse(s: &str) -> MorphToggle { if s.trim() == "hover" { MorphToggle::Hover } else { MorphToggle::Click } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tile { Music, Drink, Ring, Weather, Clock, Volume, Counter, Countdown, Habit, Wallpapers }
+impl Tile {
+    pub const ALL: [Tile; 10] = [Tile::Music, Tile::Drink, Tile::Ring, Tile::Weather, Tile::Clock, Tile::Volume, Tile::Counter, Tile::Countdown, Tile::Habit, Tile::Wallpapers];
+    pub fn as_str(self) -> &'static str {
+        match self { Tile::Music => "music", Tile::Drink => "drink", Tile::Ring => "ring", Tile::Weather => "weather", Tile::Clock => "clock", Tile::Volume => "volume", Tile::Counter => "counter", Tile::Countdown => "countdown", Tile::Habit => "habit", Tile::Wallpapers => "wallpapers" }
+    }
+    pub fn parse(s: &str) -> Option<Tile> { Tile::ALL.iter().copied().find(|t| t.as_str() == s.trim()) }
+}
+
+/// One morph-bar profile: its own tile set and which countdown/habit it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub tiles: Vec<Tile>,
+    pub countdown_sel: usize,
+    pub habit_sel: usize,
+}
+
+pub fn default_profiles() -> Vec<Profile> {
+    vec![
+        Profile { name: "Default".into(), tiles: Tile::ALL.to_vec(), countdown_sel: 0, habit_sel: 0 },
+        Profile { name: "Work".into(), tiles: vec![Tile::Clock, Tile::Drink, Tile::Ring, Tile::Countdown, Tile::Habit, Tile::Music], countdown_sel: 0, habit_sel: 0 },
+    ]
+}
+
+/// Morph geometry: progress 0 = compact pill in `corner`, 1 = frosted bar
+/// spanning the work width. Pure lerp of the rect, anchored to the corner.
+pub fn morph_rect(progress: f32, work: (i32, i32, i32, i32), corner: Corner, pill: (i32, i32), bar_h: i32, margin: i32) -> (i32, i32, i32, i32) {
+    let t = progress.clamp(0.0, 1.0);
+    let ease = t * t * (3.0 - 2.0 * t);
+    let (wx, wy, wr, wb) = work;
+    let pill_x = if corner.right() { wr - margin - pill.0 } else { wx + margin };
+    let pill_y = if corner.bottom() { wb - margin - pill.1 } else { wy + margin };
+    let bar_x = wx + margin;
+    let bar_y = if corner.bottom() { wb - margin - bar_h } else { wy + margin };
+    let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * ease).round() as i32;
+    let x = lerp(pill_x, bar_x);
+    let y = lerp(pill_y, bar_y);
+    let w = lerp(pill.0, (wr - wx - margin * 2).max(pill.0));
+    let h = lerp(pill.1, bar_h);
+    (x, y, x + w, y + h)
+}
+
+/// One damped step of morph progress toward its target; settles exactly.
+pub fn damp_progress(cur: f32, target: f32, dt_secs: f32) -> f32 {
+    if (cur - target).abs() < 0.002 || dt_secs <= 0.0 { return target; }
+    let k = 1.0 - (-dt_secs / 0.16).exp();
+    let next = cur + (target - cur) * k;
+    if (next - target).abs() < 0.002 { target } else { next }
+}
+
+/// Drink-water countdown: seconds left and 0..1 elapsed for an interval
+/// anchored at `anchor` (unix secs); wraps each interval.
+pub fn drink_left(now: u64, anchor: u64, interval_mins: u32) -> (u32, f32) {
+    let span = (interval_mins.max(1) as u64) * 60;
+    let into = now.saturating_sub(anchor) % span;
+    ((span - into) as u32, into as f32 / span as f32)
+}
+
+/// Wallpaper categories from local paths: parent folder name is the
+/// category ("Wallpapers" for loose files), images only, sorted, capped.
+pub fn wallpaper_categories(paths: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut cats: Vec<(String, Vec<String>)> = Vec::new();
+    for path in paths {
+        let lower = path.to_lowercase();
+        if ![".jpg", ".jpeg", ".png", ".bmp", ".webp"].iter().any(|e| lower.ends_with(e)) { continue; }
+        let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        let cat = if parts.len() >= 2 { parts[parts.len() - 2].to_string() } else { "Wallpapers".to_string() };
+        match cats.iter_mut().find(|(c, _)| *c == cat) {
+            Some((_, v)) => { if v.len() < 60 { v.push(path.clone()); } }
+            None => cats.push((cat, vec![path.clone()])),
+        }
+    }
+    for (_, v) in &mut cats { v.sort(); }
+    cats.sort_by(|a, b| a.0.cmp(&b.0));
+    cats.truncate(12);
+    cats
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockWidgets {
     pub countdown_on: bool,
@@ -190,6 +302,16 @@ pub struct DockWidgets {
     pub glow_intensity: u8, // percent 0..=100
     pub pill_size: PillSize,
     pub display: DisplayMode,
+    pub morph_on: bool,
+    pub morph_corner: Corner,
+    pub morph_toggle: MorphToggle,
+    pub profiles: Vec<Profile>,
+    pub profile_sel: usize,
+    pub drink_mins: u32,
+    pub counter_label: String,
+    pub counter_value: i64,
+    pub clock_dot: bool,
+    pub wallpaper_dir: String,
 }
 
 impl Default for DockWidgets {
@@ -206,6 +328,16 @@ impl Default for DockWidgets {
             glow_intensity: 55,
             pill_size: PillSize::Medium,
             display: DisplayMode::All,
+            morph_on: false,
+            morph_corner: Corner::BottomRight,
+            morph_toggle: MorphToggle::Click,
+            profiles: default_profiles(),
+            profile_sel: 0,
+            drink_mins: 20,
+            counter_label: String::new(),
+            counter_value: 0,
+            clock_dot: true,
+            wallpaper_dir: String::new(),
         }
     }
 }
@@ -238,6 +370,26 @@ impl DockWidgets {
                 "dock-glow-intensity" => c.glow_intensity = v.parse::<u8>().unwrap_or(55).min(100),
                 "dock-pill-size" => c.pill_size = PillSize::parse(v),
                 "dock-display" => c.display = DisplayMode::parse(v),
+                "dock-morph" => c.morph_on = v == "1",
+                "dock-morph-corner" => c.morph_corner = Corner::parse(v),
+                "dock-morph-toggle" => c.morph_toggle = MorphToggle::parse(v),
+                "dock-profiles" => {
+                    let parsed: Vec<Profile> = v.split(';').filter_map(|item| {
+                        let mut p = item.split('|');
+                        let name = sanitize(p.next()?);
+                        let tiles: Vec<Tile> = p.next().unwrap_or("").split(',').filter_map(Tile::parse).collect();
+                        let countdown_sel = p.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                        let habit_sel = p.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                        (!name.is_empty() && !tiles.is_empty()).then_some(Profile { name, tiles, countdown_sel, habit_sel })
+                    }).take(6).collect();
+                    if !parsed.is_empty() { c.profiles = parsed; }
+                }
+                "dock-profile-sel" => c.profile_sel = v.parse().unwrap_or(0),
+                "dock-drink-mins" => c.drink_mins = v.parse::<u32>().unwrap_or(20).clamp(5, 240),
+                "dock-counter-label" => c.counter_label = sanitize(v),
+                "dock-counter-value" => c.counter_value = v.parse::<i64>().unwrap_or(0).clamp(-999_999, 999_999),
+                "dock-clock-dot" => c.clock_dot = v != "0",
+                "dock-wallpaper-dir" => c.wallpaper_dir = v.chars().take(260).collect(),
                 _ => {}
             }
         }
@@ -246,6 +398,9 @@ impl DockWidgets {
         }
         if c.habit_sel >= c.habit_names.len() {
             c.habit_sel = 0;
+        }
+        if c.profile_sel >= c.profiles.len() {
+            c.profile_sel = 0;
         }
         c
     }
@@ -266,6 +421,16 @@ impl DockWidgets {
             ("dock-glow-intensity", self.glow_intensity.min(100).to_string()),
             ("dock-pill-size", self.pill_size.as_str().into()),
             ("dock-display", self.display.as_str().into()),
+            ("dock-morph", if self.morph_on { "1".into() } else { "0".into() }),
+            ("dock-morph-corner", self.morph_corner.as_str().into()),
+            ("dock-morph-toggle", self.morph_toggle.as_str().into()),
+            ("dock-profiles", self.profiles.iter().map(|p| format!("{}|{}|{}|{}", sanitize(&p.name), p.tiles.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(","), p.countdown_sel, p.habit_sel)).collect::<Vec<_>>().join(";")),
+            ("dock-profile-sel", self.profile_sel.to_string()),
+            ("dock-drink-mins", self.drink_mins.clamp(5, 240).to_string()),
+            ("dock-counter-label", sanitize(&self.counter_label)),
+            ("dock-counter-value", self.counter_value.to_string()),
+            ("dock-clock-dot", if self.clock_dot { "1".into() } else { "0".into() }),
+            ("dock-wallpaper-dir", self.wallpaper_dir.clone()),
         ]
     }
 
@@ -276,7 +441,10 @@ impl DockWidgets {
         self.habit_on.then(|| self.habit_names.get(self.habit_sel).map(|s| s.as_str())).flatten()
     }
     pub fn any_on(&self) -> bool {
-        self.countdown().is_some() || self.habit_name().is_some() || self.glow_on
+        self.countdown().is_some() || self.habit_name().is_some() || self.glow_on || self.morph_on
+    }
+    pub fn profile(&self) -> &Profile {
+        self.profiles.get(self.profile_sel).unwrap_or(&self.profiles[0])
     }
 }
 
@@ -400,5 +568,51 @@ mod tests {
         assert!(mid > a && mid < b);
         assert_eq!(damp_color(b, b, 0.1, 0.35), b);
         assert_eq!(damp_color(0xfefefe, b, 1.0, 0.35), b);
+    }
+
+    #[test]
+    fn morph_profiles_tiles_and_geometry() {
+        let text = "dock-morph=1\ndock-morph-corner=bl\ndock-morph-toggle=hover\ndock-profiles=Default|music,drink,clock|0|0;Work|clock,habit|1|2;Focus|ring|0|0\ndock-profile-sel=2\ndock-drink-mins=999\ndock-counter-label=Pages\ndock-counter-value=168\ndock-clock-dot=0\n";
+        let c = DockWidgets::from_personal_text(text);
+        assert!(c.morph_on && c.any_on());
+        assert_eq!(c.morph_corner, Corner::BottomLeft);
+        assert_eq!(c.morph_toggle, MorphToggle::Hover);
+        assert_eq!(c.profiles.len(), 3);
+        assert_eq!(c.profile().name, "Focus");
+        assert_eq!(c.profiles[1].tiles, vec![Tile::Clock, Tile::Habit]);
+        assert_eq!(c.profiles[1].countdown_sel, 1);
+        assert_eq!(c.drink_mins, 240);
+        assert_eq!(c.counter_value, 168);
+        assert!(!c.clock_dot);
+        let pairs = c.to_pairs();
+        let again = DockWidgets::from_personal_text(&pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"));
+        assert_eq!(again, c);
+        assert!(!DockWidgets::default().morph_on);
+        assert_eq!(DockWidgets::default().profiles[0].name, "Default");
+        // pill anchored bottom-right, bar spans the work width
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(morph_rect(0.0, work, Corner::BottomRight, (180, 44), 76, 12), (1728, 984, 1908, 1028));
+        assert_eq!(morph_rect(1.0, work, Corner::BottomRight, (180, 44), 76, 12), (12, 952, 1908, 1028));
+        let mid = morph_rect(0.5, work, Corner::BottomRight, (180, 44), 76, 12);
+        assert!(mid.0 > 12 && mid.0 < 1728 && mid.3 == 1028);
+        assert_eq!(damp_progress(0.999, 1.0, 0.016), 1.0);
+        assert!(damp_progress(0.0, 1.0, 0.016) > 0.0);
+    }
+
+    #[test]
+    fn drink_calendar_and_wallpaper_categories() {
+        assert_eq!(drink_left(1000, 1000, 20), (1200, 0.0));
+        assert_eq!(drink_left(1600, 1000, 20).0, 600);
+        assert_eq!(drink_left(2200, 1000, 20).0, 1200); // wraps
+        let today = days_from_civil(2026, 12, 23);
+        let h = Habit { name: "Read".into(), done: (1..=9).map(|d| days_from_civil(2026, 12, d)).collect() };
+        assert_eq!(h.month(today), (2026, 12, 1, 31, 9)); // Dec 1 2026 is a Tuesday
+        let cats = wallpaper_categories(&[
+            "C:\\Pics\\Nature\\a.jpg".into(), "C:\\Pics\\Nature\\b.png".into(),
+            "C:\\Pics\\City\\c.webp".into(), "C:\\Pics\\City\\notes.txt".into(),
+        ]);
+        assert_eq!(cats.len(), 2);
+        assert_eq!(cats[0].0, "City");
+        assert_eq!(cats[1].1.len(), 2);
     }
 }

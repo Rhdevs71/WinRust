@@ -40,6 +40,14 @@ pub(super) fn mac_dock() -> bool {
     mac() && dock()
 }
 
+/// A floating dock whose icons wave under the pointer: the macOS shelf, or the
+/// floating pill (Hyprland-style) with dock magnification switched on. The
+/// pill keeps its own look; only the wave (spread cells, grown window) is
+/// shared, so a magnification switch that did nothing on the pill now waves.
+pub(super) fn wave_dock() -> bool {
+    dock() && !vert() && !at_top() && (mac() || crate::personal_ui::magnification().is_some())
+}
+
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 pub(super) unsafe fn bar_x() -> i32 {
     if i18n::style::side() == i18n::style::Side::Left { -bar_off() } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off() }
@@ -73,7 +81,8 @@ pub(super) unsafe fn bar_x_w() -> (i32, i32) {
         ((cx - w) / 2, w)
     } else if dock() {
         let default_w = (cx * 3 / 5).max(sc(720));
-        let w = fit::dock_width(cx, default_w, fit_content_w(), sc(720), sc(240));
+        // the wave widens the pill symmetrically around its centre
+        let w = fit::dock_width(cx, default_w, fit_content_w(), sc(720), sc(240)) + if wave_dock() { mac::spread_px() } else { 0 };
         (fit::centered_x(cx, w), w)
     } else if let Some(w) = fit_content_w() {
         let w = fit::fitted_width(cx, w, sc(240));
@@ -119,7 +128,7 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.
 pub(super) unsafe fn bar_y() -> i32 {
     // a magnified dock grows upward from its resting top edge
-    let grow = if mac_dock() && !vert() && !at_top() { mac::grow_px() } else { 0 };
+    let grow = if wave_dock() { mac::grow_px() } else { 0 };
     if at_top() { -bar_off() } else { bar_top() - grow + bar_off() }
 }
 

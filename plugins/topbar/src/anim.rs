@@ -79,7 +79,7 @@ pub(super) fn bar_off() -> i32 {
     }
     let p = BAR_P.get();
     let e = if mac_dock() { 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p) } else { ease(p) };
-    ((1.0 - e) * (bar_h() + if mac_dock() { mac::grow_px() } else { 0 } + dock_gap()) as f32) as i32
+    ((1.0 - e) * (bar_h() + if wave_dock() { mac::grow_px() } else { 0 } + dock_gap()) as f32) as i32
 }
 
 /// The dock gets out of an app's way by lying down into its notch instead of sliding off the screen (the setting).

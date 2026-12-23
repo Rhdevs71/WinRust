@@ -1,5 +1,8 @@
 //! topbar: the look files in %ProgramData%\WinRust. The bar runs elevated, so the ones it creates are read-only to the
-//! user's other programs; Settings (rust-settings) changes the look too, so users may write them (write only: not delete).
+//! user's other programs; Settings (rust-settings) changes the look too, so users may read and write them (not delete).
+//! Read matters as much as write: Settings shows the current value of every switch from these files and reads its
+//! own write back before flipping a row, so a write-only grant made every switch read as off after an update and
+//! silently refused the toggle (the widget that would not turn on). These are look settings, not secrets.
 
 /// A shared file Settings must be able to write even when nobody has chosen
 /// a value yet, with the content that means exactly what its absence means.
@@ -41,11 +44,17 @@ pub(crate) fn let_users_write() {
     let icacls = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join(r"System32\icacls.exe");
     std::thread::spawn(move || {
         let _ = std::fs::create_dir_all(&dir);
+        // the folder itself: Settings may create a shared file that does not
+        // exist yet (lang.txt, glass.txt before their first choice) without
+        // elevation; no delete-child right, so existing files stay put
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            let _ = std::process::Command::new(&icacls).arg(&dir).args(["/grant", "*S-1-5-32-545:(R,W)"]).creation_flags(0x0800_0000).output();
+        }
         for name in winrust_common::style::SHARED_DIRS {
             let d = dir.join(name);
             // the bar creates them elevated; users may then drop .wrtheme themes and custom icon PNGs in
             if std::fs::create_dir_all(&d).is_ok() && std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
-                let _ = std::process::Command::new(&icacls).arg(&d).args(["/grant", "*S-1-5-32-545:(OI)(CI)(W)"]).creation_flags(0x0800_0000).output();
+                let _ = std::process::Command::new(&icacls).arg(&d).args(["/grant", "*S-1-5-32-545:(OI)(CI)(R,W)"]).creation_flags(0x0800_0000).output();
             }
         }
         // Every shared look file exists before Settings needs it (see
@@ -61,7 +70,7 @@ pub(crate) fn let_users_write() {
             let f = dir.join(name);
             // a plain file only, never through a link
             if std::fs::symlink_metadata(&f).is_ok_and(|m| m.is_file()) {
-                let _ = std::process::Command::new(&icacls).arg(&f).args(["/grant", "*S-1-5-32-545:(W)"]).creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */).output();
+                let _ = std::process::Command::new(&icacls).arg(&f).args(["/grant", "*S-1-5-32-545:(R,W)"]).creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */).output();
             }
         }
     });

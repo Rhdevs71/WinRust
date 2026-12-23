@@ -95,7 +95,7 @@ fn verified(text: &str, pairs: &[(&str, String)]) -> bool {
     })
 }
 
-/// Writes personal.txt in place (users hold write-only access to the shared
+/// Writes personal.txt in place (users hold read+write access to the shared
 /// files, so no rename), syncs, and reads it back: success means the value
 /// is really on disk where the topbar reads it at start.
 fn write_personal(pairs: &[(&str, String)]) -> bool {

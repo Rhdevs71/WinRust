@@ -68,7 +68,7 @@ pub(super) unsafe fn place(hwnd: HWND) {
     } else {
         // SWP_NOZORDER: the bar is topmost from its creation on. Raising it again here (this runs on every display change, which
         // a game switching into fullscreen causes) put it over the game and knocked that out of fullscreen, in a loop.
-        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h() + if mac_dock() { mac::grow_px() } else { 0 }, SWP_NOACTIVATE | SWP_NOZORDER);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h() + if wave_dock() { mac::grow_px() } else { 0 }, SWP_NOACTIVATE | SWP_NOZORDER);
     }
     InvalidateRect(hwnd, null(), 0);
     second::sync();

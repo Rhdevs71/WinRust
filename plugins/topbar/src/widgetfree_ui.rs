@@ -1308,8 +1308,12 @@ unsafe fn paint_clock(dc: HDC, body: RECT, w: &Free, t: &SYSTEMTIME, acc: u32, s
 /// language without its own wording shows the English one, the same
 /// fallback every other text here uses.
 fn word_text(hour: u32, minute: u32) -> String {
+    word_text_in(hour, minute, i18n::lang())
+}
+
+fn word_text_in(hour: u32, minute: u32, lang: i18n::Lang) -> String {
     let (mins, named, past) = word_clock(hour, minute);
-    if i18n::lang() == i18n::Lang::Ru {
+    if lang == i18n::Lang::Ru {
         // "пять минут одиннадцатого", "без пяти одиннадцать", "половина…"
         let genitive = ["двенадцатого", "первого", "второго", "третьего", "четвёртого", "пятого", "шестого", "седьмого", "восьмого", "девятого", "десятого", "одиннадцатого"];
         let nom = ["двенадцать", "час", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "одиннадцать"];
@@ -1537,13 +1541,13 @@ mod tests {
 
     #[test]
     fn word_clock_phrases_are_words() {
-        // the language in tests is Russian (lang!() under cfg(test))
-        assert_eq!(word_text(10, 3), "пять минут одиннадцатого");
-        assert_eq!(word_text(10, 30), "половина одиннадцатого");
-        assert_eq!(word_text(10, 45), "без четверти одиннадцать");
-        assert_eq!(word_text(11, 0), "одиннадцать часов ровно");
-        assert_eq!(word_text(1, 0), "час ровно");
-        assert_eq!(word_text(12, 58), "час ровно"); // rounded to the next hour
+        // Russian wording, asked for explicitly: the ambient language varies
+        assert_eq!(word_text_in(10, 3, i18n::Lang::Ru), "пять минут одиннадцатого");
+        assert_eq!(word_text_in(10, 30, i18n::Lang::Ru), "половина одиннадцатого");
+        assert_eq!(word_text_in(10, 45, i18n::Lang::Ru), "без четверти одиннадцать");
+        assert_eq!(word_text_in(11, 0, i18n::Lang::Ru), "одиннадцать часов ровно");
+        assert_eq!(word_text_in(1, 0, i18n::Lang::Ru), "час ровно");
+        assert_eq!(word_text_in(12, 58, i18n::Lang::Ru), "час ровно"); // rounded to the next hour
     }
 
     #[test]

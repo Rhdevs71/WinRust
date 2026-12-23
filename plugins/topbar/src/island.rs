@@ -1473,7 +1473,7 @@ enum VecIcon {
 
 /// One stroke weight for every vector icon at a given size. Pure.
 fn icon_stroke(size: f32) -> f32 {
-    (size * 0.085).clamp(1.3, 2.6)
+    (size * 0.11).clamp(1.3, 2.6)
 }
 
 /// Draws `icon` centred on (cx, cy) in a `size` px box, in `ink`.

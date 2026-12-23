@@ -257,6 +257,17 @@ impl Profile {
 /// `area` (just above the tray segment) in countdown-then-habit order.
 /// Empty when nothing is on or the stack does not fit the free length:
 /// the pills hide rather than paint over the app buttons.
+/// Largest candidate pill height whose stack fits `free_len`, trying
+/// `candidates` in order (callers pass them largest first, already
+/// scaled). None when even the smallest candidate does not fit, so
+/// the pills hide only then instead of at the preferred size.
+pub fn fitted_vertical_pill_height(free_len: i32, count: usize, gap: i32, candidates: &[i32]) -> Option<i32> {
+    if count == 0 || free_len <= 0 {
+        return None;
+    }
+    candidates.iter().copied().find(|h| *h > 0 && count as i32 * *h + (count as i32 - 1) * gap.max(0) <= free_len)
+}
+
 pub fn vertical_pill_rects(area: (i32, i32, i32, i32), count: usize, pill_h: i32, gap: i32) -> Vec<(i32, i32, i32, i32)> {
     let (x1, y1, x2, y2) = area;
     if count == 0 || pill_h <= 0 || x2 <= x1 || y2 <= y1 {
@@ -677,6 +688,16 @@ mod tests {
         assert!(vertical_pill_rects((50, 100, 50, 900), 1, 62, 6).is_empty());
         assert!(PillSize::Small.vertical_height() < PillSize::Medium.vertical_height());
         assert!(PillSize::Medium.vertical_height() < PillSize::Large.vertical_height());
+        // a stack that misses at the preferred size steps down instead
+        // of hiding: 2 medium pills need 130, 2 small need 110
+        let sizes = [PillSize::Medium.vertical_height(), PillSize::Small.vertical_height()];
+        assert_eq!(fitted_vertical_pill_height(130, 2, 6, &sizes), Some(62));
+        assert_eq!(fitted_vertical_pill_height(120, 2, 6, &sizes), Some(52));
+        assert_eq!(fitted_vertical_pill_height(109, 2, 6, &sizes), None);
+        assert_eq!(fitted_vertical_pill_height(900, 0, 6, &sizes), None);
+        // the fitted height feeds the same rects the painter hit-tests
+        let h = fitted_vertical_pill_height(120, 2, 6, &sizes).unwrap();
+        assert_eq!(vertical_pill_rects((6, 780, 50, 900), 2, h, 6), vec![(6, 790, 50, 842), (6, 848, 50, 900)]);
     }
 
     #[test]

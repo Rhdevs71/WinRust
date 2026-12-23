@@ -64,18 +64,18 @@ pub(crate) fn plain_window(total: usize, h: i32, line_px: i32) -> (usize, usize)
 /// karaoke card and the island's Music tab so the two never drift apart.
 pub(crate) fn lyrics_empty_text() -> &'static str {
     t!(
-        "Текста песни нет рядом с файлом (.lrc)",
-        "No lyrics file beside the track (.lrc)",
-        ja: "この曲の歌詞ファイルがありません (.lrc)",
-        pt: "Sem arquivo de letra junto a esta faixa (.lrc)",
-        zh: "此曲旁没有歌词文件 (.lrc)",
-        cs: "Vedle skladby není soubor s textem (.lrc)",
-        es: "No hay archivo de letra junto a esta pista (.lrc)",
-        de: "Keine Textdatei neben diesem Titel (.lrc)",
-        fr: "Aucun fichier de paroles à côté de ce titre (.lrc)",
-        tr: "Bu parçanın yanında söz dosyası yok (.lrc)",
-        tw: "此曲旁沒有歌詞檔案 (.lrc)",
-        ko: "이 곡 옆에 가사 파일이 없습니다 (.lrc)"
+        "Файла текста (.lrc) нет в папках музыки",
+        "No lyrics file (.lrc) in your Music folders",
+        ja: "ミュージックフォルダに歌詞ファイル (.lrc) がありません",
+        pt: "Sem arquivo de letra (.lrc) nas pastas de música",
+        zh: "音乐文件夹中没有歌词文件 (.lrc)",
+        cs: "Ve složkách hudby není soubor s textem (.lrc)",
+        es: "No hay archivo de letra (.lrc) en tus carpetas de música",
+        de: "Keine Textdatei (.lrc) in den Musikordnern",
+        fr: "Aucun fichier de paroles (.lrc) dans vos dossiers musique",
+        tr: "Müzik klasörlerinde söz dosyası (.lrc) yok",
+        tw: "音樂資料夾中沒有歌詞檔案 (.lrc)",
+        ko: "음악 폴더에 가사 파일 (.lrc)이 없습니다"
     )
 }
 

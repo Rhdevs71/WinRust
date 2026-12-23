@@ -307,17 +307,9 @@ pub(crate) fn request_vol_osd() {
     VOL_OSD_PENDING.store(true, Relaxed);
 }
 
-/// Speaker glyph for the volume OSD pill.
-pub(crate) fn vol_osd_glyph(vol: i32, muted: bool) -> &'static str {
-    if muted || vol <= 0 {
-        "\u{E74F}"
-    } else if vol < 34 {
-        "\u{E993}"
-    } else if vol < 67 {
-        "\u{E994}"
-    } else {
-        "\u{E995}"
-    }
+/// Speaker icon for the volume OSD pill: the drawn set, by level and mute.
+pub(crate) fn vol_osd_icon(vol: i32, muted: bool) -> VecIcon {
+    speaker_icon(vol, muted)
 }
 
 /// Filled track width in pixels: 0 when muted or at 0%, otherwise at least a full rounded cap (`track_h`).
@@ -357,16 +349,8 @@ pub(crate) fn vol_osd_pos(
 unsafe fn paint_vol_osd_content(dc: HDC, w: i32, h: i32) {
     let (vol, muted) = VOL.get();
     let vol = vol.max(0);
-    let f_glyph = CreateFontW(
-        -sc(18), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
-        wide(winrust_common::style::icon_face()).as_ptr(),
-    );
-    let of = SelectObject(dc, f_glyph);
     SetBkMode(dc, TRANSPARENT as i32);
-    let icon_rc = RECT { left: sc(14), top: 0, right: sc(42), bottom: h };
-    text(dc, vol_osd_glyph(vol, muted), icon_rc, if muted { pal().dim } else { pal().text }, DT_CENTER);
-    SelectObject(dc, of);
-    DeleteObject(f_glyph);
+    draw_vec_icon(dc, vol_osd_icon(vol, muted), sc(28), h / 2, sc(22), if muted { pal().dim } else { pal().text });
 
     let (left, right, mid) = (sc(52), w - sc(22), h / 2);
     let th = sc(2).max(1);
@@ -570,6 +554,13 @@ pub(super) unsafe fn show_tip(s: String, cx: i32) -> bool {
         if opt(Opt::Island) != 0 && opt(Opt::IslandQuiet) == 0 {
             return false; // Dynamic Island HUD already shows volume changes
         }
+        // Explorer up means the shell's own volume flyout is on screen for a
+        // hardware key; a second OSD from the bar is the double HUD the
+        // island already avoids (winrust_common::hud). island-hud=island is
+        // the user asking for ours anyway.
+        if EXPLORER_UP.load(Relaxed) && crate::island::hud_mode() != winrust_common::hud::HudMode::Island {
+            return false;
+        }
         shot::forget_notice();
         TIP_VOL_OSD.set(true);
         let (w, h) = (sc(204), sc(52));
@@ -672,18 +663,18 @@ pub(super) unsafe fn hide_tip(bar: HWND) {
 
 #[cfg(test)]
 mod vol_osd_tests {
-    use super::{vol_osd_fill_width, vol_osd_glyph, vol_osd_pos};
+    use super::{VecIcon, vol_osd_fill_width, vol_osd_icon, vol_osd_pos};
 
     #[test]
-    fn speaker_glyph_matches_level_and_mute() {
-        assert_eq!(vol_osd_glyph(50, true), "\u{E74F}");
-        assert_eq!(vol_osd_glyph(0, false), "\u{E74F}");
-        assert_eq!(vol_osd_glyph(1, false), "\u{E993}");
-        assert_eq!(vol_osd_glyph(33, false), "\u{E993}");
-        assert_eq!(vol_osd_glyph(34, false), "\u{E994}");
-        assert_eq!(vol_osd_glyph(66, false), "\u{E994}");
-        assert_eq!(vol_osd_glyph(67, false), "\u{E995}");
-        assert_eq!(vol_osd_glyph(100, false), "\u{E995}");
+    fn speaker_icon_matches_level_and_mute() {
+        assert_eq!(vol_osd_icon(50, true), VecIcon::SpeakerMute);
+        assert_eq!(vol_osd_icon(0, false), VecIcon::SpeakerZero);
+        assert_eq!(vol_osd_icon(1, false), VecIcon::SpeakerLow);
+        assert_eq!(vol_osd_icon(33, false), VecIcon::SpeakerLow);
+        assert_eq!(vol_osd_icon(34, false), VecIcon::SpeakerMid);
+        assert_eq!(vol_osd_icon(66, false), VecIcon::SpeakerMid);
+        assert_eq!(vol_osd_icon(67, false), VecIcon::Speaker);
+        assert_eq!(vol_osd_icon(100, false), VecIcon::Speaker);
     }
 
     #[test]

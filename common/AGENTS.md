@@ -9,7 +9,7 @@ Use it with `#[macro_use] extern crate winrust_common;` at the crate root.
 
 - `t!(ru, en, ja: .., pt: .., zh: .., ..)` is a text in the current language; `tf!` is `format!` with the same arms (checked at compile time).
   A language without its arm shows English.
-- Languages: en, ru, ja, pt, zh, cs, es, de, fr, tr, zh-TW (`tw:`), ko. The list is `Lang` in `src/lib.rs`; the choice is in `%ProgramData%\WinRust\lang.txt`.
+- Languages: en, ru, ja, pt, zh, cs, es, de, fr, tr, zh-TW (`tw:`), ko, id (Indonesian; texts without `id:` show English, the word clock and free-widget rows speak it in full). The list is `Lang` in `src/lib.rs`; the choice is in `%ProgramData%\WinRust\lang.txt`.
 - `lang!()` and `en!()` return Russian under `cfg!(test)`, so unit tests keep Russian expectations. Use them, not `lang()`, in code that has tests.
 - Static tables of texts go through `tables.rs` (keyed by the English text).
 
@@ -33,6 +33,7 @@ Use it with `#[macro_use] extern crate winrust_common;` at the crate root.
 | `mods.rs` | `.txt` mods (see `mods/README.md`) |
 | `mem.rs`, `eco.rs`, `audio.rs`, `utf16.rs` | memory lists, efficiency mode, Core Audio (feature `audio`), UTF-16 rules |
 | `dwrite.rs` | shared DirectWrite + Direct2D text rendering and measurement onto GDI DCs (feature `dwrite`), with GDI fallback |
+| `record.rs`, `hud.rs` | pure rules for the island recorder (personal.txt keys, size cap, MJPEG AVI writer — no encoder crate in the workspace, GDI+ JPEG is the frame codec; limits stated in the UI) and for who shows the volume/brightness HUD (Windows flyout cannot be suppressed by any supported API/policy; `island-hud` defers ours instead) |
 
 ## Rules
 

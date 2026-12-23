@@ -197,7 +197,7 @@ pub(super) unsafe fn count_badge(dc: HDC, x: i32, y: i32, size: i32, label: &str
 
 /// The side bar: the same layout as the bottom one, run along the height (top to bottom: gear, search, Start, pins and windows,
 /// tray, system, clock), icons only.
-pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let [f_txt, f_small, f_glyph, f_bold] = fonts;
     let l = layout(cr.bottom);
     let fg = GetForegroundWindow();
@@ -225,6 +225,9 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
+                if crate::retro::paint_start(dc, r, mid, th, tp, f_bold) {
+                    continue;
+                }
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
                 let g = sc(1).max(1);
                 let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
@@ -253,6 +256,15 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             }
         }
     });
+
+    // the dock-widget pills stack in the free length above the tray,
+    // below the last app button; no room there means no pills
+    let btns_end = BTNS.with_borrow(|btns| {
+        (0..btns.len().min(PRIMARY_N.get())).map(|i| l.btn_pos(i as i32) + l.btn_width(i as i32)).max().unwrap_or(sc(8))
+    }).max(l.x0 + l.lead * (l.bw + l.gap));
+    crate::dock_widgets::paint_dock_widgets_vert(hwnd, dc,
+        RECT { left: lft, top: btns_end + sc(8), right: rgt, bottom: l.apps.0 - sc(10) },
+        crate::quick::wall_ms());
 
     fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
 
@@ -294,9 +306,9 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
-    let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     let y1 = y0 + sc(SYS_WIFI);
-    text(dc, vg, cell(y1, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    let vc = cell(y1, sc(SYS_VOL));
+    draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { pal().text });
     let (pct, ac) = BAT.get();
     if pct >= 0 {
         let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
@@ -311,6 +323,7 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+    crate::retro::paint_clock_plate(dc, cb);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only(), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
     let mid = (cb.top + cb.bottom) / 2;
@@ -335,7 +348,7 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     // alpha snapshot is taken, so the tint fades with the background instead
     // of painting over it solid
     let base = if tint_pct > 0 { mix(p.bg, p.accent, tint_pct as f32 / 100.0) } else { p.bg };
-    let key = key_of((cr.right, h, vert(), at_top(), dock(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct));
+    let key = key_of((cr.right, h, vert(), at_top(), dock(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, crate::retro::active().map(|r| r.key)));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -352,6 +365,11 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     if style().glass() {
         // clear glass: DWM shows its blur where the bar is black, and draws the rim
         fill(dc, cr, 0, 0);
+        return dc;
+    }
+    // a retro template paints its own ground: gradient and bevel, solid
+    if crate::retro::paint_ground(dc, cr) {
+        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
         return dc;
     }
     // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in;
@@ -565,7 +583,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     'horiz: {
 
     if vert() {
-        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+        paint_vert(hwnd, dc, cr, [f_txt, f_small, f_glyph, f_bold]);
         break 'horiz;
     }
     if mac_dock() {
@@ -640,6 +658,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
+                // a retro template: its Start plate, bevel and word
+                if crate::retro::paint_start(dc, r, mid, th, tp, f_bold) {
+                    continue;
+                }
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
                 let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
@@ -753,9 +775,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
-    let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     let xv = x + sc(SYS_WIFI);
-    text(dc, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    let vc = cell(xv, sc(SYS_VOL));
+    draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { pal().text });
     let (pct, ac) = BAT.get();
     if pct >= 0 {
         let x = xv + sc(SYS_VOL);
@@ -772,6 +794,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
 
     // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+    crate::retro::paint_clock_plate(dc, cb);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only(), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);

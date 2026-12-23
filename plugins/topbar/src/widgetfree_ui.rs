@@ -7,7 +7,8 @@
 //! into the same `free=` lines of topbar-widgets.txt it was read from.
 //!
 //! Cost rule: a widget that is off has no window and no timer; a still
-//! widget (note, photo) has a window and no timer; a moving one wakes only
+//! widget (note, or photo without its auto-change minutes) has a window
+//! and no timer; a moving one wakes only
 //! as often as its model says (`Free::timer_ms`), and not at all while a
 //! fullscreen window covers the desktop. The card is rendered unrotated
 //! into a bitmap and turned as one picture, so text, hands and photos tilt
@@ -315,6 +316,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 });
                 return 0;
             }
+            if w.kind == Kind::Photo && w.photo_mins > 0 {
+                // the auto-change timer the owner set: next picture, and
+                // only this widget wakes for it
+                load_photos(&w, hwnd);
+                let changed = WINS.with_borrow_mut(|v| match v.iter_mut().find(|win| win.id == w.id) {
+                    Some(win) if win.photos.len() > 1 => {
+                        win.photo = (win.photo + 1) % win.photos.len();
+                        true
+                    }
+                    _ => false,
+                });
+                if changed {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
             let now = content(&w);
             let changed = WINS.with_borrow_mut(|v| {
                 v.iter_mut().find(|win| win.id == w.id).is_some_and(|win| std::mem::replace(&mut win.last, now.clone()) != now)
@@ -329,7 +346,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 HTTRANSPARENT as LRESULT
             } else if w.locked {
                 HTCLIENT as LRESULT // locked: no drag, the menu still works
-            } else if matches!(w.kind, Kind::Music | Kind::Photo) {
+            } else if matches!(w.kind, Kind::Music | Kind::Photo | Kind::Note) {
                 // the title strip drags; the rest takes the click (transport
                 // thirds on music, next picture on photo)
                 let mut r: RECT = zeroed();
@@ -342,6 +359,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_LBUTTONUP => {
+            if w.kind == Kind::Note && !w.click_through {
+                // a click on the note opens its editor, locked or not: the
+                // words are the point of the card, and editing must not
+                // need an unlock-drag-relock round trip first
+                edit_note(hwnd, &w);
+                return 0;
+            }
             if !w.locked && !w.click_through {
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
                 match w.kind {
@@ -401,6 +425,10 @@ unsafe fn menu(hwnd: HWND, w: &Free) {
         AppendMenuW(m, MF_STRING | if on { MF_CHECKED } else { 0 }, id, wide(label).as_ptr());
     };
     item(1, t!("Закрепить (за значками)", "Lock (behind the icons)", ja: "固定（アイコンの後ろ）", pt: "Bloquear (atrás dos ícones)", zh: "锁定（图标后面）", cs: "Zamknout (za ikonami)", es: "Bloquear (detrás de los iconos)", de: "Sperren (hinter den Symbolen)", fr: "Verrouiller (derrière les icônes)", tr: "Kilitle (simgelerin arkasında)", tw: "鎖定（圖示後面）", ko: "잠금(아이콘 뒤)"), w.locked);
+    if w.kind == Kind::Note {
+        item(8, t!("Редактировать заметку…", "Edit note…", ja: "メモを編集…", pt: "Editar nota…", zh: "编辑便签…", cs: "Upravit poznámku…", es: "Editar nota…", de: "Notiz bearbeiten…", fr: "Modifier la note…", tr: "Notu düzenle…", tw: "編輯便條…", ko: "메모 편집…", id: "Edit catatan…"), false);
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+    }
     item(2, t!("Пропускать клики", "Click through", ja: "クリックを透過", pt: "Cliques atravessam", zh: "点击穿透", cs: "Kliknutí procházejí", es: "Los clics atraviesan", de: "Klicks durchlassen", fr: "Les clics traversent", tr: "Tıklamalar geçer", tw: "點擊穿透", ko: "클릭 통과"), w.click_through);
     item(3, t!("Прозрачнее", "More transparent", ja: "もっと透明に", pt: "Mais transparente", zh: "更透明", cs: "Průhlednější", es: "Más transparente", de: "Transparenter", fr: "Plus transparent", tr: "Daha saydam", tw: "更透明", ko: "더 투명하게"), false);
     item(4, t!("Плотнее", "Less transparent", ja: "もっと不透明に", pt: "Menos transparente", zh: "更不透明", cs: "Méně průhledné", es: "Menos transparente", de: "Weniger transparent", fr: "Moins transparent", tr: "Daha az saydam", tw: "更不透明", ko: "덜 투명하게"), false);
@@ -417,6 +445,10 @@ unsafe fn menu(hwnd: HWND, w: &Free) {
     if id == 0 {
         return;
     }
+    if id == 8 {
+        edit_note(hwnd, w);
+        return;
+    }
     let mut lay = layout();
     let Some(widget) = lay.widgets.iter_mut().find(|x| x.id == w.id) else { return };
     match id {
@@ -430,6 +462,151 @@ unsafe fn menu(hwnd: HWND, w: &Free) {
         _ => return,
     }
     save(&lay);
+}
+
+
+// ---------- the note editor: click the card, type, it persists ----------
+
+const NOTE_CLASS: &str = "WinRustFreeNoteEdit";
+thread_local! {
+    static NOTE_EDIT: Cell<(isize, isize, u32, bool)> = const { Cell::new((0, 0, 0, false)) }; // window, EDIT, widget id, saved
+}
+
+/// Opens the note's editor over the card: a glass window with a real
+/// multiline EDIT in the card's colours, Save/Cancel, Esc cancels and
+/// Ctrl+Enter saves. Saving writes the widget's own `text` back into
+/// topbar-widgets.txt (the same lines Settings and the drag write), so
+/// the words survive a restart and the next paint shows them. A note
+/// that was showing the shared fixed-card text gets its own words from
+/// the first save; the shared file is left alone.
+unsafe fn edit_note(owner: HWND, w: &Free) {
+    if NOTE_EDIT.with(|c| c.get().0) != 0 {
+        let win = NOTE_EDIT.with(|c| c.get().0) as HWND;
+        SetForegroundWindow(win);
+        return; // one editor at a time, brought forward instead of doubled
+    }
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Relaxed) {
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(note_proc), hInstance: GetModuleHandleW(null()), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: wide(NOTE_CLASS).as_ptr(), ..zeroed() });
+    }
+    let mut r: RECT = zeroed();
+    GetWindowRect(owner, &mut r);
+    let (ww, wh) = (sc(360), sc(280));
+    let work = {
+        let mut wa: RECT = zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0) != 0 { wa } else { RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) } }
+    };
+    let x = ((r.left + r.right - ww) / 2).clamp(work.left + sc(6), (work.right - ww - sc(6)).max(work.left));
+    let y = ((r.top + r.bottom - wh) / 2).clamp(work.top + sc(6), (work.bottom - wh - sc(6)).max(work.top));
+    let title = t!("Заметка", "Note", ja: "メモ", pt: "Nota", zh: "便签", cs: "Poznámka", es: "Nota", de: "Notiz", fr: "Note", tr: "Not", tw: "便條", ko: "메모", id: "Catatan");
+    let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wide(NOTE_CLASS).as_ptr(), wide(title).as_ptr(), WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, ww, wh, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+    if hwnd.is_null() {
+        return;
+    }
+    let tokens = glass_tokens();
+    i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, capped at the layout's
+    // own text cap so a save never silently truncates what was typed
+    let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), wide(&note_of(w)).as_ptr(), WS_CHILD | WS_VISIBLE | WS_VSCROLL | 0x0004 | 0x0040 | 0x1000, sc(12), sc(12), (cr.right - sc(24)).max(1), (cr.bottom - sc(64)).max(1), hwnd, 1 as HMENU, GetModuleHandleW(null()), null());
+    let save_label = t!("Сохранить", "Save", ja: "保存", pt: "Guardar", zh: "保存", cs: "Uložit", es: "Guardar", de: "Speichern", fr: "Enregistrer", tr: "Kaydet", tw: "儲存", ko: "저장", id: "Simpan");
+    let cancel_label = t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", cs: "Zrušit", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "Vazgeç", tw: "取消", ko: "취소", id: "Batal");
+    let bw = sc(104);
+    CreateWindowExW(0, wide("BUTTON").as_ptr(), wide(cancel_label).as_ptr(), WS_CHILD | WS_VISIBLE, cr.right - sc(12) - bw, cr.bottom - sc(44), bw, sc(32), hwnd, 3 as HMENU, GetModuleHandleW(null()), null());
+    CreateWindowExW(0, wide("BUTTON").as_ptr(), wide(save_label).as_ptr(), WS_CHILD | WS_VISIBLE | 0x0001 /* BS_DEFPUSHBUTTON */, cr.right - sc(20) - bw * 2, cr.bottom - sc(44), bw, sc(32), hwnd, 2 as HMENU, GetModuleHandleW(null()), null());
+    if !edit.is_null() {
+        SendMessageW(edit, 0x00C5 /* EM_LIMITTEXT */, 2000, 0);
+        SendMessageW(edit, WM_SETFONT, bar_fonts()[0] as WPARAM, 1); // the bar's own UI font, shared
+        // caret at the end, ready to keep typing
+        let len = GetWindowTextLengthW(edit);
+        SendMessageW(edit, 0x00B1 /* EM_SETSEL */, len as WPARAM, len as LPARAM);
+    }
+    NOTE_EDIT.with(|c| c.set((hwnd as isize, edit as isize, w.id, false)));
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    if !edit.is_null() {
+        SetFocus(edit);
+    }
+    // modal in effect: the bar's other windows keep painting through the
+    // same loop, and the editor is the only thing that takes input focus
+    let mut msg: MSG = zeroed();
+    while NOTE_EDIT.with(|c| c.get().0) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if msg.message == WM_QUIT {
+            PostQuitMessage(msg.wParam as i32); // not ours to swallow
+            break;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
+            DestroyWindow(hwnd);
+            break;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize && GetKeyState(VK_CONTROL as i32) < 0 {
+            note_save();
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+/// Reads the EDIT and writes it into the widget's own text, then closes.
+unsafe fn note_save() {
+    let (win, edit, id, _) = NOTE_EDIT.with(|c| c.get());
+    if win == 0 {
+        return;
+    }
+    let mut buf = vec![0u16; 2100];
+    let n = if edit != 0 { GetWindowTextW(edit as HWND, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize } else { 0 };
+    let text: String = String::from_utf16_lossy(&buf[..n]).replace("\r\n", "\n").chars().take(2000).collect();
+    let mut lay = layout();
+    if let Some(widget) = lay.widgets.iter_mut().find(|x| x.id == id) {
+        widget.text = text;
+        save(&lay); // writes topbar-widgets.txt and re-syncs the windows
+    }
+    NOTE_EDIT.with(|c| c.set((win, edit, id, true)));
+    DestroyWindow(win as HWND);
+}
+
+unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            match wp & 0xffff {
+                2 => note_save(),
+                3 => { DestroyWindow(hwnd); }
+                _ => return DefWindowProcW(hwnd, msg, wp, lp),
+            }
+            0
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            // the EDIT in the glass card's colours, not stock white
+            let dc = wp as HDC;
+            SetTextColor(dc, pal().text);
+            let want = mix(pal().bg, pal().hover, 0.55);
+            SetBkColor(dc, want);
+            thread_local! { static BRUSH: Cell<(u32, isize)> = const { Cell::new((0, 0)) }; }
+            BRUSH.with(|b| {
+                let (was, brush) = b.get();
+                if was != want || brush == 0 {
+                    if brush != 0 {
+                        DeleteObject(brush as HGDIOBJ);
+                    }
+                    b.set((want, CreateSolidBrush(want) as isize));
+                }
+                b.get().1 as LRESULT
+            })
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            if NOTE_EDIT.with(|c| c.get().0) == hwnd as isize {
+                NOTE_EDIT.with(|c| c.set((0, 0, 0, false)));
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
 }
 
 // ---------- honest data: the same sources the fixed cards read ----------
@@ -609,8 +786,9 @@ fn photo_dir_of(w: &Free) -> String {
 }
 
 /// (Re)lists the photo folder when it changed; the listing is the only
-/// folder walk, once per change. A photo widget has no timer: the picture
-/// changes on a click (unlocked) or when the folder does.
+/// folder walk, once per change. The picture changes on a click
+/// (unlocked), when the folder does, or on the auto-change timer the
+/// owner set (`photo_mins`, default 0 = no timer at all).
 unsafe fn load_photos(w: &Free, hwnd: HWND) {
     let dir = photo_dir_of(w);
     let changed = WINS.with_borrow_mut(|v| {
@@ -674,7 +852,10 @@ fn content(w: &Free) -> String {
             Some(m) => format!("{}|{}|{}|{}", m.title, m.artist, m.playing as u8, media_pos(&m) / 250),
             None => String::new(),
         },
-        Kind::Photo => photo_dir_of(w),
+        Kind::Photo => {
+            let at = WINS.with_borrow(|v| v.iter().find(|win| win.id == w.id).map_or(0, |win| win.photo));
+            format!("{}|{at}", photo_dir_of(w))
+        }
         Kind::Agenda => agenda_lines().join("\n"),
         Kind::Countdown => {
             let (label, date) = countdown_of(w);
@@ -1316,52 +1497,186 @@ unsafe fn paint_clock(dc: HDC, body: RECT, w: &Free, t: &SYSTEMTIME, acc: u32, s
     }
 }
 
-/// The word clock's phrase. Russian and English are worded properly; a
-/// language without its own wording shows the English one, the same
-/// fallback every other text here uses.
+/// The word clock's phrase, worded in every UI language: Russian and
+/// English as before, Indonesian and the other ten in their own idiom
+/// (German and Indonesian name the half hour by the hour coming, Czech
+/// by the quarter, Turkish by "geçiyor/var"). Five-minute steps only,
+/// matching `word_clock`.
 fn word_text(hour: u32, minute: u32) -> String {
     word_text_in(hour, minute, i18n::lang())
 }
 
 fn word_text_in(hour: u32, minute: u32, lang: i18n::Lang) -> String {
+    use i18n::Lang;
     let (mins, named, past) = word_clock(hour, minute);
-    if lang == i18n::Lang::Ru {
-        // "пять минут одиннадцатого", "без пяти одиннадцать", "половина…"
-        let genitive = ["двенадцатого", "первого", "второго", "третьего", "четвёртого", "пятого", "шестого", "седьмого", "восьмого", "девятого", "десятого", "одиннадцатого"];
-        let nom = ["двенадцать", "час", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "одиннадцать"];
-        let idx = (named % 12) as usize;
-        let gen_idx = ((named + 1) % 12) as usize; // the hour being entered, in the genitive
-        return match (mins, past) {
-            (0, _) => {
-                let word = match named {
-                    1 => "час",
-                    2..=4 => "часа",
-                    _ => "часов",
-                };
-                if named == 1 { "час ровно".into() } else { format!("{} {word} ровно", nom[idx]) }
+    let idx = (named % 12) as usize; // 0 = twelve, 1..=11
+    let next = ((named + 1) % 12) as usize;
+    let step = ((mins / 5) as usize).min(5); // 30 has its own phrase in every language
+    match lang {
+        Lang::Ru => {
+            // "пять минут одиннадцатого", "без пяти одиннадцать", "половина…"
+            let genitive = ["двенадцатого", "первого", "второго", "третьего", "четвёртого", "пятого", "шестого", "седьмого", "восьмого", "девятого", "десятого", "одиннадцатого"];
+            let nom = ["двенадцать", "час", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "одиннадцать"];
+            match (mins, past) {
+                (0, _) => {
+                    let word = match named { 1 => "час", 2..=4 => "часа", _ => "часов" };
+                    if named == 1 { "час ровно".into() } else { format!("{} {word} ровно", nom[idx]) }
+                }
+                (30, true) => format!("половина {}", genitive[next]),
+                (15, true) => format!("четверть {}", genitive[next]),
+                (_, true) => {
+                    let word = ["", "пять", "десять", "", "двадцать", "двадцать пять"][step];
+                    format!("{word} минут {}", genitive[next])
+                }
+                (15, false) => format!("без четверти {}", nom[idx]),
+                (_, false) => {
+                    let word = ["", "пяти", "десяти", "", "двадцати", "двадцати пяти"][step];
+                    format!("без {word} {}", nom[idx])
+                }
             }
-            (30, true) => format!("половина {}", genitive[gen_idx]),
-            (15, true) => format!("четверть {}", genitive[gen_idx]),
-            (_, true) => {
-                let word = ["", "пять", "десять", "", "двадцать", "двадцать пять"][(mins / 5) as usize];
-                format!("{word} минут {}", genitive[gen_idx])
+        }
+        Lang::Id => {
+            // "jam sepuluh lewat lima menit", "setengah sebelas" (10:30),
+            // "jam sebelas kurang seperempat"
+            let hours = ["dua belas", "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh", "sebelas"];
+            let word = ["", "lima", "sepuluh", "", "dua puluh", "dua puluh lima"][step];
+            match (mins, past) {
+                (0, _) => format!("jam {} tepat", hours[idx]),
+                (30, true) => format!("setengah {}", hours[next]),
+                (15, true) => format!("jam {} lewat seperempat", hours[idx]),
+                (_, true) => format!("jam {} lewat {word} menit", hours[idx]),
+                (15, false) => format!("jam {} kurang seperempat", hours[idx]),
+                (_, false) => format!("jam {} kurang {word} menit", hours[idx]),
             }
-            (15, false) => format!("без четверти {}", nom[idx]),
-            (_, false) => {
-                let word = ["", "пяти", "десяти", "", "двадцати", "двадцати пяти"][(mins / 5) as usize];
-                format!("без {word} {}", nom[idx])
+        }
+        Lang::Ja => {
+            let hours = ["十二", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一"];
+            let word = ["", "五分", "十分", "十五分", "二十分", "二十五分"][step];
+            match (mins, past) {
+                (0, _) => format!("{}時ちょうど", hours[idx]),
+                (30, true) => format!("{}時半", hours[idx]),
+                (_, true) => format!("{}時{word}", hours[idx]),
+                (_, false) => format!("{}時{word}前", hours[idx]),
             }
-        };
-    }
-    let hours = ["twelve", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven"];
-    let name = hours[(named % 12) as usize];
-    match (mins, past) {
-        (0, _) => format!("{name} o'clock"),
-        (15, true) => format!("quarter past {name}"),
-        (30, true) => format!("half past {name}"),
-        (15, false) => format!("quarter to {name}"),
-        (_, true) => format!("{} past {name}", ["", "five", "ten", "", "twenty", "twenty-five"][(mins / 5) as usize]),
-        (_, false) => format!("{} to {name}", ["", "five", "ten", "", "twenty", "twenty-five"][(mins / 5) as usize]),
+        }
+        Lang::Pt => {
+            let hours = ["doze", "uma", "duas", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze"];
+            let word = ["", "cinco", "dez", "", "vinte", "vinte e cinco"][step];
+            match (mins, past) {
+                (0, _) => format!("{} em ponto", hours[idx]),
+                (15, true) => format!("{} e um quarto", hours[idx]),
+                (30, true) => format!("{} e meia", hours[idx]),
+                (_, true) => format!("{} e {word}", hours[idx]),
+                (15, false) => format!("{} menos um quarto", hours[idx]),
+                (_, false) => format!("{} menos {word}", hours[idx]),
+            }
+        }
+        Lang::Zh | Lang::ZhTw => {
+            let (hours, point, sharp, quarter, half, to): ([&str; 12], &str, &str, &str, &str, &str) = if lang == Lang::Zh {
+                (["十二", "一", "两", "三", "四", "五", "六", "七", "八", "九", "十", "十一"], "点", "整", "一刻", "半", "差")
+            } else {
+                (["十二", "一", "兩", "三", "四", "五", "六", "七", "八", "九", "十", "十一"], "點", "整", "一刻", "半", "差")
+            };
+            let word = ["", "五分", "十分", "", "二十分", "二十五分"][step];
+            match (mins, past) {
+                (0, _) => format!("{}{point}{sharp}", hours[idx]),
+                (15, true) => format!("{}{point}{quarter}", hours[idx]),
+                (30, true) => format!("{}{point}{half}", hours[idx]),
+                (_, true) => format!("{}{point}{word}", hours[idx]),
+                (15, false) => format!("{}{point}{to}{quarter}", hours[idx]),
+                (_, false) => format!("{}{point}{to}{word}", hours[idx]),
+            }
+        }
+        Lang::Cs => {
+            // "čtvrt na jedenáct" (10:15), "půl jedenácté" (10:30),
+            // "tři čtvrtě na jedenáct" (10:45), "pět minut po desáté"
+            let nom = ["dvanáct", "jedna", "dvě", "tři", "čtyři", "pět", "šest", "sedm", "osm", "devět", "deset", "jedenáct"];
+            let acc = ["dvanáct", "jednu", "dvě", "tři", "čtyři", "pět", "šest", "sedm", "osm", "devět", "deset", "jedenáct"];
+            let gen_forms = ["dvanácté", "jedné", "druhé", "třetí", "čtvrté", "páté", "šesté", "sedmé", "osmé", "deváté", "desáté", "jedenácté"];
+            let word = ["", "pět", "deset", "", "dvacet", "dvacet pět"][step];
+            match (mins, past) {
+                (0, _) => format!("{} přesně", nom[idx]),
+                (15, true) => format!("čtvrt na {}", acc[next]),
+                (30, true) => format!("půl {}", gen_forms[next]),
+                (_, true) => format!("{word} minut po {}", gen_forms[idx]),
+                (15, false) => format!("tři čtvrtě na {}", acc[idx]),
+                (_, false) => format!("{word} minut do {}", gen_forms[idx]),
+            }
+        }
+        Lang::Es => {
+            let hours = ["doce", "una", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once"];
+            let article = if named == 1 { "la" } else { "las" };
+            let word = ["", "cinco", "diez", "", "veinte", "veinticinco"][step];
+            match (mins, past) {
+                (0, _) => format!("{article} {} en punto", hours[idx]),
+                (15, true) => format!("{article} {} y cuarto", hours[idx]),
+                (30, true) => format!("{article} {} y media", hours[idx]),
+                (_, true) => format!("{article} {} y {word}", hours[idx]),
+                (15, false) => format!("{article} {} menos cuarto", hours[idx]),
+                (_, false) => format!("{article} {} menos {word}", hours[idx]),
+            }
+        }
+        Lang::De => {
+            // "fünf nach zehn", "halb elf" (10:30), "Viertel vor elf"
+            let hours = ["zwölf", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf"];
+            let word = ["", "fünf", "zehn", "", "zwanzig", "fünfundzwanzig"][step];
+            match (mins, past) {
+                (0, _) => format!("{} Uhr", if named == 1 { "ein" } else { hours[idx] }),
+                (15, true) => format!("Viertel nach {}", hours[idx]),
+                (30, true) => format!("halb {}", hours[next]),
+                (_, true) => format!("{word} nach {}", hours[idx]),
+                (15, false) => format!("Viertel vor {}", hours[idx]),
+                (_, false) => format!("{word} vor {}", hours[idx]),
+            }
+        }
+        Lang::Fr => {
+            let hours = ["douze", "une", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze"];
+            let heure = if named == 1 { "heure" } else { "heures" };
+            let word = ["", "cinq", "dix", "", "vingt", "vingt-cinq"][step];
+            match (mins, past) {
+                (0, _) => format!("{} {heure} pile", hours[idx]),
+                (15, true) => format!("{} {heure} et quart", hours[idx]),
+                (30, true) => format!("{} {heure} et demie", hours[idx]),
+                (_, true) => format!("{} {heure} {word}", hours[idx]),
+                (15, false) => format!("{} {heure} moins le quart", hours[idx]),
+                (_, false) => format!("{} {heure} moins {word}", hours[idx]),
+            }
+        }
+        Lang::Tr => {
+            // "onu beş geçiyor" (10:05), "on buçuk", "on bire çeyrek var"
+            let nom = ["on iki", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz", "on", "on bir"];
+            let acc = ["on ikiyi", "biri", "ikiyi", "üçü", "dördü", "beşi", "altıyı", "yediyi", "sekizi", "dokuzu", "onu", "on biri"];
+            let dat = ["on ikiye", "bire", "ikiye", "üçe", "dörde", "beşe", "altıya", "yediye", "sekize", "dokuza", "ona", "on bire"];
+            let word = ["", "beş", "on", "çeyrek", "yirmi", "yirmi beş"][step];
+            match (mins, past) {
+                (0, _) => format!("saat {}", nom[idx]),
+                (30, true) => format!("{} buçuk", nom[idx]),
+                (_, true) => format!("{} {word} geçiyor", acc[idx]),
+                (_, false) => format!("{} {word} var", dat[idx]),
+            }
+        }
+        Lang::Ko => {
+            let hours = ["열두", "한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열", "열한"];
+            let word = ["", "오", "십", "십오", "이십", "이십오"][step];
+            match (mins, past) {
+                (0, _) => format!("{} 시 정각", hours[idx]),
+                (30, true) => format!("{} 시 반", hours[idx]),
+                (_, true) => format!("{} 시 {word} 분", hours[idx]),
+                (_, false) => format!("{} 시 {word} 분 전", hours[idx]),
+            }
+        }
+        Lang::En => {
+            let hours = ["twelve", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven"];
+            let word = ["", "five", "ten", "", "twenty", "twenty-five"][step];
+            match (mins, past) {
+                (0, _) => format!("{} o'clock", hours[idx]),
+                (15, true) => format!("quarter past {}", hours[idx]),
+                (30, true) => format!("half past {}", hours[idx]),
+                (15, false) => format!("quarter to {}", hours[idx]),
+                (_, true) => format!("{word} past {}", hours[idx]),
+                (_, false) => format!("{word} to {}", hours[idx]),
+            }
+        }
     }
 }
 
@@ -1560,6 +1875,37 @@ mod tests {
         assert_eq!(word_text_in(11, 0, i18n::Lang::Ru), "одиннадцать часов ровно");
         assert_eq!(word_text_in(1, 0, i18n::Lang::Ru), "час ровно");
         assert_eq!(word_text_in(12, 58, i18n::Lang::Ru), "час ровно"); // rounded to the next hour
+        // every other language words it too, Indonesian first
+        use i18n::Lang;
+        assert_eq!(word_text_in(10, 5, Lang::Id), "jam sepuluh lewat lima menit");
+        assert_eq!(word_text_in(10, 30, Lang::Id), "setengah sebelas");
+        assert_eq!(word_text_in(10, 45, Lang::Id), "jam sebelas kurang seperempat");
+        assert_eq!(word_text_in(1, 0, Lang::Id), "jam satu tepat");
+        assert_eq!(word_text_in(10, 5, Lang::En), "five past ten");
+        assert_eq!(word_text_in(10, 30, Lang::De), "halb elf");
+        assert_eq!(word_text_in(10, 45, Lang::De), "Viertel vor elf");
+        assert_eq!(word_text_in(1, 0, Lang::De), "ein Uhr");
+        assert_eq!(word_text_in(10, 15, Lang::Cs), "čtvrt na jedenáct");
+        assert_eq!(word_text_in(10, 30, Lang::Cs), "půl jedenácté");
+        assert_eq!(word_text_in(10, 45, Lang::Cs), "tři čtvrtě na jedenáct");
+        assert_eq!(word_text_in(10, 5, Lang::Tr), "onu beş geçiyor");
+        assert_eq!(word_text_in(10, 30, Lang::Tr), "on buçuk");
+        assert_eq!(word_text_in(10, 45, Lang::Tr), "on bire çeyrek var");
+        assert_eq!(word_text_in(10, 15, Lang::Fr), "dix heures et quart");
+        assert_eq!(word_text_in(1, 30, Lang::Fr), "une heure et demie");
+        assert_eq!(word_text_in(10, 45, Lang::Es), "las once menos cuarto");
+        assert_eq!(word_text_in(1, 0, Lang::Es), "la una en punto");
+        assert_eq!(word_text_in(10, 30, Lang::Pt), "dez e meia");
+        assert_eq!(word_text_in(10, 5, Lang::Ja), "十時五分");
+        assert_eq!(word_text_in(10, 30, Lang::Ja), "十時半");
+        assert_eq!(word_text_in(10, 45, Lang::Zh), "十一点差一刻");
+        assert_eq!(word_text_in(10, 30, Lang::ZhTw), "十點半");
+        assert_eq!(word_text_in(10, 5, Lang::Ko), "열 시 오 분");
+        assert_eq!(word_text_in(10, 55, Lang::Ko), "열한 시 오 분 전");
+        // no language falls back to English words any more
+        for lang in [Lang::Ja, Lang::Pt, Lang::Zh, Lang::Cs, Lang::Es, Lang::De, Lang::Fr, Lang::Tr, Lang::ZhTw, Lang::Ko, Lang::Id] {
+            assert_ne!(word_text_in(10, 20, lang), word_text_in(10, 20, Lang::En), "{lang:?}");
+        }
     }
 
     #[test]

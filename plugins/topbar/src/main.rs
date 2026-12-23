@@ -31,6 +31,8 @@ mod lyricwall; // karaoke lyrics card paint
 mod pet_roam; // roaming/dock pet, home corner, desktop weather
 mod dock_widgets; // countdown + habit pills and wallpaper glow beside the dock icons
 mod morphbar; // morphing widget bar: corner pill <-> full-width frosted tiles, profiles
+mod vecicon; // the bar's own vector icons: HUD, live activities, battery, volume (never the icon font)
+mod retro; // the retro templates' bar painter: gradient, bevel, Start word, clock plate
 mod decl; // third-party declarative widgets (.wrwidget): text only, off by default
 mod emoji;
 mod hist;
@@ -52,6 +54,7 @@ mod run;
 mod snip; // which capture hotkey the bar owns (pure: host-tested)
 mod shotcfg; // screenshot settings, names, upload arguments (pure: host-tested)
 mod shot;
+mod record; // built-in screen recorder: GDI capture + GDI+ JPEG frames into an MJPEG AVI (island Tools)
 mod lang;
 mod settings;
 mod shared; // the look files other programs may write
@@ -110,6 +113,8 @@ use anim::*;
 pub(crate) use fullscreen::*;
 pub(crate) use activate::*;
 pub(crate) use paint::*;
+#[allow(unused_imports)] // icon_stroke: the island's tests
+pub(crate) use vecicon::{VecIcon, draw_battery, draw_vec_icon, icon_stroke, speaker_icon};
 use events::*;
 pub(crate) use clock::*;
 use appmenu::*;
@@ -485,7 +490,7 @@ impl Layout {
     /// Where a lead button (search, Task View) starts; None when it is hidden.
     fn lead_pos(&self, key: i32) -> Option<i32> {
         let first = opt(Opt::StartFirst) != 0 && !i18n::style::start_left();
-        lead_keys().iter().position(|&k| k == key).map(|i| self.x0 + (i as i32 + first as i32) * (self.bw + self.gap))
+        lead_keys().iter().position(|&k| k == key).map(|i| self.x0 + (i as i32 + first as i32) * (self.bw + self.gap) + if first { crate::retro::start_extra() } else { 0 })
     }
 }
 
@@ -1269,6 +1274,11 @@ fn main() {
         if let Some(id) = activate_request(&argv) {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             std::process::exit(if activate_here(id) { 0 } else { 1 }); // the exit code tells whether the app started
+        }
+        // `topbar --thumb`: the morph bar's wallpaper-thumbnail helper (see morphbar); no bar, no hooks
+        if std::env::args().any(|a| a == "--thumb") {
+            morphbar::run_thumb_helper();
+            return;
         }
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));

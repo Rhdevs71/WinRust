@@ -26,9 +26,12 @@ pub mod files;
 pub mod icons;
 pub mod install;
 pub mod journal;
+pub mod hud;
 pub mod launch;
 pub mod island_tabs;
+pub mod record;
 pub mod live_wallpaper;
+pub mod media_extras;
 pub mod mem;
 pub mod mft;
 pub mod mft_runs;
@@ -131,6 +134,9 @@ pub enum Lang {
     Tr,
     ZhTw,
     Ko,
+    /// Indonesian: texts without `id:` show the English one; the word
+    /// clock and the free-widget rows speak it in full.
+    Id,
 }
 
 impl Lang {
@@ -149,6 +155,7 @@ impl Lang {
             Lang::De => "Deutsch",
             Lang::Es => "Español",
             Lang::Ko => "한국어",
+            Lang::Id => "Bahasa Indonesia",
         }
     }
     /// The language after this one: the switch button goes round them.
@@ -165,11 +172,12 @@ impl Lang {
             Lang::Fr => Lang::Tr,
             Lang::Tr => Lang::ZhTw,
             Lang::ZhTw => Lang::Ko,
-            Lang::Ko => Lang::En,
+            Lang::Ko => Lang::Id,
+            Lang::Id => Lang::En,
         }
     }
     fn code(self) -> &'static str {
-        ["en", "ru", "ja", "pt", "zh", "cs", "es", "de", "fr", "tr", "zh-TW", "ko"][self as usize]
+        ["en", "ru", "ja", "pt", "zh", "cs", "es", "de", "fr", "tr", "zh-TW", "ko", "id"][self as usize]
     }
     /// The language of a code or a lang.txt line (`en`, `ru`, `ja`, `pt`, `zh`; `zh-CN` and `zh_CN` work too).
     pub fn parse(s: &str) -> Lang {
@@ -188,6 +196,7 @@ impl Lang {
             Some("de") => Lang::De,
             Some("es") => Lang::Es,
             Some("ko") => Lang::Ko,
+            Some("id") | Some("in") => Lang::Id, // "in" is the old ISO code Windows still reports
             _ => Lang::En,
         }
     }
@@ -218,6 +227,7 @@ pub fn lang() -> Lang {
         9 => Lang::Tr,
         10 => Lang::ZhTw,
         11 => Lang::Ko,
+        12 => Lang::Id,
         _ => {
             let l = file().and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(system_lang, |s| Lang::parse(&s));
             LANG.store(l as u8, Relaxed);
@@ -247,6 +257,7 @@ fn lang_of_langid(id: u16) -> Lang {
         0x07 => Lang::De,
         0x0A => Lang::Es,
         0x12 => Lang::Ko,
+        0x21 => Lang::Id,
         _ => Lang::En,
     }
 }
@@ -267,6 +278,7 @@ fn langid_maps_to_ui_language() {
     assert_eq!(lang_of_langid(0x0404), Lang::ZhTw); // zh-TW
     assert_eq!(lang_of_langid(0x0C04), Lang::ZhTw); // zh-HK
     assert_eq!(lang_of_langid(0x0412), Lang::Ko); // ko-KR
+    assert_eq!(lang_of_langid(0x0421), Lang::Id); // id-ID
 }
 
 fn now_ms() -> u64 {
@@ -395,6 +407,7 @@ macro_rules! __lang {
     (fr) => { $crate::Lang::Fr };
     (de) => { $crate::Lang::De };
     (es) => { $crate::Lang::Es };
+    (id) => { $crate::Lang::Id };
 }
 
 #[cfg(test)]
@@ -420,7 +433,9 @@ mod tests {
         assert_eq!(Lang::Fr.next(), Lang::Tr);
         assert_eq!(Lang::Tr.next(), Lang::ZhTw);
         assert_eq!(Lang::ZhTw.next(), Lang::Ko);
-        assert_eq!(Lang::Ko.next(), Lang::En);
+        assert_eq!(Lang::Ko.next(), Lang::Id);
+        assert_eq!(Lang::Id.next(), Lang::En);
+        assert_eq!(Lang::parse("id-ID"), Lang::Id);
         assert_eq!(Lang::parse("ko-KR"), Lang::Ko);
         assert_eq!(Lang::parse("zh-TW"), Lang::ZhTw);
         assert_eq!(Lang::parse("tr"), Lang::Tr);

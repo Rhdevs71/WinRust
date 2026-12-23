@@ -538,6 +538,7 @@ fn items_text(k: usize) -> String {
         Lang::ZhTw => format!("{k} 個項目"),
         Lang::Tr => format!("{k} öğe"),
         Lang::Ko => format!("{k}개 항목"),
+        Lang::Id => format!("{k} item"),
         Lang::Fr => format!("{k} élément{}", if k == 1 { "" } else { "s" }),
         Lang::De => format!("{k} Element{}", if k == 1 { "" } else { "e" }),
         Lang::Es => format!("{k} elemento{}", if k == 1 { "" } else { "s" }),

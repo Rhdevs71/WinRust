@@ -1,7 +1,8 @@
 //! The morphing widget bar: a compact frosted pill in a corner that
 //! morphs into a full-width frosted tile bar (profile tabs, music, drink
 //! countdown, day ring, weather, dot-matrix clock, volume, counter,
-//! countdown, habit, wallpapers). Opt-in (`dock-morph=1`); off = no
+//! countdown, habit, wallpapers; the volume tile opens the mixer
+//! flyout). Opt-in (`dock-morph=1`); off = no
 //! window, no timer, no polling. Data reuses the island/widget sources:
 //! media from `quick::MEDIA`, weather from the half-hour cache, volume
 //! from the bar's own reading. Brain in `winrust_common::dock_widgets`.
@@ -25,7 +26,27 @@ thread_local! {
     static POP: Cell<(isize, u8)> = const { Cell::new((0, 0)) }; // hwnd, 1=habit calendar 2=wallpapers
     static POP_HITS: RefCell<Vec<(i32, i32, i32, i32, usize)>> = const { RefCell::new(Vec::new()) };
     static WP_CAT: Cell<usize> = const { Cell::new(0) };
-    static THUMBS: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) }; // path -> GpImage*
+}
+
+// Wallpaper thumbnails are decoded away from the bar, the same way
+// Settings does it (`rust-settings --thumb`): paint only looks in the
+// memory cache and draws a placeholder on a miss, one background worker
+// answers from the shared disk cache or from a helper copy of this exe
+// (`topbar --thumb`, 8 s timeout per file). A picture that hangs or
+// crashes the decoder costs one placeholder and a week-long failure
+// mark, never the bar; the bar process never decodes a full image.
+type ThumbKey = (String, i32, i32); // path, box width, box height
+static THUMB_CACHE: Mutex<Vec<(ThumbKey, Option<Vec<u8>>)>> = Mutex::new(Vec::new());
+static THUMB_QUEUE: Mutex<Option<std::sync::mpsc::Sender<ThumbKey>>> = Mutex::new(None);
+static THUMB_INFLIGHT: Mutex<Vec<ThumbKey>> = Mutex::new(Vec::new());
+static POP_HWND: AtomicIsize = AtomicIsize::new(0); // for the worker's repaint
+const THUMB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const THUMB_FAIL_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+const THUMB_CACHE_KEEP: usize = 48; // memory entries, oldest out first
+const THUMB_MAX_PIXELS: i64 = 1_048_576; // a grid cell at any display scale, and no more
+
+fn thumb_valid_box(w: i32, h: i32) -> bool {
+    w > 0 && h > 0 && w <= 2048 && h <= 2048 && w as i64 * h as i64 <= THUMB_MAX_PIXELS
 }
 
 fn work_area() -> (i32, i32, i32, i32) {
@@ -172,7 +193,8 @@ fn click(hwnd: HWND, x: i32, y: i32) {
     let mut c = pills::cfg();
     match hit {
         // actions: 1 profile tab, 2 add profile, 3 drink reset, 4 counter +1,
-        // 5 habit popover, 6 wallpapers popover, 7 music play/pause, 8 collapse
+        // 5 habit popover, 6 wallpapers popover, 7 music play/pause, 8 collapse,
+        // 9 volume tile: the mixer flyout (outputs + one slider per app)
         Some((1, i)) => { c.profile_sel = i; write_cfg(&c); }
         Some((2, _)) if c.profiles.len() < 6 => {
             let name = format!("Profile {}", c.profiles.len() + 1);
@@ -187,8 +209,12 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         Some((4, _)) => { c.counter_value = (c.counter_value + 1).clamp(-999_999, 999_999); write_cfg(&c); }
         Some((5, _)) => unsafe { toggle_pop(hwnd, 1) },
         Some((6, _)) => unsafe { toggle_pop(hwnd, 2) },
-        Some((7, _)) => crate::quick::media(0),
+        Some((7, _)) => crate::quick::media(1), // play/pause, as the tile shows
         Some((8, _)) => set_target(hwnd, 0.0),
+        Some((9, _)) => {
+            close_pop();
+            crate::fly::toggle(crate::fly::Kind::Mixer);
+        }
         _ => {
             if c.morph_toggle == MorphToggle::Click {
                 set_target(hwnd, if TARGET.get() > 0.0 { 0.0 } else { 1.0 });
@@ -303,21 +329,33 @@ unsafe fn paint(hwnd: HWND) {
         match tile {
             Tile::Music => {
                 let media = crate::quick::MEDIA.lock().ok().and_then(|m| m.clone());
-                // play/pause triangle-or-bars, vector
-                if media.as_ref().is_some_and(|m| m.playing) {
-                    pills::seg(dc, cx - sc(4), cy - sc(7), cx - sc(4), cy + sc(7), acc, sc(3).max(2));
-                    pills::seg(dc, cx + sc(4), cy - sc(7), cx + sc(4), cy + sc(7), acc, sc(3).max(2));
-                } else {
-                    pills::seg(dc, cx - sc(5), cy - sc(7), cx - sc(5), cy + sc(7), acc, sc(2).max(2));
-                    pills::seg(dc, cx - sc(5), cy - sc(7), cx + sc(7), cy, acc, sc(2).max(2));
-                    pills::seg(dc, cx - sc(5), cy + sc(7), cx + sc(7), cy, acc, sc(2).max(2));
+                // the session's real cover when it gave one (decoded and
+                // cached by track in quick.rs); else the accent tile with
+                // the play/pause glyph, vector — never fake artwork
+                let side = (th - sc(12)).clamp(sc(20), sc(36));
+                let art = RECT { left: r.left + sc(8), top: cy - side / 2, right: r.left + sc(8) + side, bottom: cy + side / 2 };
+                fill(dc, art, mix(pal().bg, acc, 0.28), sc(8));
+                let covered = media.as_ref().and_then(|m| m.cover.as_ref()).is_some_and(|c| crate::quick::draw_cover(dc, c, art, sc(8)));
+                if !covered {
+                    if media.as_ref().is_some_and(|m| m.playing) {
+                        pills::seg(dc, cx - sc(4), cy - sc(7), cx - sc(4), cy + sc(7), acc, sc(3).max(2));
+                        pills::seg(dc, cx + sc(4), cy - sc(7), cx + sc(4), cy + sc(7), acc, sc(3).max(2));
+                    } else {
+                        pills::seg(dc, cx - sc(5), cy - sc(7), cx - sc(5), cy + sc(7), acc, sc(2).max(2));
+                        pills::seg(dc, cx - sc(5), cy - sc(7), cx + sc(7), cy, acc, sc(2).max(2));
+                        pills::seg(dc, cx - sc(5), cy + sc(7), cx + sc(7), cy, acc, sc(2).max(2));
+                    }
+                } else if media.as_ref().is_some_and(|m| m.playing) {
+                    // playing, over the cover's corner: two quiet bars
+                    pills::seg(dc, art.right - sc(9), art.bottom - sc(11), art.right - sc(9), art.bottom - sc(4), pal().text, sc(2).max(2));
+                    pills::seg(dc, art.right - sc(5), art.bottom - sc(11), art.right - sc(5), art.bottom - sc(4), pal().text, sc(2).max(2));
                 }
                 let title = media.map(|m| if m.title.is_empty() { m.artist } else { m.title }).unwrap_or_default();
                 let title = if title.is_empty() {
                     t!("Тишина", "Nothing playing", ja: "再生なし", pt: "Nada a tocar", zh: "未在播放", cs: "Nic nehraje", es: "Nada sonando", de: "Nichts läuft", fr: "Rien en lecture", tr: "Çalan yok", tw: "未在播放", ko: "재생 중 아님").to_string()
                 } else { title };
                 SelectObject(dc, f_txt);
-                text(dc, &title, RECT { left: label_x, top: r.top + sc(4), right: r.right - sc(6), bottom: r.bottom - sc(4) }, pal().text, DT_LEFT | DT_END_ELLIPSIS);
+                text(dc, &title, RECT { left: art.right + sc(8), top: r.top + sc(4), right: r.right - sc(6), bottom: r.bottom - sc(4) }, pal().text, DT_LEFT | DT_END_ELLIPSIS);
                 hits.push((r.left, r.top, r.right, r.bottom, 7, 0));
             }
             Tile::Drink => {
@@ -372,6 +410,7 @@ unsafe fn paint(hwnd: HWND) {
                 SelectObject(dc, f_bold);
                 let v = if vol < 0 { "—".to_string() } else { format!("{vol}%") };
                 text(dc, &v, RECT { left: label_x + sc(14), top: r.top + sc(4), right: r.right - sc(6), bottom: r.bottom - sc(4) }, pal().text, DT_LEFT);
+                hits.push((r.left, r.top, r.right, r.bottom, 9, 0)); // click: mixer flyout; wheel still steps the volume
             }
             Tile::Counter => {
                 SelectObject(dc, f_bold);
@@ -440,6 +479,7 @@ fn close_pop() {
     let (h, _) = POP.get();
     if h != 0 {
         POP.set((0, 0));
+        POP_HWND.store(0, Relaxed);
         unsafe { DestroyWindow(h as HWND) };
     }
 }
@@ -462,6 +502,7 @@ unsafe fn toggle_pop(bar: HWND, kind: u8) {
         return;
     }
     POP.set((hwnd as isize, kind));
+    POP_HWND.store(hwnd as isize, Relaxed);
     let tokens = i18n::style::glass_tokens();
     i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
     ShowWindow(hwnd, SW_SHOW);
@@ -482,7 +523,12 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_RBUTTONDOWN => { close_pop(); pills::open_settings(); }
         WM_KEYDOWN if wp == VK_ESCAPE as usize => close_pop(),
         WM_ACTIVATE if (wp & 0xffff) == WA_INACTIVE as usize => close_pop(),
-        WM_DESTROY => { if POP.get().0 == hwnd as isize { POP.set((0, 0)); } }
+        WM_DESTROY => {
+            if POP.get().0 == hwnd as isize {
+                POP.set((0, 0));
+                POP_HWND.store(0, Relaxed);
+            }
+        }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
@@ -551,31 +597,393 @@ fn pop_click(x: i32, y: i32) {
     }
 }
 
+/// Paint side: memory cache only. A miss queues the picture and draws
+/// the placeholder; the worker repaints the popover when it lands.
 unsafe fn thumb(dc: HDC, path: &str, r: RECT) {
-    use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateFromHDC, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRectI, GdipLoadImageFromFile, GpGraphics, GpImage};
-    let img = THUMBS.with_borrow_mut(|v| {
-        if let Some((_, p)) = v.iter().find(|(s, _)| s == path) {
-            return *p;
-        }
-        let mut img: *mut GpImage = null_mut();
-        if GdipLoadImageFromFile(wide(path).as_ptr(), &mut img) != 0 || img.is_null() {
-            return 0;
-        }
-        if v.len() >= 24 {
-            let (_, old) = v.remove(0);
-            GdipDisposeImage(old as *mut GpImage);
-        }
-        v.push((path.to_string(), img as usize));
-        img as usize
-    });
-    if img == 0 {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if !thumb_valid_box(w, h) {
         fill(dc, r, mix(pal().bg, pal().text, 0.10), sc(8));
         return;
     }
-    let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
-        GdipDrawImageRectI(g, img as *mut GpImage, r.left, r.top, r.right - r.left, r.bottom - r.top);
-        GdipDeleteGraphics(g);
+    let key: ThumbKey = (path.to_string(), w, h);
+    let hit = THUMB_CACHE.lock().ok().and_then(|v| v.iter().find(|(k, _)| *k == key).map(|(_, px)| px.clone()));
+    match hit {
+        Some(Some(pixels)) => {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h; // top-down, the order the helper sends
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            StretchDIBits(dc, r.left, r.top, w, h, 0, 0, w, h, pixels.as_ptr() as *const _, &info, DIB_RGB_COLORS, SRCCOPY);
+        }
+        Some(None) => fill(dc, r, mix(pal().bg, pal().text, 0.10), sc(8)), // known bad: placeholder, no retry storm
+        None => {
+            thumb_request(key);
+            fill(dc, r, mix(pal().bg, pal().text, 0.07), sc(8));
+            // a quiet picture mark while it loads: sun + hills, vector
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            pills::disc(dc, cx - sc(8), cy - sc(6), sc(4), pal().dim, 255);
+            pills::seg(dc, cx - sc(16), cy + sc(10), cx - sc(2), cy - sc(2), pal().dim, sc(2).max(2));
+            pills::seg(dc, cx - sc(2), cy - sc(2), cx + sc(16), cy + sc(10), pal().dim, sc(2).max(2));
+        }
+    }
+}
+
+fn thumb_request(key: ThumbKey) {
+    let fresh = THUMB_INFLIGHT.lock().is_ok_and(|mut v| {
+        v.len() < 64 && !v.contains(&key) && {
+            v.push(key.clone());
+            true
+        }
+    });
+    if !fresh {
+        return;
+    }
+    let sent = THUMB_QUEUE.lock().ok().map(|mut q| {
+        if q.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<ThumbKey>();
+            // Builder, not spawn: a refused thread costs a placeholder
+            if std::thread::Builder::new().name("morph-thumb".into()).spawn(move || thumb_worker(rx)).is_ok() {
+                *q = Some(tx);
+            }
+        }
+        let ok = q.as_ref().is_some_and(|tx| tx.send(key.clone()).is_ok());
+        if !ok {
+            *q = None; // a dead worker is started again by the next request
+        }
+        ok
+    });
+    if sent != Some(true) {
+        thumb_forget(&key);
+        thumb_store(key, None);
+    }
+}
+
+fn thumb_forget(key: &ThumbKey) {
+    if let Ok(mut v) = THUMB_INFLIGHT.lock() {
+        v.retain(|k| k != key);
+    }
+}
+
+fn thumb_store(key: ThumbKey, pixels: Option<Vec<u8>>) {
+    if let Ok(mut v) = THUMB_CACHE.lock() {
+        v.retain(|(k, _)| *k != key);
+        v.push((key, pixels));
+        while v.len() > THUMB_CACHE_KEEP {
+            v.remove(0);
+        }
+    }
+    let pop = POP_HWND.load(Relaxed) as HWND;
+    if !pop.is_null() {
+        unsafe { InvalidateRect(pop, null(), 0) };
+    }
+}
+
+fn thumb_worker(rx: std::sync::mpsc::Receiver<ThumbKey>) {
+    let mut helper = ThumbHelper::default();
+    while let Ok(key) = rx.recv() {
+        let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb_make(&mut helper, &key))).unwrap_or(None);
+        thumb_forget(&key);
+        thumb_store(key, pixels);
+    }
+}
+
+/// One picture: the shared disk cache first (the same folder and format
+/// Settings' helper writes, so the two programs share thumbnails), the
+/// helper when it has none, a failure mark when the helper cannot.
+fn thumb_make(helper: &mut ThumbHelper, key: &ThumbKey) -> Option<Vec<u8>> {
+    let (path, w, h) = (std::path::Path::new(&key.0), key.1, key.2);
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    let stem = thumb_cache_dir()?.join(thumb_stem(path, meta.len(), stamp, w, h));
+    if let Some(pixels) = thumb_read_cache(&stem.with_extension("bgra"), w, h) {
+        return Some(pixels);
+    }
+    let fail = stem.with_extension("fail");
+    if std::fs::metadata(&fail).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age < THUMB_FAIL_KEEP)) {
+        return None;
+    }
+    match helper.ask(path, w, h) {
+        Some(pixels) => {
+            thumb_write_cache(&stem.with_extension("bgra"), w, h, &pixels);
+            let _ = std::fs::remove_file(&fail);
+            Some(pixels)
+        }
+        None => {
+            if let Some(dir) = fail.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&fail, b"");
+            None
+        }
+    }
+}
+
+fn thumb_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join(r"WinRust\thumb-cache")).or_else(|| Some(std::env::temp_dir().join("WinRust-thumb-cache")))
+}
+
+/// The cache name of one file at one size — byte-identical to Settings'
+/// stem, so a thumbnail either program made serves both.
+fn thumb_stem(path: &std::path::Path, len: u64, stamp: u128, w: i32, h: i32) -> String {
+    let text = format!("{}|{len}|{stamp}|{w}x{h}", path.to_string_lossy().to_lowercase());
+    let hash = |seed: u64| {
+        let mut x = seed;
+        for &b in text.as_bytes() {
+            x = (x ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        x ^ x >> 29
+    };
+    format!("{:016x}{:016x}", hash(0xcbf2_9ce4_8422_2325), hash(0x8422_2325_cbf2_9ce4))
+}
+
+fn thumb_read_cache(file: &std::path::Path, w: i32, h: i32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let want = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut data = Vec::with_capacity(12 + want);
+    std::fs::File::open(file).ok()?.take((12 + want + 1) as u64).read_to_end(&mut data).ok()?;
+    thumb_parse_cache(&data, w, h)
+}
+
+fn thumb_parse_cache(data: &[u8], w: i32, h: i32) -> Option<Vec<u8>> {
+    let want = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if data.len() != 12 + want || &data[..4] != b"WRTH" {
+        return None;
+    }
+    let side = |at: usize| i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    (side(4) == w && side(8) == h).then(|| data[12..].to_vec())
+}
+
+fn thumb_write_cache(file: &std::path::Path, w: i32, h: i32, pixels: &[u8]) {
+    let Some(dir) = file.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut data = Vec::with_capacity(12 + pixels.len());
+    data.extend_from_slice(b"WRTH");
+    data.extend_from_slice(&w.to_le_bytes());
+    data.extend_from_slice(&h.to_le_bytes());
+    data.extend_from_slice(pixels);
+    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn thumb_write_frame(out: &mut impl std::io::Write, payload: &[u8]) -> std::io::Result<()> {
+    out.write_all(&(payload.len() as u32).to_le_bytes())?;
+    out.write_all(payload)?;
+    out.flush()
+}
+
+fn thumb_read_frame(inp: &mut impl std::io::Read, cap: usize) -> Option<Vec<u8>> {
+    let mut head = [0u8; 4];
+    inp.read_exact(&mut head).ok()?;
+    let len = u32::from_le_bytes(head) as usize;
+    if len > cap {
+        return None;
+    }
+    let mut payload = vec![0u8; len];
+    inp.read_exact(&mut payload).ok()?;
+    Some(payload)
+}
+
+/// A helper answer: one status byte, then exactly the box of pixels.
+fn thumb_parse_answer(frame: &[u8], w: i32, h: i32) -> Option<Vec<u8>> {
+    let want = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    match frame.split_first() {
+        Some((0, pixels)) if pixels.len() == want => Some(pixels.to_vec()),
+        _ => None,
+    }
+}
+
+/// The helper copy of this exe, started on first use and again after a
+/// hang or a crash. Only the worker thread touches it.
+#[derive(Default)]
+struct ThumbHelper {
+    child: Option<std::process::Child>,
+    answers: Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>>,
+}
+
+impl ThumbHelper {
+    fn ask(&mut self, path: &std::path::Path, w: i32, h: i32) -> Option<Vec<u8>> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let mut payload = Vec::with_capacity(8 + wide.len() * 2);
+        payload.extend_from_slice(&w.to_le_bytes());
+        payload.extend_from_slice(&h.to_le_bytes());
+        for unit in wide {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        // a dead pipe is tried once more on a fresh helper; a timeout
+        // (this file hangs the decoder) is not
+        for attempt in 0..2 {
+            if self.child.as_mut().is_some_and(|c| c.try_wait().is_ok_and(|done| done.is_some())) {
+                self.stop();
+            }
+            if self.child.is_none() && !self.start() {
+                return None;
+            }
+            let sent = self.child.as_mut().and_then(|c| c.stdin.as_mut()).is_some_and(|stdin| thumb_write_frame(stdin, &payload).is_ok());
+            let answer = if sent { self.answers.as_ref().map(|rx| rx.recv_timeout(THUMB_TIMEOUT)) } else { None };
+            match answer {
+                Some(Ok(Some(frame))) => return thumb_parse_answer(&frame, w, h),
+                Some(Err(std::sync::mpsc::RecvTimeoutError::Timeout)) => {
+                    self.stop();
+                    return None;
+                }
+                _ if attempt == 0 => self.stop(),
+                _ => {
+                    self.stop();
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn start(&mut self) -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let child = Command::new(exe)
+            .arg("--thumb")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(NO_WINDOW)
+            .spawn();
+        let Ok(mut child) = child else { return false };
+        let Some(mut out) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::Builder::new().name("morph-thumb-reader".into()).spawn(move || loop {
+            let frame = thumb_read_frame(&mut out, THUMB_MAX_PIXELS as usize * 4 + 1);
+            let last = frame.is_none();
+            if tx.send(frame).is_err() || last {
+                return;
+            }
+        });
+        if reader.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        self.answers = Some(rx);
+        self.child = Some(child);
+        true
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.answers = None;
+    }
+}
+
+/// The helper itself (`topbar --thumb`): reads "box + path" frames from
+/// stdin and answers each with the pixels or a failure byte, the same
+/// protocol as `rust-settings --thumb`. GDI+ runs here, in this process,
+/// and nowhere near the bar. Pictures only: a wallpaper grid cell has no
+/// use for a video frame, and refusing it keeps the shell thumbnail
+/// handler out of the bar's helper entirely.
+pub(crate) fn run_thumb_helper() {
+    let gdiplus = unsafe {
+        let (mut token, mut input): (usize, GdiplusStartupInput) = (0, zeroed());
+        input.GdiplusVersion = 1;
+        windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()) == 0
+    };
+    let (mut inp, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
+    while let Some(frame) = thumb_read_frame(&mut inp, 64 * 1024) {
+        let answer = thumb_decode(&frame, gdiplus).map_or_else(|| vec![1], |mut pixels| {
+            let mut framed = vec![0];
+            framed.append(&mut pixels);
+            framed
+        });
+        if thumb_write_frame(&mut out, &answer).is_err() {
+            return;
+        }
+    }
+}
+
+/// One request frame to pixels: the picture cropped to fill the box.
+fn thumb_decode(frame: &[u8], gdiplus: bool) -> Option<Vec<u8>> {
+    if !gdiplus || frame.len() < 9 || frame.len() & 1 == 1 {
+        return None;
+    }
+    let side = |at: usize| i32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
+    let (w, h) = (side(0), side(4));
+    if !thumb_valid_box(w, h) {
+        return None;
+    }
+    use std::os::windows::ffi::OsStringExt;
+    let wide_path: Vec<u16> = frame[8..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&wide_path));
+    unsafe {
+        use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateFromHDC, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRectRectI, GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipSetInterpolationMode, GpGraphics, GpImage, InterpolationModeHighQualityBicubic, UnitPixel};
+        let screen = GetDC(null_mut());
+        let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            if !screen.is_null() {
+                ReleaseDC(null_mut(), screen);
+            }
+            return None;
+        }
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        ReleaseDC(null_mut(), screen);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(mem);
+            return None;
+        }
+        let old = SelectObject(mem, bmp);
+        if old.is_null() || old as isize == -1 {
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+            return None;
+        }
+        FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, GetSysColorBrush(COLOR_DESKTOP));
+        let (mut img, mut g): (*mut GpImage, *mut GpGraphics) = (null_mut(), null_mut());
+        let mut drawn = false;
+        if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) == 0 && !img.is_null() {
+            let (mut iw, mut ih) = (0u32, 0u32);
+            GdipGetImageWidth(img, &mut iw);
+            GdipGetImageHeight(img, &mut ih);
+            // a decompression bomb is refused by its header size, before
+            // GDI+ is asked to draw (and so decode) all of it
+            let sane = iw > 0 && ih > 0 && iw <= 32768 && ih <= 32768 && (iw as u64) * (ih as u64) <= 67_108_864;
+            if sane && GdipCreateFromHDC(mem, &mut g) == 0 && !g.is_null() {
+                let (x, y, cw, ch) = winrust_common::live_wallpaper::fill_crop(iw as i32, ih as i32, w, h);
+                let (cw, ch) = (cw.clamp(1, iw as i32 - x), ch.clamp(1, ih as i32 - y));
+                GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+                drawn = GdipDrawImageRectRectI(g, img, 0, 0, w, h, x, y, cw, ch, UnitPixel, null(), 0, null_mut()) == 0;
+                GdipDeleteGraphics(g);
+            }
+            GdipDisposeImage(img);
+        }
+        let pixels = drawn.then(|| {
+            let mut pixels = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+            for alpha in pixels.iter_mut().skip(3).step_by(4) {
+                *alpha = 255;
+            }
+            pixels
+        });
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+        pixels
     }
 }
 
@@ -674,4 +1082,51 @@ unsafe fn paint_pop(hwnd: HWND) {
     POP_HITS.with_borrow_mut(|v| *v = hits);
     SelectObject(dc, of);
     EndPaint(hwnd, &ps);
+}
+
+#[cfg(test)]
+mod thumb_tests {
+    use super::*;
+
+    #[test]
+    fn frames_round_trip_and_stop_at_the_cap() {
+        let mut wire = Vec::new();
+        thumb_write_frame(&mut wire, b"hello").unwrap();
+        thumb_write_frame(&mut wire, b"").unwrap();
+        let mut read = &wire[..];
+        assert_eq!(thumb_read_frame(&mut read, 16).unwrap(), b"hello");
+        assert_eq!(thumb_read_frame(&mut read, 16).unwrap(), b"");
+        assert!(thumb_read_frame(&mut &wire[..], 4).is_none());
+        assert!(thumb_read_frame(&mut &wire[..3], 16).is_none());
+    }
+
+    #[test]
+    fn cache_names_and_files_match_the_settings_helper() {
+        // the stem Settings computes for the same file: shared cache, one name
+        let a = thumb_stem(std::path::Path::new(r"C:\Wallpapers\Rain.jpg"), 10, 5, 128, 72);
+        assert_eq!(a, thumb_stem(std::path::Path::new(r"c:\wallpapers\rain.jpg"), 10, 5, 128, 72));
+        assert_ne!(a, thumb_stem(std::path::Path::new(r"C:\Wallpapers\Rain.jpg"), 11, 5, 128, 72));
+        assert_ne!(a, thumb_stem(std::path::Path::new(r"C:\Wallpapers\Rain.jpg"), 10, 5, 64, 36));
+        let mut data = b"WRTH".to_vec();
+        data.extend_from_slice(&2i32.to_le_bytes());
+        data.extend_from_slice(&1i32.to_le_bytes());
+        data.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(thumb_parse_cache(&data, 2, 1).unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(thumb_parse_cache(&data, 1, 2).is_none());
+        assert!(thumb_parse_cache(b"nope", 2, 1).is_none());
+    }
+
+    #[test]
+    fn boxes_and_answers_are_bounded() {
+        assert!(thumb_valid_box(128, 72));
+        assert!(!thumb_valid_box(0, 72));
+        assert!(!thumb_valid_box(2049, 72));
+        assert!(!thumb_valid_box(2048, 2048));
+        assert_eq!(thumb_parse_answer(&[0, 9, 8, 7, 6], 1, 1).unwrap(), [9, 8, 7, 6]);
+        assert!(thumb_parse_answer(&[1], 1, 1).is_none());
+        assert!(thumb_parse_answer(&[0, 9, 8], 1, 1).is_none());
+        // a malformed request frame decodes to nothing, never a panic
+        assert!(thumb_decode(&[1, 2, 3], true).is_none());
+        assert!(thumb_decode(&[], false).is_none());
+    }
 }

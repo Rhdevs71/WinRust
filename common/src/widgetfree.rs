@@ -165,6 +165,7 @@ pub struct Free {
     pub shape: u8,     // 0 rounded, 1 pill, 2 square, 3 round
     pub accent: u32,   // 0xRRGGBB; 0 = follow the theme accent
     pub z: i32,        // stacking order among free widgets, higher in front
+    pub photo_mins: u16, // photo auto-change minutes; 0 = only on click (the default)
     pub text: String,
 }
 
@@ -173,7 +174,7 @@ impl Free {
         Free {
             id, kind, clock: ClockStyle::AnalogClassic, on: true, locked: true,
             click_through: false, monitor: 0, rx: 1000, ry: 40, scale: 100,
-            rotation: 0, opacity: 92, shape: 0, accent: 0, z: 0, text: String::new(),
+            rotation: 0, opacity: 92, shape: 0, accent: 0, z: 0, photo_mins: 0, text: String::new(),
         }
     }
     /// The drawn size in px at this widget's scale.
@@ -196,6 +197,9 @@ impl Free {
             Kind::Music | Kind::Lyrics if playing => 250, // karaoke line + progress
             Kind::Music | Kind::Lyrics => 0,              // paused: nothing moves
             Kind::System | Kind::Network => 2000,
+            // a photo changes by itself only when its owner asked for a
+            // timer; the default 0 keeps the still card timer-free
+            Kind::Photo if self.photo_mins > 0 => (self.photo_mins as u32).clamp(1, 1440) * 60_000,
             Kind::Note | Kind::Photo => 0,
             Kind::Calendar | Kind::Weather | Kind::Agenda | Kind::Disk | Kind::Countdown => 60_000,
         }
@@ -322,12 +326,17 @@ impl Layout {
                 w.on as u8, w.locked as u8, w.click_through as u8, w.monitor,
                 w.rx.clamp(0, 1000), w.ry.clamp(0, 1000), w.scale.clamp(40, 300),
                 w.rotation.clamp(-45, 45), w.opacity.clamp(20, 100), w.shape.min(3),
-                escape(&w.text.chars().take(500).collect::<String>()),
+                escape(&w.text.chars().take(2000).collect::<String>()),
             );
             // accent and z ride on their own line: a reader that predates them
             // keeps the widget and only loses the tint, never the placement
             if w.accent != 0 || w.z != 0 {
                 s += &format!("free-look={}\t{:06X}\t{}\n", w.id, w.accent & 0xFF_FFFF, w.z);
+            }
+            // the photo timer rides on its own line the same way: a reader
+            // that predates it keeps the widget and only loses auto-change
+            if w.photo_mins != 0 {
+                s += &format!("free-photo={}\t{}\n", w.id, w.photo_mins.clamp(1, 1440));
             }
         }
         s
@@ -370,7 +379,7 @@ impl Layout {
                     w.rotation = at(7, 0).clamp(-45, 45) as i16;
                     w.opacity = at(8, 92).clamp(20, 100) as u8;
                     w.shape = at(9, 0).clamp(0, 3) as u8;
-                    w.text = unescape(f[4..].join("\t").as_str()).chars().take(500).collect();
+                    w.text = unescape(f[4..].join("\t").as_str()).chars().take(2000).collect();
                     l.widgets.push(w);
                 }
                 "free-look" => {
@@ -380,6 +389,16 @@ impl Layout {
                             if let Some(w) = l.widgets.iter_mut().find(|w| w.id == id) {
                                 w.accent = u32::from_str_radix(f[1].trim(), 16).map_or(0, |n| n & 0xFF_FFFF);
                                 w.z = f[2].trim().parse().map_or(0, |n: i32| n.clamp(-100, 100));
+                            }
+                        }
+                    }
+                }
+                "free-photo" => {
+                    let f: Vec<&str> = v.split('\t').collect();
+                    if f.len() >= 2 {
+                        if let Ok(id) = f[0].trim().parse::<u32>() {
+                            if let Some(w) = l.widgets.iter_mut().find(|w| w.id == id) {
+                                w.photo_mins = f[1].trim().parse().map_or(0, |n: i64| n.clamp(0, 1440) as u16);
                             }
                         }
                     }
@@ -523,16 +542,130 @@ pub fn apply_retro(key: &str) -> std::io::Result<bool> {
     }
     let text: String = r.pairs().iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     std::fs::write(&path, text)?;
+    // the look is not applied until the desktop wears it too: sky and hill
+    apply_retro_wallpaper(r.key)?;
     crate::style::broadcast();
     Ok(true)
 }
 
-/// The retro template in force, read back from `retro.txt`; None when no
-/// template was applied (or the file names one that no longer exists).
+/// The retro template a key=value text names: the last `retro=` line wins
+/// (the line-editing writers append), an empty value is no template. Pure.
+pub fn retro_from_text(text: &str) -> Option<&'static Retro> {
+    let key = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("retro"))
+        .map(|(_, v)| v.trim())
+        .next_back()?;
+    retro_of(key)
+}
+
+/// The retro template in force. The Settings gallery writes the `retro-*`
+/// keys into personal.txt (one controlled set with every other template
+/// key), `apply_retro` keeps them in retro.txt; personal.txt wins, being
+/// the file a later non-retro template clears.
 pub fn active_retro() -> Option<&'static Retro> {
-    let text = std::fs::read_to_string(crate::style::data_file("retro.txt")?).ok()?;
-    let key = text.lines().find_map(|l| l.strip_prefix("retro="))?.trim().to_string();
-    retro_of(&key)
+    for name in ["personal.txt", "retro.txt"] {
+        if let Some(text) = crate::style::data_file(name).and_then(|p| std::fs::read_to_string(p).ok()) {
+            if text.lines().any(|l| l.trim_start().to_ascii_lowercase().starts_with("retro=")) {
+                return retro_from_text(&text);
+            }
+        }
+    }
+    None
+}
+
+fn mix_rrggbb(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 255) as f32, ((b >> s) & 255) as f32);
+        (x + (y - x) * t.clamp(0.0, 1.0)).round() as u32
+    };
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// One pixel of the template's wallpaper at (x, y) of a w×h canvas, as
+/// 0xRRGGBB: the sky gradient, a low sun disc with its halo, a far hill
+/// hazed toward the sky and the near hill in the template's own green (or
+/// dusk). Own drawing from the template's numbers, nothing traced. Pure, so
+/// the mock frame and the applied file are the same picture.
+pub fn retro_pixel(r: &Retro, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let (fx, fy) = (x as f32 / w, y as f32 / h);
+    // sky: top to bottom, easing so the horizon stays light
+    let mut c = mix_rrggbb(r.sky_top, r.sky_bottom, fy.powf(0.8));
+    // the sun: a disc right of centre, low, with a soft halo into the sky
+    let (sx, sy, sr) = (0.72, 0.57, 0.085);
+    let d = (((fx - sx) * (w / h)).powi(2) + (fy - sy).powi(2)).sqrt();
+    let sun = mix_rrggbb(r.sky_bottom, 0xFFF3D6, 0.75);
+    if d < sr {
+        c = sun;
+    } else if d < sr * 2.6 {
+        c = mix_rrggbb(c, sun, 0.35 * (1.0 - (d - sr) / (sr * 1.6)));
+    }
+    // two hills: the far one hazed halfway to the sky's foot, the near one
+    // full colour with a gentle top light; each crest is one smooth swell
+    let far = 0.68 + 0.07 * ((fx * 2.1 + 0.4) * std::f32::consts::TAU).sin();
+    let near = 0.80 + 0.06 * ((fx * 1.4 + 0.9) * std::f32::consts::TAU).sin() - 0.05 * fx;
+    if fy > far {
+        c = mix_rrggbb(mix_rrggbb(r.hill, r.sky_bottom, 0.35), 0xFFFFFF, 0.08);
+    }
+    if fy > near {
+        let depth = ((fy - near) / (1.0 - near).max(0.01)).clamp(0.0, 1.0);
+        c = mix_rrggbb(mix_rrggbb(r.hill, 0xFFFFFF, 0.14), mix_rrggbb(r.hill, 0x000000, 0.22), depth);
+    }
+    c
+}
+
+/// The template's wallpaper as a 24-bit BMP (bottom-up, the shape every
+/// wallpaper path here already reads). Pure.
+pub fn retro_wallpaper_bmp(r: &Retro, w: i32, h: i32) -> Vec<u8> {
+    let (w, h) = (w.clamp(16, 7680), h.clamp(16, 4320));
+    let row = ((w * 3 + 3) / 4 * 4) as usize;
+    let mut out = Vec::with_capacity(54 + row * h as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + row * h as usize) as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+    out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]); // compression..colours used: all zero
+    for y in (0..h).rev() {
+        let start = out.len();
+        for x in 0..w {
+            let c = retro_pixel(r, x, y, w, h);
+            out.extend_from_slice(&[c as u8, (c >> 8) as u8, (c >> 16) as u8]); // BGR
+        }
+        out.resize(start + row, 0);
+    }
+    out
+}
+
+/// Where a template's generated wallpaper lives: the user's own WinRust
+/// folder (the shared ProgramData folder is for look files, not pictures).
+pub fn retro_wallpaper_file(key: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("WinRust").join(format!("retro-{key}.bmp")))
+}
+
+/// Paints the template's sky/hill wallpaper and puts it on every display.
+/// `Ok(false)` is an unknown key: nothing was written or set. The picture is
+/// generated at 1920×1080 and set to Fill, so any display crops the same
+/// scene instead of stretching it.
+pub fn apply_retro_wallpaper(key: &str) -> std::io::Result<bool> {
+    let Some(r) = retro_of(key) else { return Ok(false) };
+    let path = retro_wallpaper_file(key).ok_or(std::io::ErrorKind::NotFound)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, retro_wallpaper_bmp(r, 1920, 1080))?;
+    crate::wallpaper::set_fit(crate::wallpaper::Fit::Fill);
+    if crate::wallpaper::set_for_monitor(None, &path) || crate::wallpaper::set_system(&path) {
+        Ok(true)
+    } else {
+        Err(std::io::ErrorKind::Other.into())
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +688,7 @@ mod tests {
         w.opacity = 60;
         w.shape = 3;
         w.accent = 0xE8793E;
+        w.photo_mins = 30;
         w.text = "tab\tand\nnewline \\ here".into();
         l.widgets.iter_mut().find(|w| w.id == c).unwrap().on = false;
         assert_eq!(Layout::parse(&l.text()), l);
@@ -599,6 +733,13 @@ mod tests {
         l.add(Kind::Lyrics);
         assert_eq!(l.timer_ms(true), 250);
         assert_eq!(l.timer_ms(false), 0);
+        // photo auto-change is off (0, no timer) until minutes are set
+        let mut photo = Free::new(3, Kind::Photo);
+        assert_eq!(photo.timer_ms(false), 0);
+        photo.photo_mins = 15;
+        assert_eq!(photo.timer_ms(false), 15 * 60_000);
+        photo.on = false;
+        assert_eq!(photo.timer_ms(false), 0);
     }
 
     #[test]
@@ -692,5 +833,35 @@ mod tests {
         assert_eq!(retro_of("teal").unwrap().style(), crate::style::Style::Win98);
         assert_eq!(retro_of("meadow").unwrap().style(), crate::style::Style::Normal);
         assert_eq!(retro_of("sunset").unwrap().style(), crate::style::Style::Normal);
+    }
+
+    #[test]
+    fn retro_key_reads_back_from_personal_text() {
+        assert_eq!(retro_from_text("retro=meadow\n").map(|r| r.key), Some("meadow"));
+        // the last line wins; clearing the key ends the look
+        assert_eq!(retro_from_text("retro=meadow\nretro=sunset\n").map(|r| r.key), Some("sunset"));
+        assert_eq!(retro_from_text("retro=meadow\nretro=\n"), None);
+        assert_eq!(retro_from_text("retro-sky-top=3E7CB1\n"), None); // a colour key is not the template
+        assert_eq!(retro_from_text(""), None);
+    }
+
+    #[test]
+    fn retro_wallpaper_is_sky_sun_and_hill() {
+        for r in &RETRO_TEMPLATES {
+            // the top row is the sky's head, the bottom row the near hill
+            assert_eq!(retro_pixel(r, 0, 0, 1920, 1080), r.sky_top, "{}", r.key);
+            let foot = retro_pixel(r, 960, 1079, 1920, 1080);
+            assert_ne!(foot, r.sky_bottom, "{}", r.key);
+            // the sun disc is lighter than the sky around it
+            let sun = retro_pixel(r, (0.72 * 1920.0) as i32, (0.57 * 1080.0) as i32, 1920, 1080);
+            let lum = |c: u32| (c >> 16 & 255) + (c >> 8 & 255) + (c & 255);
+            assert!(lum(sun) > lum(r.sky_bottom), "{}", r.key);
+            // a well-formed BMP of exactly the asked size
+            let bmp = retro_wallpaper_bmp(r, 320, 180);
+            assert_eq!(&bmp[..2], b"BM");
+            assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()) as usize, bmp.len());
+            assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 320);
+            assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), 180);
+        }
     }
 }

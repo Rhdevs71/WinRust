@@ -2808,7 +2808,7 @@ mod tests {
         // solid + theme is the identity, fully opaque
         assert_eq!(look(Prefs::default(), bg, line, accent, white, dim), (bg, line, accent, 255));
         let glass = look(Prefs { material: 1, ..Prefs::default() }, bg, line, accent, white, dim);
-        assert_eq!(glass.3, 184);
+        assert_eq!(glass.3, 168); // the shared glass token alpha (common::style::glass)
         let clear = look(Prefs { material: 3, ..Prefs::default() }, bg, line, accent, white, dim);
         assert!(clear.3 < glass.3, "clear is more see-through than glass");
         // a chosen colour replaces the accent and tints the pill; tinted tints harder than solid

@@ -81,6 +81,9 @@ pub(super) struct SearchHit {
 /// Search results, one per page a click would open (a sub-page hit opens its
 /// parent, so two hits landing on the same page collapse to the better one).
 pub(super) fn search_hits(query: &str, titles: &[String], history: &PageHistory) -> Vec<SearchHit> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
     let mut seen: Vec<usize> = Vec::new();
     let mut out = Vec::new();
     for hit in sn::search(query, 64) {

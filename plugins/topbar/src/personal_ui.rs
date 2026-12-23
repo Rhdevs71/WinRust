@@ -355,6 +355,7 @@ pub(super) unsafe fn tick(hwnd: HWND) {
     desk::sync_if_changed();
     crate::widgetfree_ui::sync_if_changed();
     crate::pet_roam::sync();
+    crate::morphbar::sync();
 }
 
 /// The 200 ms corner watch, running only while hot corners or the panic button are on.

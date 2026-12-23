@@ -30,6 +30,7 @@ mod widgetfree_ui; // free-form desktop widgets: any kind, anywhere, any tilt (w
 mod lyricwall; // karaoke lyrics card paint
 mod pet_roam; // roaming/dock pet, home corner, desktop weather
 mod dock_widgets; // countdown + habit pills and wallpaper glow beside the dock icons
+mod morphbar; // morphing widget bar: corner pill <-> full-width frosted tiles, profiles
 mod decl; // third-party declarative widgets (.wrwidget): text only, off by default
 mod emoji;
 mod hist;

@@ -396,6 +396,8 @@ It keeps the WinRust taskbar and tools while Windows owns desktop icons and menu
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
 
+Island behaviour was informed by Tepi by odlaver (MIT) as a behaviour reference only; no Tepi code or assets are included. City data comes from [GeoNames](https://www.geonames.org/), licensed CC BY 4.0.
+
 ---
 
 <p align="center">

@@ -5,6 +5,7 @@ rs-launcher.exe = plugins/rust-search/target/release/rs-launcher.exe
 Task manager.exe = target/release/rtaskmgr-win32.exe
 rs-du.exe = target/release/rs-du.exe
 topbar.exe = target/release/topbar.exe
+winrust-agent.exe = target/release/winrust-agent.exe
 reshell.exe = target/release/reshell.exe
 oxid-settings.exe = target/release/oxid-settings.exe
 rust-explorer.exe = target/release/rust-explorer.exe

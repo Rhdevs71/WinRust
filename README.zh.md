@@ -376,6 +376,8 @@ plugin-launcher autoupdate               (立刻检查一次更新：WinRust-upd
 
 可任选其一：[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。
 
+岛的行为仅以 odlaver 的 Tepi（MIT）作为行为参考；不包含 Tepi 的代码或素材。城市数据来自 [GeoNames](https://www.geonames.org/)，采用 CC BY 4.0 许可。
+
 ---
 
 <p align="center">

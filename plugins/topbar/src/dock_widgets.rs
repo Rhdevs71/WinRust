@@ -269,6 +269,139 @@ pub(crate) unsafe fn paint_dock_widgets(hwnd: HWND, primary: bool, dc: HDC, r: R
     let _ = CELEBRATE_UNTIL.get();
 }
 
+/// The same pills stacked on a vertical (left/right) bar: ring on top,
+/// name and value under it, just above the tray segment. `r` is the
+/// free length between the app buttons and the tray; when the stack
+/// does not fit it, nothing paints and the click rects clear, so the
+/// pills never cover a button. Glow follows the same three styles,
+/// turned with the bar (halo behind, edge line along the inner edge,
+/// pill tint). Clicks land in the same rects the horizontal pills use.
+pub(crate) unsafe fn paint_dock_widgets_vert(hwnd: HWND, dc: HDC, r: RECT, now: u64) {
+    let c = cfg();
+    let count = c.countdown().is_some() as usize + c.habit_name().is_some() as usize;
+    let rects = if c.display.shows_on(true) {
+        dw::vertical_pill_rects((r.left, r.top, r.right, r.bottom), count, sc(c.pill_size.vertical_height()), sc(6))
+    } else {
+        Vec::new()
+    };
+    if rects.is_empty() {
+        RECTS.with_borrow_mut(|v| v.retain(|(h, _)| *h != hwnd as isize));
+        return;
+    }
+    let tokens = i18n::style::glass_tokens();
+    let rad = sc(tokens.radius as i32).max(sc(8));
+    let (today, secs, hour) = today();
+    let glow = glow_color(&c, now);
+    let acc = glow.unwrap_or(pal().accent);
+    if let Some(col) = glow {
+        let strength = c.glow_intensity as f32 / 100.0;
+        match c.glow_style {
+            GlowStyle::Halo => {
+                for (grow, a) in [(sc(10), 26.0), (sc(6), 44.0), (sc(3), 70.0)] {
+                    disc(dc, (r.left + r.right) / 2, (rects[0].1 + rects[rects.len() - 1].3) / 2,
+                        (rects[rects.len() - 1].3 - rects[0].1) / 2 + grow, col, (a * strength) as u8);
+                }
+            }
+            GlowStyle::Edge => {
+                // along the edge facing the screen's middle
+                let left_bar = i18n::style::side() == i18n::style::Side::Left;
+                let x = if left_bar { r.right - sc(2) } else { r.left + sc(2) };
+                for (dx, alpha) in [(0, 200.0), (sc(2), 100.0), (sc(4), 50.0)] {
+                    let xx = if left_bar { x - dx } else { x + dx };
+                    seg(dc, xx, rects[0].1 + sc(4), xx, rects[rects.len() - 1].3 - sc(4), col, sc(2).max(1));
+                    let _ = alpha;
+                }
+            }
+            GlowStyle::Pill => {} // tinted pill fill below
+        }
+    }
+    let pill_bg = |base: u32| match (glow, c.glow_style) {
+        (Some(col), GlowStyle::Pill) => mix(base, col, 0.18 + 0.30 * (c.glow_intensity as f32 / 100.0)),
+        _ => base,
+    };
+    let [f_txt, f_small, _, f_bold] = bar_fonts();
+    let of = SelectObject(dc, f_small);
+    let mut out = [(0, 0, 0, 0); 2];
+    let mut slot = 0usize;
+    if let Some(cd) = c.countdown() {
+        let (x1, y1, x2, y2) = rects[slot];
+        slot += 1;
+        out[0] = (x1, y1, x2, y2);
+        let pr = RECT { left: x1, top: y1, right: x2, bottom: y2 };
+        fill(dc, pr, pill_bg(mix(pal().bg, pal().text, 0.07)), rad);
+        let cx = (x1 + x2) / 2;
+        let cy = y1 + sc(16);
+        let rr = sc(10);
+        arc(dc, cx, cy, rr, 0.0, 360.0, mix(pal().bg, pal().dim, 0.45), sc(3).max(2));
+        arc(dc, cx, cy, rr, -90.0, 360.0 * cd.progress(today), acc, sc(3).max(2));
+        let (days, hours) = cd.left(today, secs);
+        let reached = cd.reached(today);
+        if reached {
+            for k in 0..8 {
+                let ang = k as f32 * std::f32::consts::FRAC_PI_4 + (now as f32 / 600.0);
+                seg(dc, cx + (ang.cos() * sc(4) as f32) as i32, cy + (ang.sin() * sc(4) as f32) as i32,
+                    cx + (ang.cos() * sc(8) as f32) as i32, cy + (ang.sin() * sc(8) as f32) as i32, acc, sc(2).max(1));
+            }
+        }
+        let main = if reached {
+            t!("Сегодня!", "Today!", ja: "今日！", pt: "Hoje!", zh: "就是今天！", cs: "Dnes!", es: "¡Hoy!", de: "Heute!", fr: "Aujourd'hui !", tr: "Bugün!", tw: "就是今天！", ko: "오늘!").to_string()
+        } else if days == 0 {
+            tf!("{} ч", "{} h left", ja: "あと{}時間", pt: "faltam {} h", zh: "还剩{}小时", cs: "zbývá {} h", es: "quedan {} h", de: "noch {} Std.", fr: "plus que {} h", tr: "{} sa kaldı", tw: "還剩{}小時", ko: "{}시간 남음", hours)
+        } else {
+            tf!("{} дн.", "{} days left", ja: "あと{}日", pt: "faltam {} dias", zh: "还剩{}天", cs: "zbývá {} dní", es: "quedan {} días", de: "noch {} Tage", fr: "plus que {} jours", tr: "{} gün kaldı", tw: "還剩{}天", ko: "{}일 남음", days)
+        };
+        SelectObject(dc, f_txt);
+        text(dc, &cd.label, RECT { left: x1 + sc(2), top: y1 + sc(28), right: x2 - sc(2), bottom: y1 + sc(44) }, pal().text, DT_CENTER | DT_END_ELLIPSIS);
+        SelectObject(dc, f_small);
+        text(dc, &main, RECT { left: x1 + sc(2), top: y2 - sc(18), right: x2 - sc(2), bottom: y2 - sc(2) }, pal().dim, DT_CENTER | DT_END_ELLIPSIS);
+    }
+    if let Some(name) = c.habit_name() {
+        let (x1, y1, x2, y2) = rects[slot];
+        out[1] = (x1, y1, x2, y2);
+        let pr = RECT { left: x1, top: y1, right: x2, bottom: y2 };
+        fill(dc, pr, pill_bg(mix(pal().bg, pal().text, 0.07)), rad);
+        let all = habits(&c);
+        let h = all.get(c.habit_sel).cloned().unwrap_or(Habit { name: name.to_string(), done: Default::default() });
+        let done = h.checked_today(today);
+        let cx = (x1 + x2) / 2;
+        let cy = y1 + sc(16);
+        if done {
+            disc(dc, cx, cy, sc(10), acc, 255);
+            seg(dc, cx - sc(5), cy, cx - sc(1), cy + sc(4), pal().bg, sc(2).max(2));
+            seg(dc, cx - sc(1), cy + sc(4), cx + sc(6), cy - sc(4), pal().bg, sc(2).max(2));
+        } else {
+            arc(dc, cx, cy, sc(10), 0.0, 360.0, if h.due(today, hour) { acc } else { mix(pal().bg, pal().dim, 0.5) }, sc(2).max(2));
+        }
+        SelectObject(dc, f_txt);
+        text(dc, name, RECT { left: x1 + sc(2), top: y1 + sc(28), right: x2 - sc(2), bottom: y1 + sc(44) }, pal().text, DT_CENTER | DT_END_ELLIPSIS);
+        // week dots centred under the name; the streak is the last line
+        let week = h.week(today);
+        for (i, on) in week.iter().enumerate() {
+            let dx = cx - sc(27) + i as i32 * sc(9);
+            let dy = y2 - sc(24);
+            if *on {
+                disc(dc, dx, dy, sc(3), acc, 255);
+            } else {
+                arc(dc, dx, dy, sc(3), 0.0, 360.0, mix(pal().bg, pal().dim, 0.5), 1);
+            }
+        }
+        SelectObject(dc, f_bold);
+        let streak = h.streak(today);
+        if streak > 0 {
+            let s = tf!("{} дн.", "{} day streak", ja: "{}日連続", pt: "{} dias seguidos", zh: "连续{}天", cs: "{} dní v řadě", es: "{} días seguidos", de: "{} Tage am Stück", fr: "{} jours de suite", tr: "{} günlük seri", tw: "連續{}天", ko: "{}일 연속", streak);
+            text(dc, &s, RECT { left: x1 + sc(2), top: y2 - sc(17), right: x2 - sc(2), bottom: y2 - sc(1) }, acc, DT_CENTER | DT_END_ELLIPSIS);
+        } else if h.due(today, hour) {
+            let s = t!("Сегодня ещё нет", "Not yet today", ja: "今日はまだ", pt: "Ainda não hoje", zh: "今天还没", cs: "Dnes ještě ne", es: "Aún no hoy", de: "Heute noch nicht", fr: "Pas encore aujourd'hui", tr: "Bugün henüz yok", tw: "今天還沒", ko: "오늘은 아직");
+            text(dc, s, RECT { left: x1 + sc(2), top: y2 - sc(17), right: x2 - sc(2), bottom: y2 - sc(1) }, pal().dim, DT_CENTER | DT_END_ELLIPSIS);
+        }
+    }
+    SelectObject(dc, of);
+    RECTS.with_borrow_mut(|v| {
+        v.retain(|(h, _)| *h != hwnd as isize && *h != 0);
+        v.push((hwnd as isize, out));
+    });
+}
+
 fn rects_for(hwnd: HWND) -> [(i32, i32, i32, i32); 2] {
     RECTS.with_borrow(|v| v.iter().find(|(h, _)| *h == hwnd as isize).map(|(_, r)| *r).unwrap_or([(0, 0, 0, 0); 2]))
 }
@@ -292,7 +425,13 @@ pub(crate) fn dock_widgets_click_at(hwnd: HWND, x: i32, y: i32, right: bool) -> 
         open_settings();
         return true;
     }
-    if kind == 2 && x < rects[1].0 + sc(34) {
+    // the ring: left end of a horizontal pill, top of a vertical one
+    let ring = if rects[1].3 - rects[1].1 > rects[1].2 - rects[1].0 {
+        y < rects[1].1 + sc(30)
+    } else {
+        x < rects[1].0 + sc(34)
+    };
+    if kind == 2 && ring {
         // the ring: quick check-in without opening anything
         let c = cfg();
         let mut all = habits(&c);
@@ -333,10 +472,21 @@ unsafe fn toggle_popup(bar: HWND, pill: (i32, i32, i32, i32), kind: u8) {
     let mon = crate::appmenu::monitors().into_iter()
         .find(|m| origin.x >= m[0] && origin.x < m[2] && origin.y >= m[1] && origin.y < m[3])
         .unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]);
-    let x = (origin.x + (pill.2 - pill.0) / 2 - w / 2).clamp(mon[0] + sc(6), (mon[2] - w - sc(6)).max(mon[0]));
-    // above a bottom bar, below a top bar
-    let y = if at_top() { origin.y + (pill.3 - pill.1) + sc(8) } else { origin.y - hh - sc(8) }
-        .clamp(mon[1] + sc(6), (mon[3] - hh - sc(6)).max(mon[1]));
+    // beside a vertical bar (inward from its edge), above a bottom bar,
+    // below a top bar; always clamped onto the pill's own monitor
+    let (x, y) = if vert() {
+        let x = if i18n::style::side() == i18n::style::Side::Left {
+            origin.x + (pill.2 - pill.0) + sc(8)
+        } else {
+            origin.x - w - sc(8)
+        };
+        (x.clamp(mon[0] + sc(6), (mon[2] - w - sc(6)).max(mon[0])),
+         (origin.y + (pill.3 - pill.1) / 2 - hh / 2).clamp(mon[1] + sc(6), (mon[3] - hh - sc(6)).max(mon[1])))
+    } else {
+        ((origin.x + (pill.2 - pill.0) / 2 - w / 2).clamp(mon[0] + sc(6), (mon[2] - w - sc(6)).max(mon[0])),
+         (if at_top() { origin.y + (pill.3 - pill.1) + sc(8) } else { origin.y - hh - sc(8) })
+            .clamp(mon[1] + sc(6), (mon[3] - hh - sc(6)).max(mon[1])))
+    };
     static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !REGISTERED.swap(true, Relaxed) {
         let class = wide(POPUP_CLASS);

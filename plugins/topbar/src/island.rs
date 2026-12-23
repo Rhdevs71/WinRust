@@ -26,7 +26,7 @@
 //!
 //! With the tab frame on (`island-tabs`, default on; `island-tab-order` picks and orders the tabs) the open
 //! island is the frame at the bottom of this file: Music, Prayer (offline, Kemenag criteria), Today
-//! (holidays, Hijriah, agenda, tasks, weather), Timer/Pomodoro/stopwatch, Tools (file shelf, clipboard,
+//! (holidays, Hijriah, agenda, tasks, weather), Timer/Pomodoro/stopwatch, Tools (screen recorder, file shelf, clipboard,
 //! send-to-phone over the LAN with a QR link, backup, update), Control and System. The pure rules live in
 //! `winrust_common::island_tabs`; a tab left out of the order runs nothing, and `island-tabs=0` restores
 //! the open island exactly as described above. Per-app exceptions (`island-tab-exceptions`) make the
@@ -73,23 +73,6 @@ const NOTCH_EXTRA: f32 = 4.0; // a notch is a little taller: its top half sits u
 const NUB_ALPHA: f32 = 0.5;
 const FACE_W: f32 = 20.0; // extra compact width the expression face takes at the left
 
-const G_NOTE: &str = "\u{EC4F}";
-const G_BELL: &str = "\u{EA8F}";
-const G_KEYS: &str = "\u{E765}";
-const G_SUN: &str = "\u{E706}";
-const G_MUTE: &str = "\u{E74F}";
-const G_OUTPUT: &str = "\u{E7F5}";
-const G_TIMER: &str = "\u{E916}";
-const G_DOWN: &str = "\u{E896}"; // Downloads, as the explorer's own nav uses it
-const G_UP: &str = "\u{E898}";
-const G_SYS: &str = "\u{E946}";
-const G_COPY: &str = "\u{E8C8}"; // the explorer's own Copy menu glyph
-const G_MOVE: &str = "\u{E8C6}"; // its Cut glyph: the files are on their way
-const G_PACK: &str = "\u{E8B7}"; // its pack-into-ZIP glyph
-const G_EXTRACT: &str = "\u{E896}"; // its extract glyph (out of the archive, down to the folder)
-const G_DELETE: &str = "\u{E74D}";
-const G_BACKUP: &str = "\u{E895}"; // the explorer nav's auto-backup glyph
-const G_UPDATE: &str = "\u{E777}"; // the power menu's restart glyph: the update waits for one
 const STRIP_MAX: usize = 7; // activity rows under the open island; the lowest priority ones drop first
 
 /// The `island_*` personalisation fields, clamped to their contract ranges. Defaults are the
@@ -201,6 +184,7 @@ pub(crate) enum ActKind {
     Upload,
     Download,
     LocalDownload,
+    Record,
     Timer,
     Backup,
     Music,
@@ -216,7 +200,7 @@ impl ActKind {
     fn rank(self) -> u8 {
         match self {
             ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete
-            | ActKind::Upload | ActKind::Download | ActKind::LocalDownload => 0,
+            | ActKind::Upload | ActKind::Download | ActKind::LocalDownload | ActKind::Record => 0,
             ActKind::Timer => 1,
             ActKind::Backup => 2,
             ActKind::Music => 3,
@@ -225,21 +209,23 @@ impl ActKind {
             ActKind::System => 6,
         }
     }
-    fn glyph(self) -> &'static str {
+    /// Its drawn icon (vecicon): one shape per kind, never a font glyph.
+    fn icon(self) -> VecIcon {
         match self {
-            ActKind::Copy => G_COPY,
-            ActKind::Move => G_MOVE,
-            ActKind::Pack => G_PACK,
-            ActKind::Extract => G_EXTRACT,
-            ActKind::Delete => G_DELETE,
-            ActKind::Upload => G_UP,
-            ActKind::Download | ActKind::LocalDownload => G_DOWN,
-            ActKind::Timer => G_TIMER,
-            ActKind::Backup => G_BACKUP,
-            ActKind::Music => G_NOTE,
-            ActKind::Note => G_BELL,
-            ActKind::Update => G_UPDATE,
-            ActKind::System => G_SYS,
+            ActKind::Copy => VecIcon::Copy,
+            ActKind::Move => VecIcon::Cut,
+            ActKind::Pack => VecIcon::Pack,
+            ActKind::Extract => VecIcon::Extract,
+            ActKind::Delete => VecIcon::Trash,
+            ActKind::Upload => VecIcon::Up,
+            ActKind::Download | ActKind::LocalDownload => VecIcon::Down,
+            ActKind::Record => VecIcon::Record,
+            ActKind::Timer => VecIcon::Timer,
+            ActKind::Backup => VecIcon::Backup,
+            ActKind::Music => VecIcon::Note,
+            ActKind::Note => VecIcon::Bell,
+            ActKind::Update => VecIcon::Update,
+            ActKind::System => VecIcon::Gauge,
         }
     }
     /// Work in progress (and the timer, which the user asked for) holds the pill even over a maximized
@@ -251,7 +237,9 @@ impl ActKind {
     /// The source is doing something whose percent may not be known yet (scanning a tree, unpacking
     /// a 7z, a partial download): the pill and the row show a moving segment instead of a filled bar.
     fn loading(self) -> bool {
-        self.rank() == 0 || self == ActKind::Backup
+        // a recording's length is not a percent either, but its clock is the
+        // detail line; a moving segment would say "unknown", which is wrong
+        (self.rank() == 0 && self != ActKind::Record) || self == ActKind::Backup
     }
     /// A file job of the explorer: its row opens the job's own progress dialog.
     fn file_job(self) -> bool {
@@ -280,6 +268,9 @@ impl ActKind {
             ActKind::Music => p.show_music,
             ActKind::Note => p.show_notes,
             ActKind::Update | ActKind::System => p.show_system,
+            // the user started it and must always be able to see it running:
+            // no show switch hides a recording indicator
+            ActKind::Record => true,
         }
     }
 }
@@ -308,7 +299,7 @@ pub(crate) fn choose_activity_preset(cands: &[Activity], preset: u8) -> Option<&
 
 /// A change the island shows for a moment: an icon with a level (0..100) or, when the level is -1, a line of text.
 struct Hud {
-    glyph: &'static str,
+    icon: VecIcon,
     text: String,
     level: i32,
     until: u64,
@@ -382,8 +373,8 @@ static POLLING: AtomicBool = AtomicBool::new(false);
 static HWND_ISL: AtomicIsize = AtomicIsize::new(0); // for the media events' threads and the keyboard hook
 
 impl State {
-    fn flash(&mut self, glyph: &'static str, text: String, level: i32, ms: u64) {
-        self.hud = Some(Hud { glyph, text, level, until: now() + ms });
+    fn flash(&mut self, icon: VecIcon, text: String, level: i32, ms: u64) {
+        self.hud = Some(Hud { icon, text, level, until: now() + ms });
         self.dirty = true;
     }
 }
@@ -634,6 +625,7 @@ fn kind_text(kind: ActKind) -> &'static str {
         ActKind::Backup => t!("Автокопия папок", "Auto backup", ja: "自動バックアップ", pt: "Cópia automática", zh: "自动备份", cs: "Automatická záloha", es: "Copia automática", de: "Automatische Sicherung", fr: "Sauvegarde automatique", tr: "Otomatik yedek", tw: "自動備份", ko: "자동 백업"),
         ActKind::Timer => timer_text(),
         ActKind::Update => t!("Обновление готово", "Update ready", ja: "更新の準備ができました", pt: "Atualização pronta", zh: "更新已就绪", cs: "Aktualizace je připravená", es: "Actualización lista", de: "Update bereit", fr: "Mise à jour prête", tr: "Güncelleme hazır", tw: "更新已就緒", ko: "업데이트 준비됨"),
+        ActKind::Record => t!("Запись экрана", "Screen recording", ja: "画面録画", pt: "Gravação de tela", zh: "屏幕录制", cs: "Nahrávání obrazovky", es: "Grabación de pantalla", de: "Bildschirmaufnahme", fr: "Enregistrement d'écran", tr: "Ekran kaydı", tw: "螢幕錄製", ko: "화면 녹화"),
         ActKind::Music | ActKind::Note | ActKind::System => "",
     }
 }
@@ -654,6 +646,7 @@ fn strip_label(a: &Activity) -> String {
         ActKind::Timer => t!("+5 мин", "+5 min", ja: "+5 分", pt: "+5 min", zh: "+5 分钟", cs: "+5 min", es: "+5 min", de: "+5 Min.", fr: "+5 min", tr: "+5 dk", tw: "+5 分鐘", ko: "+5분").to_string(),
         ActKind::System => t!("Быстрые настройки", "Quick settings", ja: "クイック設定", pt: "Configurações rápidas", zh: "快速设置", cs: "Rychlá nastavení", es: "Configuración rápida", de: "Schnelleinstellungen", fr: "Paramètres rapides", tr: "Hızlı ayarlar", tw: "快速設定", ko: "빠른 설정").to_string(),
         ActKind::Music => a.title.clone(),
+        ActKind::Record => t!("Остановить запись", "Stop recording", ja: "録画を停止", pt: "Parar a gravação", zh: "停止录制", cs: "Zastavit nahrávání", es: "Detener la grabación", de: "Aufnahme stoppen", fr: "Arrêter l'enregistrement", tr: "Kaydı durdur", tw: "停止錄製", ko: "녹화 중지").to_string(),
     }
 }
 
@@ -881,6 +874,13 @@ fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs
         pct: (m.len > 0).then(|| (pos_now(m) * 100 / m.len).clamp(0, 100) as u32),
     });
     let note = s.note.as_ref().map(|(text, _)| Activity { kind: ActKind::Note, title: text.clone(), detail: String::new(), pct: None });
+    let rec = crate::record::status();
+    let recording = rec.recording.then(|| Activity {
+        kind: ActKind::Record,
+        title: format!("REC {}", winrust_common::record::fmt_elapsed(t.saturating_sub(rec.started_tick))),
+        detail: format!("{}x{}", rec.width, rec.height),
+        pct: None,
+    });
     let note_fresh = s.note.as_ref().is_some_and(|(_, at)| t.saturating_sub(*at) <= NOTE_FRESH_MS);
     let (system, warn) = system_activity(s.ram);
     let update = s.update.then(|| Activity {
@@ -895,6 +895,7 @@ fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs
     cands.extend(s.filejob.iter().cloned());
     cands.extend(s.cloud.iter().cloned());
     cands.extend(s.download.iter().cloned());
+    cands.extend(recording.iter().cloned());
     cands.extend(timer.iter().cloned());
     cands.extend(music);
     if note_fresh {
@@ -910,6 +911,7 @@ fn build_activities(s: &State, m: Option<&crate::quick::Media>, t: u64, p: Prefs
     strip.extend(s.filejob.iter().cloned());
     strip.extend(s.cloud.iter().cloned());
     strip.extend(s.download.iter().cloned());
+    strip.extend(recording);
     strip.extend(timer);
     strip.extend(note);
     strip.extend(update);
@@ -1048,13 +1050,13 @@ unsafe fn covered() -> bool {
 
 /// A line the island shows for a few seconds. Does nothing while the island, or its showing of changes, is off,
 /// and on any thread but the bar's.
-fn announce(glyph: &'static str, text: &str, ms: u64) {
+fn announce(icon: VecIcon, text: &str, ms: u64) {
     if !hud_on() {
         return;
     }
     let h = ST.with_borrow_mut(|s| {
         if !s.hwnd.is_null() {
-            s.flash(glyph, text.to_string(), -1, ms);
+            s.flash(icon, text.to_string(), -1, ms);
         }
         s.hwnd
     });
@@ -1077,7 +1079,7 @@ fn keep_note(line: &str) {
 /// A reminder fell due.
 pub(crate) fn remind(text: &str) {
     keep_note(text);
-    announce(G_BELL, text, 6000);
+    announce(VecIcon::Bell, text, 6000);
 }
 
 /// A notification came in (the bar shows them itself when Explorer is not there to).
@@ -1102,7 +1104,7 @@ pub(crate) fn note(app: &str, text: &str) {
             return; // in a call: the strip has it, the pill stays quiet
         }
     }
-    announce(G_BELL, &line, 4000);
+    announce(VecIcon::Bell, &line, 4000);
 }
 
 /// From the keyboard hook's thread: a volume key (0) or Caps Lock (1) went down.
@@ -1110,15 +1112,6 @@ pub(crate) fn keys(kind: usize) {
     let h = HWND_ISL.load(Relaxed) as HWND;
     if !h.is_null() {
         unsafe { PostMessageW(h, WM_KEYS, kind, 0) };
-    }
-}
-
-fn vol_glyph(pct: i32) -> &'static str {
-    match pct {
-        0 => "\u{E992}",
-        1..=33 => "\u{E993}",
-        34..=66 => "\u{E994}",
-        _ => "\u{E995}",
     }
 }
 
@@ -1130,7 +1123,7 @@ unsafe fn watch(t: u64) {
         let rang = s.timer_end != 0 && t >= s.timer_end;
         if rang {
             s.timer_end = 0;
-            s.flash(G_TIMER, t!("Таймер закончился", "Timer finished", ja: "タイマー終了", pt: "Temporizador concluído", zh: "计时结束", cs: "Časovač skončil", es: "Temporizador terminado", de: "Timer beendet", fr: "Minuteur terminé", tr: "Zamanlayıcı bitti", tw: "計時結束", ko: "타이머 종료").to_string(), -1, 6000);
+            s.flash(VecIcon::Timer, t!("Таймер закончился", "Timer finished", ja: "タイマー終了", pt: "Temporizador concluído", zh: "计时结束", cs: "Časovač skončil", es: "Temporizador terminado", de: "Timer beendet", fr: "Minuteur terminé", tr: "Zamanlayıcı bitti", tw: "計時結束", ko: "타이머 종료").to_string(), -1, 6000);
         }
         rang
     });
@@ -1151,19 +1144,23 @@ unsafe fn watch(t: u64) {
     let name = OUTPUT_NAME.with_borrow(Clone::clone);
     let (pct, ac) = BAT.get();
     let bright = ST.with_borrow(|s| !s.no_lcd && t.saturating_sub(s.last_bright) >= 500).then(crate::fly::brightness_fast);
+    let hud = hud_mode();
+    let explorer_up = EXPLORER_UP.load(Relaxed);
     ST.with_borrow_mut(|s| {
         let open = s.hover || s.pinned; // an open island shows these in its own buttons
         if let Some(v) = vol {
             if s.out != name {
                 if !s.out.is_empty() && !name.is_empty() && !open {
-                    s.flash(G_OUTPUT, name.clone(), -1, 2400);
+                    s.flash(VecIcon::Output, name.clone(), -1, 2400);
                 }
                 s.out = name;
-            } else if s.vol.is_some_and(|old| old != v) && !open {
+            } else if s.vol.is_some_and(|old| old != v) && !open
+                && winrust_common::hud::own_flash(hud, winrust_common::hud::HudKind::Volume, explorer_up, s.burst != 0 && t <= s.burst + 1500)
+            {
                 if v.1 {
-                    s.flash(G_MUTE, t!("Без звука", "Muted", ja: "ミュート中", pt: "Sem som", zh: "已静音", cs: "Ztlumeno", es: "Silenciado", de: "Stumm", fr: "Muet", tr: "Sessizde", tw: "已靜音", ko: "음소거됨").to_string(), -1, 1600);
+                    s.flash(VecIcon::SpeakerMute, t!("Без звука", "Muted", ja: "ミュート中", pt: "Sem som", zh: "已静音", cs: "Ztlumeno", es: "Silenciado", de: "Stumm", fr: "Muet", tr: "Sessizde", tw: "已靜音", ko: "음소거됨").to_string(), -1, 1600);
                 } else {
-                    s.flash(vol_glyph(v.0), String::new(), v.0, 1600);
+                    s.flash(speaker_icon(v.0, false), String::new(), v.0, 1600);
                 }
             }
             s.vol = Some(v);
@@ -1171,7 +1168,7 @@ unsafe fn watch(t: u64) {
         let plugged = pct >= 0 && s.ac.is_some_and(|a| a != ac);
         if plugged && !open {
             let what = if ac { t!("Заряжается", "Charging", ja: "充電中", pt: "Carregando", zh: "充电中", cs: "Nabíjí se", es: "Cargando", de: "Wird geladen", fr: "En charge", tr: "Şarj oluyor", tw: "充電中", ko: "충전 중") } else { t!("От батареи", "On battery", ja: "バッテリー駆動", pt: "Na bateria", zh: "使用电池", cs: "Na baterii", es: "Con batería", de: "Akku", fr: "Sur batterie", tr: "Pilde", tw: "使用電池", ko: "배터리 사용 중") };
-            s.flash(if ac { "\u{E83E}" } else { "\u{E83F}" }, format!("{what} {pct}%"), -1, 2400);
+            s.flash(if ac { VecIcon::BatteryCharge } else { VecIcon::Battery }, format!("{what} {pct}%"), -1, 2400);
         }
         if pct >= 0 {
             s.ac = Some(ac);
@@ -1181,8 +1178,10 @@ unsafe fn watch(t: u64) {
             match b {
                 // the panel has one brightness on the charger and one on the battery: plugging in is not a change of it
                 Some(b) => {
-                    if s.bright.is_some_and(|old| old != b) && !open && !plugged {
-                        s.flash(G_SUN, String::new(), b, 1600);
+                    if s.bright.is_some_and(|old| old != b) && !open && !plugged
+                        && winrust_common::hud::own_flash(hud, winrust_common::hud::HudKind::Brightness, explorer_up, false)
+                    {
+                        s.flash(VecIcon::Sun, String::new(), b, 1600);
                     }
                     s.bright = Some(b);
                 }
@@ -1207,7 +1206,7 @@ unsafe fn step(fs: bool) -> bool {
         // a new track is named for a moment
         let title = m.as_ref().map(|m| m.title.clone()).unwrap_or_default();
         if !title.is_empty() && title != s.track && !s.track.is_empty() && show && s.prefs.show_music && !(s.hover || s.pinned) {
-            s.flash(G_NOTE, title.clone(), -1, 2600);
+            s.flash(VecIcon::Note, title.clone(), -1, 2600);
         }
         s.track = title;
         if s.hud.as_ref().is_some_and(|h| t >= h.until) {
@@ -1364,7 +1363,7 @@ fn face_for(kind: Option<ActKind>, playing: bool) -> Face {
     match kind {
         Some(ActKind::Music) => Face::Happy,
         Some(ActKind::Copy | ActKind::Move | ActKind::Pack | ActKind::Extract | ActKind::Delete
-            | ActKind::Upload | ActKind::Download | ActKind::LocalDownload | ActKind::Timer | ActKind::Backup) => Face::Focus,
+            | ActKind::Upload | ActKind::Download | ActKind::LocalDownload | ActKind::Record | ActKind::Timer | ActKind::Backup) => Face::Focus,
         Some(ActKind::Note | ActKind::Update | ActKind::System) => Face::Alert,
         None if playing => Face::Happy,
         None => Face::Calm,
@@ -1454,210 +1453,10 @@ unsafe fn draw_face(dc: HDC, cx: i32, cy: i32, r: i32, face: Face, ink: u32, acc
     GdipDeleteGraphics(g);
 }
 
-/// The island's own vector icons for the tab frame and the music controls:
-/// drawn shapes at one stroke weight, never the icon font (whose glyphs
-/// change with the icon setting and sit on their own baseline) and never
-/// emoji. The HUD / live-activity glyphs keep the font: they are the
-/// system's own symbols, shared with the explorer's menus.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum VecIcon {
-    Note,
-    Sun,
-    Calendar,
-    Clock,
-    Wrench,
-    Sliders,
-    Chip,
-    Play,
-    Pause,
-    Prev,
-    Next,
-    Speaker,
-    SpeakerMute,
-    Output,
-    Camera,
-}
-
-/// One stroke weight for every vector icon at a given size. Pure.
-fn icon_stroke(size: f32) -> f32 {
-    (size * 0.11).clamp(1.3, 2.6)
-}
-
-/// Draws `icon` centred on (cx, cy) in a `size` px box, in `ink`.
-/// Coordinates below are in box units (-0.5..0.5), so every icon shares
-/// the same optical size and stroke whatever the island's scale is.
-unsafe fn draw_vec_icon(dc: HDC, icon: VecIcon, cx: i32, cy: i32, size: i32, ink: u32) {
-    let (cx, cy, u) = (cx as f32, cy as f32, size.max(8) as f32);
-    let argb = 0xFF00_0000 | (ink & 255) << 16 | (ink & 0xFF00) | (ink >> 16 & 255);
-    let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
-        // no GDI+: a small filled diamond still marks the spot
-        let d = (u * 0.36) as i32;
-        round_fill(dc, RECT { left: cx as i32 - d / 2, top: cy as i32 - d / 2, right: cx as i32 - d / 2 + d, bottom: cy as i32 - d / 2 + d }, ink, d as f32);
-        return;
-    }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-    let mut pen: *mut GpPen = null_mut();
-    GdipCreatePen1(argb, icon_stroke(u), UnitPixel, &mut pen);
-    let mut br: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(argb, &mut br);
-    if !pen.is_null() {
-        GdipSetPenStartCap(pen, LineCapRound);
-        GdipSetPenEndCap(pen, LineCapRound);
-        windows_sys::Win32::Graphics::GdiPlus::GdipSetPenLineJoin(pen, windows_sys::Win32::Graphics::GdiPlus::LineJoinRound);
-    }
-    // box units -> window px
-    let x = |v: f32| cx + v * u;
-    let y = |v: f32| cy + v * u;
-    let line = |g: *mut GpGraphics, pen: *mut GpPen, x1: f32, y1: f32, x2: f32, y2: f32| {
-        if !pen.is_null() {
-            GdipDrawLine(g, pen, x(x1), y(y1), x(x2), y(y2));
-        }
-    };
-    let ring = |g: *mut GpGraphics, pen: *mut GpPen, ccx: f32, ccy: f32, rx: f32, ry: f32| {
-        if !pen.is_null() {
-            windows_sys::Win32::Graphics::GdiPlus::GdipDrawEllipse(g, pen, x(ccx - rx), y(ccy - ry), rx * 2.0 * u, ry * 2.0 * u);
-        }
-    };
-    let disc = |g: *mut GpGraphics, br: *mut GpSolidFill, ccx: f32, ccy: f32, rx: f32, ry: f32| {
-        if !br.is_null() {
-            GdipFillEllipse(g, br as *mut GpBrush, x(ccx - rx), y(ccy - ry), rx * 2.0 * u, ry * 2.0 * u);
-        }
-    };
-    let rect = |g: *mut GpGraphics, pen: *mut GpPen, x1: f32, y1: f32, x2: f32, y2: f32| {
-        if !pen.is_null() {
-            windows_sys::Win32::Graphics::GdiPlus::GdipDrawRectangle(g, pen, x(x1), y(y1), (x2 - x1) * u, (y2 - y1) * u);
-        }
-    };
-    let fill_rect = |g: *mut GpGraphics, br: *mut GpSolidFill, x1: f32, y1: f32, x2: f32, y2: f32| {
-        if !br.is_null() {
-            windows_sys::Win32::Graphics::GdiPlus::GdipFillRectangle(g, br as *mut GpBrush, x(x1), y(y1), (x2 - x1) * u, (y2 - y1) * u);
-        }
-    };
-    let tri = |g: *mut GpGraphics, br: *mut GpSolidFill, pts: [(f32, f32); 3]| {
-        if !br.is_null() {
-            let p = [
-                windows_sys::Win32::Graphics::GdiPlus::PointF { X: x(pts[0].0), Y: y(pts[0].1) },
-                windows_sys::Win32::Graphics::GdiPlus::PointF { X: x(pts[1].0), Y: y(pts[1].1) },
-                windows_sys::Win32::Graphics::GdiPlus::PointF { X: x(pts[2].0), Y: y(pts[2].1) },
-            ];
-            windows_sys::Win32::Graphics::GdiPlus::GdipFillPolygon(g, br as *mut GpBrush, p.as_ptr(), 3, FillModeAlternate);
-        }
-    };
-    let arc = |g: *mut GpGraphics, pen: *mut GpPen, ccx: f32, ccy: f32, r: f32, from: f32, sweep: f32| {
-        if !pen.is_null() {
-            GdipDrawArc(g, pen, x(ccx - r), y(ccy - r), r * 2.0 * u, r * 2.0 * u, from, sweep);
-        }
-    };
-    match icon {
-        VecIcon::Note => {
-            disc(g, br, -0.10, 0.30, 0.19, 0.14);
-            line(g, pen, 0.08, 0.30, 0.08, -0.36);
-            line(g, pen, 0.08, -0.36, 0.34, -0.26);
-            line(g, pen, 0.34, -0.26, 0.34, -0.08);
-        }
-        VecIcon::Sun => {
-            ring(g, pen, 0.0, 0.0, 0.20, 0.20);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                line(g, pen, a.cos() * 0.30, a.sin() * 0.30, a.cos() * 0.42, a.sin() * 0.42);
-            }
-        }
-        VecIcon::Calendar => {
-            rect(g, pen, -0.36, -0.28, 0.36, 0.38);
-            line(g, pen, -0.36, -0.08, 0.36, -0.08);
-            line(g, pen, -0.18, -0.42, -0.18, -0.28);
-            line(g, pen, 0.18, -0.42, 0.18, -0.28);
-            for dx in [-0.16, 0.02] {
-                for dy in [0.08, 0.24] {
-                    disc(g, br, dx, dy, 0.045, 0.045);
-                }
-            }
-        }
-        VecIcon::Clock => {
-            ring(g, pen, 0.0, 0.04, 0.36, 0.36);
-            line(g, pen, 0.0, 0.04, 0.0, -0.18);
-            line(g, pen, 0.0, 0.04, 0.16, 0.12);
-            line(g, pen, -0.10, -0.42, 0.10, -0.42);
-        }
-        VecIcon::Wrench => {
-            // open jaw at the top right, handle down to the bottom left
-            arc(g, pen, 0.16, -0.16, 0.23, -38.0, 276.0);
-            line(g, pen, 0.02, -0.02, -0.32, 0.36);
-            line(g, pen, 0.16, -0.16, 0.38, -0.38);
-        }
-        VecIcon::Sliders => {
-            for (dy, kx) in [(-0.26, -0.12), (0.0, 0.16), (0.26, -0.02)] {
-                line(g, pen, -0.38, dy, 0.38, dy);
-                disc(g, br, kx, dy, 0.09, 0.09);
-            }
-        }
-        VecIcon::Chip => {
-            rect(g, pen, -0.28, -0.28, 0.28, 0.28);
-            rect(g, pen, -0.12, -0.12, 0.12, 0.12);
-            for t in [-0.16, 0.0, 0.16] {
-                line(g, pen, t, -0.42, t, -0.28);
-                line(g, pen, t, 0.28, t, 0.42);
-                line(g, pen, -0.42, t, -0.28, t);
-                line(g, pen, 0.28, t, 0.42, t);
-            }
-        }
-        VecIcon::Play => tri(g, br, [(-0.20, -0.32), (-0.20, 0.32), (0.36, 0.0)]),
-        VecIcon::Pause => {
-            fill_rect(g, br, -0.28, -0.32, -0.08, 0.32);
-            fill_rect(g, br, 0.08, -0.32, 0.28, 0.32);
-        }
-        VecIcon::Prev => {
-            fill_rect(g, br, -0.38, -0.30, -0.26, 0.30);
-            tri(g, br, [(0.36, -0.32), (0.36, 0.32), (-0.14, 0.0)]);
-        }
-        VecIcon::Next => {
-            fill_rect(g, br, 0.26, -0.30, 0.38, 0.30);
-            tri(g, br, [(-0.36, -0.32), (-0.36, 0.32), (0.14, 0.0)]);
-        }
-        VecIcon::Speaker | VecIcon::SpeakerMute | VecIcon::Output => {
-            fill_rect(g, br, -0.40, -0.12, -0.22, 0.12);
-            tri(g, br, [(-0.22, -0.12), (-0.22, 0.12), (0.02, 0.34)]);
-            tri(g, br, [(-0.22, -0.12), (0.02, -0.34), (0.02, 0.34)]);
-            match icon {
-                VecIcon::Speaker => {
-                    arc(g, pen, 0.02, 0.0, 0.20, -55.0, 110.0);
-                    arc(g, pen, 0.02, 0.0, 0.34, -55.0, 110.0);
-                }
-                VecIcon::SpeakerMute => {
-                    line(g, pen, 0.14, -0.16, 0.38, 0.16);
-                    line(g, pen, 0.38, -0.16, 0.14, 0.16);
-                }
-                _ => {
-                    // Output: the next device, a chevron past the speaker
-                    line(g, pen, 0.16, -0.18, 0.34, 0.0);
-                    line(g, pen, 0.34, 0.0, 0.16, 0.18);
-                }
-            }
-        }
-        VecIcon::Camera => {
-            rect(g, pen, -0.40, -0.22, 0.40, 0.34);
-            line(g, pen, -0.14, -0.22, -0.08, -0.36);
-            line(g, pen, -0.08, -0.36, 0.14, -0.36);
-            line(g, pen, 0.14, -0.36, 0.20, -0.22);
-            ring(g, pen, 0.0, 0.06, 0.16, 0.16);
-            disc(g, br, 0.28, -0.10, 0.04, 0.04);
-        }
-    }
-    if !pen.is_null() {
-        GdipDeletePen(pen);
-    }
-    if !br.is_null() {
-        GdipDeleteBrush(br as *mut GpBrush);
-    }
-    GdipDeleteGraphics(g);
-}
-
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
 unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let (lw, lh, alpha, phase, hot, timer_end) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end));
-    let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.glyph, h.text.clone(), h.level)));
+    let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.icon, h.text.clone(), h.level)));
     let (top_act, strip) = ST.with_borrow(|s| (s.top.clone(), s.strip.clone()));
     let pr = prefs();
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
@@ -1752,7 +1551,9 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 // top row: a tile in the accent's tint, title over artist, the equalizer while it plays
                 let art = RECT { left: sc(14), top: y(12), right: sc(50), bottom: y(48) };
                 round_fill(dc, art, mix(bg, accent, 0.28), sc(18) as f32);
-                draw_vec_icon(dc, VecIcon::Note, (art.left + art.right) / 2, (art.top + art.bottom) / 2, sc(20), accent);
+                if !m.cover.as_ref().is_some_and(|c| crate::quick::draw_cover(dc, c, art, sc(9))) {
+                    draw_vec_icon(dc, VecIcon::Note, (art.left + art.right) / 2, (art.top + art.bottom) / 2, sc(20), accent);
+                }
                 let right = w - sc(if m.playing { 44 } else { 16 }) - if pr.expr { sc(26) } else { 0 };
                 SelectObject(dc, fonts.title);
                 let title = if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名", cs: "Bez názvu", ko: "제목 없음") } else { &m.title };
@@ -1795,7 +1596,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                         text(dc, &line2, RECT { left: sc(17), top: cy - sc(10), right, bottom: cy + sc(10) }, if date_hot { white } else { dim }, DT_LEFT);
                         if pct >= 0 {
                             let bat_c = if ac { i18n::style::GOOD } else if pct <= 15 { i18n::style::BAD } else { dim };
-                            battery(dc, RECT { left: w - sc(100), top: cy - sc(10), right: w - sc(16), bottom: cy + sc(10) }, pct, ac, bat_c, dim, &fonts);
+                            battery(dc, RECT { left: w - sc(100), top: cy - sc(10), right: w - sc(16), bottom: cy + sc(10) }, pct, ac, bat_c, dim, bg, &fonts);
                         }
                     }
                 }
@@ -1858,8 +1659,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 if is_hot {
                     round_fill(dc, r, mix(bg, wash(0.16), fade), (r.bottom - r.top) as f32);
                 }
-                SelectObject(dc, fonts.glyph);
-                text(dc, a.kind.glyph(), RECT { left: r.left + sc(4), right: r.left + sc(30), ..r }, mix(bg, accent, fade), DT_CENTER);
+                draw_vec_icon(dc, a.kind.icon(), r.left + sc(17), (r.top + r.bottom) / 2, sc(17), mix(bg, accent, fade));
                 let detail_w = if a.detail.is_empty() { 0 } else { sc(88) };
                 SelectObject(dc, fonts.semi);
                 text(dc, &a.title, RECT { left: r.left + sc(32), right: r.right - detail_w - sc(6), ..r }, mix(bg, white, fade), DT_LEFT);
@@ -1876,10 +1676,9 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             }
         }
     } else if h > sc(16) {
-        if let Some((glyph, line1, level)) = hud {
-            // a change: its icon, then a level or a line of text
-            SelectObject(dc, fonts.glyph);
-            text(dc, glyph, RECT { left: sc(9), top: top_pad, right: sc(33), bottom: h }, white, DT_CENTER);
+        if let Some((icon, line1, level)) = hud {
+            // a change: its drawn icon, then a level or a line of text
+            draw_vec_icon(dc, icon, sc(21), mid, sc(19), white);
             if level >= 0 {
                 let (x0, x1, th) = (sc(38), w - sc(48), sc(4).max(2));
                 let bar = RECT { left: x0, top: mid - th / 2, right: x1, bottom: mid - th / 2 + th };
@@ -1894,8 +1693,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 text(dc, &line1, RECT { left: sc(38), top: top_pad, right: w - sc(14), bottom: h }, white, DT_LEFT);
             }
         } else if top_act.as_ref().is_some_and(|a| a.kind == ActKind::Timer) {
-            SelectObject(dc, fonts.glyph);
-            text(dc, G_TIMER, RECT { left: fx + sc(8), top: top_pad, right: fx + sc(32), bottom: h }, accent, DT_CENTER);
+            draw_vec_icon(dc, VecIcon::Timer, fx + sc(20), mid, sc(17), accent);
             SelectObject(dc, fonts.semi);
             text(dc, &mmss(left_ms), RECT { left: fx + sc(30), top: top_pad, right: w - sc(10), bottom: h }, white, DT_CENTER);
         } else if let Some(m) = m.filter(|m| m.playing).filter(|_| top_act.as_ref().is_some_and(|a| a.kind == ActKind::Music)) {
@@ -1905,8 +1703,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             text(dc, &m.title, RECT { left: fx + sc(38), top: top_pad, right: w - sc(12), bottom: h }, white, DT_LEFT);
         } else if let Some(a) = top_act.as_ref() {
             // the top live activity: its glyph, a short title, the detail, progress under it
-            SelectObject(dc, fonts.glyph);
-            text(dc, a.kind.glyph(), RECT { left: fx + sc(8), top: top_pad, right: fx + sc(32), bottom: h }, accent, DT_CENTER);
+            draw_vec_icon(dc, a.kind.icon(), fx + sc(20), mid, sc(17), accent);
             let detail_w = if a.detail.is_empty() { 0 } else { sc(76) };
             let text_bottom = if a.pct.is_some() || a.kind.loading() { h - sc(3) } else { h };
             SelectObject(dc, fonts.semi);
@@ -1953,13 +1750,13 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     ReleaseDC(null_mut(), screen);
 }
 
-/// The battery glyph and its percent, right-aligned in `r`.
-unsafe fn battery(dc: HDC, r: RECT, pct: i32, ac: bool, glyph_c: u32, text_c: u32, fonts: &Fonts) {
+/// The drawn battery and its percent, right-aligned in `r`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn battery(dc: HDC, r: RECT, pct: i32, ac: bool, glyph_c: u32, text_c: u32, bg: u32, fonts: &Fonts) {
     SelectObject(dc, fonts.small);
     let pr = RECT { left: r.right - sc(40), ..r };
     text(dc, &format!("{pct}%"), pr, text_c, DT_RIGHT);
-    SelectObject(dc, fonts.glyph);
-    text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, RECT { left: pr.left - sc(28), right: pr.left - sc(4), ..r }, glyph_c, DT_CENTER);
+    draw_battery(dc, pr.left - sc(16), (r.top + r.bottom) / 2, sc(26), sc(13), pct, ac, glyph_c, bg);
 }
 
 /// "Sun, 13 Dec" in the user's language.
@@ -2152,6 +1949,12 @@ unsafe fn strip_click(i: u8) {
         _ => {}
     }
     let Some(kind) = ST.with_borrow(|s| s.strip.get(i as usize).map(|a| a.kind)) else { return };
+    if kind == ActKind::Record {
+        // the pill is the recording indicator; its row is also the stop
+        // button, so a recording can end without reopening the Tools tab
+        let _ = crate::record::toggle(&record_cfg());
+        return;
+    }
     if kind == ActKind::Timer {
         ST.with_borrow_mut(|s| {
             let t = now();
@@ -2202,7 +2005,7 @@ unsafe fn strip_click(i: u8) {
         }
         ActKind::Update => open(&wide("ms-settings:windowsupdate")),
         ActKind::System => crate::fly::toggle(crate::fly::Kind::Quick),
-        ActKind::Timer | ActKind::Music => {}
+        ActKind::Timer | ActKind::Music | ActKind::Record => {} // Record stops above, before the island closes
     }
 }
 
@@ -2342,7 +2145,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_CAPS => {
             if hud_on() {
-                ST.with_borrow_mut(|s| s.flash(G_KEYS, if wp == 1 { t!("Caps Lock включён", "Caps Lock on", ja: "Caps Lock オン", pt: "Caps Lock ligado", zh: "Caps Lock 已开启", cs: "Caps Lock zapnutý", es: "Bloq Mayús activado", de: "Feststelltaste an", fr: "Verr. maj. activé", tr: "Caps Lock açık", tw: "Caps Lock 已開啟", ko: "Caps Lock 켜짐") } else { t!("Caps Lock выключен", "Caps Lock off", ja: "Caps Lock オフ", pt: "Caps Lock desligado", zh: "Caps Lock 已关闭", cs: "Caps Lock vypnutý", es: "Bloq Mayús desactivado", de: "Feststelltaste aus", fr: "Verr. maj. désactivé", tr: "Caps Lock kapalı", tw: "Caps Lock 已關閉", ko: "Caps Lock 꺼짐") }.to_string(), -1, 1500));
+                ST.with_borrow_mut(|s| s.flash(VecIcon::Keys, if wp == 1 { t!("Caps Lock включён", "Caps Lock on", ja: "Caps Lock オン", pt: "Caps Lock ligado", zh: "Caps Lock 已开启", cs: "Caps Lock zapnutý", es: "Bloq Mayús activado", de: "Feststelltaste an", fr: "Verr. maj. activé", tr: "Caps Lock açık", tw: "Caps Lock 已開啟", ko: "Caps Lock 켜짐") } else { t!("Caps Lock выключен", "Caps Lock off", ja: "Caps Lock オフ", pt: "Caps Lock desligado", zh: "Caps Lock 已关闭", cs: "Caps Lock vypnutý", es: "Bloq Mayús desactivado", de: "Feststelltaste aus", fr: "Verr. maj. désactivé", tr: "Caps Lock kapalı", tw: "Caps Lock 已關閉", ko: "Caps Lock 꺼짐") }.to_string(), -1, 1500));
                 SetTimer(h, TIMER, FRAME_MS, None);
             }
             0
@@ -2836,6 +2639,8 @@ unsafe fn tab_frame_now() -> (f32, f32) {
 
 struct TabState {
     cfg: tabs::TabConfig,
+    hud_mode: winrust_common::hud::HudMode, // island-hud: who shows volume/brightness
+    record_cfg: winrust_common::record::RecordConfig, // island-record-*: the recorder's shape
     cfg_at: u64,                 // when personal.txt was last checked for the tab keys
     cfg_stamp: (u64, u64),       // its (mtime secs, len) then
     tab: Tab,
@@ -2870,7 +2675,8 @@ struct TabState {
 impl Default for TabState {
     fn default() -> TabState {
         TabState {
-            cfg: tabs::TabConfig::default(), cfg_at: 0, cfg_stamp: (0, 0), tab: Tab::Music,
+            cfg: tabs::TabConfig::default(), hud_mode: winrust_common::hud::HudMode::default(),
+            record_cfg: winrust_common::record::RecordConfig::default(), cfg_at: 0, cfg_stamp: (0, 0), tab: Tab::Music,
             pomo: tabs::Pomodoro::default(), pomo_loaded: false, sw: tabs::Stopwatch::default(),
             shelf: Vec::new(), shelf_loaded: false, send_url: String::new(), send_qr: None, otp: None,
             lyrics_for: String::new(), lyrics: Vec::new(), today_at: 0, agenda: Vec::new(), tasks: Vec::new(),
@@ -2887,6 +2693,14 @@ thread_local! {
 
 fn tab_cfg() -> tabs::TabConfig {
     TAB.with_borrow(|s| s.cfg.clone())
+}
+/// `island-hud` as last read from personal.txt (the popups' volume OSD
+/// asks too, so the bar never shows two of its own HUDs either).
+pub(crate) fn hud_mode() -> winrust_common::hud::HudMode {
+    TAB.with_borrow(|s| s.hud_mode)
+}
+fn record_cfg() -> winrust_common::record::RecordConfig {
+    TAB.with_borrow(|s| s.record_cfg.clone())
 }
 fn tabs_on() -> bool {
     on() && TAB.with_borrow(|s| s.cfg.tabs_on && !s.cfg.order.is_empty())
@@ -2914,6 +2728,8 @@ fn refresh_tab_cfg(t: u64) {
             s.cfg_stamp = stamp;
             let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
             s.cfg = tabs::parse_tab_config(&text);
+            s.hud_mode = winrust_common::hud::parse_hud_mode(&text);
+            s.record_cfg = winrust_common::record::parse_record_config(&text);
             if !s.cfg.order.contains(&s.tab) {
                 s.tab = s.cfg.order.first().copied().unwrap_or(Tab::Music);
             }
@@ -2997,13 +2813,16 @@ struct Row {
     /// place of the button's text (play / pause / track / screenshot).
     icon: Option<VecIcon>,
     btn_icon: Option<VecIcon>,
+    /// The track's real cover before the label (the music row), when the
+    /// session gave one; the vector note stands in when it did not.
+    cover: bool,
     lit: bool,
     bar: Option<f32>,
 }
 
 impl Row {
     fn new(label: String, value: String) -> Row {
-        Row { label, value, btn: None, icon: None, btn_icon: None, lit: false, bar: None }
+        Row { label, value, btn: None, icon: None, btn_icon: None, cover: false, lit: false, bar: None }
     }
     fn btn(mut self, text: &str, act: u16) -> Row {
         self.btn = Some((text.to_string(), act));
@@ -3016,6 +2835,10 @@ impl Row {
     }
     fn icon(mut self, icon: VecIcon) -> Row {
         self.icon = Some(icon);
+        self
+    }
+    fn cover(mut self, on: bool) -> Row {
+        self.cover = on;
         self
     }
     fn lit(mut self) -> Row {
@@ -3056,10 +2879,10 @@ fn music_rows(m: Option<&crate::quick::Media>) -> Vec<Row> {
     let mut rows = Vec::new();
     match m {
         Some(m) => {
-            // The cover is the drawn note before the title: the media
-            // session's thumbnail is not read by quick.rs yet (hook for the
-            // parent), so no fake artwork is shown.
-            rows.push(Row::new(if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", cs: "Bez názvu", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名", ko: "제목 없음").to_string() } else { m.title.clone() }, m.artist.clone()).icon(VecIcon::Note).lit());
+            // The cover is the session's own thumbnail (quick.rs decodes
+            // and caches it by track); without one the drawn note on the
+            // accent tint stands in — never fake artwork.
+            rows.push(Row::new(if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", cs: "Bez názvu", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名", ko: "제목 없음").to_string() } else { m.title.clone() }, m.artist.clone()).icon(VecIcon::Note).cover(m.cover.is_some()).lit());
             let (pos, len) = (pos_now(m), m.len);
             let mut prog = Row::new(
                 format!("{} / {}", mmss(pos), mmss(len)),
@@ -3316,6 +3139,30 @@ fn timer_rows() -> Vec<Row> {
 fn tools_rows() -> Vec<Row> {
     let (shelf, send_url) = TAB.with_borrow(|s| (s.shelf.clone(), s.send_url.clone()));
     let mut rows = Vec::new();
+    // the recorder first: a full shelf must not truncate it out of the tab.
+    // Its limits are the value line, before the press, not a surprise after.
+    let rec = crate::record::status();
+    let rcfg = record_cfg();
+    let no_audio = t!("без звука", "no audio", ja: "音声なし", pt: "sem áudio", zh: "无音频", cs: "bez zvuku", es: "sin audio", de: "ohne Ton", fr: "sans audio", tr: "ses yok", tw: "無音訊", ko: "오디오 없음");
+    let rec_value = if rec.recording {
+        format!("REC {} · {}x{} · {} fps · {no_audio}", winrust_common::record::fmt_elapsed(now().saturating_sub(rec.started_tick)), rec.width, rec.height, rec.fps)
+    } else {
+        match &rec.error {
+            Some(crate::record::RecordError::Limit) => t!("остановлено на пределе, файл сохранён", "stopped at the limit, file saved", ja: "上限で停止、ファイル保存済み", pt: "parou no limite, arquivo salvo", zh: "已达上限停止，文件已保存", cs: "zastaveno na limitu, soubor uložen", es: "detenido en el límite, archivo guardado", de: "am Limit gestoppt, Datei gespeichert", fr: "arrêté à la limite, fichier enregistré", tr: "sınırda durdu, dosya kaydedildi", tw: "已達上限停止，檔案已儲存", ko: "한계에서 중지됨, 파일 저장됨").to_string(),
+            Some(crate::record::RecordError::Failed(e)) => e.clone(),
+            None => format!("MJPEG AVI · {} fps · \u{2264}{}px · {no_audio}", rcfg.fps, rcfg.max_width),
+        }
+    };
+    let mut rec_row = Row::new(
+        t!("Запись экрана", "Screen recording", ja: "画面録画", pt: "Gravação de tela", zh: "屏幕录制", cs: "Nahrávání obrazovky", es: "Grabación de pantalla", de: "Bildschirmaufnahme", fr: "Enregistrement d'écran", tr: "Ekran kaydı", tw: "螢幕錄製", ko: "화면 녹화").to_string(),
+        rec_value,
+    )
+    .icon(VecIcon::Record)
+    .btn(if rec.recording { t!("Стоп", "Stop", ja: "停止", pt: "Parar", zh: "停止", cs: "Zastavit", es: "Detener", de: "Stopp", fr: "Arrêter", tr: "Durdur", tw: "停止", ko: "중지") } else { t!("Старт", "Start", ja: "スタート", pt: "Iniciar", zh: "开始", cs: "Start", es: "Inicio", de: "Start", fr: "Démarrer", tr: "Başlat", tw: "開始", ko: "시작") }, 510);
+    if rec.recording {
+        rec_row = rec_row.lit();
+    }
+    rows.push(rec_row);
     if shelf.is_empty() {
         rows.push(Row::new(t!("Полка пуста: перетащите файл или добавьте из буфера", "Shelf empty: drop a file or add from the clipboard", ja: "棚は空です：ファイルをドロップするかクリップボードから追加", pt: "Prateleira vazia: solte um arquivo ou adicione da área de transferência", zh: "暂存架为空：拖入文件或从剪贴板添加", cs: "Police je prázdná: přetáhněte soubor nebo přidejte ze schránky", es: "Estante vacío: suelta un archivo o añade desde el portapapeles", de: "Regal leer: Datei ablegen oder aus der Zwischenablage hinzufügen", fr: "Étagère vide : déposez un fichier ou ajoutez depuis le presse-papiers", tr: "Raf boş: dosya bırakın veya panodan ekleyin", tw: "暫存架為空：拖入檔案或從剪貼簿加入", ko: "선반이 비어 있습니다: 파일을 놓거나 클립보드에서 추가하세요").to_string(), String::new()));
     } else {
@@ -3333,7 +3180,6 @@ fn tools_rows() -> Vec<Row> {
     rows.push(Row::new(t!("Отправить на телефон (Wi-Fi)", "Send to phone (Wi-Fi)", ja: "スマホへ送信 (Wi-Fi)", pt: "Enviar ao telefone (Wi-Fi)", zh: "发送到手机 (Wi-Fi)", cs: "Odeslat do telefonu (Wi-Fi)", es: "Enviar al teléfono (Wi-Fi)", de: "Ans Handy senden (Wi-Fi)", fr: "Envoyer au téléphone (Wi-Fi)", tr: "Telefona gönder (Wi-Fi)", tw: "傳送到手機 (Wi-Fi)", ko: "휴대폰으로 보내기 (Wi-Fi)").to_string(), if send_url.is_empty() { on_off(false).to_string() } else { send_url.clone() })
         .btn(if send_url.is_empty() { t!("Старт", "Start", ja: "スタート", pt: "Iniciar", zh: "开始", cs: "Start", es: "Inicio", de: "Start", fr: "Démarrer", tr: "Başlat", tw: "開始", ko: "시작") } else { t!("Стоп", "Stop", ja: "停止", pt: "Parar", zh: "停止", cs: "Zastavit", es: "Detener", de: "Stopp", fr: "Arrêter", tr: "Durdur", tw: "停止", ko: "중지") }, 503));
     rows.push(Row::new(t!("Снимок экрана", "Screenshot", ja: "スクリーンショット", pt: "Captura de tela", zh: "截图", cs: "Snímek obrazovky", es: "Captura de pantalla", de: "Screenshot", fr: "Capture d'écran", tr: "Ekran görüntüsü", tw: "截圖", ko: "스크린샷").to_string(), String::new()).btn_icon(VecIcon::Camera, 504));
-    rows.push(Row::new(t!("Запись экрана", "Screen recording", ja: "画面録画", pt: "Gravação de tela", zh: "屏幕录制", cs: "Nahrávání obrazovky", es: "Grabación de pantalla", de: "Bildschirmaufnahme", fr: "Enregistrement d'écran", tr: "Ekran kaydı", tw: "螢幕錄製", ko: "화면 녹화").to_string(), t!("пока нет рекордера", "no recorder yet", ja: "レコーダーはまだありません", pt: "ainda sem gravador", zh: "尚无录制工具", cs: "zatím žádný rekordér", es: "aún sin grabador", de: "noch kein Recorder", fr: "pas encore d'enregistreur", tr: "henüz kaydedici yok", tw: "尚無錄製工具", ko: "아직 녹화 도구가 없음").to_string()));
     rows.push(Row::new(t!("История буфера обмена", "Clipboard history", ja: "クリップボード履歴", pt: "Histórico da área de transferência", zh: "剪贴板历史", cs: "Historie schránky", es: "Historial del portapapeles", de: "Zwischenablageverlauf", fr: "Historique du presse-papiers", tr: "Pano geçmişi", tw: "剪貼簿記錄", ko: "클립보드 기록").to_string(), String::new()).btn(t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", cs: "Otevřít", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"), 505));
     rows.push(Row::new(t!("Резервная копия настроек", "Settings backup", ja: "設定のバックアップ", pt: "Backup das configurações", zh: "设置备份", cs: "Záloha nastavení", es: "Copia de ajustes", de: "Einstellungen sichern", fr: "Sauvegarde des réglages", tr: "Ayar yedeği", tw: "設定備份", ko: "설정 백업").to_string(), String::new()).btn(t!("Экспорт", "Export", ja: "エクスポート", pt: "Exportar", zh: "导出", cs: "Exportovat", es: "Exportar", de: "Exportieren", fr: "Exporter", tr: "Dışa aktar", tw: "匯出", ko: "내보내기"), 506));
     rows.push(Row::new(String::new(), String::new()).btn(t!("Импорт", "Import", ja: "インポート", pt: "Importar", zh: "导入", cs: "Importovat", es: "Importar", de: "Importieren", fr: "Importer", tr: "İçe aktar", tw: "匯入", ko: "가져오기"), 507));
@@ -3571,6 +3417,21 @@ unsafe fn tab_action(act: u16) {
             });
             ShowWindow(h, SW_HIDE);
             SetTimer(h, SNIP_TIMER, 120, None);
+        }
+        510 => {
+            // start/stop the recorder; the status line says where the file
+            // is, or why it could not start — never a silent no-op
+            match crate::record::toggle(&record_cfg()) {
+                Ok(true) => {
+                    let path = crate::record::status().path;
+                    set_status(tf!("Запись идёт: {path}", "Recording: {path}", ja: "録画中: {path}", pt: "Gravando: {path}", zh: "录制中：{path}", cs: "Nahrává se: {path}", es: "Grabando: {path}", de: "Aufnahme läuft: {path}", fr: "Enregistrement : {path}", tr: "Kaydediliyor: {path}", tw: "錄製中：{path}", ko: "녹화 중: {path}"));
+                }
+                Ok(false) => {
+                    let path = crate::record::status().path;
+                    set_status(tf!("Запись сохранена: {path}", "Recording saved: {path}", ja: "録画を保存しました: {path}", pt: "Gravação salva: {path}", zh: "录制已保存：{path}", cs: "Nahrávka uložena: {path}", es: "Grabación guardada: {path}", de: "Aufnahme gespeichert: {path}", fr: "Enregistrement enregistré : {path}", tr: "Kayıt kaydedildi: {path}", tw: "錄製已儲存：{path}", ko: "녹화 저장됨: {path}"));
+                }
+                Err(e) => set_status(tf!("Не удалось начать запись: {e}", "Could not start recording: {e}", ja: "録画を開始できませんでした: {e}", pt: "Não foi possível iniciar a gravação: {e}", zh: "无法开始录制：{e}", cs: "Nahrávání se nepodařilo spustit: {e}", es: "No se pudo iniciar la grabación: {e}", de: "Aufnahme konnte nicht starten: {e}", fr: "Impossible de démarrer l'enregistrement : {e}", tr: "Kayıt başlatılamadı: {e}", tw: "無法開始錄製：{e}", ko: "녹화를 시작할 수 없음: {e}")),
+            }
         }
         505 => {
             let bar = BAR.load(Relaxed) as HWND;
@@ -4146,36 +4007,61 @@ unsafe fn fg_exe() -> String {
     }
 }
 
-/// Lyrics for the playing track: a .lrc in the Music folder named after the
-/// track ("Artist - Title.lrc" or "Title.lrc"). The media session does not
-/// hand over the file path, so this is the honest local lookup; no file, no
-/// lyrics, and the row says so.
+/// Lyrics for the playing track: the user's own `.lrc` found by the
+/// session's artist/title in the Music folders (subfolders included,
+/// bounded scan, cached index — `winrust_common::media_extras`). The media
+/// session does not hand over the file path and nothing is fetched: no
+/// local file, no lyrics, and the row says so. The search runs on a worker
+/// (a cold scan must not stall the bar); a miss is retried after a minute,
+/// so a `.lrc` dropped into Music mid-track still appears.
 fn refresh_lyrics(m: Option<&crate::quick::Media>) {
+    use std::sync::Mutex;
+    static INDEX: Mutex<Option<winrust_common::media_extras::LyricsIndex>> = Mutex::new(None);
+    static RESULT: Mutex<Option<(String, Vec<tabs::LyricLine>)>> = Mutex::new(None);
+    static ASKED: Mutex<Option<(String, u64)>> = Mutex::new(None);
     let Some(m) = m else { return };
-    if m.title.is_empty() {
+    if m.title.trim().is_empty() {
         return;
     }
     let key = format!("{}|{}", m.artist, m.title);
-    if TAB.with_borrow(|s| s.lyrics_for == key) {
+    if TAB.with_borrow(|s| s.lyrics_for == key && !s.lyrics.is_empty()) {
         return;
     }
-    let mut lines = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        let music = PathBuf::from(home).join("Music");
-        for name in [format!("{} - {}.lrc", m.artist, m.title), format!("{}.lrc", m.title)] {
-            let path = music.join(&name);
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                lines = tabs::parse_lrc(&text);
-                break;
-            }
+    // a finished search for this track lands here, on the bar's thread
+    if let Ok(mut slot) = RESULT.lock() {
+        if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+            let (_, lines) = slot.take().unwrap();
+            TAB.with_borrow_mut(|s| {
+                s.lyrics_for = key.clone();
+                s.lyrics = lines;
+            });
+            return;
         }
     }
-    TAB.with_borrow_mut(|s| {
-        s.lyrics_for = key;
-        s.lyrics = lines;
+    let now = crate::quick::wall_ms();
+    {
+        let Ok(mut asked) = ASKED.lock() else { return };
+        if asked.as_ref().is_some_and(|(k, at)| *k == key && now.saturating_sub(*at) < 60_000) {
+            return; // searching, or a fresh miss: the empty row stands
+        }
+        *asked = Some((key.clone(), now));
+    }
+    let (artist, title) = (m.artist.clone(), m.title.clone());
+    std::thread::spawn(move || {
+        let lines = INDEX
+            .lock()
+            .ok()
+            .and_then(|mut index| {
+                let index = index.get_or_insert_with(Default::default);
+                winrust_common::media_extras::lyrics_text(index, &artist, &title)
+            })
+            .map(|(_, text)| tabs::parse_lrc(&text))
+            .unwrap_or_default();
+        if let Ok(mut slot) = RESULT.lock() {
+            *slot = Some((key, lines));
+        }
     });
 }
-
 fn refresh_today(t: u64) {
     let due = TAB.with_borrow(|s| s.today_at == 0 || t.saturating_sub(s.today_at) >= 2000);
     if !due {
@@ -4273,7 +4159,7 @@ fn tab_tick(t: u64, open: bool) {
             _ => t!("Перерыв окончен, фокус", "Break over, focus", ja: "休憩終了、集中", pt: "Pausa encerrada, foco", zh: "休息结束，专注", cs: "Přestávka skončila, soustředění", es: "Descanso terminado, enfoque", de: "Pause vorbei, Fokus", fr: "Pause terminée, concentration", tr: "Mola bitti, odaklan", tw: "休息結束，專注", ko: "휴식 종료, 집중"),
         };
         keep_note(what);
-        announce(G_TIMER, what, 6000);
+        announce(VecIcon::Timer, what, 6000);
         unsafe { windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40) };
     }
     // prayer time: announce once per prayer per day; adzan only when the
@@ -4300,7 +4186,7 @@ fn tab_tick(t: u64, open: bool) {
                         let line = format!("{} {}", prayer_name(k), tabs::hhmm(at));
                         keep_note(&line);
                         if cfg.prayer_notify {
-                            announce(G_BELL, &line, 8000);
+                            announce(VecIcon::Bell, &line, 8000);
                         }
                         if cfg.adzan_on && !cfg.adzan_path.is_empty() && matches!(k, "fajr" | "dhuhr" | "asr" | "maghrib" | "isha") {
                             play_adzan(&cfg.adzan_path);
@@ -4458,7 +4344,14 @@ unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: 
             round_fill(dc, *rr, wash(0.10), sc(10) as f32);
         }
         let value_w = if row.btn.is_some() { sc(88) } else { sc(4) }; // the 84 px button + its air
-        let label_x = if let Some(icon) = row.icon {
+        let label_x = if row.cover && m.and_then(|m| m.cover.as_ref()).is_some_and(|c| {
+            let side = (rr.bottom - rr.top - sc(6)).clamp(sc(18), sc(30));
+            let thumb = RECT { left: rr.left + sc(6), top: (rr.top + rr.bottom - side) / 2, right: rr.left + sc(6) + side, bottom: (rr.top + rr.bottom + side) / 2 };
+            round_fill(dc, thumb, mix(bg, accent, 0.28), sc(6) as f32);
+            crate::quick::draw_cover(dc, c, thumb, sc(6))
+        }) {
+            rr.left + sc(42)
+        } else if let Some(icon) = row.icon {
             draw_vec_icon(dc, icon, rr.left + sc(16), (rr.top + rr.bottom) / 2, sc(15), accent);
             rr.left + sc(28)
         } else {

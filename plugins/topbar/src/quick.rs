@@ -392,6 +392,17 @@ pub struct Media {
     pub pos: i64,
     pub len: i64,
     pub at: u64,
+    /// The session's own cover art, decoded bounded and cached by track
+    /// (see `cover_for`); None = the player gave none, paint the accent tile.
+    pub cover: Option<std::sync::Arc<Cover>>,
+}
+
+/// A decoded track cover: premultiplied BGRA, tile-sized at most
+/// (`winrust_common::media_extras::COVER_TILE`), ready for AlphaBlend.
+pub struct Cover {
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
 }
 
 /// Milliseconds since 1970: the clock the track's position is kept against.
@@ -475,9 +486,163 @@ pub(crate) fn read_media() {
             })
             .unwrap_or((0, 0));
         let app_id = s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default();
-        Some(Media { session: Some(s), title: p.Title().map(|t| t.to_string()).unwrap_or_default(), artist: p.Artist().map(|t| t.to_string()).unwrap_or_default(), playing, app_id, pos, len, at })
+        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+        let cover = cover_for(&p, &app_id, &artist, &title);
+        Some(Media { session: Some(s), title, artist, playing, app_id, pos, len, at, cover })
     });
     *MEDIA.lock().unwrap() = m;
+}
+
+/// The cover for this track: the media session's thumbnail, read bounded
+/// (stream, decoded pixels and kept tile all capped in `media_extras`),
+/// decoded once and cached by track — the 1.5 s media poll must not reopen
+/// the stream. A player that gives no thumbnail is remembered for 15 s (it
+/// may publish one late), then asked again; never a fake cover.
+fn cover_for(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+    app_id: &str,
+    artist: &str,
+    title: &str,
+) -> Option<std::sync::Arc<Cover>> {
+    use winrust_common::media_extras as mx;
+    if title.trim().is_empty() && artist.trim().is_empty() {
+        return None;
+    }
+    let key = mx::cover_key(app_id, artist, title);
+    static CACHE: std::sync::Mutex<Option<(String, Option<std::sync::Arc<Cover>>, u64)>> = std::sync::Mutex::new(None);
+    {
+        let cache = CACHE.lock().ok()?;
+        if let Some((k, cover, at)) = &*cache {
+            if *k == key && (cover.is_some() || wall_ms().saturating_sub(*at) < 15_000) {
+                return cover.clone();
+            }
+        }
+    }
+    let cover = thumbnail_bytes(props).and_then(|bytes| decode_cover(&bytes)).map(std::sync::Arc::new);
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((key, cover.clone(), wall_ms()));
+    }
+    cover
+}
+
+/// The thumbnail stream's bytes, bounded: an oversized or endless stream is
+/// refused whole rather than truncated into a broken picture.
+fn thumbnail_bytes(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
+    use windows::Storage::Streams::{DataReader, IInputStream};
+    use windows::core::Interface;
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > winrust_common::media_extras::COVER_MAX_STREAM {
+        return None;
+    }
+    let input: IInputStream = stream.cast().ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
+    if u64::from(loaded) != size {
+        return None;
+    }
+    let mut bytes = vec![0u8; size as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Decodes cover bytes (PNG/JPEG/whatever WIC reads) to a tile of
+/// premultiplied BGRA. Dimensions are checked before any pixel buffer is
+/// allocated; the downscale is the shared, tested one.
+fn decode_cover(bytes: &[u8]) -> Option<Cover> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::core::Interface;
+    use winrust_common::media_extras as mx;
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let pixels = (w as usize).checked_mul(h as usize)?;
+        if w == 0 || h == 0 || w > 2048 || h > 2048 || pixels > mx::COVER_MAX_PIXELS {
+            return None;
+        }
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let src: IWICBitmapSource = conv.cast().ok()?;
+        let mut bgra = vec![0u8; pixels * 4];
+        src.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+        let (mut tile, tw, th) = mx::cover_downscale(&bgra, w, h)?;
+        // premultiply for AlphaBlend; an opaque cover is unchanged
+        for px in tile.chunks_exact_mut(4) {
+            let a = u32::from(px[3]);
+            if a < 255 {
+                for c in &mut px[..3] {
+                    *c = (u32::from(*c) * a / 255) as u8;
+                }
+            }
+        }
+        Some(Cover { w: tw, h: th, bgra: tile })
+    }
+}
+
+/// Paints the cover into `r` (cover-cropped, rounded by `radius`), true
+/// when it drew. The caller paints its accent tile + note when false, so a
+/// missing cover is a designed tile, never a hole.
+pub(crate) unsafe fn draw_cover(dc: windows_sys::Win32::Graphics::Gdi::HDC, cover: &Cover, r: windows_sys::Win32::Foundation::RECT, radius: i32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let (dw, dh) = (r.right - r.left, r.bottom - r.top);
+        if dw <= 0 || dh <= 0 || cover.w == 0 || cover.h == 0 {
+            return false;
+        }
+        let mem = CreateCompatibleDC(dc);
+        if mem.is_null() {
+            return false;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cover.w as i32,
+                biHeight: -(cover.h as i32), // top-down, as decoded
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            },
+            ..std::mem::zeroed()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(mem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(cover.bgra.as_ptr(), bits as *mut u8, cover.bgra.len());
+        let old = SelectObject(mem, bmp);
+        // crop the longer side: the tile is filled, the art is not stretched
+        let scale = (dw as f32 / cover.w as f32).max(dh as f32 / cover.h as f32);
+        let (sw, sh) = ((dw as f32 / scale).ceil() as i32, (dh as f32 / scale).ceil() as i32);
+        let (sx, sy) = ((cover.w as i32 - sw).max(0) / 2, (cover.h as i32 - sh).max(0) / 2);
+        let saved = SaveDC(dc);
+        if radius > 0 {
+            let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, radius * 2, radius * 2);
+            if !rgn.is_null() {
+                ExtSelectClipRgn(dc, rgn, RGN_AND);
+                DeleteObject(rgn);
+            }
+        }
+        SetStretchBltMode(dc, HALFTONE);
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let ok = AlphaBlend(dc, r.left, r.top, dw, dh, mem, sx, sy, sw.min(cover.w as i32), sh.min(cover.h as i32), blend) != 0;
+        RestoreDC(dc, saved);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        ok
+    }
 }
 
 /// True when an SMTC `SourceAppUserModelId` belongs to the window's executable or AppUserModelID.

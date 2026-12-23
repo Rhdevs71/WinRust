@@ -20,6 +20,7 @@ pub(super) fn windows_ru(n: usize) -> String {
         Lang::ZhTw => "個視窗",
         Lang::Tr => "pencere",
         Lang::Ko => "개 창",
+        Lang::Id => "jendela",
         Lang::Fr => if n == 1 { "fenêtre" } else { "fenêtres" },
         Lang::De => "Fenster",
         Lang::Es => if n == 1 { "ventana" } else { "ventanas" },

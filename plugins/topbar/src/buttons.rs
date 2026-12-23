@@ -498,17 +498,18 @@ pub(super) fn layout(w: i32) -> Layout {
         let compact_n = lead + i32::from(!sl) + idle_pins;
         let right_edge = apps.0 - sc(8);
         let base_left = sc(GEAR_X.0) + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
-        let avail = (right_edge - (base_left + if sl { icon_max + gap } else { 0 })).max(1);
+        let extra = crate::retro::start_extra(); // a labelled retro Start is wider than its slot
+        let avail = (right_edge - (base_left + if sl { icon_max + extra + gap } else { extra })).max(1);
         let (bw, lw) = compute_widths(avail, gap, compact_n, labeled_n, icon_min, icon_max, label_max, fit_mode());
         let (start_left_x, gear_x) = if sl {
             let sx = sc(GEAR_X.0);
-            (sx, sx + bw + gap)
+            (sx, sx + bw + extra + gap)
         } else {
             (0, sc(GEAR_X.0))
         };
         let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
         let gaps = (compact_n + labeled_n - 1).max(0) * gap;
-        let row_w = compact_n * bw + labeled_n * lw + gaps;
+        let row_w = compact_n * bw + labeled_n * lw + gaps + if sl { 0 } else { extra };
         let right_limit = right_edge - row_w;
         let centered = (w - row_w) / 2;
         let x0 = if i18n::style::align_left() { left_min } else { centered }.min(right_limit).max(left_min);
@@ -518,9 +519,9 @@ pub(super) fn layout(w: i32) -> Layout {
         let mut btn_w = Vec::with_capacity(labeled.len());
         if !labeled.is_empty() {
             btn_x.push(start_x);
-            btn_w.push(bw);
+            btn_w.push(bw + extra);
         }
-        let mut cur = x0 + (lead + i32::from(!sl)) * (bw + gap);
+        let mut cur = x0 + (lead + i32::from(!sl)) * (bw + gap) + if sl { 0 } else { extra };
         for &on in labeled.iter().skip(1) {
             let w_i = if on { lw } else { bw };
             btn_x.push(cur);
@@ -537,14 +538,15 @@ pub(super) fn layout(w: i32) -> Layout {
     let group_n = (total_n - i32::from(sl)).max(1);
     let pitch = fit::compact_width(icon_px(), icon_air()); // the number `fit_content_w()` reserves per compact button
     let gear_air = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
-    let left_min = sc(GEAR_X.0) + if sl { pitch + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
+    let extra = crate::retro::start_extra(); // a labelled retro Start is wider than its slot
+    let left_min = sc(GEAR_X.0) + if sl { pitch + extra + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
     let room = (apps.0 - sc(8) - left_min).max(sc(16)); // from the left end of the row to the tray icons
     let bw = if fit_mode() || group_n * (pitch + gap) - gap <= room { pitch } else { (((room + gap) / group_n) - gap).clamp(sc(16), pitch) };
-    let group_w = group_n * (bw + gap) - gap;
+    let group_w = group_n * (bw + gap) - gap + if sl { 0 } else { extra };
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = (apps.0 - sc(8) - group_w).max(left_min);
     let start_left_x = if sl { sc(GEAR_X.0) } else { 0 };
-    let gear_x = if sl { sc(GEAR_X.0) + bw + gap } else { sc(GEAR_X.0) };
+    let gear_x = if sl { sc(GEAR_X.0) + bw + extra + gap } else { sc(GEAR_X.0) };
     // the floating pill's wave: layout is measured in resting coordinates
     // (the grown window is wider by the spread), then the whole row and the
     // right group shift by half the spread as the window widens symmetrically
@@ -573,7 +575,24 @@ pub(super) fn layout(w: i32) -> Layout {
             edge: x0 == left_min,
         };
     }
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x: Vec::new(), btn_w: Vec::new(), stacks: (0, 0), edge: x0 == left_min }
+    // a widened Start shifts every app cell after it: spell the cells out
+    let (btn_x, btn_w) = if extra > 0 {
+        let mut xs = Vec::with_capacity(btns_len.max(0) as usize);
+        let mut ws = Vec::with_capacity(btns_len.max(0) as usize);
+        for i in 0..btns_len {
+            if i == 0 {
+                xs.push(start_x);
+                ws.push(bw + extra);
+            } else {
+                xs.push(x0 + (i + lead - i32::from(sl)) * (bw + gap) + if sl { 0 } else { extra });
+                ws.push(bw);
+            }
+        }
+        (xs, ws)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge: x0 == left_min }
 }
 
 pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -617,7 +636,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
             return NONE; // a divider's air
         }
     } else if sl {
-        if x < l.start_x + l.bw {
+        if x < l.start_x + l.btn_width(0) {
             return 0; // Start reaches all the way to the screen corner
         }
         if gear && x >= l.gear_x && x < l.gear_x + sc(GEAR_X.1) {
@@ -659,6 +678,10 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         return TAPP + tray::tray_id((x - l.apps.0) / sc(24), tray::chevron_shown());
     }
     if !l.btn_x.is_empty() {
+        // a widened retro Start: its whole plate (word included) is Start
+        if !sl && x >= l.start_x && x < l.start_x + l.btn_width(0) {
+            return 0;
+        }
         let lead_n = l.lead + i32::from(!sl);
         let d = x - l.x0;
         if d < 0 {

@@ -614,6 +614,38 @@ pub fn blinking(now_ms: u64) -> bool {
     now_ms % 3_800 < 140
 }
 
+/// How far the eyelids are closed, 0 (open) to 1 (shut): the same 3.8 s
+/// blink as `blinking`, but eased over 280 ms so at the painter's 10 fps
+/// the lid is seen travelling instead of snapping shut for one frame.
+pub fn blink_amount(now_ms: u64) -> f32 {
+    let t = now_ms % 3_800;
+    if t >= 280 {
+        return 0.0;
+    }
+    // close over 110 ms, hold shut briefly, open over the rest
+    let x = t as f32 / 280.0;
+    let v = if x < 0.4 { x / 0.4 } else if x > 0.62 { (1.0 - x) / 0.38 } else { 1.0 };
+    let v = v.clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v) // smoothstep, no hard corners
+}
+
+/// One ear's twitch, 0..=1: a short eased pulse every 5.3 s (offset from
+/// the blink), so an ear flicks now and then instead of jumping 4 px.
+pub fn ear_twitch(now_ms: u64) -> f32 {
+    let t = (now_ms + 1_700) % 5_300;
+    if t >= 320 {
+        return 0.0;
+    }
+    ((t as f32 / 320.0) * std::f32::consts::PI).sin()
+}
+
+/// The idle head tilt, -1..=1: a slow, lazy lean to one side and back
+/// over 11 s. The painter turns it into a few pixels of face shift and
+/// uneven ears; a pet that never tilts reads as a sticker.
+pub fn head_tilt(now_ms: u64) -> f32 {
+    ((now_ms as f32 % 11_000.0) / 11_000.0 * std::f32::consts::TAU).sin() * 0.8
+}
+
 /// Breathing: -1..=1 over a 3.2 s breath, slower asleep (5 s). The painter
 /// scales the body's rise by it; nothing here knows pixels.
 pub fn breath(now_ms: u64, asleep: bool) -> f32 {
@@ -1481,6 +1513,16 @@ mod tests {
         assert_eq!(pose_at(25_000, false, false, Reactions::default()), Pose::Stretch); // (25000+20000) % 45000 == 0
         assert_eq!(pose_at(30_000, false, false, Reactions::default()), Pose::Idle);
         assert!(blinking(0) && blinking(139) && !blinking(140) && blinking(3800));
+        // the eased blink travels: part-closed, shut, part-open, then open
+        assert_eq!(blink_amount(1_000), 0.0);
+        assert!(blink_amount(60) > 0.2 && blink_amount(60) < 0.9, "lid on its way down");
+        assert_eq!(blink_amount(140), 1.0);
+        assert!(blink_amount(240) > 0.1 && blink_amount(240) < 0.9, "lid on its way up");
+        assert_eq!(blink_amount(3_800 + 140), 1.0, "same beat next period");
+        assert_eq!(ear_twitch(0), 0.0);
+        assert!(ear_twitch(3_760) > 0.9, "twitch peaks mid-pulse"); // (3760+1700)%5300=160
+        assert!((-0.8..=0.8).contains(&head_tilt(2_750)) && head_tilt(2_750) > 0.7);
+        assert!(head_tilt(8_250) < -0.7, "tilt leans both ways");
         for t in [0, 400, 800, 1600, 123_456] {
             assert!((-1.0..=1.0).contains(&breath(t, false)));
             assert!((-1.0..=1.0).contains(&tail_sway(t, Species::Dog, 100.0, false)));

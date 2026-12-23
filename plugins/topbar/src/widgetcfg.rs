@@ -483,6 +483,18 @@ pub(crate) fn rel_to_abs(m: [i32; 4], size: (i32, i32), rx: i32, ry: i32) -> (i3
     (at(m[0], m[2], size.0, rx), at(m[1], m[3], size.1, ry))
 }
 
+/// Whether parenting a locked card to the WorkerW behind the icons can
+/// actually show it. That layer exists only in the classic layout, where
+/// the window holding SHELLDLL_DefView is itself a WorkerW and the next
+/// WorkerW sits between the wallpaper and the icons. When DefView hangs
+/// under Progman instead (Windows 11), the spawned WorkerW is behind
+/// Progman's own wallpaper surface, so a card parented there is created,
+/// shown and painted — and never seen. Then the card must stay a normal
+/// bottom-of-the-z-order window, above the wallpaper and below the apps.
+pub(crate) fn behind_icons_layer(defview_host_class: &str) -> bool {
+    defview_host_class.eq_ignore_ascii_case("WorkerW")
+}
+
 /// The permille place of a card dragged to (x, y) on monitor `m`: the inverse of `rel_to_abs`.
 pub(crate) fn abs_to_rel(m: [i32; 4], size: (i32, i32), x: i32, y: i32) -> (i32, i32) {
     let per = |lo: i32, hi: i32, len: i32, v: i32| {
@@ -773,6 +785,18 @@ mod tests {
         assert!((x - 1000).abs() <= 3 && (y - 500).abs() <= 2, "{x},{y}");
         // dragged past the edge clamps instead of saving an unreachable place
         assert_eq!(abs_to_rel(big, size, 99999, -50), (1000, 0));
+    }
+
+    #[test]
+    fn behind_icons_layer_only_in_the_classic_workerw_layout() {
+        // classic: DefView inside a WorkerW, the next WorkerW is the layer
+        assert!(behind_icons_layer("WorkerW"));
+        assert!(behind_icons_layer("workerw"));
+        // Windows 11: DefView under Progman, the spawned WorkerW is behind
+        // Progman's wallpaper — parenting there hides the card for good
+        assert!(!behind_icons_layer("Progman"));
+        assert!(!behind_icons_layer(""));
+        assert!(!behind_icons_layer("SHELLDLL_DefView"));
     }
 
     #[test]

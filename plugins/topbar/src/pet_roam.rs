@@ -21,10 +21,10 @@ const CLASS: &str = "WinRustPetRoam";
 const TIMER: usize = 1;
 /// The roaming window's logical size; the pet walks inside it and the
 /// window follows, so the drawing never stretches.
-const PET_W: i32 = 240;
-const PET_H: i32 = 190;
-const HOME_W: i32 = 200;
-const HOME_H: i32 = 168;
+const PET_W: i32 = 190;
+const PET_H: i32 = 150;
+const HOME_W: i32 = 176;
+const HOME_H: i32 = 132;
 
 struct RoamWin {
     pet: HWND,
@@ -159,17 +159,18 @@ fn home_rect(work: RECT) -> RECT {
     RECT { left: work.left + sc(10), top: work.bottom - h, right: work.left + sc(10) + w, bottom: work.bottom }
 }
 
-/// Frame interval by what the pet is doing: walking and weather at 10 fps,
-/// sitting slower, sleeping slowest. Nothing here runs while off.
+/// Frame interval by what the pet is doing: walking at 20 fps so the
+/// gait and tail travel instead of stepping, sitting at 10, sleeping
+/// slowest. Nothing here runs while off.
 fn frame_interval(mode: RoamMode, weather: bool, hidden_fs: bool) -> u32 {
     if hidden_fs {
         1000
-    } else if weather || matches!(mode, RoamMode::Walk | RoamMode::ReturnHome | RoamMode::Dragged) {
+    } else if matches!(mode, RoamMode::Walk | RoamMode::ReturnHome | RoamMode::Dragged) {
+        50
+    } else if weather || mode != RoamMode::Sleep {
         100
-    } else if mode == RoamMode::Sleep {
-        500
     } else {
-        200
+        250
     }
 }
 
@@ -469,18 +470,34 @@ fn argb(c: u32) -> u32 {
 }
 
 /// The colours one drawing uses; the mask pass replaces them all with
-/// white, so the same shapes give the coverage.
+/// white, so the same shapes give the coverage. Every colour the
+/// painter touches must be a field here: a hardcoded rgb() in the mask
+/// pass reads as partial coverage and punches a translucent hole.
 #[derive(Clone, Copy)]
 struct Ink {
     fur: u32,
     dark: u32,
     light: u32,
     belly: u32,
+    line: u32, // outline: the fur darkened toward brown-black
     ink: u32,
     pink: u32,
     acc: u32,
     bg: u32,
     dim: u32,
+    iris: u32,     // amber for the cat, dark brown for the dog
+    nose: u32,     // pink-red for the cat, near-black for the dog
+    red: u32,      // bow, collar, hearts
+    gold: u32,     // collar bell
+    food: u32,     // dinner in the bowl
+    white: u32,    // eye highlights, paw sign
+    glass: u32,    // the house window
+    dirt: u32,     // grubby patches
+    acc_dark: u32, // accent darkened (house outlines)
+    acc_light: u32,
+    door: u32,     // inside the house doorway
+    snow: u32,
+    rain: u32,
 }
 
 impl Ink {
@@ -489,19 +506,33 @@ impl Ink {
         let fur = rgb(r, g, b);
         Ink {
             fur,
-            dark: mix(fur, rgb(0, 0, 0), 0.28),
+            dark: mix(fur, rgb(0, 0, 0), 0.30),
             light: mix(fur, rgb(255, 255, 255), 0.42),
-            belly: mix(fur, rgb(255, 255, 255), 0.62),
+            belly: mix(fur, rgb(255, 255, 255), 0.66),
+            line: mix(fur, rgb(40, 24, 16), 0.45),
             ink: if r as u32 + g as u32 + b as u32 > 420 { rgb(43, 36, 32) } else { rgb(245, 240, 235) },
             pink: rgb(244, 150, 165),
             acc: pal().accent,
             bg: pal().bg,
             dim: pal().dim,
+            iris: if c.species == Species::Cat { rgb(214, 154, 44) } else { rgb(40, 28, 22) },
+            nose: if c.species == Species::Cat { rgb(232, 110, 130) } else { rgb(52, 40, 36) },
+            red: rgb(236, 72, 110),
+            gold: rgb(245, 190, 60),
+            food: rgb(196, 132, 74),
+            white: rgb(255, 255, 255),
+            glass: rgb(190, 220, 240),
+            dirt: mix(fur, rgb(96, 78, 58), 0.55),
+            acc_dark: mix(pal().accent, rgb(0, 0, 0), 0.3),
+            acc_light: mix(pal().accent, rgb(255, 255, 255), 0.4),
+            door: mix(pal().bg, rgb(0, 0, 0), 0.55),
+            snow: mix(rgb(255, 255, 255), pal().accent, 0.12),
+            rain: mix(rgb(150, 190, 235), pal().accent, 0.2),
         }
     }
     fn mask() -> Ink {
         let w = rgb(255, 255, 255);
-        Ink { fur: w, dark: w, light: w, belly: w, ink: w, pink: w, acc: w, bg: w, dim: w }
+        Ink { fur: w, dark: w, light: w, belly: w, line: w, ink: w, pink: w, acc: w, bg: w, dim: w, iris: w, nose: w, red: w, gold: w, food: w, white: w, glass: w, dirt: w, acc_dark: w, acc_light: w, door: w, snow: w, rain: w }
     }
 }
 
@@ -573,224 +604,503 @@ unsafe fn heart(dc: HDC, x: i32, y: i32, r: i32, c: u32) {
     poly(dc, &[(x - r, y - r / 4), (x + r, y - r / 4), (x, y + r)], c);
 }
 
-/// One ear at (x, y): a cat's triangle, a dog's floppy oval.
-unsafe fn ear(dc: HDC, species: Species, x: i32, y: i32, u: i32, ink: Ink, flat: bool) {
-    match species {
-        Species::Cat => {
-            let tip = if flat { y + u / 3 } else { y - u };
-            poly(dc, &[(x - u * 2 / 3, y + u / 2), (x + u * 2 / 3, y + u / 2), (x, tip)], ink.fur);
-            poly(dc, &[(x - u / 3, y + u / 3), (x + u / 3, y + u / 3), (x, tip + u / 2)], ink.pink);
-        }
-        Species::Dog => {
-            let drop = if flat { u / 2 } else { u + u / 5 };
-            oval(dc, RECT { left: x - u / 2, right: x + u / 2, top: y - u / 3, bottom: y + drop }, ink.dark);
-        }
+// ---------- the pet painter (side view) ----------
+//
+// The same anatomy as the desktop card's front view, in profile: a
+// tapered body on four two-segment legs, neck into a head with a real
+// muzzle (the cat's small wedge and whiskers, the dog's long snout and
+// floppy ear), a tail that curves instead of sticking, and an outline in
+// darkened fur so the parts read at dock size too. Coordinates are
+// design units: x forward from the body's centre, y up from the ground;
+// `Frame` mirrors them for the facing and scales them to the surface
+// (roaming window, dock slot, home corner). Mock renders this geometry
+// was tuned against: winrust-work/pet-mock/mock_pet.py.
+
+type Pt = (f32, f32);
+
+#[derive(Clone, Copy)]
+struct Frame {
+    cx: f32,
+    ground: f32,
+    k: f32,
+    f: f32, // facing: 1 right, -1 left
+}
+
+impl Frame {
+    fn x(&self, v: f32) -> f32 {
+        self.cx + self.f * v * self.k
+    }
+    fn y(&self, v: f32) -> f32 {
+        self.ground - v * self.k
+    }
+    fn p(&self, dx: f32, up: f32) -> Pt {
+        (self.x(dx), self.y(up))
+    }
+    fn w(&self, v: f32) -> f32 {
+        (v * self.k).max(1.0)
     }
 }
 
-unsafe fn accessory(dc: HDC, acc_kind: Accessory, hx: i32, neck_y: i32, r: i32, ink: Ink) {
-    match acc_kind {
+fn bez2(a: Pt, b: Pt, c: Pt) -> Vec<Pt> {
+    (0..=8).map(|i| { let t = i as f32 / 8.0; let u = 1.0 - t;
+        (u * u * a.0 + 2.0 * u * t * b.0 + t * t * c.0, u * u * a.1 + 2.0 * u * t * b.1 + t * t * c.1) }).collect()
+}
+
+fn bez3(a: Pt, b: Pt, c: Pt, d: Pt) -> Vec<Pt> {
+    (0..=12).map(|i| { let t = i as f32 / 12.0; let u = 1.0 - t;
+        (u * u * u * a.0 + 3.0 * u * u * t * b.0 + 3.0 * u * t * t * c.0 + t * t * t * d.0,
+         u * u * u * a.1 + 3.0 * u * u * t * b.1 + 3.0 * u * t * t * c.1 + t * t * t * d.1) }).collect()
+}
+
+fn join(segs: Vec<Vec<Pt>>) -> Vec<Pt> {
+    let mut out: Vec<Pt> = Vec::new();
+    for seg in segs {
+        out.extend(if out.is_empty() { &seg[..] } else { &seg[1..] });
+    }
+    out
+}
+
+/// A filled polygon, antialiased (the GDI `poly` is not, and ears showed it).
+unsafe fn shape(dc: HDC, pts: &[Pt], c: u32) {
+    let mut g: *mut GpGraphics = null_mut();
+    if pts.len() < 3 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let p: Vec<windows_sys::Win32::Graphics::GdiPlus::PointF> =
+        pts.iter().map(|&(x, y)| windows_sys::Win32::Graphics::GdiPlus::PointF { X: x, Y: y }).collect();
+    let mut br: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(argb(c), &mut br);
+    if !br.is_null() {
+        windows_sys::Win32::Graphics::GdiPlus::GdipFillPolygon(g, br as *mut GpBrush, p.as_ptr(), p.len() as i32, FillModeAlternate);
+        GdipDeleteBrush(br as *mut GpBrush);
+    }
+    GdipDeleteGraphics(g);
+}
+
+/// A round-capped, round-jointed thick line through sampled curve points.
+unsafe fn tube(dc: HDC, pts: &[Pt], c: u32, w: f32) {
+    for pair in pts.windows(2) {
+        seg(dc, pair[0].0.round() as i32, pair[0].1.round() as i32, pair[1].0.round() as i32, pair[1].1.round() as i32, c, (w.round() as i32).max(1));
+    }
+    if let Some(&(x, y)) = pts.first() {
+        disc(dc, x.round() as i32, y.round() as i32, ((w / 2.0).round() as i32).max(1), c);
+    }
+    if let Some(&(x, y)) = pts.last() {
+        disc(dc, x.round() as i32, y.round() as i32, ((w / 2.0).round() as i32).max(1), c);
+    }
+}
+
+unsafe fn ell(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, c: u32) {
+    oval(dc, RECT { left: (cx - rx).round() as i32, top: (cy - ry).round() as i32, right: (cx + rx).round() as i32, bottom: (cy + ry).round() as i32 }, c);
+}
+
+unsafe fn ell_o(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, c: u32, line: u32, ow: f32) {
+    ell(dc, cx, cy, rx, ry, c);
+    arc(dc, cx.round() as i32, cy.round() as i32, rx.round() as i32, ry.round() as i32, 0.0, 360.0, line, (ow.round() as i32).max(1));
+}
+
+/// A rotated ellipse (the dog's floppy ear, splayed paws) as a polygon.
+unsafe fn rell(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, deg: f32, c: u32, line: u32, ow: f32) {
+    let a = deg.to_radians();
+    let pts: Vec<Pt> = (0..28).map(|i| {
+        let t = i as f32 / 28.0 * std::f32::consts::TAU;
+        let (x, y) = (rx * t.cos(), ry * t.sin());
+        (cx + x * a.cos() - y * a.sin(), cy + x * a.sin() + y * a.cos())
+    }).collect();
+    shape(dc, &pts, c);
+    let mut closed = pts.clone();
+    closed.push(pts[0]);
+    tube(dc, &closed, line, ow);
+}
+
+unsafe fn shape_o(dc: HDC, pts: &[Pt], c: u32, line: u32, ow: f32) {
+    shape(dc, pts, c);
+    let mut closed = pts.to_vec();
+    if let Some(&first) = pts.first() {
+        closed.push(first);
+    }
+    tube(dc, &closed, line, ow);
+}
+
+/// One two-segment leg: hip, knee, paw. `swing`/`lift` are the walk
+/// cycle's stride and foot lift in design units; standing is 0/0.
+unsafe fn leg(dc: HDC, fr: &Frame, ink: Ink, hip: Pt, swing: f32, lift: f32, thick: f32, col: u32) {
+    let paw = (hip.0 + swing, lift);
+    let knee = (hip.0 + swing * 0.45 + 3.0, hip.1 - 17.0 + lift * 0.4);
+    tube(dc, &[fr.p(hip.0, hip.1), fr.p(knee.0, knee.1)], col, fr.w(thick));
+    tube(dc, &[fr.p(knee.0, knee.1), fr.p(paw.0, paw.1 + 3.0)], col, fr.w(thick - 2.5));
+    ell_o(dc, fr.x(paw.0 + 3.0), fr.y(paw.1 + 2.0), 7.5 * fr.k, 4.0 * fr.k, ink.light, ink.line, fr.w(1.2));
+}
+
+/// The head in profile at design (hx, hy): ears, skull, muzzle or snout,
+/// one eye. `shut` squeezes the eye closed (stretch, petted).
+#[allow(clippy::too_many_arguments)]
+unsafe fn head_side(dc: HDC, fr: &Frame, ink: Ink, species: Species, hx: f32, hy: f32, blink: f32, shut: bool, look: (f32, f32), twitch: f32) {
+    let k = fr.k;
+    let cat = species == Species::Cat;
+    if cat {
+        // far ear darker behind, near ear tall with a pink inside; the
+        // near ear flicks with the twitch
+        shape_o(dc, &[fr.p(hx - 16.0, hy + 12.0), fr.p(hx - 4.0, hy + 17.0), fr.p(hx - 13.0, hy + 36.0)], ink.dark, ink.line, fr.w(1.6));
+        ell_o(dc, fr.x(hx), fr.y(hy), 23.0 * k, 20.0 * k, ink.fur, ink.line, fr.w(1.6));
+        let tw = twitch * 3.0;
+        shape_o(dc, &[fr.p(hx - 12.0, hy + 13.0 - tw), fr.p(hx + 6.0, hy + 18.0 - tw), fr.p(hx - 4.0, hy + 40.0 - tw)], ink.fur, ink.line, fr.w(1.6));
+        shape(dc, &[fr.p(hx - 7.0, hy + 17.0 - tw), fr.p(hx + 2.0, hy + 19.0 - tw), fr.p(hx - 4.0, hy + 33.0 - tw)], ink.pink);
+        for (i, dx) in [6.0f32, 13.0].into_iter().enumerate() {
+            tube(dc, &[fr.p(hx + dx, hy + 17.0 - i as f32 * 2.0), fr.p(hx + dx + 1.0, hy + 11.0 - i as f32 * 2.0)], ink.dark, fr.w(3.2));
+        }
+        // small muzzle wedge, pink nose, whiskers fanning forward
+        let muzzle = join(vec![
+            bez2(fr.p(hx + 12.0, hy + 5.0), fr.p(hx + 25.0, hy + 1.0), fr.p(hx + 26.0, hy - 6.0)),
+            bez2(fr.p(hx + 26.0, hy - 6.0), fr.p(hx + 19.0, hy - 12.0), fr.p(hx + 8.0, hy - 13.0)),
+        ]);
+        shape_o(dc, &muzzle, ink.belly, ink.line, fr.w(1.2));
+        shape(dc, &[fr.p(hx + 22.0, hy - 2.0), fr.p(hx + 28.0, hy - 4.0), fr.p(hx + 22.0, hy - 8.0)], ink.nose);
+        arc(dc, fr.x(hx + 19.0).round() as i32, fr.y(hy - 8.0).round() as i32, (5.0 * k).round() as i32, (4.0 * k).round() as i32, 20.0, 140.0, ink.ink, (fr.w(1.8)).round() as i32);
+        for dy in [-4.0f32, 0.0, 4.0] {
+            tube(dc, &bez2(fr.p(hx + 20.0, hy - 7.0 - dy * 0.4), fr.p(hx + 34.0, hy - 6.0 - dy), fr.p(hx + 46.0, hy - 4.0 - dy * 1.6)), mix(ink.ink, ink.fur, 0.35), fr.w(1.6));
+        }
+    } else {
+        ell_o(dc, fr.x(hx), fr.y(hy), 23.0 * k, 21.0 * k, ink.fur, ink.line, fr.w(1.6));
+        ell(dc, fr.x(hx + 13.0), fr.y(hy + 8.0), 12.0 * k, 13.0 * k, ink.dark); // eye patch
+        // long snout, big nose at the tip
+        let snout = join(vec![
+            bez2(fr.p(hx + 10.0, hy + 8.0), fr.p(hx + 34.0, hy + 6.0), fr.p(hx + 36.0, hy - 4.0)),
+            bez2(fr.p(hx + 36.0, hy - 4.0), fr.p(hx + 30.0, hy - 13.0), fr.p(hx + 12.0, hy - 14.0)),
+        ]);
+        shape_o(dc, &snout, ink.belly, ink.line, fr.w(1.2));
+        ell(dc, fr.x(hx + 33.0), fr.y(hy + 2.0), 7.5 * k, 6.0 * k, ink.nose);
+        ell(dc, fr.x(hx + 30.5), fr.y(hy + 4.5), 2.4 * k, 1.8 * k, ink.white);
+        arc(dc, fr.x(hx + 24.0).round() as i32, fr.y(hy - 8.0).round() as i32, (7.0 * k).round() as i32, (5.0 * k).round() as i32, 20.0, 130.0, ink.ink, (fr.w(2.0)).round() as i32);
+        // the floppy ear hangs over the cheek, swinging a little as it walks
+        rell(dc, fr.x(hx - 9.0), fr.y(hy - 3.0), 11.0 * k, 25.0 * k, fr.f * (12.0 + twitch * 6.0), ink.dark, ink.line, fr.w(1.6));
+        ell(dc, fr.x(hx + 8.0), fr.y(hy + 18.0), 4.0 * k, 2.6 * k, ink.belly); // brow dot
+    }
+    // the one visible eye
+    let (ex, ey) = (hx + if cat { 9.0 } else { 8.0 }, hy + if cat { 4.0 } else { 7.0 });
+    if shut {
+        arc(dc, fr.x(ex).round() as i32, fr.y(ey).round() as i32, (6.0 * k).round() as i32, (5.0 * k).round() as i32, 200.0, 140.0, ink.ink, (fr.w(2.4)).round() as i32);
+    } else if blink > 0.85 {
+        arc(dc, fr.x(ex).round() as i32, fr.y(ey + 2.0).round() as i32, (6.0 * k).round() as i32, (4.5 * k).round() as i32, 20.0, 140.0, ink.ink, (fr.w(2.4)).round() as i32);
+    } else {
+        let (erx, ery) = if cat { (6.0, 7.5 * (1.0 - blink) + 0.7) } else { (5.2, 6.0 * (1.0 - blink) + 0.7) };
+        let iris = ink.iris;
+        ell_o(dc, fr.x(ex), fr.y(ey), erx * k, ery * k, iris, ink.line, fr.w(1.3));
+        if cat {
+            ell(dc, fr.x(ex + 1.0 + look.0 * 1.5), fr.y(ey - look.1 * 1.5), 1.7 * k, ery * 0.78 * k, ink.ink);
+        }
+        ell(dc, fr.x(ex + 2.4), fr.y(ey + 3.0), 1.4 * k, 1.4 * k, ink.white);
+    }
+}
+
+/// Bow, collar, scarf or glasses in profile, from the head centre.
+unsafe fn accessory_side(dc: HDC, fr: &Frame, ink: Ink, kind: Accessory, hx: f32, hy: f32) {
+    let k = fr.k;
+    match kind {
         Accessory::None => {}
         Accessory::Bow => {
-            let (bx, by) = (hx + r - r / 5, neck_y - r * 2);
-            poly(dc, &[(bx, by), (bx - r * 2 / 3, by - r / 3), (bx - r * 2 / 3, by + r / 3)], rgb(236, 72, 110));
-            poly(dc, &[(bx, by), (bx + r * 2 / 3, by - r / 3), (bx + r * 2 / 3, by + r / 3)], rgb(236, 72, 110));
-            disc(dc, bx, by, (r / 5).max(2), rgb(200, 40, 84));
+            let (bx, by) = (hx - 2.0, hy + 34.0);
+            shape_o(dc, &[fr.p(bx, by), fr.p(bx - 14.0, by + 8.0), fr.p(bx - 14.0, by - 8.0)], ink.red, ink.line, fr.w(1.2));
+            shape_o(dc, &[fr.p(bx, by), fr.p(bx + 14.0, by + 8.0), fr.p(bx + 14.0, by - 8.0)], ink.red, ink.line, fr.w(1.2));
+            ell(dc, fr.x(bx), fr.y(by), 4.5 * k, 4.5 * k, ink.red);
         }
         Accessory::Collar => {
-            arc(dc, hx, neck_y - r / 2, r, r * 2 / 3, 25.0, 130.0, rgb(220, 60, 60), (r / 3).max(2));
-            disc(dc, hx, neck_y + r / 6, (r / 4).max(2), rgb(245, 190, 60));
+            tube(dc, &bez2(fr.p(hx - 16.0, hy - 8.0), fr.p(hx - 4.0, hy - 24.0), fr.p(hx + 14.0, hy - 18.0)), ink.red, fr.w(6.0));
+            ell(dc, fr.x(hx + 2.0), fr.y(hy - 24.0), 5.0 * k, 5.0 * k, ink.gold);
         }
         Accessory::Scarf => {
-            oval(dc, RECT { left: hx - r, right: hx + r, top: neck_y - r / 3, bottom: neck_y + r / 4 }, ink.acc);
-            fill(dc, RECT { left: hx + r - r * 2 / 3, right: hx + r - r / 8, top: neck_y, bottom: neck_y + r }, ink.acc, r / 4);
+            ell_o(dc, fr.x(hx - 2.0), fr.y(hy - 20.0), 20.0 * k, 8.0 * k, ink.acc, ink.line, fr.w(1.2));
+            shape_o(dc, &[fr.p(hx - 16.0, hy - 24.0), fr.p(hx - 4.0, hy - 24.0), fr.p(hx - 4.0, hy - 46.0), fr.p(hx - 16.0, hy - 46.0)], ink.acc, ink.line, fr.w(1.2));
         }
         Accessory::Glasses => {
-            let ey = neck_y - r - r / 3;
-            arc(dc, hx - r / 2, ey, r / 2, r / 2, 0.0, 360.0, ink.ink, (r / 7).max(2));
-            arc(dc, hx + r / 2, ey, r / 2, r / 2, 0.0, 360.0, ink.ink, (r / 7).max(2));
-            seg(dc, hx - r / 8, ey - r / 8, hx + r / 8, ey - r / 8, ink.ink, (r / 7).max(2));
+            arc(dc, fr.x(hx + 9.0).round() as i32, fr.y(hy + 5.0).round() as i32, (11.0 * k).round() as i32, (11.0 * k).round() as i32, 0.0, 360.0, ink.ink, (fr.w(2.6)).round() as i32);
+            tube(dc, &[fr.p(hx - 2.0, hy + 10.0), fr.p(hx - 14.0, hy + 12.0)], ink.ink, fr.w(2.6));
         }
     }
 }
 
-/// The pet from the side, walking/sitting/stretching/sleeping, centred at
-/// `cx` with feet on `ground`, drawn at unit `u` (about a head radius).
-/// `look` is the pupil pull toward the pointer, -1..=1 each way.
+/// The pet from the side, centred at `cx` with feet on `ground`, drawn
+/// at scale `k` (1.0 = the design's ~175x122 units). `look` is the pupil
+/// pull toward the pointer, -1..=1 each way.
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, facing: i32, cx: i32, ground: i32, u: i32, now: u64, look: (f32, f32), petted: bool, eating: bool, ink: Ink) {
-    let f = facing;
+unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, facing: i32, cx: i32, ground: i32, k: f32, now: u64, look: (f32, f32), petted: bool, eating: bool, ink: Ink) {
+    let cat = c.species == Species::Cat;
     let breath = winrust_common::pet::breath(now, mode == RoamMode::Sleep);
     let sway = winrust_common::pet::tail_sway(now, c.species, st.needs.happiness, mode == RoamMode::Sleep);
-    // soft shadow on the ground
-    oval(dc, RECT { left: cx - u * 2, right: cx + u * 2, top: ground - u / 4, bottom: ground + u / 6 }, mix(ink.bg, ink.dim, 0.35));
+    let blink = winrust_common::pet::blink_amount(now);
+    let twitch = winrust_common::pet::ear_twitch(now);
+    let tilt = winrust_common::pet::head_tilt(now);
+    let walking = mode == RoamMode::Walk || mode == RoamMode::ReturnHome;
+    let phase = now as f32 / 150.0;
+    let bob = if walking { phase.sin().abs() * 2.5 } else if eating { (now as f32 / 150.0).sin().abs() * 2.0 } else { 0.0 };
+    let fr = Frame { cx: cx as f32, ground: ground as f32 - bob * k, k, f: facing as f32 };
+    // soft shadow on the ground (not while dragged through the air)
+    if mode != RoamMode::Dragged {
+        ell(dc, cx as f32, ground as f32 - 2.0 * k, 62.0 * k, 7.0 * k, mix(ink.bg, ink.dim, 0.35));
+    }
+
     match mode {
         RoamMode::Sleep => {
-            let rise = (breath * (u / 8).max(1) as f32) as i32;
-            oval(dc, RECT { left: cx - u * 2, right: cx + u * 2, top: ground - u - u / 2 - rise, bottom: ground }, ink.fur);
-            oval(dc, RECT { left: cx - u, right: cx + u + u / 2, top: ground - u - rise, bottom: ground - u / 6 }, ink.light);
-            arc(dc, cx, ground - u / 2, u * 2 - u / 4, u / 2, 15.0, 150.0, ink.dark, (u / 3).max(2));
-            let (hx, hy) = (cx - f * (u + u / 4), ground - u - rise);
-            disc(dc, hx, hy, u - u / 6, ink.fur);
-            ear(dc, c.species, hx - u / 2, hy - u / 2, u * 2 / 3, ink, true);
-            ear(dc, c.species, hx + u / 2, hy - u / 2, u * 2 / 3, ink, true);
-            arc(dc, hx + f * u / 4, hy, u / 4, u / 5, 20.0, 140.0, ink.ink, (u / 8).max(2));
-            disc(dc, hx + f * (u / 2), hy + u / 3, (u / 7).max(2), ink.pink);
-            accessory(dc, c.accessory, hx, hy + u * 2 / 3, u * 2 / 3, ink);
+            // curled into a comma, head on its paws at the front, tail
+            // wrapped round, breath slow and deep
+            let rise = breath * 2.0;
+            ell_o(dc, fr.x(0.0), fr.y(27.0 + rise * 0.4), 63.0 * k, (30.0 + rise * 0.4) * k, ink.fur, ink.line, fr.w(1.6));
+            if cat {
+                for i in 0..3 {
+                    let dx = 6.0 - i as f32 * 24.0;
+                    tube(dc, &bez2(fr.p(dx, 54.0 - i as f32 * 3.0 + rise), fr.p(dx - 5.0, 44.0), fr.p(dx - 3.0, 36.0)), ink.dark, fr.w(4.5));
+                }
+            } else {
+                ell(dc, fr.x(-26.0), fr.y(40.0), 15.0 * k, 12.0 * k, ink.dark);
+            }
+            arc(dc, fr.x(-34.0).round() as i32, fr.y(30.0).round() as i32, (26.0 * k).round() as i32, (24.0 * k).round() as i32, 110.0, 170.0, ink.line, (fr.w(1.8)).round() as i32);
+            let pts = join(vec![
+                bez3(fr.p(-56.0, 20.0), fr.p(-62.0, 4.0), fr.p(-30.0, 2.0), fr.p(6.0, 4.0)),
+                bez3(fr.p(6.0, 4.0), fr.p(34.0, 5.0), fr.p(52.0, 10.0), fr.p(56.0, 20.0)),
+            ]);
+            tube(dc, &pts, ink.line, fr.w(14.5));
+            tube(dc, &pts, ink.fur, fr.w(12.0));
+            if cat {
+                for t in [0.3f32, 0.5, 0.7, 0.88] {
+                    let (rx, ry) = pts[(t * (pts.len() - 1) as f32) as usize];
+                    tube(dc, &[(rx - k, ry - 6.0 * k), (rx + k, ry + 5.0 * k)], ink.dark, fr.w(4.0));
+                }
+            }
+            ell_o(dc, fr.x(22.0), fr.y(8.0), 20.0 * k, 7.0 * k, ink.light, ink.line, fr.w(1.6));
+            let (hx, hy) = (40.0, 30.0 + rise * 0.5);
+            if cat {
+                shape_o(dc, &[fr.p(hx - 6.0, hy + 18.0), fr.p(hx - 20.0, hy + 14.0), fr.p(hx - 14.0, hy + 32.0)], ink.dark, ink.line, fr.w(1.6));
+                shape_o(dc, &[fr.p(hx + 20.0, hy + 12.0), fr.p(hx + 2.0, hy + 18.0), fr.p(hx + 16.0, hy + 38.0)], ink.fur, ink.line, fr.w(1.6));
+                shape(dc, &[fr.p(hx + 15.0, hy + 16.0), fr.p(hx + 5.0, hy + 19.0), fr.p(hx + 14.0, hy + 31.0)], ink.pink);
+            }
+            ell_o(dc, fr.x(hx), fr.y(hy), 27.0 * k, 22.0 * k, ink.fur, ink.line, fr.w(1.6));
+            if cat {
+                ell(dc, fr.x(hx + 20.0), fr.y(hy - 8.0), 9.0 * k, 6.5 * k, ink.belly);
+                shape(dc, &[fr.p(hx + 27.0, hy - 4.0), fr.p(hx + 19.0, hy - 4.0), fr.p(hx + 23.0, hy - 10.0)], ink.nose);
+                for dy in [-3.0f32, 1.0] {
+                    tube(dc, &bez2(fr.p(hx + 18.0, hy - 9.0 - dy), fr.p(hx + 32.0, hy - 9.0 - dy * 1.6), fr.p(hx + 44.0, hy - 8.0 - dy * 2.2)), mix(ink.ink, ink.fur, 0.35), fr.w(1.5));
+                }
+            } else {
+                rell(dc, fr.x(hx + 14.0), fr.y(hy + 2.0), 11.0 * k, 24.0 * k, fr.f * 14.0, ink.dark, ink.line, fr.w(1.6));
+                ell_o(dc, fr.x(hx + 20.0), fr.y(hy - 8.0), 14.0 * k, 9.0 * k, ink.belly, ink.line, fr.w(1.2));
+                ell(dc, fr.x(hx + 32.0), fr.y(hy - 5.0), 6.5 * k, 5.5 * k, ink.nose);
+            }
+            arc(dc, fr.x(hx + 8.0).round() as i32, fr.y(hy + 2.0).round() as i32, (7.0 * k).round() as i32, (5.5 * k).round() as i32, 15.0, 150.0, ink.ink, (fr.w(2.4)).round() as i32);
+            accessory_side(dc, &fr, ink, c.accessory, hx, hy);
             for i in 0..3u64 {
-                let t = ((now / 700 + i) % 3) as i32;
-                let (zx, zy, zs) = (hx + u + t * u / 3, hy - u - t * u / 2, u / 5 + t * u / 10);
-                let col = mix(ink.dim, ink.bg, t as f32 * 0.3);
-                seg(dc, zx - zs, zy - zs, zx + zs, zy - zs, col, (u / 10).max(2));
-                seg(dc, zx + zs, zy - zs, zx - zs, zy + zs, col, (u / 10).max(2));
-                seg(dc, zx - zs, zy + zs, zx + zs, zy + zs, col, (u / 10).max(2));
+                let t = ((now / 700 + i) % 3) as f32;
+                let (zx, zy, zs) = (fr.x(hx + 6.0 + t * 10.0), fr.y(hy + 44.0 + t * 14.0), (5.0 + t * 2.5) * k);
+                let col = mix(ink.dim, ink.bg, t * 0.3);
+                seg(dc, (zx - zs) as i32, (zy - zs) as i32, (zx + zs) as i32, (zy - zs) as i32, col, (fr.w(2.6)).round() as i32);
+                seg(dc, (zx + zs) as i32, (zy - zs) as i32, (zx - zs) as i32, (zy + zs) as i32, col, (fr.w(2.6)).round() as i32);
+                seg(dc, (zx - zs) as i32, (zy + zs) as i32, (zx + zs) as i32, (zy + zs) as i32, col, (fr.w(2.6)).round() as i32);
             }
         }
         RoamMode::Stretch => {
-            // front down, back up, tail high
-            oval(dc, RECT { left: cx - u - u / 2, right: cx + u + u / 2, top: ground - u - u / 2, bottom: ground - u / 4 }, ink.fur);
-            seg(dc, cx + f * u, ground - u / 2, cx + f * (u + u / 2), ground - u / 8, ink.fur, (u / 2).max(2));
-            seg(dc, cx - f * u, ground - u / 2, cx - f * u, ground - u / 8, ink.fur, (u / 2).max(2));
-            let wag = (sway * (u / 3) as f32) as i32;
-            seg(dc, cx - f * (u + u / 3), ground - u - u / 3, cx - f * (u * 2) + wag, ground - u * 2 - u / 2, ink.dark, (u / 3).max(2));
-            let (hx, hy) = (cx + f * (u + u / 2), ground - u);
-            disc(dc, hx, hy, u - u / 6, ink.fur);
-            ear(dc, c.species, hx - u / 2, hy - u / 2, u * 2 / 3, ink, true);
-            ear(dc, c.species, hx + u / 2, hy - u / 2, u * 2 / 3, ink, true);
-            arc(dc, hx + f * u / 3, hy, u / 4, u / 5, 200.0, 140.0, ink.ink, (u / 8).max(2));
-            disc(dc, hx + f * (u * 2 / 3), hy + u / 3, (u / 7).max(2), ink.pink);
-            accessory(dc, c.accessory, hx, hy + u * 2 / 3, u * 2 / 3, ink);
+            // front down, rump up, tail high, eyes squeezed shut
+            let tail = bez3(fr.p(-44.0, 62.0), fr.p(-70.0, 78.0), fr.p(-76.0 + sway * 6.0, 108.0), fr.p(-60.0 + sway * 9.0, 122.0));
+            tube(dc, &tail, ink.line, fr.w(13.5));
+            tube(dc, &tail, if cat { ink.fur } else { ink.dark }, fr.w(11.0));
+            if cat {
+                for t in [0.5f32, 0.72, 0.9] {
+                    let (rx, ry) = tail[(t * (tail.len() - 1) as f32) as usize];
+                    tube(dc, &[(rx - 5.0 * k, ry - 2.0 * k), (rx + 5.0 * k, ry + 2.0 * k)], ink.dark, fr.w(3.6));
+                }
+            }
+            leg(dc, &fr, ink, (-34.0, 40.0), 0.0, 0.0, 13.0, ink.dark);
+            let body = join(vec![
+                bez3(fr.p(-50.0, 66.0), fr.p(-44.0, 82.0), fr.p(-10.0, 76.0), fr.p(22.0, 56.0)),
+                bez3(fr.p(22.0, 56.0), fr.p(44.0, 44.0), fr.p(46.0, 30.0), fr.p(30.0, 24.0)),
+                bez3(fr.p(30.0, 24.0), fr.p(-6.0, 20.0), fr.p(-38.0, 30.0), fr.p(-48.0, 48.0)),
+                bez3(fr.p(-48.0, 48.0), fr.p(-52.0, 56.0), fr.p(-52.0, 62.0), fr.p(-50.0, 66.0)),
+            ]);
+            shape_o(dc, &body, ink.fur, ink.line, fr.w(1.6));
+            if !cat {
+                ell(dc, fr.x(-24.0), fr.y(56.0), 14.0 * k, 11.0 * k, ink.dark);
+            }
+            leg(dc, &fr, ink, (-40.0, 40.0), 0.0, 0.0, 13.0, ink.fur);
+            for (dy, col) in [(7.0f32, ink.dark), (0.0, ink.fur)] {
+                tube(dc, &[fr.p(30.0, 30.0 - dy), fr.p(62.0, 9.0 - dy * 0.4)], col, fr.w(11.0));
+                ell_o(dc, fr.x(68.0), fr.y(6.0 - dy * 0.4), 10.0 * k, 5.0 * k, ink.light, ink.line, fr.w(1.2));
+            }
+            head_side(dc, &fr, ink, c.species, 48.0, 48.0, blink, true, look, twitch);
+            accessory_side(dc, &fr, ink, c.accessory, 48.0, 48.0);
         }
-        _ => {
-            let walking = mode == RoamMode::Walk || mode == RoamMode::ReturnHome;
-            let bob = if walking {
-                ((now as f32 / 130.0).sin().abs() * (u / 6) as f32) as i32
-            } else if eating {
-                ((now as f32 / 140.0).sin() * (u / 7) as f32) as i32
-            } else {
-                (breath * (u / 12).max(1) as f32) as i32
-            };
-            let body_y = ground - bob;
-            // tail, wagging with happiness
-            let wag = (sway * (u / 3) as f32) as i32;
-            seg(dc, cx - f * (u + u / 3), body_y - u, cx - f * (u * 2), body_y - u - u / 2 + wag / 2, ink.dark, (u / 3).max(2));
-            seg(dc, cx - f * (u * 2), body_y - u - u / 2 + wag / 2, cx - f * (u * 2) + wag, body_y - u * 2, ink.dark, (u / 4).max(2));
-            // legs: a walking gait, or tucked while sitting
-            for (i, lx) in [cx - f * u, cx - f * u / 2, cx + f * u / 2, cx + f * u].into_iter().enumerate() {
-                let swing = if walking {
-                    (((now as f32 / 130.0) + i as f32 * std::f32::consts::PI).sin() * (u / 3) as f32) as i32 * f
-                } else {
-                    0
-                };
-                seg(dc, lx, body_y - u / 2, lx + swing, ground, ink.fur, (u / 3).max(2));
-                oval(dc, RECT { left: lx + swing - u / 4, right: lx + swing + u / 4, top: ground - u / 5, bottom: ground }, ink.light);
+        RoamMode::Sit => {
+            // sitting in profile: haunch down, chest up, front leg
+            // vertical, tail wrapped round the paws, tip flicking
+            let pts = join(vec![
+                bez3(fr.p(-40.0, 18.0), fr.p(-52.0, 4.0), fr.p(-20.0, 2.0), fr.p(16.0, 3.0)),
+                bez3(fr.p(16.0, 3.0), fr.p(34.0, 4.0), fr.p(42.0, 10.0 + sway * 5.0), fr.p(40.0, 18.0 + sway * 6.0)),
+            ]);
+            tube(dc, &pts, ink.line, fr.w(14.0));
+            tube(dc, &pts, if cat { ink.fur } else { ink.dark }, fr.w(11.5));
+            if cat {
+                for t in [0.5f32, 0.68, 0.86] {
+                    let (rx, ry) = pts[(t * (pts.len() - 1) as f32) as usize];
+                    tube(dc, &[(rx - k, ry - 6.0 * k), (rx + k, ry + 5.0 * k)], ink.dark, fr.w(3.8));
+                }
             }
-            // body and belly
-            oval(dc, RECT { left: cx - u - u / 2, right: cx + u + u / 2, top: body_y - u * 2, bottom: body_y - u / 5 }, ink.fur);
-            oval(dc, RECT { left: cx - u / 2, right: cx + u + u / 4, top: body_y - u - u / 3, bottom: body_y - u / 4 }, ink.belly);
-            if c.species == Species::Cat {
+            ell_o(dc, fr.x(-16.0), fr.y(30.0), 36.0 * k, 30.0 * k, ink.fur, ink.line, fr.w(1.6));
+            let chest = join(vec![
+                bez3(fr.p(-34.0, 52.0), fr.p(-12.0, 76.0), fr.p(14.0, 84.0), fr.p(30.0, 76.0)),
+                bez3(fr.p(30.0, 76.0), fr.p(40.0, 52.0), fr.p(38.0, 26.0), fr.p(26.0, 10.0)),
+                bez3(fr.p(26.0, 10.0), fr.p(2.0, 4.0), fr.p(-28.0, 8.0), fr.p(-40.0, 26.0)),
+                bez3(fr.p(-40.0, 26.0), fr.p(-44.0, 40.0), fr.p(-40.0, 48.0), fr.p(-34.0, 52.0)),
+            ]);
+            shape_o(dc, &chest, ink.fur, ink.line, fr.w(1.6));
+            ell(dc, fr.x(16.0), fr.y(40.0 + breath * 1.0), 15.0 * k, 26.0 * k, ink.belly);
+            if cat {
                 for i in 0..3 {
-                    arc(dc, cx - u / 3, body_y - u * 2 + u / 3 + i * u / 3, u / 2, u / 4, 40.0, 80.0, ink.dark, (u / 9).max(2));
+                    let up = 66.0 - i as f32 * 14.0;
+                    tube(dc, &bez2(fr.p(-26.0 + i as f32 * 3.0, up), fr.p(-18.0 + i as f32 * 3.0, up - 4.0), fr.p(-11.0 + i as f32 * 3.0, up - 4.0)), ink.dark, fr.w(4.0));
                 }
             } else {
-                disc(dc, cx - f * u / 2, body_y - u - u / 3, u / 3, ink.dark);
+                ell(dc, fr.x(-22.0), fr.y(46.0), 13.0 * k, 11.0 * k, ink.dark);
             }
-            if st.needs.cleanliness < 35.0 {
-                let dirt = mix(ink.fur, rgb(96, 78, 58), 0.55);
-                disc(dc, cx - u / 2, body_y - u, (u / 5).max(2), dirt);
-                disc(dc, cx + u / 3, body_y - u - u / 2, (u / 6).max(2), dirt);
-            }
-            // head at the front, ears first
-            let (hx, hy) = (cx + f * (u + u / 3), body_y - u * 2 - u / 4);
-            let twitch = if (now + 1_700) % 5_300 < 220 { u / 8 } else { 0 };
-            ear(dc, c.species, hx - u / 2, hy - u / 2 + twitch, u * 2 / 3, ink, false);
-            ear(dc, c.species, hx + u / 2, hy - u / 2, u * 2 / 3, ink, false);
-            disc(dc, hx, hy, u, ink.fur);
-            if c.species == Species::Dog {
-                disc(dc, hx + u / 3, hy - u / 4, u / 2, ink.dark);
-            }
-            oval(dc, RECT { left: hx - u / 2, right: hx + u / 2, top: hy + u / 4, bottom: hy + u - u / 6 }, ink.belly);
-            // eyes: shut while petted or blinking, pupils on the pointer
-            let shut = petted || winrust_common::pet::blinking(now);
-            for side in [-1i32, 1] {
-                let ex = hx + side * u / 3;
-                let ey = hy - u / 8;
-                if shut {
-                    arc(dc, ex, ey, u / 5, u / 6, 200.0, 140.0, ink.ink, (u / 10).max(2));
-                } else {
-                    oval(dc, RECT { left: ex - u / 5, right: ex + u / 5, top: ey - u / 4, bottom: ey + u / 4 }, rgb(255, 255, 255));
-                    let (ox, oy) = ((look.0 * (u / 9) as f32) as i32, (look.1 * (u / 9) as f32) as i32);
-                    disc(dc, ex + ox, ey + oy, (u / 8).max(2), rgb(32, 28, 26));
-                }
-            }
-            if c.species == Species::Cat {
-                poly(dc, &[(hx - u / 7, hy + u / 3), (hx + u / 7, hy + u / 3), (hx, hy + u / 2)], ink.pink);
-                for side in [-1i32, 1] {
-                    seg(dc, hx + side * u / 3, hy + u / 3, hx + side * u, hy + u / 4, mix(ink.ink, ink.fur, 0.45), 1);
-                }
-            } else {
-                oval(dc, RECT { left: hx - u / 5, right: hx + u / 5, top: hy + u / 4, bottom: hy + u / 2 }, rgb(52, 42, 40));
-            }
-            arc(dc, hx - u / 5, hy + u / 2, u / 5, u / 5, 20.0, 120.0, ink.ink, (u / 10).max(2));
-            arc(dc, hx + u / 5, hy + u / 2, u / 5, u / 5, 40.0, 120.0, ink.ink, (u / 10).max(2));
-            accessory(dc, c.accessory, hx, hy + u - u / 8, u * 3 / 4, ink);
+            rell(dc, fr.x(-2.0), fr.y(7.0), 17.0 * k, 7.0 * k, fr.f * 8.0, ink.light, ink.line, fr.w(1.6));
+            tube(dc, &[fr.p(24.0, 46.0), fr.p(24.0, 10.0)], ink.fur, fr.w(13.0));
+            tube(dc, &[fr.p(17.5, 40.0), fr.p(17.5, 12.0)], ink.line, fr.w(1.8));
+            tube(dc, &[fr.p(30.5, 40.0), fr.p(30.5, 12.0)], ink.line, fr.w(1.8));
+            ell_o(dc, fr.x(26.0), fr.y(6.0), 10.5 * k, 6.0 * k, ink.light, ink.line, fr.w(1.6));
+            let (hx, hy) = (26.0 + tilt * 3.0, 92.0 + breath * 1.2);
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, petted, look, twitch);
+            accessory_side(dc, &fr, ink, c.accessory, hx, hy);
             if eating {
-                // the bowl at its feet, dinner in it
-                let bx = cx + f * (u + u / 2);
-                poly(dc, &[(bx - u, ground - u / 2), (bx + u, ground - u / 2), (bx + u * 2 / 3, ground), (bx - u * 2 / 3, ground)], ink.acc);
-                oval(dc, RECT { left: bx - u, right: bx + u, top: ground - u * 2 / 3, bottom: ground - u / 3 }, mix(ink.acc, rgb(255, 255, 255), 0.25));
-                for i in 0..4 {
-                    disc(dc, bx - u / 2 + i * u / 3, ground - u / 2, (u / 8).max(2), rgb(196, 132, 74));
-                }
+                bowl(dc, &fr, ink, 52.0);
             }
             if petted {
-                for i in 0..3u64 {
-                    let t = ((now / 450 + i) % 3) as i32;
-                    heart(dc, hx - u + i as i32 * u, hy - u - u / 3 - t * u / 3, (u / 4 - t * 2).max(3), rgb(236, 72, 110));
+                hearts(dc, &fr, ink, hx, hy, now);
+            }
+        }
+        _ => {
+            // walking (or dragged, legs dangling): tapered body, neck,
+            // four legs in diagonal pairs, tail curving up behind
+            let tail = if cat {
+                bez3(fr.p(-42.0, 56.0), fr.p(-70.0, 62.0), fr.p(-80.0, 96.0), fr.p(-64.0 + sway * 8.0, 114.0))
+            } else {
+                bez3(fr.p(-44.0, 58.0), fr.p(-66.0, 74.0), fr.p(-62.0 + sway * 12.0, 96.0), fr.p(-48.0 + sway * 16.0, 102.0))
+            };
+            tube(dc, &tail, ink.line, fr.w(13.5));
+            tube(dc, &tail, if cat { ink.fur } else { ink.dark }, fr.w(11.0));
+            if cat {
+                for t in [0.45f32, 0.65, 0.85] {
+                    let (rx, ry) = tail[(t * (tail.len() - 1) as f32) as usize];
+                    tube(dc, &[(rx - 5.0 * k, ry - 2.0 * k), (rx + 5.0 * k, ry + 2.0 * k)], ink.dark, fr.w(3.6));
                 }
+            }
+            let stride = |ph: f32| -> (f32, f32) {
+                if walking {
+                    (ph.sin() * 17.0, ph.cos().max(0.0) * 9.0)
+                } else if mode == RoamMode::Dragged {
+                    ((now as f32 / 180.0 + ph).sin() * 6.0, 7.0)
+                } else {
+                    (0.0, 0.0)
+                }
+            };
+            let (s1, l1) = stride(phase + std::f32::consts::PI);
+            let (s2, l2) = stride(phase);
+            leg(dc, &fr, ink, (26.0, 36.0), s1, l1, 11.0, ink.dark); // far front
+            leg(dc, &fr, ink, (-30.0, 36.0), s2, l2, 12.0, ink.dark); // far hind
+            let body = join(vec![
+                bez3(fr.p(-46.0, 52.0), fr.p(-48.0, 70.0), fr.p(-20.0, 74.0), fr.p(8.0, 72.0)),
+                bez3(fr.p(8.0, 72.0), fr.p(38.0, 70.0), fr.p(48.0, 58.0), fr.p(46.0, 44.0)),
+                bez3(fr.p(46.0, 44.0), fr.p(44.0, 30.0), fr.p(20.0, 27.0), fr.p(-6.0, 28.0)),
+                bez3(fr.p(-6.0, 28.0), fr.p(-34.0, 29.0), fr.p(-45.0, 38.0), fr.p(-46.0, 52.0)),
+            ]);
+            shape_o(dc, &body, ink.fur, ink.line, fr.w(1.6));
+            ell(dc, fr.x(16.0), fr.y(36.0), 22.0 * k, 8.5 * k, ink.light);
+            if cat {
+                for i in 0..4 {
+                    let dx = -30.0 + i as f32 * 17.0;
+                    tube(dc, &bez2(fr.p(dx, 71.0 - (i as f32 - 1.5).abs() * 2.0), fr.p(dx + 2.0, 62.0), fr.p(dx + 1.0, 55.0)), ink.dark, fr.w(4.0));
+                }
+            } else {
+                ell(dc, fr.x(-18.0), fr.y(54.0), 13.0 * k, 10.0 * k, ink.dark);
+            }
+            if st.needs.cleanliness < 35.0 {
+                let dirt = ink.dirt;
+                ell(dc, fr.x(-8.0), fr.y(44.0), 6.0 * k, 5.0 * k, dirt);
+                ell(dc, fr.x(24.0), fr.y(60.0), 5.0 * k, 4.0 * k, dirt);
+            }
+            leg(dc, &fr, ink, (32.0, 36.0), s2, l2, 12.0, ink.fur); // near front
+            leg(dc, &fr, ink, (-36.0, 36.0), s1, l1, 13.0, ink.fur); // near hind
+            // neck into the head; eating lowers it to the bowl
+            let (hx, hy) = (50.0 + tilt * 2.0, (if cat { 71.0 } else { 73.0 }) + breath * 0.8 - if eating { 16.0 + (now as f32 / 150.0).sin() * 3.0 } else { 0.0 });
+            shape(dc, &[fr.p(30.0, 68.0), fr.p(hx - 6.0, hy + 14.0), fr.p(hx - 8.0, hy - 16.0), fr.p(34.0, 34.0)], ink.fur);
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, petted, look, if walking { phase.sin().abs() * 0.4 } else { twitch });
+            accessory_side(dc, &fr, ink, c.accessory, hx, hy);
+            if eating {
+                bowl(dc, &fr, ink, 66.0);
+            }
+            if petted {
+                hearts(dc, &fr, ink, hx, hy, now);
             }
         }
     }
 }
 
-/// The home corner: a little house with a basket, the pet's name plate
-/// left blank for the pet itself. Vector only, theme colours.
+/// The food bowl at design x `bx`, dinner in it.
+unsafe fn bowl(dc: HDC, fr: &Frame, ink: Ink, bx: f32) {
+    shape_o(dc, &[fr.p(bx - 17.0, 13.0), fr.p(bx + 17.0, 13.0), fr.p(bx + 11.0, 0.0), fr.p(bx - 11.0, 0.0)], ink.acc, ink.line, fr.w(1.4));
+    ell_o(dc, fr.x(bx), fr.y(14.0), 17.0 * fr.k, 5.5 * fr.k, ink.food, ink.line, fr.w(1.2));
+}
+
+/// Hearts rising over the head while it is being stroked.
+unsafe fn hearts(dc: HDC, fr: &Frame, ink: Ink, hx: f32, hy: f32, now: u64) {
+    for i in 0..3u64 {
+        let t = ((now / 450 + i) % 3) as f32;
+        heart(dc, fr.x(hx - 18.0 + i as f32 * 18.0).round() as i32, fr.y(hy + 36.0 + t * 12.0).round() as i32, ((8.0 - t * 1.5) * fr.k).round() as i32, ink.red);
+    }
+}
+
+/// The home corner: a small house the pet actually fits through, with a
+/// rug, a round window, a paw sign and its bowl beside the door. Sized
+/// to the pet (door 56 tall against the roaming pet's ~58 body), not a
+/// second desktop monument. Vector only, theme colours.
 unsafe fn draw_home(dc: HDC, c: &PetConfig, w: i32, h: i32, ink: Ink) {
-    let ground = h - sc(6);
-    let cx = w / 2;
-    let u = sc(30);
-    // rug and basket
-    oval(dc, RECT { left: cx - u * 2 - u / 2, right: cx + u * 2 + u / 2, top: ground - u / 2, bottom: ground + u / 6 }, mix(ink.acc, ink.bg, 0.65));
+    let k = w as f32 / 176.0;
+    let fr = Frame { cx: w as f32 / 2.0 - 6.0 * k, ground: h as f32 - 6.0 * k, k, f: 1.0 };
+    let line = ink.acc_dark;
+    ell(dc, fr.x(0.0), fr.y(4.0), 80.0 * k, 10.0 * k, mix(ink.acc, ink.bg, 0.72)); // rug
     // house body and roof; its corner is the shared glass radius plus the
-    // house's own extra (the old sc(14) at the default tokens)
-    let house_rad = sc(6 + i18n::style::glass_tokens().radius as i32);
-    fill(dc, RECT { left: cx - u * 2, right: cx + u * 2, top: ground - u * 3, bottom: ground }, mix(ink.bg, ink.acc, 0.18), house_rad);
-    poly(dc, &[(cx - u * 2 - u / 3, ground - u * 3), (cx + u * 2 + u / 3, ground - u * 3), (cx, ground - u * 4 - u / 2)], ink.acc);
-    // round doorway the pet sleeps in, dark inside with a cushion
-    oval(dc, RECT { left: cx - u - u / 4, right: cx + u + u / 4, top: ground - u * 2 - u / 2, bottom: ground }, mix(ink.bg, rgb(0, 0, 0), 0.45));
-    oval(dc, RECT { left: cx - u, right: cx + u, top: ground - u / 2, bottom: ground }, mix(ink.acc, rgb(255, 255, 255), 0.35));
+    // house's own extra
+    let house_rad = ((6.0 + i18n::style::glass_tokens().radius as f32) * k).round() as i32;
+    fill(dc, RECT { left: fr.x(-58.0).round() as i32, right: fr.x(40.0).round() as i32, top: fr.y(72.0).round() as i32, bottom: fr.y(0.0).round() as i32 }, mix(ink.bg, ink.acc, 0.18), house_rad);
+    shape_o(dc, &[fr.p(-66.0, 70.0), fr.p(48.0, 70.0), fr.p(-9.0, 104.0)], ink.acc, line, fr.w(2.0));
+    fill(dc, RECT { left: fr.x(22.0).round() as i32, right: fr.x(36.0).round() as i32, top: fr.y(102.0).round() as i32, bottom: fr.y(78.0).round() as i32 }, mix(ink.bg, ink.acc, 0.35), (3.0 * k).round() as i32); // chimney
+    // arched doorway the pet sleeps in, dark inside with a cushion
+    let door = join(vec![
+        bez2(fr.p(-36.0, 0.0), fr.p(-36.0, 40.0), fr.p(-18.0, 56.0)),
+        bez2(fr.p(-18.0, 56.0), fr.p(0.0, 40.0), fr.p(0.0, 0.0)),
+    ]);
+    shape_o(dc, &door, ink.door, line, fr.w(2.0));
+    ell(dc, fr.x(-18.0), fr.y(5.0), 17.0 * k, 6.0 * k, ink.acc_light);
+    // round window with a cross frame
+    ell_o(dc, fr.x(20.0), fr.y(44.0), 11.0 * k, 11.0 * k, ink.glass, line, fr.w(2.0));
+    tube(dc, &[fr.p(9.0, 44.0), fr.p(31.0, 44.0)], line, fr.w(2.0));
+    tube(dc, &[fr.p(20.0, 55.0), fr.p(20.0, 33.0)], line, fr.w(2.0));
     // a paw print over the door: pad and toes, drawn not typed
-    disc(dc, cx, ground - u * 3 - u / 4, u / 4, ink.belly);
-    for dx in [-u / 3, -u / 9, u / 9, u / 3] {
-        disc(dc, cx + dx, ground - u * 3 - u / 2, (u / 9).max(2), ink.belly);
+    ell(dc, fr.x(-18.0), fr.y(66.0), 6.0 * k, 5.0 * k, ink.white);
+    for (dx, dy) in [(-9.0f32, 4.0f32), (-3.0, 7.0), (3.0, 7.0), (9.0, 4.0)] {
+        ell(dc, fr.x(-18.0 + dx), fr.y(66.0 + dy), 2.6 * k, 3.2 * k, ink.white);
     }
     // food bowl beside the house, fuller for a dog's bigger dinner
-    let bx = cx + u * 2 + u / 3;
-    poly(dc, &[(bx - u / 2, ground - u / 3), (bx + u / 2, ground - u / 3), (bx + u / 3, ground), (bx - u / 3, ground)], ink.acc);
-    oval(dc, RECT { left: bx - u / 2, right: bx + u / 2, top: ground - u / 2, bottom: ground - u / 4 }, rgb(196, 132, 74));
-    let _ = c;
+    let bx = if c.species == Species::Dog { 64.0 } else { 60.0 };
+    bowl(dc, &fr, ink, bx);
 }
 
 unsafe fn draw_weather(dc: HDC, field: &ParticleField, ink: Ink) {
     match field.kind {
         ParticleKind::Snow => {
-            let col = mix(rgb(255, 255, 255), ink.acc, 0.12);
+            let col = ink.snow;
             for p in &field.parts {
                 disc(dc, p.x as i32, p.y as i32, (p.size * display_scale()) as i32, col);
             }
         }
         ParticleKind::Rain => {
-            let col = mix(rgb(150, 190, 235), ink.acc, 0.2);
+            let col = ink.rain;
             for p in &field.parts {
                 let len = p.size * display_scale();
                 seg(dc, p.x as i32, p.y as i32, (p.x - len * 0.18) as i32, (p.y + len) as i32, col, sc(2).max(1));
@@ -827,8 +1137,10 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
             }
         }
         _ => {
-            let u = sc(30);
-            draw_pet_side(dc, c, &st, mode, facing, w / 2, h - sc(10), u, now, look, petted, eating, ink);
+            // design scale 0.8: the roaming pet stands ~98 logical px
+            // tall, ear tip to paw, inside its 190x150 window
+            let k = sc(80) as f32 / 100.0;
+            draw_pet_side(dc, c, &st, mode, facing, w / 2, h - sc(8), k, now, look, petted, eating, ink);
         }
     };
     let screen = GetDC(null_mut());
@@ -926,7 +1238,9 @@ pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
     let ink = Ink::of(&c);
     let cx = (r.left + r.right) / 2;
     let ground = r.bottom - sc(3);
-    let u = ((r.bottom - r.top) / 4).max(sc(8));
+    // fit the whole animal (tail to whiskers, ear tip to paw) in the slot
+    let k = ((r.right - r.left) as f32 / 178.0).min((r.bottom - r.top) as f32 / 124.0);
+    let u = ((k * 30.0) as i32).max(sc(6));
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
     let look = if c.eyes_follow {
@@ -941,7 +1255,7 @@ pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
     };
     let facing = if look.0 < -0.15 { -1 } else { 1 };
     let dance_bob = if mood == DockMood::Dance { ((now as f32 / 160.0).sin().abs() * (u / 3) as f32) as i32 } else { 0 };
-    draw_pet_side(dc, &c, &st, mode, facing, cx, ground - dance_bob, u, now, look, now < DOCK_PET_UNTIL.get(), now < DOCK_EAT_UNTIL.get(), ink);
+    draw_pet_side(dc, &c, &st, mode, facing, cx, ground - dance_bob, k, now, look, now < DOCK_PET_UNTIL.get(), now < DOCK_EAT_UNTIL.get(), ink);
     // the mood's little sign, vector only
     match mood {
         DockMood::Angry => {
@@ -992,10 +1306,10 @@ mod tests {
 
     #[test]
     fn frame_interval_slows_down_and_fullscreen_crawls() {
-        assert_eq!(frame_interval(RoamMode::Walk, false, false), 100);
+        assert_eq!(frame_interval(RoamMode::Walk, false, false), 50);
         assert_eq!(frame_interval(RoamMode::Sit, true, false), 100);
-        assert_eq!(frame_interval(RoamMode::Sit, false, false), 200);
-        assert_eq!(frame_interval(RoamMode::Sleep, false, false), 500);
+        assert_eq!(frame_interval(RoamMode::Sit, false, false), 100);
+        assert_eq!(frame_interval(RoamMode::Sleep, false, false), 250);
         assert_eq!(frame_interval(RoamMode::Walk, true, true), 1000);
     }
 

@@ -180,11 +180,20 @@ unsafe fn workerw() -> HWND {
     unsafe extern "system" fn each(hwnd: HWND, _lp: LPARAM) -> i32 {
         let def = FindWindowExW(hwnd, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
         if !def.is_null() {
-            let mut next = FindWindowExW(null_mut(), hwnd, wide("WorkerW").as_ptr(), null());
-            if next.is_null() {
-                next = hwnd;
+            // classic layout only (see widgetcfg::behind_icons_layer): under
+            // Progman the spawned WorkerW is behind the wallpaper, and a
+            // widget parented there is switched on and never seen
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+            if crate::widgetcfg::behind_icons_layer(&String::from_utf16_lossy(&cls[..n])) {
+                let mut next = FindWindowExW(null_mut(), hwnd, wide("WorkerW").as_ptr(), null());
+                if next.is_null() {
+                    next = hwnd;
+                }
+                if IsWindowVisible(next) != 0 {
+                    WORKERW.store(next as isize, Relaxed);
+                }
             }
-            WORKERW.store(next as isize, Relaxed);
             return 0;
         }
         1
@@ -240,6 +249,9 @@ unsafe fn apply(w: &Free, hwnd: HWND, after: HWND) {
     }
     if w.kind == Kind::Photo {
         load_photos(w, hwnd);
+    }
+    if IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     InvalidateRect(hwnd, null(), 0);
 }

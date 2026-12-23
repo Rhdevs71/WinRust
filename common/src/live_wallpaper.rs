@@ -774,7 +774,8 @@ impl Maker {
             }
             Some(Assign {
                 scene: Scene::of(f[0].trim()).unwrap_or(Scene::None),
-                variant: f[1].trim().parse().map_or(0, |n: u8| n.min(15)),
+                // u32, not u8: "999" must clamp to the cap, not overflow the parse and fall back
+                variant: f[1].trim().parse().map_or(0, |n: u32| n.min(15) as u8),
                 source: f[2..].join("\t"),
             })
         };
@@ -798,8 +799,8 @@ impl Maker {
                 "pause-fullscreen" => m.pause_fullscreen = v.trim() == "1",
                 "pause-lock" => m.pause_lock = v.trim() == "1",
                 "pause-battery" => m.pause_battery = v.trim() == "1",
-                "battery-below" => m.battery_below = v.trim().parse().map_or(m.battery_below, |n: u8| n.clamp(5, 90)),
-                "fps" => m.fps_cap = v.trim().parse().map_or(m.fps_cap, |n: u8| n.clamp(5, 60)),
+                "battery-below" => m.battery_below = v.trim().parse().map_or(m.battery_below, |n: u32| n.clamp(5, 90) as u8),
+                "fps" => m.fps_cap = v.trim().parse().map_or(m.fps_cap, |n: u32| n.clamp(5, 60) as u8),
                 "accent-follow" => m.accent_follow = v.trim() == "1",
                 "budget-cpu" => m.budget.cpu_pct_x10 = v.trim().parse().map_or(m.budget.cpu_pct_x10, |n: u32| n.clamp(5, 500)),
                 "budget-mem" => m.budget.mem_mb = v.trim().parse().map_or(m.budget.mem_mb, |n: u32| n.clamp(32, 2048)),
@@ -861,7 +862,7 @@ fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
 /// ever distracting. Pure: the same clock gives the same colours.
 pub fn gradient_at(preset: u8, t_secs: f32) -> (u32, u32) {
     let (top, bottom) = GRADIENTS[preset as usize % GRADIENTS.len()];
-    let k = 0.5 + 0.5 * (t_secs / 60.0 * std::f32::consts::PI).sin(); // 0..1, two-minute period
+    let k = 0.5 - 0.5 * (t_secs / 60.0 * std::f32::consts::PI).cos(); // 0..1, two-minute period, opposite at half period
     (mix_rgb(top, bottom, k * 0.35), mix_rgb(bottom, top, k * 0.35))
 }
 
@@ -1034,6 +1035,7 @@ mod maker_tests {
         assert!(m.active());
         assert_eq!(Maker::parse("fps=999\nbattery-below=1\nbase=nope\t99\tx\n").fps_cap, 60);
         assert_eq!(Maker::parse("battery-below=1\n").battery_below, 5);
+        assert_eq!(Maker::parse("battery-below=999\n").battery_below, 90); // clamps, never overflows the parse
         assert!(!Maker::default().active()); // off until chosen
         assert_eq!(Scene::suggest(r"C:\a.mp4", false), Scene::Video);
         assert_eq!(Scene::suggest(r"C:\Pics", true), Scene::Folder);

@@ -1448,6 +1448,12 @@ mod tests {
         assert_ne!(cat.pal.accent, dog.pal.accent);
         assert_eq!(cat.colors()[4], cat.pal.accent);
         // applying writes a pet that is really there, of the theme's species
+        // both themes write the same pet key set, so switching between
+        // them (or away, through the template pairs) leaves no residue
+        for theme in PET_GLASS_THEMES {
+            let keys: Vec<&str> = theme.pet_pairs().iter().map(|(k, _)| *k).collect();
+            assert_eq!(keys, ["pet-enabled", "pet-species", "pet-dock", "pet-roam", "pet-home"]);
+        }
         let pairs = dog.pet_pairs();
         let text = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
         let cfg = crate::pet::PetConfig::from_personal_text(&text);

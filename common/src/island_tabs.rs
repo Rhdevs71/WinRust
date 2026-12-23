@@ -89,10 +89,14 @@ pub fn step_tab(order: &[Tab], cur: Tab, back: bool) -> Tab {
 
 // ---------- tab configuration (the island-tab-* keys of personal.txt) ----------
 
-/// Everything the tab frame reads from configuration. Defaults are the behaviour
-/// the matrix asks for: tabs on, Jakarta labelled as the built-in prayer place
-/// (never silently presented as the user's own city), no adzan file, no update
-/// endpoint (the update tab then says so instead of inventing one).
+/// Everything the tab frame reads from configuration. Defaults are safe and
+/// quiet: the tabs themselves, the prayer reminder, meeting mode, the
+/// one-time-code copy and the update check are all off until the user turns
+/// them on in Settings (an explicit key in the file is always honoured),
+/// Jakarta is labelled as the built-in prayer place (never silently
+/// presented as the user's own city), no adzan file, no update endpoint
+/// (the update tab then says so instead of inventing one). Off means the
+/// island runs no timer or polling for that feature at all.
 #[derive(Clone, PartialEq, Debug)]
 pub struct TabConfig {
     pub tabs_on: bool,
@@ -112,6 +116,7 @@ pub struct TabConfig {
     pub tasks_path: String,
     pub meeting_mode: bool,
     pub otp_copy: bool,
+    pub update_check: bool,
     pub update_url: String,
     pub update_args: String,
     pub send_port: u16,
@@ -120,7 +125,7 @@ pub struct TabConfig {
 impl Default for TabConfig {
     fn default() -> TabConfig {
         TabConfig {
-            tabs_on: true,
+            tabs_on: false,
             order: Tab::ALL.to_vec(),
             exceptions: Vec::new(),
             // Jakarta, the labelled built-in place (Monas area coordinates as
@@ -132,11 +137,12 @@ impl Default for TabConfig {
             city_is_default: true,
             adzan_path: String::new(),
             adzan_on: false,
-            prayer_notify: true,
+            prayer_notify: false,
             ical_path: String::new(),
             tasks_path: String::new(),
-            meeting_mode: true,
-            otp_copy: true,
+            meeting_mode: false,
+            otp_copy: false,
+            update_check: false,
             update_url: String::new(),
             update_args: String::new(),
             send_port: 8765,
@@ -217,6 +223,11 @@ pub fn parse_tab_config(text: &str) -> TabConfig {
             "island-otp" => {
                 if let Some(b) = flag(v) {
                     c.otp_copy = b;
+                }
+            }
+            "island-update-check" => {
+                if let Some(b) = flag(v) {
+                    c.update_check = b;
                 }
             }
             "island-update-url" => c.update_url = v.chars().take(512).collect(),
@@ -1778,7 +1789,12 @@ mod tests {
     #[test]
     fn config_defaults_are_jakarta_labelled_and_no_endpoint() {
         let c = parse_tab_config("");
-        assert!(c.tabs_on && c.city_is_default && c.city == "Jakarta");
+        // safe defaults: nothing runs until the user switches it on
+        assert!(!c.tabs_on && !c.prayer_notify && !c.meeting_mode && !c.otp_copy && !c.update_check);
+        assert!(c.city_is_default && c.city == "Jakarta");
+        // an explicit choice in the file is honoured exactly
+        let on = parse_tab_config("island-tabs=1\nisland-prayer-notify=1\nisland-meeting=1\nisland-otp=1\nisland-update-check=1\n");
+        assert!(on.tabs_on && on.prayer_notify && on.meeting_mode && on.otp_copy && on.update_check);
         assert_eq!((c.lat, c.lon, c.tz_hours), (-6.2088, 106.8456, 7.0));
         assert!(c.update_url.is_empty() && c.adzan_path.is_empty() && !c.adzan_on);
         let c = parse_tab_config("island-tabs=0\nisland-tab-order=timer,music\nisland-tab-exceptions=Chrome.EXE, code.exe\nisland-prayer-lat=-7.25\nisland-prayer-lon=112.75\nisland-prayer-city=Surabaya\nisland-send-port=80\nbogus=1\nisland-prayer-lat=999\n");

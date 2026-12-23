@@ -2,7 +2,8 @@
 //! type, placed anywhere on any monitor at any size, tilt, shape and accent,
 //! saved as plain text so a whole arrangement ("racikan") can be exported to a
 //! file and imported again. No window code lives here; the painter reads this
-//! model. A switched-off widget asks for no timer at all (`timer_ms` = 0).
+//! model, and `apply_retro` writes the shared look files. A switched-off
+//! widget asks for no timer at all (`timer_ms` = 0).
 
 /// What a free widget shows. The clock carries its own style list; the rest
 /// reuse the same card painters as the fixed desktop cards.
@@ -465,6 +466,73 @@ impl Retro {
             ("retro-clock-plate", (self.clock_plate as u8).to_string()),
         ]
     }
+
+    /// The bar style this template rides on: the teal one is the classic
+    /// grey style's own ground, the others the plain style recoloured.
+    pub fn style(&self) -> crate::style::Style {
+        if self.key == "teal" { crate::style::Style::Win98 } else { crate::style::Style::Normal }
+    }
+
+    /// The seven user colours (`style::COLOR_NAMES` order: bg, line, hover,
+    /// active, accent, text, dim) as COLORREFs, from the template's own
+    /// numbers: the bar gradient's foot is the ground, its head the line,
+    /// the Start gradient is the active fill. Pure, so the gallery preview
+    /// and the apply path can never disagree.
+    pub fn colors(&self) -> [u32; 7] {
+        let cr = |c: u32| crate::style::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        let mix = |a: u32, b: u32, t: f32| crate::style::mix(cr(a), cr(b), t);
+        [
+            cr(self.bar_bottom),
+            cr(self.bar_top),
+            mix(self.bar_bottom, self.bar_top, 0.45),
+            cr(self.start_bottom),
+            cr(self.accent),
+            cr(self.text),
+            mix(self.text, self.bar_bottom, 0.45),
+        ]
+    }
+
+    /// What applying writes, as the existing shared keys and their values:
+    /// the seven `colors.txt` colours, the corner radius and a fully opaque
+    /// bar (a retro bar is a solid plate, never glass). The `retro-*` pairs
+    /// ride along in `retro.txt` for painters that draw the gradient, the
+    /// bevel and the Start label; nothing here invents a new file format.
+    pub fn apply_pairs(&self) -> Vec<(&'static str, String)> {
+        let hex = |c: u32| format!("{:02X}{:02X}{:02X}", c & 255, (c >> 8) & 255, (c >> 16) & 255);
+        let mut pairs: Vec<(&'static str, String)> =
+            crate::style::COLOR_NAMES.iter().zip(self.colors()).map(|(k, c)| (*k, hex(c))).collect();
+        pairs.push(("radius", self.bar_radius.clamp(0, 24).to_string()));
+        pairs.push(("bar-opacity", "100".into()));
+        pairs.extend(self.pairs());
+        pairs
+    }
+}
+
+/// Applies a retro template by key through the shared look files every
+/// program already reads (style, colours, radius, bar opacity), and keeps
+/// the template's own pairs in `retro.txt` beside them. `Ok(false)` is an
+/// unknown key: nothing was written. This is the one call a Settings
+/// gallery card makes; it needs no personal.txt keys of its own.
+pub fn apply_retro(key: &str) -> std::io::Result<bool> {
+    let Some(r) = retro_of(key) else { return Ok(false) };
+    crate::style::Theme { name: format!("retro-{}", r.key), style: r.style(), colors: r.colors(), opacity: 100 }.apply();
+    crate::style::try_set_corner_radius(r.bar_radius.clamp(0, 24) as u8)?;
+    let path = crate::style::data_file("retro.txt").ok_or(std::io::ErrorKind::NotFound)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text: String = r.pairs().iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    std::fs::write(&path, text)?;
+    crate::style::broadcast();
+    Ok(true)
+}
+
+/// The retro template in force, read back from `retro.txt`; None when no
+/// template was applied (or the file names one that no longer exists).
+pub fn active_retro() -> Option<&'static Retro> {
+    let text = std::fs::read_to_string(crate::style::data_file("retro.txt")?).ok()?;
+    let key = text.lines().find_map(|l| l.strip_prefix("retro="))?.trim().to_string();
+    retro_of(&key)
 }
 
 #[cfg(test)]
@@ -596,5 +664,33 @@ mod tests {
         // the meadow look: blue bar, green start, labelled, bevelled
         let m = retro_of("meadow").unwrap();
         assert!(m.bevel && m.start_label && m.clock_plate && m.bar_radius == 0);
+    }
+
+    #[test]
+    fn retro_apply_maps_onto_the_existing_look_keys() {
+        for r in &RETRO_TEMPLATES {
+            let pairs = r.apply_pairs();
+            let get = |k: &str| pairs.iter().find(|(pk, _)| *pk == k).map(|(_, v)| v.as_str());
+            // every colour the palette reads, in RRGGBB, from the template
+            for name in crate::style::COLOR_NAMES {
+                let v = get(name).unwrap_or_else(|| panic!("{name} missing for {}", r.key));
+                assert_eq!(v.len(), 6, "{name}={v}");
+                assert!(u32::from_str_radix(v, 16).is_ok(), "{name}={v}");
+            }
+            assert_eq!(get("bg"), Some(format!("{:06X}", r.bar_bottom).as_str()));
+            assert_eq!(get("accent"), Some(format!("{:06X}", r.accent).as_str()));
+            assert_eq!(get("text"), Some(format!("{:06X}", r.text).as_str()));
+            assert_eq!(get("radius"), Some(r.bar_radius.clamp(0, 24).to_string().as_str()));
+            assert_eq!(get("bar-opacity"), Some("100")); // a solid plate, never glass
+            assert_eq!(get("retro"), Some(r.key)); // its own pairs ride along
+            // the COLORREF array and the pairs are the same colours, channel-swapped
+            let colors = r.colors();
+            assert_eq!(colors[0], crate::style::rgb((r.bar_bottom >> 16) as u8, (r.bar_bottom >> 8) as u8, r.bar_bottom as u8));
+            assert_eq!(colors[4], crate::style::rgb((r.accent >> 16) as u8, (r.accent >> 8) as u8, r.accent as u8));
+        }
+        // the teal template is the classic grey style; the others recolour the plain one
+        assert_eq!(retro_of("teal").unwrap().style(), crate::style::Style::Win98);
+        assert_eq!(retro_of("meadow").unwrap().style(), crate::style::Style::Normal);
+        assert_eq!(retro_of("sunset").unwrap().style(), crate::style::Style::Normal);
     }
 }

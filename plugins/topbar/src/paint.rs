@@ -556,6 +556,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         {
             let _c = liquid::Span::new("  bar-content");
             mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+            let pw = crate::pet_roam::dock_pet_width();
+            if pw > 0 {
+                crate::pet_roam::paint_dock_pet(dc, RECT { left: cr.right - pw - sc(6), top: cr.bottom - mac::bar_height(), right: cr.right - sc(6), bottom: cr.bottom }, crate::quick::wall_ms());
+            }
         }
         let _w = liquid::Span::new("  bar-follow");
         mac::follow_width(hwnd);
@@ -672,6 +676,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
     });
 
+    // the dock pet sits just left of the tray hairline when enabled
+    let pw = crate::pet_roam::dock_pet_width();
+    if pw > 0 {
+        crate::pet_roam::paint_dock_pet(dc, RECT { left: l.apps.0 - sc(5) - pw, top, right: l.apps.0 - sc(5), bottom: bot }, crate::quick::wall_ms());
+    }
     // a hairline between the app buttons and the tray side
     fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
 

@@ -24,6 +24,14 @@
 //! GDI+ draws the pill's anti-aliased outline as a mask, and the mask becomes the alpha, so the corners stay smooth at
 //! any size (a window region would be jagged).
 //!
+//! With the tab frame on (`island-tabs`, default on; `island-tab-order` picks and orders the tabs) the open
+//! island is the frame at the bottom of this file: Music, Prayer (offline, Kemenag criteria), Today
+//! (holidays, Hijriah, agenda, tasks, weather), Timer/Pomodoro/stopwatch, Tools (file shelf, clipboard,
+//! send-to-phone over the LAN with a QR link, backup, update), Control and System. The pure rules live in
+//! `winrust_common::island_tabs`; a tab left out of the order runs nothing, and `island-tabs=0` restores
+//! the open island exactly as described above. Per-app exceptions (`island-tab-exceptions`) make the
+//! island retreat and refuse hover over the named programs; fullscreen still hides it outright.
+//!
 //! Personalisation (`personal_ui::cfg()`, the `island_*` fields) is snapshotted into `Prefs` at most four times a
 //! second, never cloned per frame. Every default is the behaviour above: centred, 100 %, solid theme colours, the
 //! spring, no face, every activity shown, transfer-first priority, hidden over fullscreen, a nub over a maximized
@@ -176,6 +184,8 @@ pub(crate) enum Btn {
     Timer,
     Date,       // the date under the clock: opens the month
     Strip(u8),  // an activity row of the open island, by its place in the strip
+    Tab(u8),    // a header chip of the tab frame, by its place in the configured order
+    Act(u16),   // a row action button of the tab frame (see tab_action)
 }
 
 /// What a live activity is. Work in progress: a file job (copy, move, pack, extract, delete) and
@@ -932,6 +942,12 @@ pub(crate) unsafe fn update() {
             HWND_ISL.store(h as isize, Relaxed);
             (s.w, s.h) = (NUB.0 * 0.5, 2.0); // grows in from a dot
         });
+        // files dropped on the open tab frame land on the Tools shelf; the
+        // message filter lets an elevated bar hear drops from ordinary apps
+        DragAcceptFiles(h, 1);
+        for msg in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */] {
+            ChangeWindowMessageFilterEx(h, msg, MSGFLT_ALLOW, null_mut());
+        }
     }
     refresh_prefs(now());
     poll_media();
@@ -1066,12 +1082,27 @@ pub(crate) fn remind(text: &str) {
 }
 
 /// A notification came in (the bar shows them itself when Explorer is not there to).
+/// With the tab frame on: a one-time code in the text is kept in memory only
+/// for the Today tab's copy button (never written anywhere), and while the
+/// microphone is in use (meeting mode) the note is kept for the strip but
+/// does not flash over the call.
 pub(crate) fn note(app: &str, text: &str) {
     if !prefs().show_notes {
         return;
     }
     let line = if text.is_empty() { app.to_string() } else { format!("{app}: {}", text.lines().next().unwrap_or("")) };
     keep_note(&line);
+    if tabs_on() {
+        let cfg = tab_cfg();
+        if cfg.otp_copy {
+            if let Some(code) = tabs::find_otp(text) {
+                TAB.with_borrow_mut(|s| s.otp = Some((code, now() + 300_000)));
+            }
+        }
+        if cfg.meeting_mode && TAB.with_borrow(|s| s.meeting) {
+            return; // in a call: the strip has it, the pill stays quiet
+        }
+    }
     announce(G_BELL, &line, 4000);
 }
 
@@ -1108,6 +1139,7 @@ unsafe fn watch(t: u64) {
         windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40);
     }
     refresh_activities(t); // also while quiet: the open island's strip stays true
+    tab_tick(t, ST.with_borrow(|s| s.hover || s.pinned));
     if !hud_on() {
         return;
     }
@@ -1168,7 +1200,9 @@ unsafe fn step(fs: bool) -> bool {
     let t = now();
     refresh_prefs(t);
     let fs = fs && prefs().fullscreen == 0; // island_fullscreen=1: it stays over the film or game
-    let cov = covered();
+    // a program on the retreat list counts as covering the island: at rest it
+    // is the nub again, never the clock pill over that app's tabs
+    let cov = covered() || TAB.with_borrow(|s| s.except_fg);
     let show = hud_on();
     let (hwnd, moving, draw) = ST.with_borrow_mut(|s| {
         // a new track is named for a moment
@@ -1203,7 +1237,13 @@ unsafe fn step(fs: bool) -> bool {
         if act_changed && !matches!(size, Size::Nub | Size::Hidden) {
             s.dirty = true; // a percent ticking under the line at rest redraws nothing
         }
-        let (tw, th) = dims(size, compact_w, m.is_some(), s.strip.len());
+        // the tab frame replaces the open island's content (and its strip:
+        // the activities still own the compact pill, the frame owns the open)
+        let (tw, th) = if size == Size::Expanded && tabs_on() {
+            (TAB_FRAME.0, TAB_FRAME.1 + if notch() { NOTCH_EXTRA } else { 0.0 })
+        } else {
+            dims(size, compact_w, m.is_some(), s.strip.len())
+        };
         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
         s.last_frame = t;
@@ -1471,7 +1511,10 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     // the compact pill's face sits at its left and the content shifts right by FACE_W (the pill
     // grew by that much in step()); a HUD flash keeps its old layout, face or not
     let fx = if pr.expr && hud.is_none() { sc(FACE_W as i32) } else { 0 };
-    if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 {
+    if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 && tabs_on() {
+        // open, as the tab frame
+        render_tabs(dc, w, h, top_pad, &fonts, bg, white, dim, accent, hot, m);
+    } else if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 {
         // open
         let y = |v: i32| top_pad + sc(v);
         let strip_h = strip.len() as i32 * sc(STRIP_ROW as i32);
@@ -1870,6 +1913,9 @@ fn next_output() {
 
 /// The button of the open island at this window point.
 unsafe fn button_at(x: i32, y: i32) -> Option<(RECT, Btn)> {
+    if tabs_on() {
+        return tab_button_at(x, y);
+    }
     let (w, hh, timer, rows, lh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32), s.timer_end != 0, s.strip.len(), s.h));
     if !has_controls(hh) {
         return None;
@@ -1960,7 +2006,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let fs = fullscreen_app() && prefs().fullscreen == 0;
             // The pointer is asked for, not waited for: the window takes no mouse messages while clicks go through it.
             let was_open = ST.with_borrow(|s| s.hover || s.pinned);
-            let over = if on() && !fs { pointer_in(h, was_open) } else { None };
+            // a program on the retreat list: no hover-open over it at all
+            // (the browser-with-many-tabs complaint); flashes still show
+            let except = TAB.with_borrow(|s| s.except_fg) && !was_open;
+            let over = if on() && !fs && !except { pointer_in(h, was_open) } else { None };
             let hot = over.filter(|_| was_open).and_then(|(x, y)| button_at(x, y)).map(|(_, b)| b);
             // a pressed button is a drag (a window carried to the top edge) or a click meant for what is under the line
             // (a click on the open island never gets here as one: it is open already)
@@ -2011,6 +2060,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (c, over.is_some() && !hover && !s.block, hover || s.pinned)
             });
             set_through(h, !open);
+            tab_keys(open);
             if ST.with_borrow(|s| t.saturating_sub(s.last_watch) >= 80) {
                 ST.with_borrow_mut(|s| s.last_watch = t);
                 watch(t);
@@ -2088,6 +2138,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_LBUTTONDOWN => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
             match button_at(x, y) {
+                Some((_, Btn::Tab(i))) => {
+                    if let Some(tab) = tab_cfg().order.get(i as usize) {
+                        TAB.with_borrow_mut(|s| s.tab = *tab);
+                    }
+                }
+                Some((_, Btn::Act(act))) => tab_action(act),
                 Some((_, Btn::Prev)) => crate::quick::media(0),
                 Some((_, Btn::Play)) => crate::quick::media(1),
                 Some((_, Btn::Next)) => crate::quick::media(2),
@@ -2138,6 +2194,34 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 s.dirty = true;
             });
             SetTimer(h, TIMER, FRAME_MS, None);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            // scroll over the open Music tab is the volume (the compact pill
+            // is click-through, so the wheel only ever reaches the open frame)
+            if tabs_on() && cur_tab() == Tab::Music && ST.with_borrow(|s| s.hover || s.pinned) {
+                let delta = (wp >> 16) as i16 as i32;
+                let (vol, _) = VOL.get();
+                if vol >= 0 && delta != 0 {
+                    set_volume((vol + if delta > 0 { 2 } else { -2 }).clamp(0, 100));
+                    ST.with_borrow_mut(|s| {
+                        s.vol = None; // its own doing: no HUD echo
+                        s.dirty = true;
+                    });
+                }
+            }
+            0
+        }
+        WM_DROPFILES => {
+            // files dropped on the open frame land on the Tools shelf. The
+            // bar runs elevated, so Windows may refuse drags from ordinary
+            // apps; the clipboard button on the Tools tab is the other way in.
+            let paths = crate::pins::dropped_files(wp as HDROP);
+            if !paths.is_empty() {
+                shelf_add(paths);
+                TAB.with_borrow_mut(|s| s.tab = Tab::Tools);
+                set_status(t!("Добавлено на полку", "Added to the shelf").to_string());
+            }
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -2475,4 +2559,1688 @@ mod tests {
     fn minutes_and_seconds() {
         assert_eq!((mmss(0), mmss(59_999), mmss(600_000), mmss(-5)), ("0:00".into(), "0:59".into(), "10:00".into(), "0:00".into()));
     }
+}
+
+// ---------- the tab frame (Slice C) ----------
+//
+// Hover opens the frame (the island's own hover, unchanged); the header chips
+// switch tabs by click, Ctrl+Tab / Ctrl+1..7 while it is open, and the wheel
+// over the Music tab is the volume. Which tabs exist and in what order is
+// configuration (`island-tab-order` in personal.txt, read directly here until
+// PersonalConfig grows the fields; the pure rules live in
+// winrust_common::island_tabs). A tab left out of the order is off and runs
+// nothing: no prayer computation, no agenda read, no LAN listener. With
+// `island-tabs=0` the open island is exactly what it was before the frame.
+
+use winrust_common::island_tabs as tabs;
+use tabs::Tab;
+
+const TAB_FRAME: (f32, f32) = (460.0, 384.0); // the open island with the tab frame, logical px
+const TAB_HEAD: i32 = 40; // header chips row height, logical px
+const TAB_ROW: i32 = 24; // one body row, logical px
+const TAB_ROWS_MAX: usize = 9;
+
+struct TabState {
+    cfg: tabs::TabConfig,
+    cfg_at: u64,                 // when personal.txt was last checked for the tab keys
+    cfg_stamp: (u64, u64),       // its (mtime secs, len) then
+    tab: Tab,
+    pomo: tabs::Pomodoro,
+    pomo_loaded: bool,
+    sw: tabs::Stopwatch,
+    shelf: Vec<String>,          // file paths the user parked on the island
+    shelf_loaded: bool,
+    send_url: String,            // empty: the LAN send session is off (no listener)
+    send_qr: Option<tabs::Qr>,
+    otp: Option<(String, u64)>,  // a spotted code and when it stops being shown; memory only
+    lyrics_for: String,          // "artist|title" the cached lyrics belong to
+    lyrics: Vec<tabs::LyricLine>,
+    today_at: u64,               // agenda + tasks cache
+    agenda: Vec<tabs::AgendaItem>,
+    tasks: Vec<tabs::TaskItem>,
+    sys_at: u64,                 // system sample cache
+    cpu: Option<u32>,
+    disk_rw: Option<(u64, u64)>, // bytes a second, read / written
+    prev_cpu: (u64, u64),        // (idle, total) 100 ns units at the last sample
+    prev_disk: (u64, u64, u64),  // (read, written, tick) at the last sample
+    prayer_day: i64,             // day count the notified mask belongs to
+    prayer_mask: u16,            // which of today's prayers already announced
+    meeting: bool,               // the microphone is in use right now
+    meeting_at: u64,
+    except_fg: bool,             // the foreground program is on the retreat list
+    except_at: u64,
+    keys_prev: u8,               // Ctrl+Tab / arrows / digits seen down last poll
+    status: String,              // the frame's footer line (last action's honest result)
+}
+
+impl Default for TabState {
+    fn default() -> TabState {
+        TabState {
+            cfg: tabs::TabConfig::default(), cfg_at: 0, cfg_stamp: (0, 0), tab: Tab::Music,
+            pomo: tabs::Pomodoro::default(), pomo_loaded: false, sw: tabs::Stopwatch::default(),
+            shelf: Vec::new(), shelf_loaded: false, send_url: String::new(), send_qr: None, otp: None,
+            lyrics_for: String::new(), lyrics: Vec::new(), today_at: 0, agenda: Vec::new(), tasks: Vec::new(),
+            sys_at: 0, cpu: None, disk_rw: None, prev_cpu: (0, 0), prev_disk: (0, 0, 0),
+            prayer_day: 0, prayer_mask: 0, meeting: false, meeting_at: 0, except_fg: false, except_at: 0,
+            keys_prev: 0, status: String::new(),
+        }
+    }
+}
+
+thread_local! {
+    static TAB: RefCell<TabState> = RefCell::new(TabState::default());
+}
+
+fn tab_cfg() -> tabs::TabConfig {
+    TAB.with_borrow(|s| s.cfg.clone())
+}
+fn tabs_on() -> bool {
+    on() && TAB.with_borrow(|s| s.cfg.tabs_on && !s.cfg.order.is_empty())
+}
+fn cur_tab() -> Tab {
+    TAB.with_borrow(|s| if s.cfg.order.contains(&s.tab) { s.tab } else { s.cfg.order.first().copied().unwrap_or(Tab::Music) })
+}
+
+/// Re-reads the tab keys from personal.txt when the file moved (checked at
+/// most twice a second, like the prefs snapshot). The keys live in the same
+/// file Settings writes; until PersonalConfig carries them, a Settings save
+/// that rewrites the file can drop them, which the parent hook fixes.
+fn refresh_tab_cfg(t: u64) {
+    let due = TAB.with_borrow(|s| s.cfg_at == 0 || t.saturating_sub(s.cfg_at) >= 500);
+    if !due {
+        return;
+    }
+    let path = i18n::style::data_file("personal.txt");
+    let stamp = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| {
+        (m.modified().ok().and_then(|x| x.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()), m.len())
+    }).unwrap_or((0, 0));
+    TAB.with_borrow_mut(|s| {
+        s.cfg_at = t;
+        if stamp != s.cfg_stamp {
+            s.cfg_stamp = stamp;
+            let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            s.cfg = tabs::parse_tab_config(&text);
+            if !s.cfg.order.contains(&s.tab) {
+                s.tab = s.cfg.order.first().copied().unwrap_or(Tab::Music);
+            }
+        }
+    });
+}
+
+/// Writes one key into personal.txt (replace or append), the same file the
+/// tab keys are read from. Used by the frame's own toggles.
+fn set_personal_key(key: &str, value: &str) {
+    let Some(path) = i18n::style::data_file("personal.txt") else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out = String::new();
+    let mut done = false;
+    for line in text.lines() {
+        if line.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
+            if !done {
+                out.push_str(&format!("{key}={value}\n"));
+                done = true;
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !done {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, out);
+    TAB.with_borrow_mut(|s| s.cfg_stamp = (0, 0)); // re-read on the next refresh
+}
+
+/// Local date and time: (year, month, day, hour, minute, second).
+fn local_now() -> (i32, u32, u32, u32, u32, u32) {
+    let t = unsafe { display_now() };
+    (t.wYear as i32, t.wMonth as u32, t.wDay as u32, t.wHour as u32, t.wMinute as u32, t.wSecond as u32)
+}
+
+fn appdata_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("WinRust").join(name))
+}
+
+fn tab_label(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Music => t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악"),
+        Tab::Prayer => t!("Молитва", "Prayer", ja: "礼拝", pt: "Oração", zh: "礼拜", cs: "Modlitba", es: "Oración", de: "Gebet", fr: "Prière", tr: "Namaz", tw: "禮拜", ko: "기도"),
+        Tab::Today => t!("Сегодня", "Today", ja: "今日", pt: "Hoje", zh: "今天", cs: "Dnes", es: "Hoy", de: "Heute", fr: "Aujourd'hui", tr: "Bugün", tw: "今天", ko: "오늘"),
+        Tab::Timer => timer_text(),
+        Tab::Tools => t!("Инструменты", "Tools", ja: "ツール", pt: "Ferramentas", zh: "工具", cs: "Nástroje", es: "Herramientas", de: "Werkzeuge", fr: "Outils", tr: "Araçlar", tw: "工具", ko: "도구"),
+        Tab::Control => t!("Управление", "Control", ja: "コントロール", pt: "Controle", zh: "控制", cs: "Ovládání", es: "Control", de: "Steuerung", fr: "Contrôle", tr: "Kontrol", tw: "控制", ko: "제어"),
+        Tab::System => t!("Система", "System", ja: "システム", pt: "Sistema", zh: "系统", cs: "Systém", es: "Sistema", de: "System", fr: "Système", tr: "Sistem", tw: "系統", ko: "시스템"),
+    }
+}
+
+fn tab_glyph(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Music => G_NOTE,
+        Tab::Prayer => "\u{E706}", // sun: the day's prayer arc
+        Tab::Today => "\u{E787}",  // calendar
+        Tab::Timer => G_TIMER,
+        Tab::Tools => "\u{E90F}", // wrench-like tools glyph of the icon font
+        Tab::Control => "\u{E713}", // settings gear
+        Tab::System => G_SYS,
+    }
+}
+
+/// One body row of a tab: a label, a value at the right, an optional button
+/// (its text and action id), whether it is the lit/current row, and an
+/// optional progress fraction drawn under it.
+struct Row {
+    label: String,
+    value: String,
+    btn: Option<(String, u16)>,
+    lit: bool,
+    bar: Option<f32>,
+}
+
+impl Row {
+    fn new(label: String, value: String) -> Row {
+        Row { label, value, btn: None, lit: false, bar: None }
+    }
+    fn btn(mut self, text: &str, act: u16) -> Row {
+        self.btn = Some((text.to_string(), act));
+        self
+    }
+    fn lit(mut self) -> Row {
+        self.lit = true;
+        self
+    }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b {
+        t!("Вкл", "On", ja: "オン", pt: "Ligado", zh: "开", cs: "Zap", es: "Sí", de: "An", fr: "Oui", tr: "Açık", tw: "開", ko: "켬")
+    } else {
+        t!("Выкл", "Off", ja: "オフ", pt: "Desligado", zh: "关", cs: "Vyp", es: "No", de: "Aus", fr: "Non", tr: "Kapalı", tw: "關", ko: "끔")
+    }
+}
+
+fn toggle_text() -> &'static str {
+    t!("Переключить", "Toggle", ja: "切替", pt: "Alternar", zh: "切换", cs: "Přepnout", es: "Cambiar", de: "Umschalten", fr: "Basculer", tr: "Değiştir", tw: "切換", ko: "전환")
+}
+
+/// The rows of the current tab. Pure painting data: the painter and the hit
+/// test both build it, so a button is exactly where it is drawn. File-backed
+/// parts (agenda, tasks, shelf, lyrics) come from caches refreshed in
+/// `tab_tick`, never read per frame.
+fn tab_rows(m: Option<&crate::quick::Media>) -> Vec<Row> {
+    match cur_tab() {
+        Tab::Music => music_rows(m),
+        Tab::Prayer => prayer_rows(),
+        Tab::Today => today_rows(),
+        Tab::Timer => timer_rows(),
+        Tab::Tools => tools_rows(),
+        Tab::Control => control_rows(),
+        Tab::System => system_rows(),
+    }
+}
+
+fn music_rows(m: Option<&crate::quick::Media>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    match m {
+        Some(m) => {
+            // The cover is the accent tile with the note glyph: the media
+            // session's thumbnail is not read by quick.rs yet (hook for the
+            // parent), so no fake artwork is shown.
+            rows.push(Row::new(format!("{}  {}", G_NOTE, if m.title.is_empty() { t!("Без названия", "Untitled") } else { &m.title }), m.artist.clone()).lit());
+            let (pos, len) = (pos_now(m), m.len);
+            let mut prog = Row::new(
+                format!("{} / {}", mmss(pos), mmss(len)),
+                if m.playing { t!("Играет", "Playing").to_string() } else { t!("Пауза", "Paused").to_string() },
+            )
+            .btn(if m.playing { "\u{E769}" } else { "\u{E768}" }, 102);
+            prog.bar = (len > 0).then(|| (pos as f32 / len as f32).clamp(0.0, 1.0));
+            rows.push(prog);
+            rows.push(Row::new(t!("Трек", "Track").to_string(), String::new()).btn("\u{E892}", 101));
+            rows.push(Row::new(t!("Следующий трек", "Next track").to_string(), String::new()).btn("\u{E893}", 103));
+            rows.push(Row::new(t!("Перемотка", "Seek").to_string(), "-10 / +10".to_string()).btn("-10", 104));
+            rows.push(Row::new(String::new(), String::new()).btn("+10", 105));
+            // lyrics from a local .lrc, or an honest empty
+            let (cur_line, next_line) = TAB.with_borrow(|s| {
+                let at = tabs::lyric_at(&s.lyrics, pos);
+                let cur = at.map(|i| s.lyrics[i].text.clone());
+                let next = at.and_then(|i| s.lyrics.get(i + 1)).map(|l| l.text.clone());
+                (cur, next)
+            });
+            match cur_line {
+                Some(line) => {
+                    rows.push(Row::new(line, t!("Текст песни", "Lyrics").to_string()).lit());
+                    if let Some(n) = next_line {
+                        rows.push(Row::new(n, String::new()));
+                    }
+                }
+                None => rows.push(Row::new(
+                    t!("Текста песни нет рядом с файлом (.lrc)", "No lyrics file beside the track (.lrc)").to_string(),
+                    String::new(),
+                )),
+            }
+        }
+        None => rows.push(Row::new(t!("Ничего не играет", "Nothing playing").to_string(), String::new())),
+    }
+    let (vol, muted) = VOL.get();
+    rows.push(
+        Row::new(t!("Громкость", "Volume").to_string(), if vol < 0 { "—".to_string() } else if muted { t!("Без звука", "Muted").to_string() } else { format!("{vol}%") })
+            .btn("-", 106),
+    );
+    rows.push(Row::new(String::new(), String::new()).btn("+", 107));
+    rows.truncate(TAB_ROWS_MAX);
+    rows
+}
+
+fn prayer_name(key: &str) -> &'static str {
+    // The names of the day's prayers as the user knows them; they are proper
+    // names, shown as-is in every language.
+    match key {
+        "imsak" => "Imsak",
+        "fajr" => "Subuh",
+        "sunrise" => "Terbit",
+        "dhuha" => "Dhuha",
+        "dhuhr" => "Dzuhur",
+        "asr" => "Ashar",
+        "maghrib" => "Maghrib",
+        _ => "Isya",
+    }
+}
+
+fn prayer_rows() -> Vec<Row> {
+    let cfg = tab_cfg();
+    let (y, mo, d, hh, mm, ss) = local_now();
+    let mut rows = Vec::new();
+    let place = if cfg.city_is_default {
+        format!("{} ({})", cfg.city, t!("по умолчанию", "built-in", ja: "既定", pt: "padrão", zh: "默认", cs: "výchozí", es: "predeterminado", de: "Standard", fr: "par défaut", tr: "varsayılan", tw: "預設", ko: "기본"))
+    } else {
+        cfg.city.clone()
+    };
+    rows.push(Row::new(t!("Место", "Place").to_string(), place));
+    let today = tabs::prayer_day(y, mo, d, cfg.lat, cfg.lon, cfg.tz_hours);
+    let tomorrow = {
+        let (ty, tm, td) = tabs::civil_from_days(tabs::days_from_civil(y, mo, d) + 1);
+        tabs::prayer_day(ty, tm, td, cfg.lat, cfg.lon, cfg.tz_hours)
+    };
+    match (today, tomorrow) {
+        (Some(p), Some(tm)) => {
+            let now_min = hh as f64 * 60.0 + mm as f64 + ss as f64 / 60.0;
+            let (next_key, _, away) = p.next_after(tm, now_min);
+            for (k, t) in p.list() {
+                let mut row = Row::new(prayer_name(k).to_string(), tabs::hhmm(t));
+                if k == next_key {
+                    row = row.lit();
+                }
+                if k == "maghrib" {
+                    row.value = format!("{} · {}", tabs::hhmm(t), t!("разговение", "buka puasa"));
+                }
+                rows.push(row);
+            }
+            let away_txt = if away >= 60.0 {
+                format!("{} {} {:02} {}", away as i32 / 60, t!("ч", "h"), away as i32 % 60, t!("мин", "min"))
+            } else {
+                format!("{} {}", away.ceil() as i32, t!("мин", "min"))
+            };
+            rows.push(Row::new(format!("{}: {}", t!("Следующая", "Next"), prayer_name(next_key)), away_txt).lit());
+        }
+        _ => rows.push(Row::new(t!("Солнце не достигает угла в этот день", "The sun never reaches the angle today").to_string(), String::new())),
+    }
+    rows.push(
+        Row::new(t!("Напоминание о молитве", "Prayer reminder").to_string(), on_off(cfg.prayer_notify).to_string()).btn(toggle_text(), 202),
+    );
+    let adzan_value = if cfg.adzan_path.is_empty() {
+        t!("файл не задан", "no file set").to_string()
+    } else if cfg.adzan_on {
+        on_off(true).to_string()
+    } else {
+        on_off(false).to_string()
+    };
+    rows.push(Row::new("Adzan".to_string(), adzan_value).btn(if cfg.adzan_path.is_empty() { toggle_text() } else { t!("Слушать", "Play") }, 201));
+    rows.truncate(TAB_ROWS_MAX + 2);
+    rows
+}
+
+fn holiday_name(key: &str) -> String {
+    // Indonesian national-holiday names are proper names of the days; the
+    // joint-leave marker is localized by the caller.
+    match key {
+        "new-year" => "Tahun Baru Masehi",
+        "isra-miraj" => "Isra Mikraj Nabi Muhammad SAW",
+        "imlek" => "Tahun Baru Imlek",
+        "nyepi" => "Hari Suci Nyepi",
+        "idulfitri" => "Idulfitri",
+        "good-friday" => "Wafat Yesus Kristus",
+        "easter" => "Kebangkitan Yesus Kristus (Paskah)",
+        "labour" => "Hari Buruh Internasional",
+        "ascension" => "Kenaikan Yesus Kristus",
+        "iduladha" => "Iduladha",
+        "waisak" => "Hari Raya Waisak",
+        "pancasila" => "Hari Lahir Pancasila",
+        "islamic-new-year" => "1 Muharam Tahun Baru Islam",
+        "independence" => "Proklamasi Kemerdekaan",
+        "maulid" => "Maulid Nabi Muhammad SAW",
+        "christmas" => "Kelahiran Yesus Kristus",
+        _ => key,
+    }
+    .to_string()
+}
+
+fn today_rows() -> Vec<Row> {
+    let (y, mo, d, hh, mm, _) = local_now();
+    let mut rows = Vec::new();
+    let (hy, hm, hd) = tabs::hijri_from_civil(y, mo, d);
+    rows.push(Row::new(
+        format!("{:02}:{:02} · {}", hh, mm, long_date_text()),
+        format!("{hd} {} {hy} H", tabs::HIJRI_MONTHS[(hm - 1) as usize]),
+    ).lit());
+    match tabs::holiday_on(y, mo, d) {
+        Some((key, joint)) => rows.push(Row::new(
+            holiday_name(key),
+            if joint { t!("совместный выходной", "cuti bersama").to_string() } else { t!("государственный выходной", "libur nasional").to_string() },
+        ).lit()),
+        None => {
+            if let Some((away, date, key, joint)) = tabs::next_holiday(y, mo, d) {
+                rows.push(Row::new(
+                    format!("{}: {}", t!("Ближайший выходной", "Next holiday"), holiday_name(key)),
+                    format!("{:02}-{:02} · {} {} {}", date.2, date.1, away, t!("дн.", "days"), if joint { "(cuti bersama)" } else { "" }),
+                ));
+            }
+        }
+    }
+    if !tabs::holiday_table_covers(y) {
+        rows.push(Row::new(
+            t!("Таблица праздников: 2026–2027, дальше только фиксированные и Пасха", "Holiday table covers 2026–2027; beyond that only fixed dates and Easter").to_string(),
+            String::new(),
+        ));
+    }
+    // weather from the existing source; no place set = said plainly, no fetch
+    match crate::weather::current() {
+        Some((w, stale)) => rows.push(Row::new(
+            format!("{:.0}° {}", w.temp, crate::widgetcfg::weather_label(w.code)),
+            format!("{}{}", w.place, if stale { " · stale" } else { "" }),
+        )),
+        None => rows.push(Row::new(t!("Погода не задана (место в виджетах)", "Weather place not set (in Widgets)").to_string(), String::new())),
+    }
+    // a spotted one-time code: shown, copyable, never stored
+    let otp = TAB.with_borrow(|s| s.otp.as_ref().filter(|(_, until)| now() < *until).map(|(c, _)| c.clone()));
+    if let Some(code) = otp {
+        rows.push(Row::new(format!("{}: {code}", t!("Код", "Code")), String::new()).btn(t!("Копировать", "Copy"), 390).lit());
+    }
+    let (agenda, tasks) = TAB.with_borrow(|s| (s.agenda.clone(), s.tasks.clone()));
+    if agenda.is_empty() {
+        rows.push(Row::new(t!("Расписания на сегодня нет (.ics)", "No agenda today (.ics)").to_string(), String::new()));
+    } else {
+        for (i, item) in agenda.iter().take(3).enumerate() {
+            let when = match item.start_min {
+                Some(s) => tabs::hhmm(s),
+                None => t!("весь день", "all day").to_string(),
+            };
+            let mut row = Row::new(format!("{when}  {}", item.title), item.tz.clone().unwrap_or_default());
+            if item.join.is_some() {
+                row = row.btn(t!("Присоединиться", "Join"), 301 + i as u16);
+            }
+            rows.push(row);
+        }
+        if agenda.len() > 3 {
+            rows.push(Row::new(format!("+{} {}", agenda.len() - 3, t!("ещё", "more")), String::new()));
+        }
+    }
+    if tasks.is_empty() {
+        rows.push(Row::new(t!("Задач нет (файл задач)", "No tasks (tasks file)").to_string(), String::new()));
+    } else {
+        for (i, task) in tasks.iter().take(3).enumerate() {
+            let mut row = Row::new(format!("{} {}", if task.done { "[x]" } else { "[ ]" }, task.text), String::new()).btn(toggle_text(), 340 + i as u16);
+            if task.done {
+                row = row.lit();
+            }
+            rows.push(row);
+        }
+        if tasks.len() > 3 {
+            rows.push(Row::new(format!("+{} {}", tasks.len() - 3, t!("ещё", "more")), String::new()));
+        }
+    }
+    rows.truncate(TAB_ROWS_MAX + 2);
+    rows
+}
+
+fn long_date_text() -> String {
+    unsafe { long_date() }
+}
+
+fn timer_rows() -> Vec<Row> {
+    let t = now();
+    let timer_end = ST.with_borrow(|s| s.timer_end);
+    let mut rows = Vec::new();
+    let left = timer_end.saturating_sub(t);
+    rows.push(Row::new(
+        timer_text().to_string(),
+        if timer_end == 0 { "—".to_string() } else { tabs::fmt_hms(left + 999) },
+    ).btn("5", 401));
+    rows.push(Row::new(String::new(), String::new()).btn("10", 402));
+    rows.push(Row::new(String::new(), String::new()).btn("15", 403));
+    rows.push(Row::new(String::new(), String::new()).btn("25", 404));
+    rows.push(Row::new(String::new(), String::new()).btn(t!("Стоп", "Stop"), 405));
+    let (pomo, sw) = TAB.with_borrow(|s| (s.pomo, s.sw.clone()));
+    let phase = match pomo.phase {
+        tabs::PomoPhase::Focus => t!("Фокус", "Focus"),
+        tabs::PomoPhase::Break => t!("Перерыв", "Break"),
+        tabs::PomoPhase::LongBreak => t!("Длинный перерыв", "Long break"),
+    };
+    rows.push(Row::new(
+        format!("Pomodoro · {phase}"),
+        format!("{} · {}/{}", tabs::fmt_hms(pomo.left(t) + 999), pomo.done_focus % pomo.rounds.max(1), pomo.rounds),
+    ).btn(if pomo.running() { t!("Пауза", "Pause") } else { t!("Старт", "Start") }, 410));
+    rows.push(Row::new(String::new(), String::new()).btn(t!("Сброс", "Reset"), 411));
+    rows.push(Row::new(
+        t!("Секундомер", "Stopwatch").to_string(),
+        tabs::fmt_hms(sw.elapsed(t)),
+    ).btn(if sw.running() { t!("Пауза", "Pause") } else { t!("Старт", "Start") }, 420));
+    rows.push(Row::new(String::new(), sw.laps.last().map(|l| tabs::fmt_hms(*l)).unwrap_or_default()).btn(t!("Круг", "Lap"), 421));
+    rows.push(Row::new(String::new(), String::new()).btn(t!("Сброс", "Reset"), 422));
+    rows.truncate(TAB_ROWS_MAX + 2);
+    rows
+}
+
+fn tools_rows() -> Vec<Row> {
+    let (shelf, send_url) = TAB.with_borrow(|s| (s.shelf.clone(), s.send_url.clone()));
+    let mut rows = Vec::new();
+    if shelf.is_empty() {
+        rows.push(Row::new(t!("Полка пуста: перетащите файл или добавьте из буфера", "Shelf empty: drop a file or add from the clipboard").to_string(), String::new()));
+    } else {
+        for (i, path) in shelf.iter().take(4).enumerate() {
+            let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+            let size = std::fs::metadata(path).map(|m| fmt_size(m.len())).unwrap_or_else(|_| t!("нет файла", "missing").to_string());
+            rows.push(Row::new(name.to_string(), size).btn(t!("Открыть", "Open"), 520 + i as u16));
+            rows.push(Row::new(String::new(), String::new()).btn(t!("Убрать", "Remove"), 560 + i as u16));
+        }
+        if shelf.len() > 4 {
+            rows.push(Row::new(format!("+{} {}", shelf.len() - 4, t!("ещё", "more")), String::new()));
+        }
+    }
+    rows.push(Row::new(t!("Добавить из буфера обмена", "Add from clipboard").to_string(), String::new()).btn("+", 501));
+    rows.push(Row::new(t!("Отправить на телефон (Wi-Fi)", "Send to phone (Wi-Fi)").to_string(), if send_url.is_empty() { on_off(false).to_string() } else { send_url.clone() })
+        .btn(if send_url.is_empty() { t!("Старт", "Start") } else { t!("Стоп", "Stop") }, 503));
+    rows.push(Row::new(t!("Снимок экрана", "Screenshot").to_string(), String::new()).btn("\u{E722}", 504));
+    rows.push(Row::new(t!("Запись экрана", "Screen recording").to_string(), t!("пока нет рекордера", "no recorder yet").to_string()));
+    rows.push(Row::new(t!("История буфера обмена", "Clipboard history").to_string(), String::new()).btn(t!("Открыть", "Open"), 505));
+    rows.push(Row::new(t!("Резервная копия настроек", "Settings backup").to_string(), String::new()).btn(t!("Экспорт", "Export"), 506));
+    rows.push(Row::new(String::new(), String::new()).btn(t!("Импорт", "Import"), 507));
+    let cfg = tab_cfg();
+    rows.push(Row::new(
+        t!("Обновление приложения", "App update").to_string(),
+        if cfg.update_url.is_empty() { t!("адрес не задан", "no endpoint set").to_string() } else { update_status() },
+    ).btn(t!("Проверить", "Check"), 508));
+    rows.push(Row::new(String::new(), String::new()).btn(t!("Установить", "Install"), 509));
+    rows.truncate(TAB_ROWS_MAX + 4);
+    rows
+}
+
+fn control_rows() -> Vec<Row> {
+    let cfg = tab_cfg();
+    let mut rows = Vec::new();
+    // Wi-Fi state has no getter in quick.rs (only availability), so the row
+    // offers explicit On/Off instead of pretending to know the state.
+    let wifi_value = if crate::quick::has_wifi() {
+        match crate::net() {
+            crate::Link::Wifi(q) => format!("Wi-Fi {q}%"),
+            crate::Link::NoInternet(_) => t!("без интернета", "no internet").to_string(),
+            crate::Link::Cable => t!("кабель", "cable").to_string(),
+            crate::Link::Offline => t!("нет сети", "offline").to_string(),
+        }
+    } else {
+        t!("нет адаптера", "no adapter").to_string()
+    };
+    rows.push(Row::new("Wi-Fi".to_string(), wifi_value).btn(on_off(true), 601));
+    rows.push(Row::new(String::new(), String::new()).btn(on_off(false), 602));
+    rows.push(Row::new("Bluetooth".to_string(), match crate::quick::bluetooth() {
+        Some(b) => on_off(b).to_string(),
+        None => t!("нет адаптера", "no adapter").to_string(),
+    }).btn(toggle_text(), 603));
+    rows.push(Row::new(t!("Тёмная тема", "Dark mode").to_string(), on_off(dark_mode()).to_string()).btn(toggle_text(), 604));
+    let (vol, muted) = VOL.get();
+    rows.push(Row::new(t!("Без звука", "Silent (mute)").to_string(), on_off(muted).to_string()).btn(toggle_text(), 605));
+    rows.push(Row::new(t!("Громкость", "Volume").to_string(), if vol < 0 { "—".to_string() } else { format!("{vol}%") }).btn("-", 608));
+    rows.push(Row::new(String::new(), String::new()).btn("+", 609));
+    rows.push(Row::new(t!("Яркость", "Brightness").to_string(), match crate::fly::brightness_fast() {
+        Some(b) => format!("{b}%"),
+        None => t!("нет панели", "no panel").to_string(),
+    }).btn("-", 610));
+    rows.push(Row::new(String::new(), String::new()).btn("+", 611));
+    rows.push(Row::new(t!("Ночной свет", "Night light").to_string(), match crate::quick::night_light() {
+        Some(b) => on_off(b).to_string(),
+        None => t!("недоступно", "unavailable").to_string(),
+    }).btn(toggle_text(), 606));
+    rows.push(Row::new(t!("Экономия энергии", "Energy saver").to_string(), on_off(crate::quick::energy_saver()).to_string()).btn(toggle_text(), 607));
+    let meeting = TAB.with_borrow(|s| s.meeting);
+    rows.push(Row::new(
+        t!("Режим совещания (микрофон)", "Meeting mode (microphone)").to_string(),
+        format!("{} · {}", on_off(cfg.meeting_mode), if meeting { t!("микрофон занят", "mic in use") } else { t!("микрофон свободен", "mic free") }),
+    ).btn(toggle_text(), 612));
+    rows.truncate(TAB_ROWS_MAX + 3);
+    rows
+}
+
+fn system_rows() -> Vec<Row> {
+    let (cpu, disk_rw) = TAB.with_borrow(|s| (s.cpu, s.disk_rw));
+    let mut rows = Vec::new();
+    let mut cpu_row = Row::new("CPU".to_string(), cpu.map(|c| format!("{c}%")).unwrap_or_else(|| "—".to_string()));
+    cpu_row.bar = cpu.map(|c| c as f32 / 100.0);
+    rows.push(cpu_row);
+    let ram = ram_pct();
+    let mut ram_row = Row::new("RAM".to_string(), ram.map(|r| format!("{r}%")).unwrap_or_else(|| "—".to_string()));
+    ram_row.bar = ram.map(|r| r as f32 / 100.0);
+    rows.push(ram_row);
+    let (pct, ac) = BAT.get();
+    rows.push(Row::new(
+        t!("Батарея", "Battery").to_string(),
+        if pct < 0 { t!("нет батареи", "no battery").to_string() } else { format!("{pct}%{}", if ac { " · AC" } else { "" }) },
+    ));
+    let (free, total) = disk_space_c();
+    let mut disk_row = Row::new(t!("Диск C:", "Disk C:").to_string(), if total == 0 { "—".to_string() } else { format!("{} / {}", fmt_size(free), fmt_size(total)) });
+    disk_row.bar = (total > 0).then(|| 1.0 - free as f32 / total as f32);
+    rows.push(disk_row);
+    rows.push(Row::new(
+        t!("Чтение / запись диска", "Disk read / write").to_string(),
+        match disk_rw {
+            Some((r, w)) => format!("{}/s · {}/s", fmt_size(r), fmt_size(w)),
+            None => t!("счётчик недоступен", "counter unavailable").to_string(),
+        },
+    ));
+    rows.push(Row::new(t!("Время работы", "Uptime").to_string(), tabs::fmt_hms(now())));
+    rows.push(Row::new(String::new(), String::new()).btn(t!("Обновить", "Refresh"), 701));
+    rows
+}
+
+// ---------- tab actions ----------
+
+fn set_status(text: String) {
+    TAB.with_borrow_mut(|s| s.status = text);
+    ST.with_borrow_mut(|s| s.dirty = true);
+}
+
+fn dark_mode() -> bool {
+    winrust_common::reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") == Some(0)
+}
+
+fn set_dark_mode(dark: bool) {
+    let v = if dark { 0 } else { 1 };
+    let path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    winrust_common::reg::set_dword(path, "AppsUseLightTheme", v);
+    winrust_common::reg::set_dword(path, "SystemUsesLightTheme", v);
+    unsafe {
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, wide("ImmersiveColorSet").as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 100, null_mut());
+    }
+}
+
+/// The built-in panel's brightness through the video driver, the same IOCTL
+/// the quick-settings slider uses (fly/radio.rs); WMI when the driver is mute.
+fn set_brightness_island(v: i32) {
+    std::thread::spawn(move || {
+        use windows_sys::Win32::{Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING}, System::IO::DeviceIoControl};
+        let b = v.clamp(0, 100) as u8;
+        let done = unsafe {
+            let h = CreateFileW(wide(r"\\.\LCD").as_ptr(), 0xC000_0000, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
+            if h == INVALID_HANDLE_VALUE {
+                false
+            } else {
+                let input = [3u8, b, b];
+                let mut n = 0u32;
+                let ok = DeviceIoControl(h, 0x23_049C, input.as_ptr().cast(), 3, null_mut(), 0, &mut n, null_mut()) != 0;
+                CloseHandle(h);
+                ok
+            }
+        };
+        if !done {
+            crate::wmi::set_brightness(b);
+        }
+    });
+}
+
+fn disk_space_c() -> (u64, u64) {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe {
+        GetDiskFreeSpaceExW(wide(r"C:\").as_ptr(), &mut free, &mut total, null_mut());
+    }
+    (free, total)
+}
+
+/// One action button of the frame. Every branch does the real thing through
+/// the existing paths (media keys, radios, registry, clipboard) or says
+/// plainly in the footer why it cannot.
+unsafe fn tab_action(act: u16) {
+    let cfg = tab_cfg();
+    match act {
+        101 => crate::quick::media(0),
+        102 => crate::quick::media(1),
+        103 => crate::quick::media(2),
+        104 | 105 => {
+            if let Some(m) = media() {
+                if m.len > 0 {
+                    let delta = if act == 104 { -10_000 } else { 10_000 };
+                    crate::quick::seek(((pos_now(&m) + delta) as f32 / m.len as f32).clamp(0.0, 1.0));
+                }
+            }
+        }
+        106 | 107 | 608 | 609 => {
+            let (vol, _) = VOL.get();
+            if vol >= 0 {
+                set_volume((vol + if act == 106 || act == 608 { -5 } else { 5 }).clamp(0, 100));
+                ST.with_borrow_mut(|s| s.vol = None); // its own doing: no HUD echo
+            }
+        }
+        201 => {
+            if cfg.adzan_path.is_empty() {
+                set_personal_key("island-prayer-adzan-on", if cfg.adzan_on { "0" } else { "1" });
+                set_status(t!("Задайте файл adzan: island-prayer-adzan=путь в personal.txt", "Set the adzan file: island-prayer-adzan=path in personal.txt").to_string());
+            } else {
+                play_adzan(&cfg.adzan_path);
+            }
+        }
+        202 => set_personal_key("island-prayer-notify", if cfg.prayer_notify { "0" } else { "1" }),
+        301..=303 => {
+            let link = TAB.with_borrow(|s| s.agenda.get((act - 301) as usize).and_then(|i| i.join.clone()));
+            if let Some(link) = link {
+                open(&wide(&link));
+            }
+        }
+        340..=342 => {
+            let mut tasks = TAB.with_borrow(|s| s.tasks.clone());
+            if let Some(task) = tasks.get_mut((act - 340) as usize) {
+                task.done = !task.done;
+                let path = tasks_path(&cfg);
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(&path, tabs::tasks_to_text(&tasks));
+                TAB.with_borrow_mut(|s| {
+                    s.tasks = tasks;
+                    s.today_at = 0;
+                });
+            }
+        }
+        390 => {
+            let code = TAB.with_borrow_mut(|s| s.otp.take().map(|(c, _)| c));
+            if let Some(code) = code {
+                let bar = BAR.load(Relaxed) as HWND;
+                if !bar.is_null() && crate::hist::set_text(bar, &code) {
+                    set_status(t!("Код скопирован", "Code copied").to_string());
+                }
+            }
+        }
+        401..=404 => {
+            let mins = [5u64, 10, 15, 25][(act - 401) as usize];
+            ST.with_borrow_mut(|s| s.timer_end = now() + mins * 60_000);
+        }
+        405 => ST.with_borrow_mut(|s| s.timer_end = 0),
+        410 => {
+            TAB.with_borrow_mut(|s| s.pomo = s.pomo.start_pause(now()));
+            save_pomo();
+        }
+        411 => {
+            TAB.with_borrow_mut(|s| s.pomo = s.pomo.reset());
+            save_pomo();
+        }
+        420 => TAB.with_borrow_mut(|s| s.sw.start_pause(now())),
+        421 => TAB.with_borrow_mut(|s| s.sw.lap(now())),
+        422 => TAB.with_borrow_mut(|s| s.sw.reset()),
+        501 => add_clipboard_files(),
+        502 => {
+            TAB.with_borrow_mut(|s| s.shelf.clear());
+            save_shelf();
+        }
+        503 => toggle_send(),
+        504 => {
+            // out of the picture first, like the old screenshot button
+            let h = ST.with_borrow(|s| s.hwnd);
+            ST.with_borrow_mut(|s| {
+                (s.hover, s.pinned, s.block, s.alpha, s.shown) = (false, false, true, 0.0, false);
+                s.hud = None;
+            });
+            ShowWindow(h, SW_HIDE);
+            SetTimer(h, SNIP_TIMER, 120, None);
+        }
+        505 => {
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() {
+                let cx = zone_cx();
+                crate::hist::show(bar, cx);
+            }
+        }
+        506 => backup_export(),
+        507 => backup_import(),
+        508 => update_check(false),
+        509 => update_check(true),
+        520..=523 => {
+            let path = TAB.with_borrow(|s| s.shelf.get((act - 520) as usize).cloned());
+            if let Some(path) = path {
+                open(&wide(&path));
+            }
+        }
+        560..=563 => {
+            TAB.with_borrow_mut(|s| {
+                let i = (act - 560) as usize;
+                if i < s.shelf.len() {
+                    s.shelf.remove(i);
+                }
+            });
+            save_shelf();
+        }
+        601 => crate::quick::set_wifi(true, || {}),
+        602 => crate::quick::set_wifi(false, || {}),
+        603 => {
+            if let Some(on) = crate::quick::bluetooth() {
+                crate::quick::set(false, !on);
+            } else {
+                crate::quick::refresh();
+                set_status(t!("Bluetooth: состояние ещё читается", "Bluetooth: state still being read").to_string());
+            }
+        }
+        604 => set_dark_mode(!dark_mode()),
+        605 => {
+            toggle_mute();
+            ST.with_borrow_mut(|s| s.vol = None);
+        }
+        606 => {
+            if let Some(on) = crate::quick::night_light() {
+                crate::quick::set_night_light(!on);
+            } else {
+                set_status(t!("Ночной свет недоступен", "Night light unavailable").to_string());
+            }
+        }
+        607 => crate::quick::set_energy_saver(!crate::quick::energy_saver()),
+        610 | 611 => {
+            if let Some(b) = crate::fly::brightness_fast() {
+                set_brightness_island(b + if act == 610 { -10 } else { 10 });
+                ST.with_borrow_mut(|s| s.bright = None); // its own doing: no HUD echo
+            } else {
+                set_status(t!("Яркость: нет встроенной панели", "Brightness: no built-in panel").to_string());
+            }
+        }
+        612 => set_personal_key("island-meeting", if cfg.meeting_mode { "0" } else { "1" }),
+        701 => TAB.with_borrow_mut(|s| s.sys_at = 0),
+        _ => {}
+    }
+    ST.with_borrow_mut(|s| s.dirty = true);
+}
+
+fn play_adzan(path: &str) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    if !PathBuf::from(path).is_file() {
+        set_status(format!("{}: {path}", t!("Файл adzan не найден", "Adzan file not found")));
+        return;
+    }
+    unsafe {
+        let _ = PlaySoundW(windows::core::PCWSTR(wide(path).as_ptr()), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    }
+    set_status("Adzan".to_string());
+}
+
+fn tasks_path(cfg: &tabs::TabConfig) -> PathBuf {
+    if cfg.tasks_path.is_empty() {
+        appdata_file("island-tasks.txt").unwrap_or_else(|| PathBuf::from("island-tasks.txt"))
+    } else {
+        PathBuf::from(&cfg.tasks_path)
+    }
+}
+
+fn ical_path(cfg: &tabs::TabConfig) -> PathBuf {
+    if cfg.ical_path.is_empty() {
+        appdata_file("agenda.ics").unwrap_or_else(|| PathBuf::from("agenda.ics"))
+    } else {
+        PathBuf::from(&cfg.ical_path)
+    }
+}
+
+// ---------- shelf, pomodoro persistence ----------
+
+fn load_shelf() {
+    TAB.with_borrow_mut(|s| {
+        if s.shelf_loaded {
+            return;
+        }
+        s.shelf_loaded = true;
+        if let Some(path) = appdata_file("island-shelf.txt") {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                s.shelf = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).take(64).collect();
+            }
+        }
+    });
+}
+
+fn save_shelf() {
+    let shelf = TAB.with_borrow(|s| s.shelf.clone());
+    if let Some(path) = appdata_file("island-shelf.txt") {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, shelf.join("\n"));
+    }
+}
+
+fn shelf_add(paths: Vec<String>) {
+    load_shelf();
+    TAB.with_borrow_mut(|s| {
+        for p in paths {
+            if !p.is_empty() && !s.shelf.contains(&p) && s.shelf.len() < 64 {
+                s.shelf.push(p);
+            }
+        }
+    });
+    save_shelf();
+    ST.with_borrow_mut(|s| s.dirty = true);
+}
+
+/// Files copied in Explorer (CF_HDROP on the clipboard) onto the shelf. The
+/// clipboard history itself (hist.rs) has no public reader yet, so the frame
+/// reads the clipboard directly and opens the Win+V panel for the history.
+unsafe fn add_clipboard_files() {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    let mut paths = Vec::new();
+    if OpenClipboard(null_mut()) != 0 {
+        let h = GetClipboardData(15); // CF_HDROP
+        if !h.is_null() {
+            paths = crate::pins::dropped_files(h as HDROP);
+        }
+        CloseClipboard();
+    }
+    if paths.is_empty() {
+        set_status(t!("В буфере нет файлов: скопируйте файл в проводнике", "No files on the clipboard: copy a file in Explorer first").to_string());
+    } else {
+        shelf_add(paths);
+        set_status(t!("Добавлено на полку", "Added to the shelf").to_string());
+    }
+}
+
+fn load_pomo() {
+    TAB.with_borrow_mut(|s| {
+        if s.pomo_loaded {
+            return;
+        }
+        s.pomo_loaded = true;
+        if let Some(path) = appdata_file("island-pomodoro.txt") {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Some(p) = tabs::Pomodoro::from_text(&text) {
+                    s.pomo = p.rebase();
+                }
+            }
+        }
+    });
+}
+
+fn save_pomo() {
+    let pomo = TAB.with_borrow(|s| s.pomo);
+    if let Some(path) = appdata_file("island-pomodoro.txt") {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, pomo.to_text());
+    }
+}
+
+// ---------- send to phone: a tiny LAN server, only while switched on ----------
+
+static SEND_STOP: AtomicBool = AtomicBool::new(true);
+
+fn toggle_send() {
+    let on = TAB.with_borrow(|s| !s.send_url.is_empty());
+    if on {
+        SEND_STOP.store(true, Relaxed);
+        TAB.with_borrow_mut(|s| {
+            s.send_url.clear();
+            s.send_qr = None;
+        });
+        set_status(t!("Отправка остановлена, сервер выключен", "Send stopped, server off").to_string());
+        return;
+    }
+    load_shelf();
+    let files = TAB.with_borrow(|s| s.shelf.clone());
+    if files.is_empty() {
+        set_status(t!("Полка пуста: сначала добавьте файл", "Shelf is empty: add a file first").to_string());
+        return;
+    }
+    let cfg = tab_cfg();
+    // the LAN address of the default route (a UDP connect sends nothing)
+    let ip = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|sock| sock.connect("8.8.8.8:80").and_then(|_| sock.local_addr()))
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    if ip.is_empty() || ip.starts_with("127.") {
+        set_status(t!("Не найден адрес в локальной сети (Wi-Fi выключен?)", "No LAN address found (Wi-Fi off?)").to_string());
+        return;
+    }
+    // a per-session token: time, pid and a counter through SHA-256, 10 hex chars
+    static SEND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seed = format!("{}-{}-{}", unix_ms(), std::process::id(), SEND_SEQ.fetch_add(1, Relaxed));
+    let token = tabs::sha256_hex(seed.as_bytes())[..10].to_string();
+    let listener = match std::net::TcpListener::bind(("0.0.0.0", cfg.send_port)) {
+        Ok(l) => l,
+        Err(e) => {
+            set_status(format!("{} {}: {e}", t!("Порт занят", "Port busy"), cfg.send_port));
+            return;
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+    SEND_STOP.store(false, Relaxed);
+    let url = format!("http://{ip}:{}/{token}", cfg.send_port);
+    TAB.with_borrow_mut(|s| {
+        s.send_qr = tabs::qr_encode(&url);
+        s.send_url = url.clone();
+    });
+    set_status(format!("{}: {url}", t!("Откройте на телефоне", "Open on the phone")));
+    std::thread::spawn(move || send_server(listener, token, files));
+}
+
+/// Serves the shelf list and the files themselves until SEND_STOP. One
+/// request at a time is plenty for a phone on the same Wi-Fi; a wrong token
+/// gets a bare 404 and nothing else. The listener exists only while the
+/// session is on: off means no port is open at all.
+fn send_server(listener: std::net::TcpListener, token: String, files: Vec<String>) {
+    use std::io::{Read, Write};
+    while !SEND_STOP.load(Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                match tabs::parse_send_request(&first, &token) {
+                    tabs::SendRequest::List => {
+                        let mut body = String::from("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Island</title><ul>");
+                        for (i, f) in files.iter().enumerate() {
+                            let name = f.rsplit(['\\', '/']).next().unwrap_or(f);
+                            body.push_str(&format!("<li><a href='/{token}/{i}'>{}</a>", tabs::html_escape(name)));
+                        }
+                        body.push_str("</ul>");
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(body.as_bytes());
+                    }
+                    tabs::SendRequest::File(i) => match files.get(i).and_then(|f| std::fs::read(f).ok().map(|b| (f.clone(), b))) {
+                        Some((path, bytes)) => {
+                            let name = tabs::safe_filename(&path);
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nConnection: close\r\n\r\n",
+                                tabs::mime_of(&name),
+                                bytes.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&bytes);
+                        }
+                        None => {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    },
+                    tabs::SendRequest::Refuse => {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+// ---------- settings backup and in-app update ----------
+
+fn backup_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents").join("island-backup.txt"))
+}
+
+fn backup_export() {
+    load_shelf();
+    let cfg = tab_cfg();
+    let mut sections: Vec<(String, String)> = Vec::new();
+    if let Some(p) = i18n::style::data_file("personal.txt") {
+        sections.push(("personal.txt".to_string(), std::fs::read_to_string(p).unwrap_or_default()));
+    }
+    sections.push(("island-tasks.txt".to_string(), std::fs::read_to_string(tasks_path(&cfg)).unwrap_or_default()));
+    sections.push(("island-shelf.txt".to_string(), TAB.with_borrow(|s| s.shelf.join("\n"))));
+    sections.push(("island-pomodoro.txt".to_string(), TAB.with_borrow(|s| s.pomo.to_text())));
+    match backup_path() {
+        Some(path) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match std::fs::write(&path, tabs::backup_build(&sections)) {
+                Ok(()) => set_status(format!("{}: {}", t!("Сохранено", "Saved"), path.display())),
+                Err(e) => set_status(format!("{}: {e}", t!("Не удалось сохранить", "Could not save"))),
+            }
+        }
+        None => set_status(t!("Папка документов не найдена", "Documents folder not found").to_string()),
+    }
+}
+
+fn backup_import() {
+    let Some(path) = backup_path() else {
+        set_status(t!("Папка документов не найдена", "Documents folder not found").to_string());
+        return;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => {
+            set_status(format!("{}: {}", t!("Файл не найден", "File not found"), path.display()));
+            return;
+        }
+    };
+    let Some(sections) = tabs::backup_parse(&text) else {
+        set_status(t!("Это не резервная копия острова", "Not an island backup file").to_string());
+        return;
+    };
+    // only the known sections are restored, each to its own place
+    let cfg = tab_cfg();
+    let mut restored = 0;
+    for (name, body) in &sections {
+        let target = match name.as_str() {
+            "personal.txt" => i18n::style::data_file("personal.txt"),
+            "island-tasks.txt" => Some(tasks_path(&cfg)),
+            "island-shelf.txt" | "island-pomodoro.txt" => appdata_file(name),
+            _ => None,
+        };
+        if let Some(target) = target {
+            if let Some(dir) = target.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::write(&target, body).is_ok() {
+                restored += 1;
+            }
+        }
+    }
+    TAB.with_borrow_mut(|s| {
+        s.cfg_stamp = (0, 0);
+        s.shelf_loaded = false;
+        s.pomo_loaded = false;
+        s.today_at = 0;
+    });
+    set_status(format!("{}: {restored}", t!("Восстановлено разделов", "Sections restored")));
+}
+
+static UPDATE_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static UPDATE_MANIFEST: std::sync::Mutex<Option<tabs::UpdateManifest>> = std::sync::Mutex::new(None);
+
+fn update_status() -> String {
+    UPDATE_STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn set_update_status(text: String) {
+    if let Ok(mut s) = UPDATE_STATUS.lock() {
+        *s = text;
+    }
+    ST.with_borrow_mut(|s| s.dirty = true);
+}
+
+/// Fetches the manifest from the configured endpoint; with `apply`, also
+/// downloads the installer to the temp folder, verifies its SHA-256 when
+/// the manifest carries one, and hands it to the installer's silent mode.
+/// Personalisation and pet data live outside the program folder, so an
+/// update in place keeps them; nothing is uninstalled first. No endpoint
+/// configured = said plainly, no request is made.
+fn update_check(apply: bool) {
+    let cfg = tab_cfg();
+    if cfg.update_url.is_empty() {
+        set_update_status(t!("адрес обновления не задан (island-update-url)", "no update endpoint set (island-update-url)").to_string());
+        return;
+    }
+    set_update_status(t!("проверка…", "checking…").to_string());
+    std::thread::spawn(move || {
+        let Some(manifest_text) = http_get_text(&cfg.update_url, 64 * 1024) else {
+            set_update_status(t!("не удалось получить список обновления", "could not fetch the update manifest").to_string());
+            return;
+        };
+        let Some(manifest) = tabs::parse_update_manifest(&manifest_text) else {
+            set_update_status(t!("список обновления непонятен", "update manifest not understood").to_string());
+            return;
+        };
+        let current = winrust_common::install::installed_version().unwrap_or_else(|| "0".to_string());
+        if !tabs::version_newer(&manifest.version, &current) {
+            set_update_status(format!("{} ({current})", t!("уже последняя версия", "already up to date")));
+            return;
+        }
+        if let Ok(mut slot) = UPDATE_MANIFEST.lock() {
+            *slot = Some(manifest.clone());
+        }
+        if !apply {
+            set_update_status(format!("{}: {}", t!("доступна версия", "version available"), manifest.version));
+            return;
+        }
+        set_update_status(format!("{} {}…", t!("скачивание", "downloading"), manifest.version));
+        let Some(bytes) = http_get_bytes(&manifest.url, 512 * 1024 * 1024) else {
+            set_update_status(t!("скачивание не удалось", "download failed").to_string());
+            return;
+        };
+        if !manifest.sha256.is_empty() && tabs::sha256_hex(&bytes) != manifest.sha256 {
+            set_update_status(t!("контрольная сумма не совпала, установка отменена", "checksum mismatch, install cancelled").to_string());
+            return;
+        }
+        let verified = if manifest.sha256.is_empty() {
+            t!("без контрольной суммы в списке", "no checksum in the manifest")
+        } else {
+            t!("контрольная сумма совпала", "checksum verified")
+        };
+        let exe = std::env::temp_dir().join(format!("island-update-{}.exe", manifest.version));
+        if std::fs::write(&exe, &bytes).is_err() {
+            set_update_status(t!("не удалось записать установщик", "could not write the installer").to_string());
+            return;
+        }
+        let args: Vec<String> = if cfg.update_args.is_empty() {
+            vec!["/S".to_string()]
+        } else {
+            cfg.update_args.split_whitespace().map(|s| s.to_string()).collect()
+        };
+        match std::process::Command::new(&exe).args(&args).spawn() {
+            Ok(_) => set_update_status(format!("{} ({verified})", t!("установщик запущен", "installer started"))),
+            Err(e) => set_update_status(format!("{}: {e}", t!("установщик не запустился", "installer did not start"))),
+        }
+    });
+}
+
+/// A plain HTTP(S) GET through WinHTTP, the same stack the weather uses.
+/// Bounded: a bigger answer than `cap` is refused, not held in memory.
+fn http_get_bytes(url: &str, cap: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Networking::WinHttp::*;
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else {
+        (false, url.strip_prefix("http://")?)
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (hostport, if secure { INTERNET_DEFAULT_HTTPS_PORT } else { INTERNET_DEFAULT_HTTP_PORT }),
+    };
+    unsafe {
+        let session = WinHttpOpen(wide("WinRust island").as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null(), null(), 0);
+        if session.is_null() {
+            return None;
+        }
+        WinHttpSetTimeouts(session, 5000, 5000, 10000, 30000);
+        let conn = WinHttpConnect(session, wide(host).as_ptr(), port, 0);
+        let req = if conn.is_null() {
+            null_mut()
+        } else {
+            WinHttpOpenRequest(conn, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), if secure { WINHTTP_FLAG_SECURE } else { 0 })
+        };
+        let mut body = None;
+        if !req.is_null() && WinHttpSendRequest(req, null(), 0, null_mut(), 0, 0, 0) != 0 && WinHttpReceiveResponse(req, null_mut()) != 0 {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut ok = true;
+            loop {
+                let mut avail = 0u32;
+                if WinHttpQueryDataAvailable(req, &mut avail) == 0 {
+                    ok = false;
+                    break;
+                }
+                if avail == 0 {
+                    break;
+                }
+                if buf.len() + avail as usize > cap {
+                    ok = false;
+                    break;
+                }
+                let start = buf.len();
+                buf.resize(start + avail as usize, 0);
+                let mut read = 0u32;
+                if WinHttpReadData(req, buf[start..].as_mut_ptr() as *mut _, avail, &mut read) == 0 {
+                    ok = false;
+                    break;
+                }
+                buf.truncate(start + read as usize);
+                if read == 0 {
+                    break;
+                }
+            }
+            if ok && !buf.is_empty() {
+                body = Some(buf);
+            }
+        }
+        for h in [req, conn, session] {
+            if !h.is_null() {
+                WinHttpCloseHandle(h);
+            }
+        }
+        body
+    }
+}
+
+fn http_get_text(url: &str, cap: usize) -> Option<String> {
+    String::from_utf8(http_get_bytes(url, cap)?).ok()
+}
+
+// ---------- per-tick tab work (only while the frame is on) ----------
+
+/// The microphone is in use: some app's ConsentStore entry has a start time
+/// and a stop time of 0. Read at most every two seconds, only while the tab
+/// frame is on.
+fn mic_in_use() -> bool {
+    let base = r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    let mut keys: Vec<String> = winrust_common::reg::subkeys(base).into_iter().map(|k| format!(r"{base}\{k}")).collect();
+    let non_packaged = format!(r"{base}\NonPackaged");
+    keys.extend(winrust_common::reg::subkeys(&non_packaged).into_iter().map(|k| format!(r"{non_packaged}\{k}")));
+    for key in keys {
+        let mut start = 0u64;
+        let mut stop = 1u64;
+        for (name, ty, bytes) in winrust_common::reg::values(&key) {
+            if ty == 11 && bytes.len() >= 8 {
+                let v = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                if name == "LastUsedTimeStart" {
+                    start = v;
+                } else if name == "LastUsedTimeStop" {
+                    stop = v;
+                }
+            }
+        }
+        if start != 0 && stop == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The foreground program's exe path (empty when it cannot be read or is ours).
+unsafe fn fg_exe() -> String {
+    let fg = GetForegroundWindow();
+    if fg.is_null() {
+        return String::new();
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, &mut pid);
+    if pid == 0 || pid == std::process::id() {
+        return String::new();
+    }
+    let proc = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if proc.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
+    CloseHandle(proc);
+    if ok == 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+/// Lyrics for the playing track: a .lrc in the Music folder named after the
+/// track ("Artist - Title.lrc" or "Title.lrc"). The media session does not
+/// hand over the file path, so this is the honest local lookup; no file, no
+/// lyrics, and the row says so.
+fn refresh_lyrics(m: Option<&crate::quick::Media>) {
+    let Some(m) = m else { return };
+    if m.title.is_empty() {
+        return;
+    }
+    let key = format!("{}|{}", m.artist, m.title);
+    if TAB.with_borrow(|s| s.lyrics_for == key) {
+        return;
+    }
+    let mut lines = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let music = PathBuf::from(home).join("Music");
+        for name in [format!("{} - {}.lrc", m.artist, m.title), format!("{}.lrc", m.title)] {
+            let path = music.join(&name);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                lines = tabs::parse_lrc(&text);
+                break;
+            }
+        }
+    }
+    TAB.with_borrow_mut(|s| {
+        s.lyrics_for = key;
+        s.lyrics = lines;
+    });
+}
+
+fn refresh_today(t: u64) {
+    let due = TAB.with_borrow(|s| s.today_at == 0 || t.saturating_sub(s.today_at) >= 2000);
+    if !due {
+        return;
+    }
+    let cfg = tab_cfg();
+    let (y, mo, d, ..) = local_now();
+    let agenda = std::fs::read_to_string(ical_path(&cfg)).map(|text| tabs::agenda_on(&text, y, mo, d, cfg.tz_hours)).unwrap_or_default();
+    let tasks = std::fs::read_to_string(tasks_path(&cfg)).map(|text| tabs::parse_tasks(&text)).unwrap_or_default();
+    TAB.with_borrow_mut(|s| {
+        s.today_at = t;
+        s.agenda = agenda;
+        s.tasks = tasks;
+    });
+    // weather through the existing source, only while the Today tab is open
+    let wcfg = crate::widgets::cfg();
+    if wcfg.weather_wanted() {
+        crate::weather::ensure_fresh(&wcfg.weather_loc);
+    }
+}
+
+fn refresh_system(t: u64) {
+    let due = TAB.with_borrow(|s| s.sys_at == 0 || t.saturating_sub(s.sys_at) >= 1000);
+    if !due {
+        return;
+    }
+    // CPU from GetSystemTimes deltas
+    let (idle, total) = unsafe {
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+        let (mut i, mut k, mut u): (FILETIME, FILETIME, FILETIME) = (zeroed(), zeroed(), zeroed());
+        GetSystemTimes(&mut i, &mut k, &mut u);
+        let v = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        (v(i), v(k) + v(u))
+    };
+    // disk counters from IOCTL_DISK_PERFORMANCE on the first physical drive
+    let disk = unsafe {
+        use windows_sys::Win32::{Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING}, System::IO::DeviceIoControl};
+        let h = CreateFileW(wide(r"\\.\PhysicalDrive0").as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
+        if h == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            let mut out = [0u8; 128];
+            let mut n = 0u32;
+            let ok = DeviceIoControl(h, 0x0007_0020, null(), 0, out.as_mut_ptr().cast(), out.len() as u32, &mut n, null_mut()) != 0;
+            CloseHandle(h);
+            // DISK_PERFORMANCE begins with BytesRead / BytesWritten (i64 each)
+            ok.then(|| {
+                let read = i64::from_le_bytes(out[0..8].try_into().unwrap()).max(0) as u64;
+                let written = i64::from_le_bytes(out[8..16].try_into().unwrap()).max(0) as u64;
+                (read, written)
+            })
+        }
+    };
+    TAB.with_borrow_mut(|s| {
+        let dt = t.saturating_sub(s.sys_at);
+        if s.prev_cpu.1 != 0 && total > s.prev_cpu.1 {
+            let busy = (total - s.prev_cpu.1).saturating_sub(idle.saturating_sub(s.prev_cpu.0));
+            s.cpu = Some((busy * 100 / (total - s.prev_cpu.1)).min(100) as u32);
+        }
+        s.prev_cpu = (idle, total);
+        if let Some((read, written)) = disk {
+            if s.prev_disk.2 != 0 && dt >= 500 {
+                s.disk_rw = Some((
+                    read.saturating_sub(s.prev_disk.0) * 1000 / dt,
+                    written.saturating_sub(s.prev_disk.1) * 1000 / dt,
+                ));
+            }
+            s.prev_disk = (read, written, t);
+        } else {
+            s.disk_rw = None;
+        }
+        s.sys_at = t;
+    });
+}
+
+/// Prayer announcement + adzan, Pomodoro phase ring, meeting/exception
+/// caches, and the open frame's caches. Called from watch() at its cadence;
+/// with the frame off it returns at once and nothing here polls.
+fn tab_tick(t: u64, open: bool) {
+    refresh_tab_cfg(t);
+    if !tabs_on() {
+        return;
+    }
+    load_pomo();
+    // Pomodoro phase change rings once, island open or closed
+    let ended = TAB.with_borrow_mut(|s| {
+        let (pomo, ended) = s.pomo.tick(t);
+        s.pomo = pomo;
+        ended
+    });
+    if let Some(phase) = ended {
+        save_pomo();
+        let what = match phase {
+            tabs::PomoPhase::Focus => t!("Фокус окончен, перерыв", "Focus done, break time"),
+            _ => t!("Перерыв окончен, фокус", "Break over, focus"),
+        };
+        keep_note(what);
+        announce(G_TIMER, what, 6000);
+        unsafe { windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40) };
+    }
+    // prayer time: announce once per prayer per day; adzan only when the
+    // user switched it on and gave a file
+    let cfg = tab_cfg();
+    if cfg.prayer_notify || (cfg.adzan_on && !cfg.adzan_path.is_empty()) {
+        let (y, mo, d, hh, mm, _) = local_now();
+        if let Some(p) = tabs::prayer_day(y, mo, d, cfg.lat, cfg.lon, cfg.tz_hours) {
+            let day = tabs::days_from_civil(y, mo, d);
+            let now_min = (hh * 60 + mm) as i32;
+            for (i, (k, at)) in p.list().into_iter().enumerate() {
+                if at == now_min {
+                    let fresh = TAB.with_borrow_mut(|s| {
+                        if s.prayer_day != day {
+                            s.prayer_day = day;
+                            s.prayer_mask = 0;
+                        }
+                        let bit = 1u16 << i;
+                        let fresh = s.prayer_mask & bit == 0;
+                        s.prayer_mask |= bit;
+                        fresh
+                    });
+                    if fresh {
+                        let line = format!("{} {}", prayer_name(k), tabs::hhmm(at));
+                        keep_note(&line);
+                        if cfg.prayer_notify {
+                            announce(G_BELL, &line, 8000);
+                        }
+                        if cfg.adzan_on && !cfg.adzan_path.is_empty() && matches!(k, "fajr" | "dhuhr" | "asr" | "maghrib" | "isha") {
+                            play_adzan(&cfg.adzan_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // meeting mode + retreat list, twice a second at most
+    if t.saturating_sub(TAB.with_borrow(|s| s.meeting_at)) >= 2000 {
+        let meeting = mic_in_use();
+        TAB.with_borrow_mut(|s| {
+            s.meeting = meeting;
+            s.meeting_at = t;
+        });
+    }
+    if !cfg.exceptions.is_empty() && t.saturating_sub(TAB.with_borrow(|s| s.except_at)) >= 500 {
+        let except = tabs::is_exception(&cfg.exceptions, &unsafe { fg_exe() });
+        TAB.with_borrow_mut(|s| {
+            s.except_fg = except;
+            s.except_at = t;
+        });
+    }
+    if open {
+        match cur_tab() {
+            Tab::Music => refresh_lyrics(media().as_ref()),
+            Tab::Today => refresh_today(t),
+            Tab::System => refresh_system(t),
+            Tab::Tools => load_shelf(),
+            _ => {}
+        }
+    }
+}
+
+/// Ctrl+Tab / Ctrl+Shift+Tab and Ctrl+1..7 while the frame is open. The
+/// island takes no focus, so the keys are polled and not consumed: the app
+/// in front sees them too, which the footer hint does not hide.
+fn tab_keys(open: bool) {
+    if !open || !tabs_on() {
+        TAB.with_borrow_mut(|s| s.keys_prev = 0);
+        return;
+    }
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    if !down(0x11) {
+        // VK_CONTROL
+        TAB.with_borrow_mut(|s| s.keys_prev = 0);
+        return;
+    }
+    let mut bits = 0u8;
+    if down(0x09) {
+        bits |= 1; // VK_TAB
+    }
+    if down(0x25) {
+        bits |= 2; // VK_LEFT
+    }
+    if down(0x27) {
+        bits |= 4; // VK_RIGHT
+    }
+    let mut digit = 0usize;
+    for i in 0..7 {
+        if down(0x31 + i) {
+            digit = i as usize + 1;
+        }
+    }
+    let prev = TAB.with_borrow_mut(|s| std::mem::replace(&mut s.keys_prev, bits | if digit > 0 { 8 } else { 0 }));
+    let order = tab_cfg().order;
+    let shift = down(0x10); // VK_SHIFT
+    let switch = |tab: Tab| {
+        TAB.with_borrow_mut(|s| s.tab = tab);
+        ST.with_borrow_mut(|s| s.dirty = true);
+    };
+    if bits & 1 != 0 && prev & 1 == 0 {
+        switch(tabs::step_tab(&order, cur_tab(), shift));
+    } else if bits & 2 != 0 && prev & 2 == 0 {
+        switch(tabs::step_tab(&order, cur_tab(), true));
+    } else if bits & 4 != 0 && prev & 4 == 0 {
+        switch(tabs::step_tab(&order, cur_tab(), false));
+    } else if digit > 0 && prev & 8 == 0 {
+        if let Some(tab) = order.get(digit - 1) {
+            switch(*tab);
+        }
+    }
+}
+
+// ---------- painting the frame ----------
+
+/// Header chip rectangles, one per enabled tab, in window px.
+fn tab_chip_rects(w: i32, top_pad: i32) -> Vec<RECT> {
+    let n = tab_cfg().order.len().max(1) as i32;
+    let (x0, x1) = (sc(10), w - sc(10));
+    let cw = (x1 - x0) / n;
+    (0..n)
+        .map(|i| RECT { left: x0 + i * cw + sc(2), top: top_pad + sc(6), right: x0 + (i + 1) * cw - sc(2), bottom: top_pad + sc(TAB_HEAD) - sc(4) })
+        .collect()
+}
+
+/// Body row rectangles and their button rectangles (right-aligned pills).
+fn tab_row_rects(w: i32, top_pad: i32, rows: usize, narrow: bool) -> Vec<(RECT, RECT)> {
+    let right = if narrow { w - sc(172) } else { w - sc(12) };
+    (0..rows)
+        .map(|i| {
+            let top = top_pad + sc(TAB_HEAD) + sc(2) + i as i32 * sc(TAB_ROW);
+            let row = RECT { left: sc(12), top, right, bottom: top + sc(TAB_ROW) };
+            let btn = RECT { left: right - sc(96), top: top + sc(2), right, bottom: top + sc(TAB_ROW) - sc(2) };
+            (row, btn)
+        })
+        .collect()
+}
+
+fn send_qr() -> Option<tabs::Qr> {
+    TAB.with_borrow(|s| s.send_qr.clone())
+}
+
+/// The tab frame inside the open island: header chips, the current tab's
+/// rows, the QR square while a send session runs, and a footer with the last
+/// action's result or the switching hint.
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: u32, white: u32, dim: u32, accent: u32, hot: Option<Btn>, m: Option<&crate::quick::Media>) {
+    let wash = |k: f32| mix(bg, white, k);
+    let order = tab_cfg().order;
+    let cur = cur_tab();
+    for (i, (r, tab)) in tab_chip_rects(w, top_pad).into_iter().zip(order.iter()).enumerate() {
+        let is_cur = *tab == cur;
+        let is_hot = hot == Some(Btn::Tab(i as u8));
+        if is_cur || is_hot {
+            round_fill(dc, r, if is_cur { mix(bg, accent, 0.45) } else { wash(0.16) }, (r.bottom - r.top) as f32);
+        }
+        SelectObject(dc, fonts.glyph);
+        text(dc, tab_glyph(*tab), RECT { left: r.left + sc(2), right: r.left + sc(24), ..r }, if is_cur { white } else { accent }, DT_CENTER);
+        SelectObject(dc, fonts.semi);
+        text(dc, tab_label(*tab), RECT { left: r.left + sc(24), right: r.right - sc(2), ..r }, if is_cur { white } else { dim }, DT_LEFT);
+    }
+    let rows = tab_rows(m);
+    let qr = if cur == Tab::Tools { send_qr() } else { None };
+    let rects = tab_row_rects(w, top_pad, rows.len(), qr.is_some());
+    for (i, (row, (rr, br))) in rows.iter().zip(rects.iter()).enumerate() {
+        if row.lit {
+            round_fill(dc, *rr, wash(0.10), sc(10) as f32);
+        }
+        let value_w = if row.btn.is_some() { sc(100) } else { sc(4) };
+        SelectObject(dc, fonts.semi);
+        text(dc, &row.label, RECT { left: rr.left + sc(8), top: rr.top, right: rr.right - value_w - sc(118), bottom: rr.bottom }, if row.lit { white } else { mix(white, dim, 0.25) }, DT_LEFT);
+        if !row.value.is_empty() {
+            SelectObject(dc, fonts.small);
+            text(dc, &row.value, RECT { left: rr.right - value_w - sc(116), top: rr.top, right: rr.right - value_w, bottom: rr.bottom }, dim, DT_RIGHT);
+        }
+        if let Some(frac) = row.bar {
+            let th = sc(3).max(2);
+            let bar = RECT { left: rr.left + sc(8), top: rr.bottom - th, right: rr.right - value_w - sc(8), bottom: rr.bottom };
+            round_fill(dc, bar, wash(0.18), th as f32);
+            let x = bar.left + ((bar.right - bar.left) as f32 * frac.clamp(0.0, 1.0)) as i32;
+            if x > bar.left {
+                round_fill(dc, RECT { right: x.max(bar.left + th), ..bar }, accent, th as f32);
+            }
+        }
+        if let Some((label, act)) = &row.btn {
+            let is_hot = hot == Some(Btn::Act(*act));
+            round_fill(dc, *br, if is_hot { mix(bg, accent, 0.6) } else { wash(0.14) }, (br.bottom - br.top) as f32);
+            SelectObject(dc, fonts.small);
+            text(dc, label, *br, white, DT_CENTER);
+            let _ = i;
+        }
+    }
+    if let Some(qr) = qr {
+        // the QR square with its quiet zone, drawn as plain modules (vector
+        // rectangles, no image asset)
+        let side = sc(150);
+        let x0 = w - sc(10) - side;
+        let y0 = top_pad + sc(TAB_HEAD) + sc(4);
+        round_fill(dc, RECT { left: x0, top: y0, right: x0 + side, bottom: y0 + side }, rgb(255, 255, 255), sc(10) as f32);
+        let quiet = 2usize;
+        let cell = side as f32 / (qr.size + quiet * 2) as f32;
+        for y in 0..qr.size {
+            for x in 0..qr.size {
+                if qr.dark(x, y) {
+                    let (px, py) = (x0 as f32 + (x + quiet) as f32 * cell, y0 as f32 + (y + quiet) as f32 * cell);
+                    let r = RECT { left: px as i32, top: py as i32, right: (px + cell).ceil() as i32, bottom: (py + cell).ceil() as i32 };
+                    round_fill(dc, r, rgb(0, 0, 0), 0.5);
+                }
+            }
+        }
+    }
+    // footer: the last result, or how to switch
+    let status = TAB.with_borrow(|s| s.status.clone());
+    let hint = t!("Ctrl+Tab — вкладки, колесо на музыке — громкость", "Ctrl+Tab switches tabs, wheel on Music is volume");
+    SelectObject(dc, fonts.small);
+    text(
+        dc,
+        if status.is_empty() { hint } else { &status },
+        RECT { left: sc(16), top: h - sc(24), right: w - sc(16), bottom: h - sc(4) },
+        dim,
+        DT_LEFT,
+    );
+}
+
+/// The frame's button at a window point: a header chip or a row action.
+unsafe fn tab_button_at(x: i32, y: i32) -> Option<(RECT, Btn)> {
+    let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
+    if hh < sc(120) {
+        return None; // still growing: no half-placed buttons
+    }
+    let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
+    for (i, r) in tab_chip_rects(w, top_pad).into_iter().enumerate() {
+        if hit(&r, x, y) {
+            return Some((r, Btn::Tab(i as u8)));
+        }
+    }
+    let rows = tab_rows(media().as_ref());
+    let narrow = cur_tab() == Tab::Tools && send_qr().is_some();
+    for (row, (_, br)) in rows.iter().zip(tab_row_rects(w, top_pad, rows.len(), narrow).iter()) {
+        if let Some((_, act)) = &row.btn {
+            if hit(br, x, y) {
+                return Some((*br, Btn::Act(*act)));
+            }
+        }
+    }
+    None
 }

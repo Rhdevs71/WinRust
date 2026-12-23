@@ -2378,6 +2378,7 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     let now = crate::quick::wall_ms();
     let (eat_until, petted_until, play_until) = PET_REACT.with(|v| v.get());
     let scolding = PET_WATCH.with_borrow(|w| w.scolding());
+    crate::pet_roam::note_scolding(scolding);
     let angry_until = if scolding { now + 1 } else { 0 };
     let pose = winrust_common::pet::pose_at(
         now,

@@ -541,8 +541,10 @@ mod tests {
             let px = render(role, cat(), 48);
             let covered = px.chunks(4).filter(|p| p[3] > 128).count();
             assert!(covered > 200 && covered < 48 * 48 - 200, "{role}: coverage {covered}");
-            // the outline colour is present: the paw is outlined, not a blob
-            let o = rgba(cat().outline, 255);
+            // the dark outline colour is present: the paw is outlined, not a
+            // blob (cursor outline is the text colour, readable on any
+            // wallpaper; theme.outline is the pale pill/card edge)
+            let o = rgba(cat().pal.text, 255);
             assert!(px.chunks(4).any(|p| p[..3] == o[..3] && p[3] > 200), "{role}: outline drawn");
         }
     }

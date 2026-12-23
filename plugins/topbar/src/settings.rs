@@ -795,6 +795,7 @@ unsafe fn widget_rows() -> Vec<Row> {
             DeskWidget::Aquarium => t!("Аквариум", "Aquarium", ja: "水槽", pt: "Aquário", zh: "水族箱", cs: "Akvárium", es: "Acuario", de: "Aquarium", fr: "Aquarium", tr: "Akvaryum", tw: "水族箱", ko: "수족관"),
             DeskWidget::Rocket => t!("Ракета", "Rocket", ja: "ロケット", pt: "Foguete", zh: "火箭", cs: "Raketa", es: "Cohete", de: "Rakete", fr: "Fusée", tr: "Roket", tw: "火箭", ko: "로켓"),
             DeskWidget::LivingWeather => t!("Живая погода", "Living weather", ja: "生きている天気", pt: "Tempo vivo", zh: "生动天气", cs: "Živé počasí", es: "Tiempo vivo", de: "Lebendiges Wetter", fr: "Météo vivante", tr: "Canlı hava durumu", tw: "生動天氣", ko: "살아있는 날씨"),
+            DeskWidget::Pet => t!("Питомец", "Pet", ja: "ペット", pt: "Animal de estimação", zh: "宠物", cs: "Mazlíček", es: "Mascota", de: "Haustier", fr: "Animal", tr: "Evcil hayvan", tw: "寵物", ko: "반려동물"),
         };
         v.push(toggle(label, c.desk(kind).on, move || {
             let mut c = crate::widgets::cfg();

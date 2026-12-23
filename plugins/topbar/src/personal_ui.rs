@@ -148,6 +148,9 @@ pub(super) fn hide_widget(kind: crate::widgetcfg::DeskWidget) {
         DeskWidget::Aquarium => &mut cfg.widget_aquarium,
         DeskWidget::Rocket => &mut cfg.widget_rocket,
         DeskWidget::LivingWeather => &mut cfg.widget_living_weather,
+        // the pet's switch is its own pet-* keys; desk.rs clears those
+        // itself before calling here, so there is no slot to flip
+        DeskWidget::Pet => return,
     };
     if !*slot {
         return;

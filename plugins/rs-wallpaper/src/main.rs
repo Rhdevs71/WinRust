@@ -1,8 +1,9 @@
 //! rs-wallpaper: video wallpapers behind the desktop icons, one window per display inside the desktop's "WorkerW" (the
 //! place Wallpaper Engine uses; rust-explorer's desktop has it too). rust-settings writes what to play; the player follows
 //! the file and exits once nothing is chosen. The live-wallpaper maker's scenes (`wallpaper-maker.txt`) play through the
-//! same surfaces: video/gif assignments on the media engine, the drawn scenes (gradient, particles, clock, image,
-//! folder, slideshow, lyrics) on the overlay window, all under the maker's pause rules and fps cap. Maker off and
+//! same surfaces: video assignments on the media engine, the drawn scenes (gradient, particles, clock, image,
+//! folder, slideshow, lyrics) and animated GIFs (frame-decoded by GDI+, timed by each frame's own delay) on the
+//! overlay window, all under the maker's pause rules and fps cap. Maker off and
 //! nothing chosen in the video file: the player exits, so off costs no window and no timer.
 #![windows_subsystem = "windows"]
 
@@ -335,11 +336,12 @@ fn effective(live: &Live, rotation: &mut Rotation, displays: &[Display]) -> Live
 struct ScenePaint {
     assign: Assign,
     image: String,
+    key: String, // the display's monitor key: pause state is per display
 }
 
 thread_local! {
     static SCENES: std::cell::RefCell<Vec<(HWND, ScenePaint)>> = const { std::cell::RefCell::new(vec![]) };
-    static LRC_CACHE: std::cell::RefCell<Option<(String, live_wallpaper::Lrc)>> = const { std::cell::RefCell::new(None) };
+    static LRC_CACHE: std::cell::RefCell<Option<(String, Option<live_wallpaper::Lrc>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The frame interval now armed on the overlay timer, 0 = no timer exists.
@@ -425,13 +427,21 @@ fn folder_pick_uncached(dir: &str, step: u64, shuffle: bool) -> Option<String> {
 /// display the maker leaves alone (scene None) or an empty source.
 fn resolve_scene(maker: &Maker, live: &Live, display: &Display) -> (Option<String>, Option<ScenePaint>) {
     let assign = maker.assign_for(&display.key).clone();
-    let paint = |image: String| Some(ScenePaint { assign: assign.clone(), image });
+    let paint = |image: String| Some(ScenePaint { assign: assign.clone(), image, key: display.key.clone() });
     match assign.scene {
         Scene::None => (None, None),
-        Scene::Video | Scene::Gif => (Some(assign.source.clone()).filter(|v| !v.is_empty()), None),
+        Scene::Video => (Some(assign.source.clone()).filter(|v| !v.is_empty()), None),
+        // a GIF is frame-decoded on the overlay (per-frame delays, pause
+        // rules, fps cap), never handed to the media engine as a "video"
+        Scene::Gif => (None, paint(assign.source.clone())),
         Scene::Image => (None, paint(assign.source.clone())),
         Scene::Folder => match folder_pick(&assign.source, live.interval_min, live.shuffle) {
-            Some(file) if matches!(kind_of(&file), Kind::Video | Kind::Gif) => (Some(file), None),
+            Some(file) if kind_of(&file) == Kind::Video => (Some(file), None),
+            Some(file) if kind_of(&file) == Kind::Gif => (None, Some(ScenePaint {
+                assign: Assign { scene: Scene::Gif, source: file.clone(), variant: 0 },
+                image: file,
+                key: display.key.clone(),
+            })),
             Some(file) => (None, paint(file)),
             None => (None, None),
         },
@@ -445,10 +455,15 @@ fn resolve_scene(maker: &Maker, live: &Live, display: &Display) -> (Option<Strin
     }
 }
 
-/// The media session's answer for the lyrics scene: (title, position ms,
-/// length ms, playing, when read). Read on a worker, at most one at a
-/// time; the paint extrapolates a playing track from `when`.
-static MEDIA_CACHE: Mutex<Option<(String, i64, i64, bool, Instant)>> = Mutex::new(None);
+/// The media session's answer for the lyrics scene: (title, artist,
+/// position ms, length ms, playing, when read). Read on a worker, at most
+/// one at a time; the paint extrapolates a playing track from `when`.
+static MEDIA_CACHE: Mutex<Option<(String, String, i64, i64, bool, Instant)>> = Mutex::new(None);
+/// The local `.lrc` found for the playing track by title/artist in the
+/// Music folders (bounded scan, cached index), resolved on the media
+/// worker so the paint never scans: ("artist|title", parsed or honest
+/// None). A miss is retried when the track changes or after a minute.
+static LYRICS_FOUND: Mutex<Option<(String, Option<live_wallpaper::Lrc>, Instant)>> = Mutex::new(None);
 
 fn read_media_cache() {
     static BUSY: AtomicBool = AtomicBool::new(false);
@@ -480,8 +495,41 @@ fn read_media_cache() {
                     Some(((t.Position().ok()?.Duration - start).clamp(0, (end - start).max(0)) / 10_000, (end - start).max(0) / 10_000))
                 })
                 .unwrap_or((0, 0));
-            Some((props.Title().map(|t| t.to_string()).unwrap_or_default(), pos, len, playing, Instant::now()))
+            Some((
+                props.Title().map(|t| t.to_string()).unwrap_or_default(),
+                props.Artist().map(|t| t.to_string()).unwrap_or_default(),
+                pos,
+                len,
+                playing,
+                Instant::now(),
+            ))
         })();
+        // beyond a configured .lrc path: the track's own local lyrics,
+        // searched by the session's title/artist (never fetched)
+        if let Some((title, artist, ..)) = &read {
+            if !title.trim().is_empty() {
+                let key = format!("{artist}|{title}");
+                let stale = LYRICS_FOUND
+                    .lock()
+                    .map(|slot| slot.as_ref().is_none_or(|(k, found, at)| *k != key || (found.is_none() && at.elapsed().as_secs() >= 60)))
+                    .unwrap_or(false);
+                if stale {
+                    static INDEX: Mutex<Option<winrust_common::media_extras::LyricsIndex>> = Mutex::new(None);
+                    let found = INDEX
+                        .lock()
+                        .ok()
+                        .and_then(|mut index| {
+                            let index = index.get_or_insert_with(Default::default);
+                            winrust_common::media_extras::lyrics_text(index, artist, title)
+                        })
+                        .map(|(_, text)| live_wallpaper::Lrc::parse(&text))
+                        .filter(|lrc| lrc.has_lyrics());
+                    if let Ok(mut slot) = LYRICS_FOUND.lock() {
+                        *slot = Some((key, found, Instant::now()));
+                    }
+                }
+            }
+        }
         if let Ok(mut cache) = MEDIA_CACHE.lock() {
             *cache = read;
         }
@@ -634,6 +682,216 @@ unsafe fn draw_centered(mem: HDC, text: &str, r: RECT, px: i32, weight: i32, col
     }
 }
 
+// ---- animated GIF wallpaper: GDI+ decodes the frames, media_extras times them ----
+
+/// Displays whose GIF is paused right now (fullscreen/lock/battery rules,
+/// decided on the housekeeping tick), and the fps cap in force. The paint
+/// only advances a GIF's clock while its display is not in this list, so a
+/// paused GIF resumes where it stopped instead of jumping.
+static GIF_PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static GIF_FPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(30);
+/// Per display: (monitor key, ms until the frame changes, finished, when
+/// painted). The housekeeping tick arms the frame timer from this instead
+/// of polling at the fps cap through a slow frame's whole delay.
+static GIF_WAKE: Mutex<Vec<(String, u32, bool, Instant)>> = Mutex::new(Vec::new());
+
+fn gif_paused(key: &str) -> bool {
+    GIF_PAUSED.lock().map(|v| v.iter().any(|k| k.eq_ignore_ascii_case(key))).unwrap_or(false)
+}
+
+/// True when this display's GIF frame is due a repaint (or never painted).
+fn gif_due(key: &str) -> bool {
+    if gif_paused(key) {
+        return false;
+    }
+    GIF_WAKE
+        .lock()
+        .map(|v| {
+            v.iter()
+                .find(|(k, ..)| k.eq_ignore_ascii_case(key))
+                .is_none_or(|(_, wake, finished, at)| !finished && at.elapsed().as_millis() as u64 + 2 >= u64::from(*wake))
+        })
+        .unwrap_or(true)
+}
+
+/// The timer interval this display's GIF needs: its next frame change,
+/// never faster than the fps cap; 0 = paused or finished, no timer.
+fn gif_wake_ms(key: &str, fps: u8) -> u32 {
+    if gif_paused(key) {
+        return 0;
+    }
+    let cap_ms = 1000u32.div_ceil(u32::from(fps.clamp(1, 60)));
+    GIF_WAKE
+        .lock()
+        .ok()
+        .and_then(|v| v.iter().find(|(k, ..)| k.eq_ignore_ascii_case(key)).map(|(_, wake, finished, at)| {
+            if *finished {
+                0
+            } else {
+                (*wake).saturating_sub(at.elapsed().as_millis() as u32).max(cap_ms)
+            }
+        }))
+        .unwrap_or(cap_ms)
+}
+
+struct GifState {
+    path: String,
+    img: usize, // *mut GpImage, owned; disposed on replace/cleanup
+    timing: winrust_common::media_extras::GifTiming,
+    elapsed_ms: u64, // running time only: paused spans never enter
+    last: Option<Instant>,
+    frame: usize,
+}
+
+thread_local! {
+    static GIFS: std::cell::RefCell<Vec<(HWND, GifState)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Drops GIF decoders whose overlay is gone (or all, when the player
+/// turns off): a decoded animation must not outlive its window.
+fn gif_cleanup(live: &[HWND]) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipDisposeImage;
+    GIFS.with(|g| {
+        g.borrow_mut().retain(|(h, state)| {
+            let keep = live.iter().any(|x| std::ptr::eq(*x, *h));
+            if !keep && state.img != 0 {
+                unsafe { GdipDisposeImage(state.img as _) };
+            }
+            keep
+        });
+    });
+}
+
+/// Loads a GIF bounded (file, canvas and frame count capped before decode
+/// work): the image plus its own per-frame delays and loop count, read
+/// from the file's property items. None = not a usable GIF; the desktop
+/// shows through, honestly, and no timer is armed for it.
+unsafe fn gif_load(path: &str) -> Option<(usize, winrust_common::media_extras::GifTiming)> {
+    use windows_sys::Win32::Graphics::GdiPlus::{
+        GdipDisposeImage, GdipGetImageHeight, GdipGetImageWidth, GdipGetPropertyItem, GdipGetPropertyItemSize,
+        GdipImageGetFrameCount, GdipLoadImageFromFile, GpImage, PropertyItem,
+    };
+    unsafe {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 64 * 1024 * 1024 {
+            return None;
+        }
+        let mut img: *mut GpImage = null_mut();
+        if GdipLoadImageFromFile(wide(path).as_ptr(), &mut img) != 0 || img.is_null() {
+            return None;
+        }
+        let (mut iw, mut ih) = (0u32, 0u32);
+        GdipGetImageWidth(img, &mut iw);
+        GdipGetImageHeight(img, &mut ih);
+        // FrameDimensionTime, the dimension an animated GIF's frames live in
+        let dimension = windows_sys::core::GUID::from_u128(0x6aedbd6d_3fb5_418a_83a6_7f45229dc872);
+        let mut frames = 0u32;
+        GdipImageGetFrameCount(img, &dimension, &mut frames);
+        if iw == 0 || ih == 0 || u64::from(iw) * u64::from(ih) > 3840 * 2160 || frames == 0 || frames > 1000 {
+            GdipDisposeImage(img);
+            return None;
+        }
+        // PropertyTagFrameDelay (0x5100): one u32 of hundredths per frame;
+        // PropertyTagLoopCount (0x5101): one u16, 0 = forever
+        let property = |id: u32| -> Vec<u8> {
+            let mut size = 0u32;
+            if GdipGetPropertyItemSize(img, id, &mut size) != 0 || size == 0 || size > 64 * 1024 {
+                return Vec::new();
+            }
+            let mut buf = vec![0u8; size as usize];
+            if GdipGetPropertyItem(img, id, size, buf.as_mut_ptr() as *mut PropertyItem) != 0 {
+                return Vec::new();
+            }
+            let item = &*(buf.as_ptr() as *const PropertyItem);
+            if item.value.is_null() || (item.value as usize).saturating_sub(buf.as_ptr() as usize) + item.length as usize > size as usize {
+                return Vec::new();
+            }
+            std::slice::from_raw_parts(item.value as *const u8, item.length as usize).to_vec()
+        };
+        let delays: Vec<u32> = property(0x5100).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let loops = property(0x5101).first_chunk::<2>().map(|c| u32::from(u16::from_le_bytes(*c)));
+        let timing = winrust_common::media_extras::GifTiming::from_property(&delays, frames as usize, loops);
+        Some((img as usize, timing))
+    }
+}
+
+/// Paints the GIF frame due now, cover-cropped like a still picture. The
+/// clock advances only while the display is unpaused; the wake for the
+/// next frame is published for the housekeeping tick's timer.
+unsafe fn paint_gif(mem: HDC, hwnd: HWND, scene: &ScenePaint, wpx: i32, hpx: i32) {
+    use windows_sys::Win32::Graphics::GdiPlus::{
+        GdipCreateFromHDC, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRectI, GdipGetImageHeight,
+        GdipGetImageWidth, GdipImageSelectActiveFrame, GdipSetInterpolationMode, GpGraphics, GpImage,
+        InterpolationModeHighQualityBicubic,
+    };
+    unsafe {
+        if scene.image.is_empty() {
+            return;
+        }
+        let fps = GIF_FPS.load(Ordering::Relaxed);
+        let paused = gif_paused(&scene.key);
+        GIFS.with(|g| {
+            let mut g = g.borrow_mut();
+            let at = g.iter().position(|(h, _)| std::ptr::eq(*h, hwnd));
+            let fresh = match at {
+                Some(i) if g[i].1.path == scene.image => i,
+                _ => {
+                    if let Some(i) = at {
+                        let old = g.remove(i);
+                        if old.1.img != 0 {
+                            GdipDisposeImage(old.1.img as _);
+                        }
+                    }
+                    let Some((img, timing)) = gif_load(&scene.image) else {
+                        // not a usable GIF: remember the miss as a still, so
+                        // the timer stops instead of retrying every frame
+                        if let Ok(mut wake) = GIF_WAKE.lock() {
+                            wake.retain(|(k, ..)| !k.eq_ignore_ascii_case(&scene.key));
+                            wake.push((scene.key.clone(), 0, true, Instant::now()));
+                        }
+                        return;
+                    };
+                    g.push((hwnd, GifState { path: scene.image.clone(), img, timing, elapsed_ms: 0, last: None, frame: usize::MAX }));
+                    g.len() - 1
+                }
+            };
+            let state = &mut g[fresh].1;
+            let now = Instant::now();
+            if !paused {
+                if let Some(last) = state.last {
+                    state.elapsed_ms += now.duration_since(last).as_millis() as u64;
+                }
+                state.last = Some(now);
+            } else {
+                state.last = None; // the paused span never enters the clock
+            }
+            let (frame, finished) = state.timing.frame_at(state.elapsed_ms, fps);
+            let img = state.img as *mut GpImage;
+            if frame != state.frame {
+                let dimension = windows_sys::core::GUID::from_u128(0x6aedbd6d_3fb5_418a_83a6_7f45229dc872);
+                GdipImageSelectActiveFrame(img, &dimension, frame as u32);
+                state.frame = frame;
+            }
+            let wake = if paused || finished { 0 } else { state.timing.wake_ms(state.elapsed_ms, fps) };
+            if let Ok(mut slot) = GIF_WAKE.lock() {
+                slot.retain(|(k, ..)| !k.eq_ignore_ascii_case(&scene.key));
+                slot.push((scene.key.clone(), wake, finished, now));
+            }
+            let (mut iw, mut ih) = (0u32, 0u32);
+            GdipGetImageWidth(img, &mut iw);
+            GdipGetImageHeight(img, &mut ih);
+            let mut graphics: *mut GpGraphics = null_mut();
+            if iw > 0 && ih > 0 && GdipCreateFromHDC(mem, &mut graphics) == 0 && !graphics.is_null() {
+                GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+                let scale = (wpx as f32 / iw as f32).max(hpx as f32 / ih as f32);
+                let (dw, dh) = (iw as f32 * scale, ih as f32 * scale);
+                GdipDrawImageRectI(graphics, img, ((wpx as f32 - dw) / 2.0) as i32, ((hpx as f32 - dh) / 2.0) as i32, dw as i32, dh as i32);
+                GdipDeleteGraphics(graphics);
+            }
+        });
+    }
+}
+
 /// The maker's scene for this overlay window, under the video file's own
 /// layers. Gradient and image fill the display; particles, clock and
 /// lyrics draw over the transparent key, so the still wallpaper (or a
@@ -697,24 +955,43 @@ unsafe fn paint_scene(mem: HDC, hwnd: HWND, dirty: RECT, wpx: i32, hpx: i32) {
             // itself. Synced to the media session's position; no words or
             // no track is said plainly, never invented.
             let source = scene.assign.source.clone();
-            let lrc = LRC_CACHE.with(|c| {
+            let (title, artist, pos) = match MEDIA_CACHE.lock().ok().and_then(|c| c.clone()) {
+                Some((title, artist, pos, len, playing, at)) => {
+                    let pos = if playing { pos + at.elapsed().as_millis() as i64 } else { pos };
+                    (title, artist, pos.clamp(0, len.max(0)).max(0) as u32)
+                }
+                None => (String::new(), String::new(), 0),
+            };
+            // a configured .lrc path or pasted text wins; an empty source
+            // (or a path that is gone) falls back to the track's own local
+            // .lrc, found by title/artist in the Music folders on the media
+            // worker. No file anywhere: the honest empty state below.
+            let configured = LRC_CACHE.with(|c| {
                 let mut slot = c.borrow_mut();
-                if slot.as_ref().map(|(s, _)| s.as_str()) != Some(source.as_str()) {
-                    let parsed = if source.to_lowercase().ends_with(".lrc") {
-                        std::fs::read_to_string(&source).map(|t| live_wallpaper::Lrc::parse(&t)).unwrap_or_default()
+                if slot.as_ref().map(|(src, _)| src.as_str()) != Some(source.as_str()) {
+                    let parsed = if source.trim().is_empty() {
+                        None
+                    } else if source.to_lowercase().ends_with(".lrc") {
+                        winrust_common::media_extras::read_bounded(std::path::Path::new(&source), winrust_common::media_extras::LYRICS_MAX_BYTES)
+                            .map(|t| live_wallpaper::Lrc::parse(&t))
+                            .filter(|l| l.has_lyrics())
                     } else {
-                        live_wallpaper::Lrc::parse(&source)
+                        Some(live_wallpaper::Lrc::parse(&source)).filter(|l| l.has_lyrics())
                     };
                     *slot = Some((source.clone(), parsed));
                 }
-                slot.as_ref().map(|(_, l)| l.clone()).unwrap_or_default()
+                slot.as_ref().and_then(|(_, l)| l.clone())
             });
-            let (title, pos) = match MEDIA_CACHE.lock().ok().and_then(|c| c.clone()) {
-                Some((title, pos, len, playing, at)) => {
-                    let pos = if playing { pos + at.elapsed().as_millis() as i64 } else { pos };
-                    (title, pos.clamp(0, len.max(0)).max(0) as u32)
+            let lrc = match configured {
+                Some(lrc) => lrc,
+                None => {
+                    let key = format!("{artist}|{title}");
+                    LYRICS_FOUND
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().filter(|(k, ..)| *k == key).and_then(|(_, found, _)| found.clone()))
+                        .unwrap_or_default()
                 }
-                None => (String::new(), 0),
             };
             let cy = hpx / 2;
             match lrc.at(pos) {
@@ -724,7 +1001,7 @@ unsafe fn paint_scene(mem: HDC, hwnd: HWND, dirty: RECT, wpx: i32, hpx: i32) {
                     }
                     draw_centered(
                         mem,
-                        t!("Нет текста песни рядом с файлом", "No lyrics file beside this track", ja: "この曲の歌詞ファイルがありません", pt: "Sem arquivo de letra junto a esta faixa", zh: "此曲旁没有歌词文件", cs: "Vedle skladby není soubor s textem", es: "No hay archivo de letra junto a esta pista", de: "Keine Textdatei neben diesem Titel", fr: "Aucun fichier de paroles à côté de ce titre", tr: "Bu parçanın yanında söz dosyası yok", tw: "此曲旁沒有歌詞檔案", ko: "이 곡 옆에 가사 파일이 없습니다"),
+                        t!("Файла текста (.lrc) нет в папках музыки", "No lyrics file (.lrc) in your Music folders", ja: "ミュージックフォルダに歌詞ファイル (.lrc) がありません", pt: "Sem arquivo de letra (.lrc) nas pastas de música", zh: "音乐文件夹中没有歌词文件 (.lrc)", cs: "Ve složkách hudby není soubor s textem (.lrc)", es: "No hay archivo de letra (.lrc) en tus carpetas de música", de: "Keine Textdatei (.lrc) in den Musikordnern", fr: "Aucun fichier de paroles (.lrc) dans vos dossiers musique", tr: "Müzik klasörlerinde söz dosyası (.lrc) yok", tw: "音樂資料夾中沒有歌詞檔案 (.lrc)", ko: "음악 폴더에 가사 파일 (.lrc)이 없습니다"),
                         RECT { left: 40, right: wpx - 40, top: cy, bottom: cy + 50 },
                         26,
                         400,
@@ -772,7 +1049,8 @@ unsafe fn paint_scene(mem: HDC, hwnd: HWND, dirty: RECT, wpx: i32, hpx: i32) {
                 }
             }
         }
-        Scene::None | Scene::Video | Scene::Gif => {}
+        Scene::Gif => paint_gif(mem, hwnd, &scene, wpx, hpx),
+        Scene::None | Scene::Video => {}
     }
     }
 }
@@ -874,6 +1152,7 @@ fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live, displays: &[Display],
             }
         });
         SCENES.with(|c| c.borrow_mut().clear());
+        gif_cleanup(&[]);
         return;
     }
     let want: Vec<Display> = if live.overlay_on() {
@@ -943,6 +1222,7 @@ fn sync_overlays(overlays: &mut Vec<Overlay>, live: &Live, displays: &[Display],
     // particles live in OVERLAY_PARTICLES and are stepped there: no clone of every particle
     // on every housekeeping tick, and no SetWindowPos(HWND_TOP) churn twice a second
     let live_hwnds: Vec<HWND> = overlays.iter().map(|o| o.hwnd).collect();
+    gif_cleanup(&live_hwnds);
     OVERLAY_PARTICLES.with(|p| p.borrow_mut().retain(|(h, _)| live_hwnds.iter().any(|x| std::ptr::eq(*x, *h))));
     PREV_DIRTY.with(|p| p.borrow_mut().retain(|(h, _)| live_hwnds.iter().any(|x| std::ptr::eq(*x, *h))));
     BACKBUFFERS.with(|p| {
@@ -1157,10 +1437,11 @@ fn main() -> windows_core::Result<()> {
                     // (it ran three times before, twice a second)
                     let displays = displays();
                     let mut now_live = effective(&live, &mut rotation, &displays);
-                    // the maker owns its displays while it is on: a video/gif
+                    // the maker owns its displays while it is on: a video
                     // assignment plays on the media surface, every other scene
-                    // paints on the overlay, and a display assigned None (or
-                    // an empty source) shows no video at all
+                    // (animated GIFs included) paints on the overlay, and a
+                    // display assigned None (or an empty source) shows no
+                    // video at all
                     let mut scenes: Vec<(Display, ScenePaint)> = vec![];
                     if maker.active() {
                         for d in &displays {
@@ -1180,6 +1461,20 @@ fn main() -> windows_core::Result<()> {
                                 if accent_written != Some(bottom) {
                                     accent_written = Some(bottom);
                                     winrust_common::style::set_custom_color(4, Some(cref(bottom)));
+                                }
+                            }
+                        }
+                    }
+                    if !maker.active() {
+                        for d in &displays {
+                            if let Some(file) = now_live.video_for(&d.key).map(str::to_string) {
+                                if kind_of(&file) == Kind::Gif {
+                                    now_live.set_video(Some(&d.key), "");
+                                    scenes.push((d.clone(), ScenePaint {
+                                        assign: Assign { scene: Scene::Gif, source: file.clone(), variant: 0 },
+                                        image: file,
+                                        key: d.key.clone(),
+                                    }));
                                 }
                             }
                         }
@@ -1206,10 +1501,37 @@ fn main() -> windows_core::Result<()> {
                         all_paused &= pause;
                         s.pause(pause);
                     }
+                    // a scene's pause: the maker's rules while it owns the
+                    // displays (fullscreen/lock/battery), else the file's
+                    // own switch for a GIF (lock/display-off always)
+                    let scene_paused = |d: &Display, scene: &ScenePaint| {
+                        if maker.active() {
+                            maker.paused(env_for(covered(d.rect))) != Paused::Running
+                                // covered under the file's own pause switch:
+                                // not painted, so its clock must not run on
+                                || (scene.assign.scene == Scene::Gif && live.pause && covered(d.rect))
+                        } else {
+                            scene.assign.scene == Scene::Gif && should_pause(live.pause, covered(d.rect), locked, off)
+                        }
+                    };
+                    if let Ok(mut paused) = GIF_PAUSED.lock() {
+                        *paused = scenes
+                            .iter()
+                            .filter(|(d, scene)| scene.assign.scene == Scene::Gif && scene_paused(d, scene))
+                            .map(|(d, _)| d.key.clone())
+                            .collect();
+                    }
+                    let gif_fps = if maker.active() {
+                        let fps = maker.fps_cap.clamp(5, 60);
+                        if maker.pause_battery && !env_for(false).on_ac { (fps / 2).max(5) } else { fps }
+                    } else {
+                        30 // the file's own GIFs: a calm cap, no config to read
+                    };
+                    GIF_FPS.store(gif_fps, Ordering::Relaxed);
                     if scenes.is_empty() {
                         all_paused = all_paused && !surfaces.is_empty();
                     } else {
-                        all_paused &= scenes.iter().all(|(d, _)| maker.paused(env_for(covered(d.rect))) != Paused::Running);
+                        all_paused &= scenes.iter().all(|(d, scene)| scene_paused(d, scene));
                     }
                     let overlay_pause = live.pause || (maker.active() && maker.pause_fullscreen);
                     OVERLAY_HIDDEN.store(locked || off || (overlay_pause && !overlays.is_empty() && overlays.iter().all(|o| front.iter().any(|&w| covers(w, o.display.rect)))), Ordering::Relaxed);
@@ -1231,12 +1553,23 @@ fn main() -> windows_core::Result<()> {
                         let over = PERF.lock().map(|perf| maker.over_budget(&perf, LAST_CPU_X10.load(Ordering::Relaxed) as f64 / 10.0, ws_kb)).unwrap_or(false);
                         for (d, scene) in &scenes {
                             // a still picture is painted on sync and rotated
-                            // by the housekeeping tick: no frame timer for it
+                            // by the housekeeping tick: no frame timer for it.
+                            // A GIF wakes at its next frame change (its own
+                            // delays under the fps cap), not at the cap
+                            // through a slow frame's whole delay.
                             let ms = match scene.assign.scene {
                                 Scene::Image | Scene::Folder | Scene::Slideshow => 0,
+                                Scene::Gif => gif_wake_ms(&d.key, gif_fps),
                                 _ => maker.timer_ms(&d.key, env_for(covered(d.rect))),
                             };
                             consider(if over { ms.saturating_mul(2) } else { ms });
+                        }
+                    }
+                    if !maker.active() && !OVERLAY_HIDDEN.load(Ordering::Relaxed) {
+                        for (d, scene) in &scenes {
+                            if scene.assign.scene == Scene::Gif {
+                                consider(gif_wake_ms(&d.key, gif_fps));
+                            }
                         }
                     }
                     if want_ms != overlay_ms {
@@ -1311,6 +1644,10 @@ fn main() -> windows_core::Result<()> {
                                     Scene::Gradient | Scene::Lyrics => Some((0, 0, wpx, hpx)),
                                     Scene::Clock => overlay_dirty(&[], false, true, wpx, hpx),
                                     Scene::Particles => dirty,
+                                    // a GIF repaints whole, but only when a
+                                    // frame is due: paused and finished GIFs
+                                    // cost no repaint at all
+                                    Scene::Gif if gif_due(&s.key) => Some((0, 0, wpx, hpx)),
                                     _ => None, // a still picture was painted on sync
                                 };
                                 dirty = dirty_union(dirty, scene_dirty);

@@ -1731,6 +1731,12 @@ fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh
         winrust_common::Lang::Ja => format!("{n} {ja}"),
         winrust_common::Lang::Pt => format!("{n} {pt}"),
         winrust_common::Lang::Zh => format!("{n} {zh}"),
+        winrust_common::Lang::Id => format!("{n} {}", match en {
+            "file" => "berkas",
+            "item" => "item",
+            "registry entry" => "entri registri",
+            _ => "hasil",
+        }),
         winrust_common::Lang::En | winrust_common::Lang::Cs => format!("{n} {en}{}", if n == 1 { "" } else { "s" }),
     }
 }

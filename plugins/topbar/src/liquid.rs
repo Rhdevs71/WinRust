@@ -172,6 +172,7 @@ struct Key {
     clarity: u8,
     light: bool,
     gpu: bool,
+    border: u32, // the edge ring's colour: a theme change rebakes even at the same size
 }
 
 /// What a surface remembers between frames.
@@ -501,6 +502,51 @@ fn cut(px: &mut [u32], w: i32, h: i32, radius: i32) -> Vec<(i32, i32)> {
     spans
 }
 
+/// One baked pixel pulled toward the surface's flat colour by `k` (0..1): the frost veil.
+/// The GPU glass over a light wallpaper came out washed pale (near-clear REGULAR/CLEAR mix,
+/// tint 35), so icons and text sat on almost-white in the dark look and on glare in the light
+/// one. A fixed veil toward the flat tone keeps the wallpaper hint but restores contrast.
+/// Pure; alpha stays opaque (the corners are cut afterwards).
+fn veil(px: u32, flat_rgb: u32, k: f32) -> u32 {
+    let ch = |s: u32| {
+        let (a, b) = (((px >> s) & 255) as f32, ((flat_rgb >> s) & 255) as f32);
+        (a + (b - a) * k.clamp(0.0, 1.0)) as u32
+    };
+    0xFF00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// Signed distance from (x, y) to the rounded-rect edge of a `w` x `h` shape with corner
+/// radius `r` (negative inside). Pure.
+fn edge_dist(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (qx, qy) = ((x - cx).abs() - (cx - r), (y - cy).abs() - (cy - r));
+    let (ax, ay) = (qx.max(0.0), qy.max(0.0));
+    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+/// The one crisp edge of a baked surface: a 1 px ring just inside the shape in the shared
+/// glass border colour, lit a little stronger along the top (the light catch). Without it the
+/// soft cut corners and the pale glass melted into a light wallpaper and the pill read as a
+/// halo instead of a shape; with DWM's border/rounding off (see `adopt`) this ring is the
+/// only outline. Runs once per bake, never per frame.
+fn edge_ring(px: &mut [u32], w: i32, h: i32, radius: i32, border_rgb: u32) {
+    let r = radius.clamp(0, w.min(h) / 2) as f32;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+    for y in 0..h {
+        // top edge catches the light, bottom edge just defines the shape
+        let k = if y * 2 < h { 0.55 } else { 0.35 };
+        for x in 0..w {
+            let d = edge_dist(x as f32 + 0.5, y as f32 + 0.5, w as f32, h as f32, r);
+            if (-1.25..0.0).contains(&d) {
+                let i = (y * w + x) as usize;
+                px[i] = veil(px[i], border_rgb, k * (1.0 - (d + 0.625).abs() / 0.625).clamp(0.25, 1.0));
+            }
+        }
+    }
+}
+
 /// Fills the frame of a surface (`bits`: `w` x `h` BGRA pixels) with its glass: the whole client area is one shape
 /// with corners of `radius` px. `live`: the surface stays on screen (the dock), so its screen copy spans the screen's
 /// width (the dock's width changes) and is taken again after `refresh`.
@@ -557,7 +603,7 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
     CACHE.with_borrow_mut(|c| {
         let e = c.entry(id).or_default();
         e.live = live;
-        let key = Key { serial: if use_gpu { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, light, gpu: use_gpu };
+        let key = Key { serial: if use_gpu { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, light, gpu: use_gpu, border: winrust_common::style::glass_tokens().border };
         if e.key != key || e.baked.len() != frame.len() {
             let t0 = std::time::Instant::now();
             let (sw, sh) = (w + 2 * m, h + 2 * m);
@@ -637,6 +683,15 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
                     }
                 }
             }
+            if glass.is_some() {
+                // frost veil (see `veil`): the bar, clearest by design, gets the stronger one
+                let k = if mat == Mat::Bar { 0.30 } else { 0.18 };
+                let flat_rgb = flat(mat, light);
+                baked.iter_mut().for_each(|p| *p = veil(*p, flat_rgb, k));
+            }
+            // the shared glass border token (COLORREF -> the baked RRGGBB order) as the one edge
+            let border = winrust_common::style::glass_tokens().border;
+            edge_ring(&mut baked, w, h, radius, (border & 255) << 16 | (border & 0xFF00) | (border >> 16 & 255));
             e.spans = cut(&mut baked, w, h, radius);
             // on screen with glass of this size: the frame goes over to the new glass (see `fade_frame`)
             let old = std::mem::replace(&mut e.baked, baked);
@@ -820,8 +875,12 @@ unsafe fn show_tilted(hwnd: HWND) {
 }
 
 /// Makes a window ready for `present`: layered (reset, so an earlier SetLayeredWindowAttributes does not block
-/// UpdateLayeredWindow), without DWM's blur, border or rounding.
+/// UpdateLayeredWindow), without DWM's blur, border or rounding. The glass picture is the one
+/// edge and there is no shadow source at all: a leftover acrylic accent, DWM border or DWM
+/// rounding each drew a second outline (and its shadow) around the shape — the ghost halo.
+/// Those three are switched off here, not left to whichever caller remembered to.
 pub(crate) unsafe fn adopt(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let tagged = !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null();
     if !tagged || ex & WS_EX_LAYERED as isize == 0 {
@@ -834,15 +893,23 @@ pub(crate) unsafe fn adopt(hwnd: HWND) {
             }
         });
     }
+    winrust_common::style::set_glass(hwnd, 0, None); // accent off: no acrylic/blur rectangle behind the shape
+    let square: i32 = 1; // DWMWCP_DONOTROUND: the corners are in the picture, DWM adds no clip or shadow of its own
+    DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
+    let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
+    DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
 }
 
 /// Undoes `adopt` for the other styles.
 pub(crate) unsafe fn release(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
         RemovePropW(hwnd, crate::wide("liquid").as_ptr());
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+        let default = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT: the other styles get DWM's border back
+        DwmSetWindowAttribute(hwnd, 34, &default as *const u32 as _, 4);
         forget(hwnd);
     }
 }
@@ -956,6 +1023,26 @@ pub(crate) unsafe fn fill(dc: HDC, x: f32, y: f32, w: f32, h: f32, radius: f32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn veil_pulls_washed_glass_toward_the_flat_tone() {
+        // near-white glass over a light wallpaper, dark look: pulled toward the dark flat tone
+        let v = veil(0xFFF2_F2F2, flat(Mat::Bar, false), 0.30);
+        assert_eq!(v >> 24, 0xFF, "alpha stays opaque");
+        assert!((v >> 16 & 255) < 0xC0, "red channel darkened: {v:#010x}");
+        assert_eq!(veil(0xFF10_2030, 0xA0B0C0, 0.0), 0xFF10_2030, "k=0 is identity");
+        assert_eq!(veil(0xFF10_2030, 0xA0B0C0, 1.0), 0xFFA0_B0C0, "k=1 is the flat tone");
+    }
+
+    #[test]
+    fn edge_ring_marks_only_the_shape_boundary() {
+        assert!(edge_dist(50.5, 0.5, 100.0, 40.0, 10.0) > -1.25, "top edge is on the boundary");
+        assert!(edge_dist(50.5, 20.5, 100.0, 40.0, 10.0) < -5.0, "the middle is well inside");
+        let mut px = vec![0xFF80_8080u32; 100 * 40];
+        edge_ring(&mut px, 100, 40, 10, 0x0000_0000);
+        assert_ne!(px[50], 0xFF80_8080, "top row centre takes the border");
+        assert_eq!(px[20 * 100 + 50], 0xFF80_8080, "the middle is untouched");
+    }
 
     /// The dock's frame over new glass: shown once more as it was, then on its way, then the new frame.
     #[test]

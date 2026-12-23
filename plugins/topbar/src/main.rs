@@ -1414,6 +1414,16 @@ fn main() {
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        // no CS_DROPSHADOW on the class and, in the glass style, no DWM rounding/border from birth:
+        // the Liquid Glass picture carries the one edge, and DWM's own rounded clip + shadow around
+        // it was the ghost halo. place()/liquid::adopt re-assert this on every style change; the
+        // floating pill (other styles) keeps DWM rounding as its single shadow source.
+        if style().glass() {
+            let square: i32 = 1; // DWMWCP_DONOTROUND
+            DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
+            let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE
+            DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
+        }
         create_host();
         // The bar may run elevated while apps and explorer do not; UIPI would drop their messages to us (appbar callbacks).
         ChangeWindowMessageFilterEx(hwnd, SH_MSG.get(), MSGFLT_ALLOW, null_mut());

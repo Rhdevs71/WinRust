@@ -1239,7 +1239,8 @@ unsafe fn step(fs: bool) -> bool {
         // the tab frame replaces the open island's content (and its strip:
         // the activities still own the compact pill, the frame owns the open)
         let (tw, th) = if size == Size::Expanded && tabs_on() {
-            (TAB_FRAME.0, TAB_FRAME.1 + if notch() { NOTCH_EXTRA } else { 0.0 })
+            let (fw, fh) = tab_frame_now();
+            (fw, fh + if notch() { NOTCH_EXTRA } else { 0.0 })
         } else {
             dims(size, compact_w, m.is_some(), s.strip.len())
         };
@@ -1276,11 +1277,17 @@ unsafe fn step(fs: bool) -> bool {
         }
         // the equalizer moves in the clock pill while music plays, and so does a loading segment;
         // an open island is drawn while the pointer is on it anyway
-        let animating = !settled || loading || (wide && size == Size::Compact && s.alpha > 0.0);
+        // music on show (the open island, or the Music tab) keeps its equalizer/progress moving;
+        // another tab over playing music does not redraw for a progress bar nobody sees
+        let music_shown = playing && size == Size::Expanded && (!tabs_on() || cur_tab() == Tab::Music);
+        let animating = !settled || loading || music_shown || (wide && size == Size::Compact && s.alpha > 0.0);
         // at rest the clock and the countdown are drawn once a second; the line never changes (drawn again now and
         // then all the same: the colours or the screen's scale may have)
         let every = if matches!(size, Size::Nub | Size::Hidden) { 10_000 } else { 1000 };
-        let draw = animating || s.dirty || s.hover || t.saturating_sub(s.last_draw) >= every;
+        // hover alone does not redraw: it re-rendered the whole frame (and rebuilt every tab
+        // row) at the hover cadence even with nothing changed, which flickered. A hover/hot
+        // change marks dirty in the timer proc; live values refresh on the 1 s tick.
+        let draw = animating || s.dirty || t.saturating_sub(s.last_draw) >= every;
         if draw {
             s.last_draw = t;
             s.dirty = false;
@@ -1710,10 +1717,13 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     // the compact pill's face sits at its left and the content shifts right by FACE_W (the pill
     // grew by that much in step()); a HUD flash keeps its old layout, face or not
     let fx = if pr.expr && hud.is_none() { sc(FACE_W as i32) } else { 0 };
-    if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 && tabs_on() {
-        // open, as the tab frame
+    // the tab frame only once the spring has (nearly) brought the shape to the frame's size:
+    // drawing it from lh > 53 squeezed seven chips and thirteen rows into a half-grown pill,
+    // which read as truncated tabs and glitching rows for the whole opening motion
+    let (fw, fh) = tab_frame_now();
+    if tabs_on() && lw >= fw * 0.88 && lh >= fh * 0.88 {
         render_tabs(dc, w, h, top_pad, &fonts, bg, white, dim, accent, hot, m);
-    } else if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 {
+    } else if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 && !tabs_on() {
         // open
         let y = |v: i32| top_pad + sc(v);
         let strip_h = strip.len() as i32 * sc(STRIP_ROW as i32);
@@ -2258,6 +2268,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (s.hover, s.hot) = (hover, hot);
                 (c, over.is_some() && !hover && !s.block, hover || s.pinned)
             });
+            if changed {
+                ST.with_borrow_mut(|s| s.dirty = true); // hover/hot moved: one redraw, not a hover-cadence stream
+            }
             set_through(h, !open);
             tab_keys(open);
             if ST.with_borrow(|s| t.saturating_sub(s.last_watch) >= 80) {
@@ -2537,6 +2550,20 @@ mod tests {
     }
 
     #[test]
+    fn tab_frame_is_capped_and_fits_small_screens() {
+        assert_eq!(tab_frame_dims(1920, 1080, 1.0), (380.0, 320.0), "the cap, not the old 460x384 slab");
+        assert_eq!(tab_frame_dims(3840, 2160, 2.0), (380.0, 320.0), "DPI does not inflate the logical frame");
+        let (w, h) = tab_frame_dims(1024, 600, 1.0);
+        assert!(w <= 380.0 && h <= 312.0, "small screen: {w}x{h}");
+        let (w, h) = tab_frame_dims(1366, 768, 1.25);
+        assert!(w <= 380.0 && h < 320.0, "scaled laptop: {w}x{h}");
+        // seven chips share the frame: each label must fit its chip whole
+        for tab in tabs::Tab::ALL {
+            assert!(tab_label(tab).chars().count() <= 8, "{tab:?} label {:?} is too long for a chip", tab_label(tab));
+        }
+    }
+
+    #[test]
     fn maximized_modes_are_nub_full_or_hidden() {
         // 1 full: weak activities and the clock pill stay whole over a maximized window
         assert_eq!(target(false, false, 0, false, true, true, 1), Size::Compact);
@@ -2787,10 +2814,25 @@ mod tests {
 use winrust_common::island_tabs as tabs;
 use tabs::Tab;
 
-const TAB_FRAME: (f32, f32) = (460.0, 384.0); // the open island with the tab frame, logical px
-const TAB_HEAD: i32 = 40; // header chips row height, logical px
-const TAB_ROW: i32 = 24; // one body row, logical px
+const TAB_FRAME: (f32, f32) = (380.0, 320.0); // the open island with the tab frame, logical px (was a 460x384 slab)
+const TAB_HEAD: i32 = 44; // header chips row height, logical px: icon over its short label
+const TAB_ROW: i32 = 24; // one body row at most, logical px (denser when a tab has many rows: tab_row_h)
 const TAB_ROWS_MAX: usize = 9;
+
+/// The tab frame's size on a screen of `screen_w` x `screen_h` device px at island scale
+/// `scale` (DPI x island_size_pct): at most TAB_FRAME, never wider than the screen less a
+/// margin, never taller than about half the screen. Pure.
+fn tab_frame_dims(screen_w: i32, screen_h: i32, scale: f32) -> (f32, f32) {
+    let s = scale.max(0.5);
+    let w = TAB_FRAME.0.min(screen_w as f32 / s - 24.0).max(300.0);
+    let h = TAB_FRAME.1.min(screen_h as f32 / s * 0.52).max(240.0);
+    (w, h)
+}
+
+/// The frame size in force now (the primary screen, the island's own scale).
+unsafe fn tab_frame_now() -> (f32, f32) {
+    tab_frame_dims(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), crate::display_scale() * SIZE_SCALE.get())
+}
 
 struct TabState {
     cfg: tabs::TabConfig,
@@ -2917,14 +2959,17 @@ fn appdata_file(name: &str) -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("WinRust").join(name))
 }
 
+/// The chip label: short enough to fit a seventh of the frame under its icon in every
+/// language (the full names truncated to "Pray..."/"Con..."/"Syst..." even at 460 wide,
+/// because the label shared the chip with the icon: 62 - 24 - 2 = 36 px for "Prayer").
 fn tab_label(tab: Tab) -> &'static str {
     match tab {
         Tab::Music => t!("Музыка", "Music", ja: "音楽", pt: "Música", zh: "音乐", cs: "Hudba", es: "Música", de: "Musik", fr: "Musique", tr: "Müzik", tw: "音樂", ko: "음악"),
-        Tab::Prayer => t!("Молитва", "Prayer", ja: "礼拝", pt: "Oração", zh: "礼拜", cs: "Modlitba", es: "Oración", de: "Gebet", fr: "Prière", tr: "Namaz", tw: "禮拜", ko: "기도"),
-        Tab::Today => t!("Сегодня", "Today", ja: "今日", pt: "Hoje", zh: "今天", cs: "Dnes", es: "Hoy", de: "Heute", fr: "Aujourd'hui", tr: "Bugün", tw: "今天", ko: "오늘"),
-        Tab::Timer => timer_text(),
-        Tab::Tools => t!("Инструменты", "Tools", ja: "ツール", pt: "Ferramentas", zh: "工具", cs: "Nástroje", es: "Herramientas", de: "Werkzeuge", fr: "Outils", tr: "Araçlar", tw: "工具", ko: "도구"),
-        Tab::Control => t!("Управление", "Control", ja: "コントロール", pt: "Controle", zh: "控制", cs: "Ovládání", es: "Control", de: "Steuerung", fr: "Contrôle", tr: "Kontrol", tw: "控制", ko: "제어"),
+        Tab::Prayer => t!("Молитва", "Prayer", ja: "礼拝", pt: "Oração", zh: "礼拜", cs: "Modlit.", es: "Rezo", de: "Gebet", fr: "Prière", tr: "Namaz", tw: "禮拜", ko: "기도"),
+        Tab::Today => t!("Сегодня", "Today", ja: "今日", pt: "Hoje", zh: "今天", cs: "Dnes", es: "Hoy", de: "Heute", fr: "Auj.", tr: "Bugün", tw: "今天", ko: "오늘"),
+        Tab::Timer => t!("Таймер", "Timer", ja: "タイマー", pt: "Timer", zh: "计时器", cs: "Časovač", es: "Tiempo", de: "Timer", fr: "Minut.", tr: "Zaman", tw: "計時器", ko: "타이머"),
+        Tab::Tools => t!("Инстр.", "Tools", ja: "ツール", pt: "Ferram.", zh: "工具", cs: "Nástroj", es: "Herram.", de: "Tools", fr: "Outils", tr: "Araçlar", tw: "工具", ko: "도구"),
+        Tab::Control => t!("Управ.", "Control", ja: "制御", pt: "Control", zh: "控制", cs: "Ovlád.", es: "Control", de: "Steuer.", fr: "Contr.", tr: "Kontrol", tw: "控制", ko: "제어"),
         Tab::System => t!("Система", "System", ja: "システム", pt: "Sistema", zh: "系统", cs: "Systém", es: "Sistema", de: "System", fr: "Système", tr: "Sistem", tw: "系統", ko: "시스템"),
     }
 }
@@ -4343,24 +4388,40 @@ fn tab_keys(open: bool) {
 
 // ---------- painting the frame ----------
 
-/// Header chip rectangles, one per enabled tab, in window px.
+/// Header chip rectangles, one per enabled tab, in window px. The last chip takes the
+/// rounding remainder, so the row always ends flush instead of drifting left.
 fn tab_chip_rects(w: i32, top_pad: i32) -> Vec<RECT> {
     let n = tab_cfg().order.len().max(1) as i32;
     let (x0, x1) = (sc(10), w - sc(10));
     let cw = (x1 - x0) / n;
     (0..n)
-        .map(|i| RECT { left: x0 + i * cw + sc(2), top: top_pad + sc(6), right: x0 + (i + 1) * cw - sc(2), bottom: top_pad + sc(TAB_HEAD) - sc(4) })
+        .map(|i| {
+            let right = if i == n - 1 { x1 } else { x0 + (i + 1) * cw };
+            RECT { left: x0 + i * cw + sc(2), top: top_pad + sc(4), right: right - sc(2), bottom: top_pad + sc(TAB_HEAD) - sc(2) }
+        })
         .collect()
 }
 
+/// One body row's height in window px: TAB_ROW, squeezed (never below 19 logical) so every
+/// row of the tab fits the frame above the footer instead of running under it. The painter
+/// and the hit test share this, so they cannot disagree while the spring settles.
+fn tab_row_h(h: i32, top_pad: i32, rows: usize) -> i32 {
+    if rows == 0 {
+        return sc(TAB_ROW);
+    }
+    let avail = h - top_pad - sc(TAB_HEAD) - sc(24); // header + footer
+    (avail / rows as i32).clamp(sc(19), sc(TAB_ROW))
+}
+
 /// Body row rectangles and their button rectangles (right-aligned pills).
-fn tab_row_rects(w: i32, top_pad: i32, rows: usize, narrow: bool) -> Vec<(RECT, RECT)> {
-    let right = if narrow { w - sc(172) } else { w - sc(12) };
+fn tab_row_rects(w: i32, h: i32, top_pad: i32, rows: usize, narrow: bool) -> Vec<(RECT, RECT)> {
+    let right = if narrow { w - sc(148) } else { w - sc(12) };
+    let rh = tab_row_h(h, top_pad, rows);
     (0..rows)
         .map(|i| {
-            let top = top_pad + sc(TAB_HEAD) + sc(2) + i as i32 * sc(TAB_ROW);
-            let row = RECT { left: sc(12), top, right, bottom: top + sc(TAB_ROW) };
-            let btn = RECT { left: right - sc(96), top: top + sc(2), right, bottom: top + sc(TAB_ROW) - sc(2) };
+            let top = top_pad + sc(TAB_HEAD) + sc(2) + i as i32 * rh;
+            let row = RECT { left: sc(12), top, right, bottom: top + rh };
+            let btn = RECT { left: right - sc(84), top: top + sc(2), right, bottom: top + rh - sc(2) };
             (row, btn)
         })
         .collect()
@@ -4384,18 +4445,19 @@ unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: 
         if is_cur || is_hot {
             round_fill(dc, r, if is_cur { mix(bg, accent, 0.45) } else { wash(0.16) }, (r.bottom - r.top) as f32);
         }
-        draw_vec_icon(dc, tab_icon(*tab), r.left + sc(13), (r.top + r.bottom) / 2, sc(15), if is_cur { white } else { accent });
-        SelectObject(dc, fonts.semi);
-        text(dc, tab_label(*tab), RECT { left: r.left + sc(24), right: r.right - sc(2), ..r }, if is_cur { white } else { dim }, DT_LEFT);
+        // icon over its short label, both centred: the label gets the chip's whole width
+        draw_vec_icon(dc, tab_icon(*tab), (r.left + r.right) / 2, r.top + sc(13), sc(16), if is_cur { white } else { accent });
+        SelectObject(dc, fonts.small);
+        text(dc, tab_label(*tab), RECT { left: r.left, top: r.bottom - sc(17), right: r.right, bottom: r.bottom }, if is_cur { white } else { dim }, DT_CENTER);
     }
     let rows = tab_rows(m);
     let qr = if cur == Tab::Tools { send_qr() } else { None };
-    let rects = tab_row_rects(w, top_pad, rows.len(), qr.is_some());
+    let rects = tab_row_rects(w, h, top_pad, rows.len(), qr.is_some());
     for (i, (row, (rr, br))) in rows.iter().zip(rects.iter()).enumerate() {
         if row.lit {
             round_fill(dc, *rr, wash(0.10), sc(10) as f32);
         }
-        let value_w = if row.btn.is_some() { sc(100) } else { sc(4) };
+        let value_w = if row.btn.is_some() { sc(88) } else { sc(4) }; // the 84 px button + its air
         let label_x = if let Some(icon) = row.icon {
             draw_vec_icon(dc, icon, rr.left + sc(16), (rr.top + rr.bottom) / 2, sc(15), accent);
             rr.left + sc(28)
@@ -4403,10 +4465,10 @@ unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: 
             rr.left + sc(8)
         };
         SelectObject(dc, fonts.semi);
-        text(dc, &row.label, RECT { left: label_x, top: rr.top, right: rr.right - value_w - sc(118), bottom: rr.bottom }, if row.lit { white } else { mix(white, dim, 0.25) }, DT_LEFT);
+        text(dc, &row.label, RECT { left: label_x, top: rr.top, right: rr.right - value_w - sc(106), bottom: rr.bottom }, if row.lit { white } else { mix(white, dim, 0.25) }, DT_LEFT);
         if !row.value.is_empty() {
             SelectObject(dc, fonts.small);
-            text(dc, &row.value, RECT { left: rr.right - value_w - sc(116), top: rr.top, right: rr.right - value_w, bottom: rr.bottom }, dim, DT_RIGHT);
+            text(dc, &row.value, RECT { left: rr.right - value_w - sc(104), top: rr.top, right: rr.right - value_w, bottom: rr.bottom }, dim, DT_RIGHT);
         }
         if let Some(frac) = row.bar {
             let th = sc(3).max(2);
@@ -4432,7 +4494,7 @@ unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: 
     if let Some(qr) = qr {
         // the QR square with its quiet zone, drawn as plain modules (vector
         // rectangles, no image asset)
-        let side = sc(150);
+        let side = sc(128);
         let x0 = w - sc(10) - side;
         let y0 = top_pad + sc(TAB_HEAD) + sc(4);
         round_fill(dc, RECT { left: x0, top: y0, right: x0 + side, bottom: y0 + side }, rgb(255, 255, 255), sc(10) as f32);
@@ -4463,9 +4525,10 @@ unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: 
 
 /// The frame's button at a window point: a header chip or a row action.
 unsafe fn tab_button_at(x: i32, y: i32) -> Option<(RECT, Btn)> {
-    let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
-    if hh < sc(120) {
-        return None; // still growing: no half-placed buttons
+    let (w, hh, lw, lh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32), s.w, s.h));
+    let (fw, fh) = tab_frame_now();
+    if lw < fw * 0.88 || lh < fh * 0.88 {
+        return None; // still growing: no half-placed buttons (the painter shows no frame yet either)
     }
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
     for (i, r) in tab_chip_rects(w, top_pad).into_iter().enumerate() {
@@ -4475,7 +4538,7 @@ unsafe fn tab_button_at(x: i32, y: i32) -> Option<(RECT, Btn)> {
     }
     let rows = tab_rows(media().as_ref());
     let narrow = cur_tab() == Tab::Tools && send_qr().is_some();
-    for (row, (_, br)) in rows.iter().zip(tab_row_rects(w, top_pad, rows.len(), narrow).iter()) {
+    for (row, (_, br)) in rows.iter().zip(tab_row_rects(w, hh, top_pad, rows.len(), narrow).iter()) {
         if let Some((_, act)) = &row.btn {
             if hit(br, x, y) {
                 return Some((*br, Btn::Act(*act)));

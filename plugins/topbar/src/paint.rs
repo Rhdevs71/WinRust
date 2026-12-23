@@ -335,7 +335,7 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     // alpha snapshot is taken, so the tint fades with the background instead
     // of painting over it solid
     let base = if tint_pct > 0 { mix(p.bg, p.accent, tint_pct as f32 / 100.0) } else { p.bg };
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct));
+    let key = key_of((cr.right, h, vert(), at_top(), dock(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -373,10 +373,13 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
         fill(dc, RECT { left: x, top: 0, right: x + bw, bottom: h }, pal().line, 0);
     }
     let edge = if at_top() { h - bw } else { 0 }; // the hairline faces the windows
-    if !vert() {
+    // the floating pill gets its one edge (and its shadow) from DWM's rounding: a straight
+    // painted hairline + highlight across the full width cut through the rounded corners and
+    // read as a second, ghost outline inside the pill, so the pill paints neither
+    if !vert() && !dock() {
         fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + bw }, pal().line, 0);
     }
-    if !at_top() && !vert() {
+    if !at_top() && !vert() && !dock() {
         fill(dc, RECT { left: 0, top: bw, right: cr.right, bottom: 2 * bw }, mix(pal().bg, pal().text, tokens.highlight_mix), 0);
     }
     dc
@@ -491,26 +494,39 @@ pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: 
 /// too, only when it actually changes.
 pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
     use winrust_common::personal::BarEffect;
+    // the accent call only on a change: paint runs at the display's rate. The cache covers the
+    // glass style too: returning early there left a Blur/Acrylic accent from the previous style
+    // alive behind the Liquid Glass shape (a pale halo rectangle around the pill, washing the
+    // glass out) and left LAST claiming that accent was still applied on the way back.
+    thread_local! { static LAST: Cell<(isize, u32, u32, u8)> = const { Cell::new((0, u32::MAX, 0, 0)) } }
     let tokens = i18n::style::glass_tokens();
     if tokens.enabled {
-        return (tokens.surface_alpha, 0); // Liquid Glass draws its own material; effects do not fight it
+        // Liquid Glass draws its own material; the DWM accent must be off, not merely ignored
+        let want = (hwnd as isize, 0, tokens.tint, 0);
+        if LAST.get() != want {
+            LAST.set(want);
+            i18n::style::set_bar_material(hwnd, 0, tokens.tint, 0);
+        }
+        return (tokens.surface_alpha, 0);
     }
     let window_open = BTNS.with_borrow(|btns| btns.iter().any(|b| b.wins.iter().any(|&w| IsIconic(w) == 0)));
     let (effect, opacity, tint) = crate::personal_ui::bar_effect(fly::is_open(fly::Kind::Start), window_open);
     let effect_alpha = i18n::style::alpha_for_opacity(opacity);
-    let (state, alpha, tint_pct) = match effect {
-        BarEffect::Off => (0, tokens.surface_alpha, 0),
-        BarEffect::Transparent => (0, effect_alpha, 0),
-        BarEffect::Blur => (3, effect_alpha, 0),
-        BarEffect::Acrylic => (4, effect_alpha, 0),
-        BarEffect::Tinted => (0, effect_alpha, tint),
+    // Frosted means the tint carries the surface: the painted background and the DWM tint were
+    // both translucent (55 % preset opacity over a 120/255 acrylic tint), so on a light wallpaper
+    // the pill washed pale and its text lost contrast. Blur/Acrylic keep a floor under both
+    // alphas; Transparent/Tinted/Off keep the user's opacity exactly.
+    let (state, alpha, tint_pct, accent_alpha) = match effect {
+        BarEffect::Off => (0, tokens.surface_alpha, 0, 0),
+        BarEffect::Transparent => (0, effect_alpha, 0, 0),
+        BarEffect::Blur => (3, effect_alpha.max(196), 0, tokens.blur_alpha.max(96)),
+        BarEffect::Acrylic => (4, effect_alpha.max(204), 0, tokens.acrylic_alpha.max(184)),
+        BarEffect::Tinted => (0, effect_alpha, tint, 0),
     };
-    // the accent call only on a change: paint runs at the display's rate
-    thread_local! { static LAST: Cell<(isize, u32, u32, u8)> = const { Cell::new((0, u32::MAX, 0, 0)) } }
-    let want = (hwnd as isize, state, tokens.tint, alpha);
+    let want = (hwnd as isize, state, tokens.tint, accent_alpha);
     if LAST.get() != want {
         LAST.set(want);
-        i18n::style::set_bar_material(hwnd, state, tokens.tint, if state == 4 { tokens.acrylic_alpha } else { tokens.blur_alpha });
+        i18n::style::set_bar_material(hwnd, state, tokens.tint, accent_alpha);
     }
     (alpha, tint_pct)
 }

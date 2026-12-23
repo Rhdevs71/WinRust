@@ -283,10 +283,10 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
         DeskWidget::System | DeskWidget::Network | DeskWidget::Music | DeskWidget::Orbit | DeskWidget::LivingWeather => 2000,
         DeskWidget::Calendar | DeskWidget::Weather | DeskWidget::Agenda | DeskWidget::Disk | DeskWidget::Countdown | DeskWidget::SunMoon | DeskWidget::Plant | DeskWidget::Rocket => 60_000,
         DeskWidget::Photo | DeskWidget::Polaroid => 30_000,
-        // the pet breathes, blinks and wags: 10 fps while it is on screen,
+        // the pet breathes, blinks and wags: 20 fps while it is on screen,
         // stretched to 1 s by its timer while hidden or fullscreen, and no
         // window (so no timer at all) while it is switched off
-        DeskWidget::Pet => 100,
+        DeskWidget::Pet => 50,
         DeskWidget::Note => 0,
     };
     if every > 0 {
@@ -343,6 +343,11 @@ unsafe fn apply(kind: DeskWidget, st: &DeskState) {
         load_photos(hwnd, kind);
     }
     send_behind(hwnd, st);
+    // a card sync decided to show is shown: a window left hidden by an
+    // earlier parenting/layout change does not stay switched on and unseen
+    if IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -368,12 +373,23 @@ unsafe fn workerw() -> HWND {
     unsafe extern "system" fn each(hwnd: HWND, _lp: LPARAM) -> i32 {
         let def = FindWindowExW(hwnd, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null());
         if !def.is_null() {
-            // the WorkerW right after the one holding the icons is the layer behind them
-            let mut next = FindWindowExW(null_mut(), hwnd, wide("WorkerW").as_ptr(), null());
-            if next.is_null() {
-                next = hwnd;
+            // Only the classic layout has a layer behind the icons: DefView
+            // inside a WorkerW, with the next WorkerW between wallpaper and
+            // icons. Under Progman (Windows 11) that WorkerW is behind
+            // Progman's wallpaper, so parenting there hides the card while
+            // its switch reads on; leave it unparented at the z-order bottom.
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+            if crate::widgetcfg::behind_icons_layer(&String::from_utf16_lossy(&cls[..n])) {
+                // the WorkerW right after the one holding the icons is the layer behind them
+                let mut next = FindWindowExW(null_mut(), hwnd, wide("WorkerW").as_ptr(), null());
+                if next.is_null() {
+                    next = hwnd;
+                }
+                if IsWindowVisible(next) != 0 {
+                    WORKERW.store(next as isize, Relaxed);
+                }
             }
-            WORKERW.store(next as isize, Relaxed);
             return 0;
         }
         1
@@ -403,6 +419,17 @@ unsafe fn send_behind(hwnd: HWND, st: &DeskState) {
         }
         if !w.is_null() {
             SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            return;
+        }
+        // no behind-icons layer on this desktop: a card an older layout
+        // parented into the wallpaper WorkerW comes back out, or it stays
+        // created and switched on and never seen
+        if !GetParent(hwnd).is_null() {
+            let mut r: RECT = zeroed();
+            GetWindowRect(hwnd, &mut r);
+            SetParent(hwnd, null_mut());
+            SetWindowPos(hwnd, HWND_BOTTOM, r.left, r.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             return;
         }
     } else if !GetParent(hwnd).is_null() {
@@ -2184,7 +2211,7 @@ fn pet_menu_action(id: usize) -> bool {
     true
 }
 
-/// The pet's 100 ms timer: animation while on screen, a one-second idle
+/// The pet's 50 ms timer: animation while on screen, a one-second idle
 /// while hidden or fullscreen, focus watching only inside a session, and
 /// the state saved once a minute (actions save at once on their own).
 unsafe fn pet_timer(hwnd: HWND) {
@@ -2197,7 +2224,7 @@ unsafe fn pet_timer(hwnd: HWND) {
                 k.slow = hidden;
             }
         });
-        SetTimer(hwnd, 1, if hidden { 1000 } else { 100 }, None);
+        SetTimer(hwnd, 1, if hidden { 1000 } else { 50 }, None);
     }
     // a scolding brings the card in front for a few seconds; afterwards
     // it goes back behind the icons exactly as its saved state says
@@ -2395,11 +2422,17 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     );
     let (fr, fg, fb) = cfg.fur.rgb();
     let fur = rgb(fr, fg, fb);
-    let dark = mix(fur, rgb(0, 0, 0), 0.28);
-    let light = mix(fur, rgb(255, 255, 255), 0.42);
-    let belly = mix(fur, rgb(255, 255, 255), 0.62);
-    let ink = if fr as u32 + fg as u32 + fb as u32 > 420 { rgb(43, 36, 32) } else { rgb(245, 240, 235) };
-    let pink = rgb(244, 150, 165);
+    let ink = PetInk {
+        fur,
+        dark: mix(fur, rgb(0, 0, 0), 0.30),
+        light: mix(fur, rgb(255, 255, 255), 0.42),
+        belly: mix(fur, rgb(255, 255, 255), 0.66),
+        line: mix(fur, rgb(40, 24, 16), 0.45),
+        ink: if fr as u32 + fg as u32 + fb as u32 > 420 { rgb(43, 36, 32) } else { rgb(245, 240, 235) },
+        pink: rgb(244, 150, 165),
+        acc,
+        k: s(100) as f32 / 100.0,
+    };
 
     let scene = RECT { bottom: body.bottom - s(104), ..body };
     let cx = (scene.left + scene.right) / 2;
@@ -2427,8 +2460,7 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
         }
     }
     let shake = if pose == Pose::Angry { ((now / 60) % 2) as i32 * s(3) - s(1) } else { 0 };
-    let px = cx + shift + shake;
-    let py = ground + hop;
+    let (px, py) = ((cx + shift + shake) as f32, (ground + hop) as f32);
 
     // pupils follow the pointer while awake, when the user allows it
     let (mut look_x, mut look_y) = (0.0f32, 0.0f32);
@@ -2444,188 +2476,57 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
 
     match pose {
         Pose::Sleep => {
-            // curled into a comma: wide body, head resting on the paws,
-            // tail wrapped round the front, breath slow and deep
-            let rise = (breath * s(3) as f32) as i32;
-            oval(dc, RECT { left: px - s(66), right: px + s(66), top: py - s(52) - rise, bottom: py }, fur);
-            oval(dc, RECT { left: px - s(40), right: px + s(52), top: py - s(34) - rise, bottom: py - s(4) }, light);
-            arc(dc, px, py - s(18), s(62), s(20), 15.0, 150.0, dark, s(9));
-            let (hx, hy) = (px - s(40), py - s(34) - rise);
-            disc(dc, hx, hy, s(27), fur);
-            pet_ear(dc, cfg.species, hx - s(16), hy - s(18), -1, fur, dark, pink, true);
-            pet_ear(dc, cfg.species, hx + s(14), hy - s(20), 1, fur, dark, pink, true);
-            arc(dc, hx - s(4), hy + s(2), s(8), s(6), 20.0, 140.0, ink, s(3).max(2)); // closed eye
-            disc(dc, hx - s(20), hy + s(8), s(4), pink);
-            oval(dc, RECT { left: px - s(58), right: px - s(24), top: py - s(12), bottom: py }, light); // front paws
-            pet_accessory(dc, cfg.accessory, hx, hy + s(22), s(24), acc, ink);
+            let (hx, hy) = pet_sleep(dc, &ink, cfg.species, px, py, breath, cfg.accessory);
             // rising Z letters, drawn as segments like everything else
             for i in 0..3u64 {
                 let t = ((now / 700 + i) % 3) as i32;
-                let (zx, zy, zs) = (hx + s(30) + t * s(12), hy - s(34) - t * s(16), s(6) + t * s(3));
+                let (zx, zy, zs) = (hx as i32 + s(34) + t * s(12), hy as i32 - s(40) - t * s(16), s(6) + t * s(3));
                 let c = mix(p.dim, p.bg, t as f32 * 0.3);
                 seg(dc, zx - zs, zy - zs, zx + zs, zy - zs, c, s(3).max(2));
                 seg(dc, zx + zs, zy - zs, zx - zs, zy + zs, c, s(3).max(2));
                 seg(dc, zx - zs, zy + zs, zx + zs, zy + zs, c, s(3).max(2));
             }
         }
-        Pose::Stretch => {
-            // front down, back up, tail high: the whole body lengthens
-            oval(dc, RECT { left: px - s(70), right: px + s(34), top: py - s(58), bottom: py - s(8) }, fur);
-            seg(dc, px - s(52), py - s(24), px - s(86), py - s(4), fur, s(15));
-            seg(dc, px - s(36), py - s(20), px - s(70), py - s(2), dark, s(13));
-            oval(dc, RECT { left: px - s(96), right: px - s(70), top: py - s(12), bottom: py }, light);
-            seg(dc, px + s(26), py - s(30), px + s(30), py - s(2), fur, s(15));
-            let wag = (sway * s(10) as f32) as i32;
-            seg(dc, px + s(30), py - s(52), px + s(58) + wag, py - s(96), dark, s(11));
-            seg(dc, px + s(58) + wag, py - s(96), px + s(48) + wag, py - s(112), dark, s(9));
-            let (hx, hy) = (px - s(66), py - s(34));
-            disc(dc, hx, hy, s(26), fur);
-            pet_ear(dc, cfg.species, hx - s(14), hy - s(18), -1, fur, dark, pink, true);
-            pet_ear(dc, cfg.species, hx + s(14), hy - s(18), 1, fur, dark, pink, true);
-            arc(dc, hx - s(10), hy, s(7), s(5), 200.0, 140.0, ink, s(3).max(2));
-            arc(dc, hx + s(12), hy, s(7), s(5), 200.0, 140.0, ink, s(3).max(2));
-            disc(dc, hx - s(2), hy + s(10), s(4), pink);
-            pet_accessory(dc, cfg.accessory, hx, hy + s(20), s(22), acc, ink);
-        }
+        Pose::Stretch => pet_stretch(dc, &ink, cfg.species, px, py, sway, cfg.accessory),
         _ => {
-            // sitting upright: tail, body, belly, paws, head. The eat pose
-            // bobs the head to the bowl; anger puffs the tail and shakes.
-            let bob = if pose == Pose::Eat { ((now as f32 / 140.0).sin() * s(5) as f32) as i32 } else { 0 };
-            let wag = (sway * if pose == Pose::Angry { s(16) } else { s(10) } as f32) as i32;
-            let tail_w = if pose == Pose::Angry { s(17) } else { s(12) };
-            seg(dc, px + s(38), py - s(14), px + s(72), py - s(30) + wag / 2, dark, tail_w);
-            seg(dc, px + s(72), py - s(30) + wag / 2, px + s(78) + wag, py - s(64), dark, tail_w - s(3));
-            let rise = (breath * s(2) as f32) as i32;
-            oval(dc, RECT { left: px - s(44), right: px + s(44), top: py - s(86) - rise, bottom: py }, fur);
-            oval(dc, RECT { left: px - s(26), right: px + s(26), top: py - s(62) - rise, bottom: py - s(6) }, belly);
-            if cfg.species == Species::Cat {
-                for i in 0..3 {
-                    arc(dc, px, py - s(70) + i * s(16), s(40), s(12), 30.0, 55.0, dark, s(4).max(2));
-                    arc(dc, px, py - s(70) + i * s(16), s(40), s(12), 95.0, 55.0, dark, s(4).max(2));
-                }
-            } else {
-                disc(dc, px - s(28), py - s(58), s(12), dark); // the dog's patch
-            }
-            seg(dc, px - s(18), py - s(34), px - s(18), py - s(6), fur, s(15));
-            seg(dc, px + s(18), py - s(34), px + s(18), py - s(6), fur, s(15));
-            oval(dc, RECT { left: px - s(30), right: px - s(6), top: py - s(12), bottom: py }, light);
-            oval(dc, RECT { left: px + s(6), right: px + s(30), top: py - s(12), bottom: py }, light);
-            if st.needs.cleanliness < 35.0 {
-                let dirt = mix(fur, rgb(96, 78, 58), 0.55);
-                disc(dc, px - s(30), py - s(44), s(7), dirt);
-                disc(dc, px + s(24), py - s(70), s(6), dirt);
-                disc(dc, px + s(8), py - s(26), s(5), dirt);
-            }
-            let (hx, hy) = (px, py - s(104) - rise + bob);
-            // ears first, behind the head; they twitch now and then, and
-            // flatten back when the pet is cross
-            let twitch = if (now + 1_700) % 5_300 < 220 { s(4) } else { 0 };
-            let flat = pose == Pose::Angry;
-            pet_ear(dc, cfg.species, hx - s(24), hy - s(22) + twitch, -1, fur, dark, pink, flat);
-            pet_ear(dc, cfg.species, hx + s(24), hy - s(22), 1, fur, dark, pink, flat);
-            disc(dc, hx, hy, s(34), fur);
-            if cfg.species == Species::Dog {
-                disc(dc, hx + s(16), hy - s(8), s(15), dark); // patch over one eye
-            } else {
-                for i in -1..=1 {
-                    seg(dc, hx + i * s(10), hy - s(32), hx + i * s(10), hy - s(22), dark, s(4).max(2));
-                }
-            }
-            oval(dc, RECT { left: hx - s(17), right: hx + s(17), top: hy + s(8), bottom: hy + s(30) }, belly);
-            // eyes: shut for a blink, a stroke or a yawn; wide and angled
-            // when cross; otherwise pupils on the pointer
-            let shut = pose == Pose::Petted || pose == Pose::Yawn || winrust_common::pet::blinking(now);
-            for side in [-1i32, 1] {
-                let ex = hx + side * s(14);
-                let ey = hy - s(4);
-                if shut {
-                    arc(dc, ex, ey, s(7), s(5), 200.0, 140.0, ink, s(3).max(2));
-                } else {
-                    oval(dc, RECT { left: ex - s(7), right: ex + s(7), top: ey - s(8), bottom: ey + s(8) }, rgb(255, 255, 255));
-                    let (ox, oy) = ((look_x * s(3) as f32) as i32, (look_y * s(3) as f32) as i32);
-                    disc(dc, ex + ox, ey + oy, s(4), rgb(32, 28, 26));
-                    disc(dc, ex + ox + s(1), ey + oy - s(2), s(1).max(1), rgb(255, 255, 255));
-                }
-                if pose == Pose::Angry {
-                    seg(dc, ex - side * s(9), ey - s(16), ex + side * s(7), ey - s(10), ink, s(4).max(2)); // brow down
-                }
-            }
-            // nose and mouth, by mood
-            if cfg.species == Species::Cat {
-                poly(dc, &[(hx - s(5), hy + s(13)), (hx + s(5), hy + s(13)), (hx, hy + s(19))], pink);
-                for side in [-1i32, 1] {
-                    for i in 0..3 {
-                        seg(dc, hx + side * s(14), hy + s(14) + i * s(4), hx + side * s(38), hy + s(10) + i * s(6), mix(ink, fur, 0.45), 1);
-                    }
-                }
-            } else {
-                oval(dc, RECT { left: hx - s(7), right: hx + s(7), top: hy + s(11), bottom: hy + s(20) }, rgb(52, 42, 40));
-            }
-            match pose {
-                Pose::Angry => {
-                    oval(dc, RECT { left: hx - s(8), right: hx + s(8), top: hy + s(20), bottom: hy + s(32) }, rgb(120, 52, 52));
-                    poly(dc, &[(hx - s(6), hy + s(21)), (hx - s(2), hy + s(21)), (hx - s(4), hy + s(27))], rgb(255, 255, 255));
-                    poly(dc, &[(hx + s(2), hy + s(21)), (hx + s(6), hy + s(21)), (hx + s(4), hy + s(27))], rgb(255, 255, 255));
-                    // the anger vein, and steam at both ears
-                    let (vx, vy) = (hx + s(34), hy - s(30));
-                    for (dx, dy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                        arc(dc, vx + dx * s(5), vy + dy * s(5), s(5), s(5), 0.0, 360.0, rgb(232, 72, 72), s(3).max(2));
-                    }
-                    for side in [-1i32, 1] {
-                        let puff = ((now / 300) % 2) as i32;
-                        disc(dc, hx + side * (s(40) + puff * s(4)), hy - s(26) - puff * s(5), s(6), mix(p.bg, p.text, 0.25));
-                    }
-                }
-                Pose::Yawn => {
-                    let open = ((now % 1_800) as f32 / 1_800.0 * std::f32::consts::PI).sin();
-                    let h = (open * s(12) as f32) as i32;
-                    oval(dc, RECT { left: hx - s(7), right: hx + s(7), top: hy + s(19), bottom: hy + s(21) + h }, rgb(140, 70, 70));
-                    oval(dc, RECT { left: hx - s(5), right: hx + s(5), top: hy + s(19) + h / 2, bottom: hy + s(21) + h }, pink);
-                }
-                Pose::Eat => {
-                    oval(dc, RECT { left: hx - s(6), right: hx + s(6), top: hy + s(20), bottom: hy + s(28) }, rgb(140, 70, 70));
-                }
-                _ => {
-                    if st.mood() == Mood::Hungry || st.mood() == Mood::Bored {
-                        seg(dc, hx - s(7), hy + s(26), hx + s(7), hy + s(26), ink, s(3).max(2));
-                    } else {
-                        arc(dc, hx - s(6), hy + s(18), s(6), s(6), 20.0, 120.0, ink, s(3).max(2));
-                        arc(dc, hx + s(6), hy + s(18), s(6), s(6), 40.0, 120.0, ink, s(3).max(2));
-                    }
-                }
-            }
-            pet_accessory(dc, cfg.accessory, hx, hy + s(30), s(26), acc, ink);
+            pet_front(
+                dc, &ink, cfg.species, px, py, pose, st.mood(),
+                winrust_common::pet::blink_amount(now), breath, sway,
+                winrust_common::pet::head_tilt(now), winrust_common::pet::ear_twitch(now),
+                (look_x, look_y), st.needs.cleanliness < 35.0, cfg.accessory, now,
+            );
+            let (hx, hy) = (px as i32, py as i32 - s(104));
             if pose == Pose::Eat {
                 // the bowl, with dinner in it and crumbs escaping
-                poly(dc, &[(px - s(30), py - s(16)), (px + s(30), py - s(16)), (px + s(20), py), (px - s(20), py)], acc);
-                oval(dc, RECT { left: px - s(30), right: px + s(30), top: py - s(22), bottom: py - s(12) }, mix(acc, rgb(255, 255, 255), 0.25));
+                poly(dc, &[(hx - s(30), py as i32 - s(16)), (hx + s(30), py as i32 - s(16)), (hx + s(20), py as i32), (hx - s(20), py as i32)], acc);
+                oval(dc, RECT { left: hx - s(30), right: hx + s(30), top: py as i32 - s(22), bottom: py as i32 - s(12) }, mix(acc, rgb(255, 255, 255), 0.25));
                 for i in 0..5 {
-                    disc(dc, px - s(18) + i * s(9), py - s(18), s(4), rgb(196, 132, 74));
+                    disc(dc, hx - s(18) + i * s(9), py as i32 - s(18), s(4), rgb(196, 132, 74));
                 }
-                disc(dc, px - s(38), py - s(4), s(3), rgb(196, 132, 74));
-                disc(dc, px + s(40), py - s(3), s(3), rgb(196, 132, 74));
+                disc(dc, hx - s(38), py as i32 - s(4), s(3), rgb(196, 132, 74));
+                disc(dc, hx + s(40), py as i32 - s(3), s(3), rgb(196, 132, 74));
             }
             if pose == Pose::Petted {
                 for i in 0..3u64 {
                     let t = ((now / 450 + i) % 3) as i32;
-                    pet_heart(dc, hx - s(34) + i as i32 * s(34), hy - s(44) - t * s(12), s(7) - t, rgb(236, 72, 110));
+                    pet_heart(dc, hx - s(34) + i as i32 * s(34), hy - s(52) - t * s(12), s(7) - t, rgb(236, 72, 110));
                 }
             }
             if st.mood() == Mood::Hungry && pose == Pose::Idle {
                 // a thought bubble with dinner in it
-                disc(dc, hx + s(42), hy - s(38), s(5), mix(p.bg, p.text, 0.3));
-                disc(dc, hx + s(54), hy - s(52), s(9), mix(p.bg, p.text, 0.3));
-                oval(dc, RECT { left: hx + s(38), right: hx + s(86), top: hy - s(84), bottom: hy - s(52) }, mix(p.bg, p.text, 0.14));
+                disc(dc, hx + s(48), hy - s(40), s(5), mix(p.bg, p.text, 0.3));
+                disc(dc, hx + s(60), hy - s(54), s(9), mix(p.bg, p.text, 0.3));
+                oval(dc, RECT { left: hx + s(44), right: hx + s(92), top: hy - s(86), bottom: hy - s(54) }, mix(p.bg, p.text, 0.14));
                 if cfg.species == Species::Cat {
-                    oval(dc, RECT { left: hx + s(48), right: hx + s(72), top: hy - s(74), bottom: hy - s(62) }, rgb(110, 170, 220));
-                    poly(dc, &[(hx + s(70), hy - s(68)), (hx + s(80), hy - s(76)), (hx + s(80), hy - s(60))], rgb(110, 170, 220));
-                    disc(dc, hx + s(54), hy - s(69), s(2), rgb(255, 255, 255));
+                    oval(dc, RECT { left: hx + s(54), right: hx + s(78), top: hy - s(76), bottom: hy - s(64) }, rgb(110, 170, 220));
+                    poly(dc, &[(hx + s(76), hy - s(70)), (hx + s(86), hy - s(78)), (hx + s(86), hy - s(62))], rgb(110, 170, 220));
+                    disc(dc, hx + s(60), hy - s(71), s(2), rgb(255, 255, 255));
                 } else {
-                    seg(dc, hx + s(50), hy - s(62), hx + s(74), hy - s(74), rgb(240, 230, 210), s(7));
-                    disc(dc, hx + s(48), hy - s(66), s(5), rgb(240, 230, 210));
-                    disc(dc, hx + s(48), hy - s(58), s(5), rgb(240, 230, 210));
-                    disc(dc, hx + s(76), hy - s(78), s(5), rgb(240, 230, 210));
-                    disc(dc, hx + s(76), hy - s(70), s(5), rgb(240, 230, 210));
+                    seg(dc, hx + s(56), hy - s(64), hx + s(80), hy - s(76), rgb(240, 230, 210), s(7));
+                    disc(dc, hx + s(54), hy - s(68), s(5), rgb(240, 230, 210));
+                    disc(dc, hx + s(54), hy - s(60), s(5), rgb(240, 230, 210));
+                    disc(dc, hx + s(82), hy - s(80), s(5), rgb(240, 230, 210));
+                    disc(dc, hx + s(82), hy - s(72), s(5), rgb(240, 230, 210));
                 }
             }
         }
@@ -2676,46 +2577,473 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     }
 }
 
-/// One ear: a cat's triangle with a pink inside, a dog's floppy oval.
-/// `flat` lays it back (sleep, stretch, anger).
-unsafe fn pet_ear(dc: HDC, species: Species, x: i32, y: i32, side: i32, fur: u32, dark: u32, pink: u32, flat: bool) {
-    match species {
-        Species::Cat => {
-            let tip_y = if flat { y + s(6) } else { y - s(20) };
-            poly(dc, &[(x - s(13), y + s(10)), (x + s(13), y + s(10)), (x + side * s(4), tip_y)], fur);
-            poly(dc, &[(x - s(6), y + s(7)), (x + s(6), y + s(7)), (x + side * s(2), tip_y + s(9))], pink);
-        }
-        Species::Dog => {
-            let drop = if flat { s(10) } else { s(24) };
-            oval(dc, RECT { left: x - s(11), right: x + s(11), top: y - s(8), bottom: y + drop }, dark);
-        }
+// ---------- the pet painter ----------
+//
+// Drawn from anatomy, not stacked circles: a sitting cat is a pear torso
+// over wide haunches, front legs as two columns with toed paws, a head
+// wider than tall with tall ears standing clear of it, almond eyes with a
+// vertical pupil, whiskers, and a tail that wraps round to the front
+// paws. The dog differs where dogs differ: floppy ears, a long muzzle
+// with a big nose and tongue, round eyes, an eye patch, a wagging tail
+// held out to the side. Every shape carries a darker outline of its own
+// fur, so head, ears and legs read against the body instead of melting
+// into one blob. Coordinates below are design units: x right from the
+// pet's centre, y up from the ground it sits on; `k` scales them to the
+// card. The mock renders this geometry was tuned against live in
+// winrust-work/pet-mock (mock_pet.py mirrors these numbers).
+
+type Pt = (f32, f32);
+
+fn bez2(a: Pt, b: Pt, c: Pt) -> Vec<Pt> {
+    (0..=8).map(|i| { let t = i as f32 / 8.0; let u = 1.0 - t;
+        (u * u * a.0 + 2.0 * u * t * b.0 + t * t * c.0, u * u * a.1 + 2.0 * u * t * b.1 + t * t * c.1) }).collect()
+}
+
+fn bez3(a: Pt, b: Pt, c: Pt, d: Pt) -> Vec<Pt> {
+    (0..=12).map(|i| { let t = i as f32 / 12.0; let u = 1.0 - t;
+        (u * u * u * a.0 + 3.0 * u * u * t * b.0 + 3.0 * u * t * t * c.0 + t * t * t * d.0,
+         u * u * u * a.1 + 3.0 * u * u * t * b.1 + 3.0 * u * t * t * c.1 + t * t * t * d.1) }).collect()
+}
+
+fn join(segs: Vec<Vec<Pt>>) -> Vec<Pt> {
+    let mut out: Vec<Pt> = Vec::new();
+    for seg in segs {
+        out.extend(if out.is_empty() { &seg[..] } else { &seg[1..] });
+    }
+    out
+}
+
+/// A filled polygon, antialiased (the GDI `poly` is not, and ears showed it).
+unsafe fn shape(dc: HDC, pts: &[Pt], c: u32) {
+    let mut g: *mut GpGraphics = null_mut();
+    if pts.len() < 3 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let p: Vec<windows_sys::Win32::Graphics::GdiPlus::PointF> =
+        pts.iter().map(|&(x, y)| windows_sys::Win32::Graphics::GdiPlus::PointF { X: x, Y: y }).collect();
+    let mut br: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(argb_of(c), &mut br);
+    if !br.is_null() {
+        windows_sys::Win32::Graphics::GdiPlus::GdipFillPolygon(g, br as *mut GpBrush, p.as_ptr(), p.len() as i32, FillModeAlternate);
+        GdipDeleteBrush(br as *mut GpBrush);
+    }
+    GdipDeleteGraphics(g);
+}
+
+fn argb_of(c: u32) -> u32 {
+    0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255)
+}
+
+/// A round-capped, round-jointed thick line through sampled curve points:
+/// tails, legs, whiskers and stripes are tubes, never straight sticks.
+unsafe fn tube(dc: HDC, pts: &[Pt], c: u32, w: f32) {
+    for pair in pts.windows(2) {
+        seg(dc, pair[0].0.round() as i32, pair[0].1.round() as i32, pair[1].0.round() as i32, pair[1].1.round() as i32, c, (w.round() as i32).max(1));
+    }
+    if let Some(&(x, y)) = pts.first() {
+        disc(dc, x.round() as i32, y.round() as i32, ((w / 2.0).round() as i32).max(1), c);
+    }
+    if let Some(&(x, y)) = pts.last() {
+        disc(dc, x.round() as i32, y.round() as i32, ((w / 2.0).round() as i32).max(1), c);
     }
 }
 
-unsafe fn pet_accessory(dc: HDC, accessory: Accessory, hx: i32, neck_y: i32, r: i32, acc: u32, ink: u32) {
+unsafe fn ell(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, c: u32) {
+    oval(dc, RECT { left: (cx - rx).round() as i32, top: (cy - ry).round() as i32, right: (cx + rx).round() as i32, bottom: (cy + ry).round() as i32 }, c);
+}
+
+unsafe fn ell_o(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, c: u32, line: u32, ow: f32) {
+    ell(dc, cx, cy, rx, ry, c);
+    ring(dc, cx.round() as i32, cy.round() as i32, rx.round() as i32, ry.round() as i32, line, (ow.round() as i32).max(1));
+}
+
+/// A rotated ellipse (floppy ears, splayed hind paws) as a polygon.
+unsafe fn rell(dc: HDC, cx: f32, cy: f32, rx: f32, ry: f32, deg: f32, c: u32, line: u32, ow: f32) {
+    let a = deg.to_radians();
+    let pts: Vec<Pt> = (0..28).map(|i| {
+        let t = i as f32 / 28.0 * std::f32::consts::TAU;
+        let (x, y) = (rx * t.cos(), ry * t.sin());
+        (cx + x * a.cos() - y * a.sin(), cy + x * a.sin() + y * a.cos())
+    }).collect();
+    shape(dc, &pts, c);
+    let mut closed = pts.clone();
+    closed.push(pts[0]);
+    tube(dc, &closed, line, ow);
+}
+
+unsafe fn shape_o(dc: HDC, pts: &[Pt], c: u32, line: u32, ow: f32) {
+    shape(dc, pts, c);
+    let mut closed = pts.to_vec();
+    if let Some(&first) = pts.first() {
+        closed.push(first);
+    }
+    tube(dc, &closed, line, ow);
+}
+
+/// The colours and scale one pet drawing uses.
+#[derive(Clone, Copy)]
+struct PetInk {
+    fur: u32,
+    dark: u32,
+    light: u32,
+    belly: u32,
+    line: u32, // outline: the fur darkened toward brown-black
+    ink: u32,
+    pink: u32,
+    acc: u32,
+    k: f32,
+}
+
+impl PetInk {
+    fn w(&self, v: f32) -> f32 {
+        (v * self.k).max(1.0)
+    }
+}
+
+/// The sitting pet from the front (idle and its reactions).
+#[allow(clippy::too_many_arguments)]
+unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, pose: Pose, mood: Mood, blink: f32, breath: f32, sway: f32, tilt: f32, twitch: f32, look: (f32, f32), dirty: bool, accessory: Accessory, now: u64) {
+    let k = ink.k;
+    let x = |v: f32| px + v * k;
+    let y = |v: f32| py - v * k; // v = height above the ground
+    let p = |dx: f32, up: f32| (x(dx), y(up));
+    let cat = species == Species::Cat;
+    let angry = pose == Pose::Angry;
+    let eat_bob = if pose == Pose::Eat { 7.0 + (now as f32 / 150.0).sin() * 3.5 } else { 0.0 };
+    let hy = 104.0 + breath * 1.5 - eat_bob; // head centre height
+    let fx = tilt * 4.0; // the face shifts with the idle head tilt
+
+    // tail first, behind the body: the cat's curves out beside the
+    // haunch and up, tip clear of the paws (a tail wrapped round the
+    // front read as an ambiguous band); the dog's wags out to the side
+    if cat {
+        let tip = if angry { (62.0, 66.0) } else { (58.0 + sway * 5.0, 52.0 + sway * 6.0) };
+        let pts = join(vec![
+            bez3(p(30.0, 18.0), p(56.0, 12.0), p(64.0, 26.0), p(60.0, 40.0)),
+            bez3(p(60.0, 40.0), p(57.0, 48.0), p(tip.0 - 3.0, tip.1 - 6.0), p(tip.0, tip.1)),
+        ]);
+        let tw = if angry { 18.0 } else { 13.0 };
+        tube(dc, &pts, ink.line, ink.w(tw + 2.5));
+        tube(dc, &pts, ink.fur, ink.w(tw));
+        for t in [0.38f32, 0.58, 0.78] {
+            let (rx, ry) = pts[(t * (pts.len() - 1) as f32) as usize];
+            tube(dc, &[(rx - 2.0 * k, ry - 6.0 * k), (rx + 2.0 * k, ry + 5.0 * k)], ink.dark, ink.w(4.0));
+        }
+    } else {
+        let pts = bez3(p(36.0, 26.0), p(62.0, 34.0), p(66.0 + sway * 10.0, 58.0), p(56.0 + sway * 14.0, 72.0));
+        tube(dc, &pts, ink.line, ink.w(14.5));
+        tube(dc, &pts, ink.dark, ink.w(12.0));
+    }
+
+    // haunches, pear torso (it swells a touch with the breath), chest
+    ell_o(dc, x(0.0), y(27.0), 47.0 * k, 29.0 * k, ink.fur, ink.line, ink.w(1.6));
+    ell_o(dc, x(0.0), y(54.0), (35.0 + breath * 1.5) * k, 40.0 * k, ink.fur, ink.line, ink.w(1.6));
+    ell(dc, x(0.0), y(46.0), 19.0 * k, 29.0 * k, ink.belly);
+    if cat {
+        for side in [-1.0f32, 1.0] {
+            for i in 0..3 {
+                let up = 66.0 - i as f32 * 13.0;
+                tube(dc, &bez2(p(side * 33.0, up), p(side * 27.0, up - 4.0), p(side * 21.0, up - 3.0)), ink.dark, ink.w(4.0));
+            }
+        }
+    }
+    if dirty {
+        let dirt = mix(ink.fur, rgb(96, 78, 58), 0.55);
+        ell(dc, x(-30.0), y(44.0), 7.0 * k, 6.0 * k, dirt);
+        ell(dc, x(25.0), y(68.0), 6.0 * k, 5.0 * k, dirt);
+        ell(dc, x(9.0), y(26.0), 5.0 * k, 4.0 * k, dirt);
+    }
+
+    // front legs: two columns ending in toed paws; hind paws are small
+    // fur-coloured feet at the sides, toes forward — big pale soles
+    // facing the viewer read as hands holding something.
+    // Playing lifts the front paws off the ground, batting at the ball.
+    for side in [-1.0f32, 1.0] {
+        rell(dc, x(side * 43.0), y(6.0), 12.0 * k, 5.5 * k, side * 10.0, ink.fur, ink.line, ink.w(1.6));
+        for dx in [-4.0f32, 0.0, 4.0] {
+            tube(dc, &[p(side * 43.0 + dx, 9.0), p(side * 43.0 + dx, 4.5)], ink.line, ink.w(1.4));
+        }
+        let paw_up = if pose == Pose::Play { 20.0 } else { 6.0 };
+        let paw_x = side * if pose == Pose::Play { 17.0 } else { 11.0 };
+        tube(dc, &[p(side * 11.0, 50.0), p(paw_x, paw_up + 4.0)], ink.fur, ink.w(15.0));
+        tube(dc, &[p(paw_x - 7.5, paw_up + 26.0), p(paw_x - 7.5, paw_up + 6.0)], ink.line, ink.w(1.8));
+        tube(dc, &[p(paw_x + 7.5, paw_up + 26.0), p(paw_x + 7.5, paw_up + 6.0)], ink.line, ink.w(1.8));
+        ell_o(dc, x(paw_x), y(paw_up), 11.0 * k, 6.5 * k, ink.light, ink.line, ink.w(1.6));
+        for dx in [-3.5f32, 3.5] {
+            tube(dc, &[p(paw_x + dx, paw_up + 5.0), p(paw_x + dx, paw_up)], ink.line, ink.w(1.6));
+        }
+    }
+
+    // ears, behind the head: the cat's stand tall and clear of the skull
+    // (flattened back when cross, one flicking now and then); the dog's
+    // hang long beside its cheeks
+    for side in [-1.0f32, 1.0] {
+        if cat {
+            let tw = if side < 0.0 { twitch * 3.0 } else { 0.0 };
+            let tip = if angry { (side * 45.0, hy + 20.0) } else { (side * 29.0, hy + 50.0 - tw) };
+            let ear = join(vec![
+                bez2(p(side * 35.0, hy + 14.0 - tw), p(side * 36.0, hy + 34.0 - tw), p(tip.0, tip.1)),
+                bez2(p(tip.0, tip.1), p(side * 16.0, hy + 38.0 - tw), p(side * 7.0, hy + 27.0 - tw)),
+            ]);
+            shape_o(dc, &ear, ink.fur, ink.line, ink.w(1.6));
+            if !angry {
+                shape(dc, &[p(side * 29.0, hy + 20.0 - tw), p(side * 14.0, hy + 27.0 - tw), p(side * 26.0, hy + 42.0 - tw)], ink.pink);
+            }
+        } else {
+            let (cx_e, up_e, deg) = if angry { (side * 38.0, hy + 8.0, side * -26.0) } else { (side * 37.0, hy - 2.0, side * -10.0) };
+            rell(dc, x(cx_e), y(up_e), 13.0 * k, 31.0 * k, deg, ink.dark, ink.line, ink.w(1.6));
+        }
+    }
+
+    // head: wider than tall, cheek tufts on the cat, eye patch on the dog
+    if cat {
+        for side in [-1.0f32, 1.0] {
+            shape_o(dc, &[p(side * 30.0, hy - 6.0), p(side * 44.0, hy - 16.0), p(side * 29.0, hy - 20.0)], ink.fur, ink.line, ink.w(1.6));
+        }
+    }
+    ell_o(dc, x(0.0), y(hy), (if cat { 38.0 } else { 37.0 }) * k, (if cat { 32.0 } else { 33.0 }) * k, ink.fur, ink.line, ink.w(1.6));
+    if cat {
+        for dx in [-11.0f32, 0.0, 11.0] {
+            tube(dc, &bez2(p(fx + dx, hy + 30.0), p(fx + dx * 0.92, hy + 25.0), p(fx + dx * 0.88, hy + 21.0)), ink.dark, ink.w(3.8));
+        }
+        for side in [-1.0f32, 1.0] {
+            tube(dc, &bez2(p(side * 36.0, hy - 4.0), p(side * 31.0, hy - 6.0), p(side * 27.0, hy - 6.0)), ink.dark, ink.w(3.2));
+        }
+    } else {
+        ell(dc, x(17.0), y(hy + 9.0), 15.0 * k, 16.0 * k, ink.dark);
+    }
+
+    // eyes: the cat's are almond with an amber iris and a vertical pupil,
+    // the dog's round and dark with a brow dot; the lid travels with the
+    // eased blink, shut in a happy arc while petted
+    let shut = pose == Pose::Petted || pose == Pose::Yawn;
+    for side in [-1.0f32, 1.0] {
+        let ex = fx + side * if cat { 16.0 } else { 15.0 };
+        let ey = hy + if cat { 3.0 } else { 6.0 };
+        if !cat {
+            ell(dc, x(ex), y(ey + 13.0), 4.5 * k, 3.0 * k, ink.belly);
+        }
+        if shut {
+            arc(dc, x(ex).round() as i32, y(ey).round() as i32, (7.0 * k).round() as i32, (6.0 * k).round() as i32, 200.0, 140.0, ink.ink, (ink.w(2.6)).round() as i32);
+        } else if blink > 0.85 {
+            arc(dc, x(ex).round() as i32, y(ey + 2.0).round() as i32, (7.0 * k).round() as i32, (5.0 * k).round() as i32, 20.0, 140.0, ink.ink, (ink.w(2.6)).round() as i32);
+        } else {
+            let (erx, ery) = if cat { (7.0, 8.5 * (1.0 - blink) + 0.8) } else { (6.0, 7.0 * (1.0 - blink) + 0.8) };
+            let iris = if cat { rgb(214, 154, 44) } else { rgb(40, 28, 22) };
+            ell_o(dc, x(ex), y(ey), erx * k, ery * k, iris, ink.line, ink.w(1.3));
+            let (ox, oy) = (look.0 * 2.0, look.1 * 2.0);
+            if cat {
+                ell(dc, x(ex + ox), y(ey - oy), 2.1 * k, ery * 0.78 * k, rgb(30, 24, 20));
+            }
+            ell(dc, x(ex + ox + 2.4), y(ey - oy + ery * 0.42), 1.7 * k, 1.7 * k, rgb(255, 255, 255));
+            if cat {
+                arc(dc, x(ex).round() as i32, y(ey + 1.0).round() as i32, (8.5 * k).round() as i32, (9.5 * k).round() as i32, 200.0, 140.0, ink.line, (ink.w(2.2)).round() as i32);
+            }
+        }
+        if angry {
+            tube(dc, &[p(ex - side * 9.0, ey + 13.0), p(ex + side * 7.0, ey + 7.0)], ink.ink, ink.w(4.0));
+        }
+    }
+
+    // muzzle, nose, mouth, whiskers
+    if cat {
+        ell(dc, x(fx - 8.0), y(hy - 15.0), 10.5 * k, 7.5 * k, ink.belly);
+        ell(dc, x(fx + 8.0), y(hy - 15.0), 10.5 * k, 7.5 * k, ink.belly);
+        shape_o(dc, &[p(fx - 6.0, hy - 9.0), p(fx + 6.0, hy - 9.0), p(fx, hy - 16.0)], rgb(232, 110, 130), ink.line, ink.w(1.2));
+        for side in [-1.0f32, 1.0] {
+            for dy in [-5.0f32, 0.0, 5.0] {
+                tube(dc, &bez2(p(fx + side * 13.0, hy - 13.0 - dy * 0.5), p(fx + side * 30.0, hy - 11.0 - dy), p(fx + side * 44.0, hy - 9.0 - dy * 1.7)), mix(ink.ink, ink.fur, 0.35), ink.w(1.5));
+            }
+        }
+    } else {
+        ell_o(dc, x(fx), y(hy - 16.0), 19.0 * k, 14.0 * k, ink.belly, ink.line, ink.w(1.2));
+        ell(dc, x(fx), y(hy - 8.0), 9.5 * k, 7.0 * k, rgb(52, 40, 36));
+        ell(dc, x(fx - 3.0), y(hy - 5.5), 3.0 * k, 2.0 * k, rgb(255, 255, 255));
+    }
+    match pose {
+        Pose::Angry => {
+            ell(dc, x(fx), y(hy - 26.0), 8.0 * k, 6.0 * k, rgb(120, 52, 52));
+            shape(dc, &[p(fx - 6.0, hy - 21.0), p(fx - 2.0, hy - 21.0), p(fx - 4.0, hy - 27.0)], rgb(255, 255, 255));
+            shape(dc, &[p(fx + 2.0, hy - 21.0), p(fx + 6.0, hy - 21.0), p(fx + 4.0, hy - 27.0)], rgb(255, 255, 255));
+            // the anger vein, and steam at both ears
+            for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                ring(dc, x(38.0 + dx * 5.0).round() as i32, y(hy + 32.0 - dy * 5.0).round() as i32, (5.0 * k).round() as i32, (5.0 * k).round() as i32, rgb(232, 72, 72), (ink.w(3.0)).round() as i32);
+            }
+            for side in [-1.0f32, 1.0] {
+                let puff = ((now / 300) % 2) as f32;
+                ell(dc, x(side * (44.0 + puff * 4.0)), y(hy + 28.0 + puff * 5.0), 6.0 * k, 6.0 * k, mix(ink.belly, ink.ink, 0.25));
+            }
+        }
+        Pose::Yawn => {
+            let open = ((now % 1_800) as f32 / 1_800.0 * std::f32::consts::PI).sin();
+            ell(dc, x(fx), y(hy - 22.0 - open * 4.0), 7.0 * k, (2.0 + open * 6.0) * k, rgb(140, 70, 70));
+            ell(dc, x(fx), y(hy - 24.0 - open * 5.0), 5.0 * k, (1.5 + open * 3.0) * k, ink.pink);
+        }
+        Pose::Eat => {
+            ell(dc, x(fx), y(hy - 23.0), 6.0 * k, 4.0 * k, rgb(140, 70, 70));
+        }
+        _ => {
+            if mood == Mood::Hungry || mood == Mood::Bored {
+                tube(dc, &[p(fx - 7.0, hy - 24.0), p(fx + 7.0, hy - 24.0)], ink.ink, ink.w(2.6));
+            } else {
+                arc(dc, x(fx - 5.5).round() as i32, y(hy - 15.0).round() as i32, (5.5 * k).round() as i32, (5.0 * k).round() as i32, 15.0, 150.0, ink.ink, (ink.w(2.0)).round() as i32);
+                arc(dc, x(fx + 5.5).round() as i32, y(hy - 15.0).round() as i32, (5.5 * k).round() as i32, (5.0 * k).round() as i32, 15.0, 150.0, ink.ink, (ink.w(2.0)).round() as i32);
+                if !cat {
+                    // the dog's tongue hangs out when it is content
+                    let tongue = join(vec![
+                        bez2(p(fx - 7.0, hy - 23.0), p(fx - 7.0, hy - 36.0), p(fx, hy - 38.0)),
+                        bez2(p(fx, hy - 38.0), p(fx + 7.0, hy - 36.0), p(fx + 7.0, hy - 23.0)),
+                    ]);
+                    shape_o(dc, &tongue, rgb(240, 130, 150), ink.line, ink.w(1.2));
+                    tube(dc, &[p(fx, hy - 26.0), p(fx, hy - 35.0)], rgb(205, 95, 118), ink.w(1.6));
+                }
+            }
+        }
+    }
+    pet_accessory(dc, ink, accessory, px, py, hy, fx);
+}
+
+/// The curled-up sleeping pet, head resting on its paws, tail wrapped
+/// round the front. Returns the head centre for the rising Z letters.
+unsafe fn pet_sleep(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, breath: f32, accessory: Accessory) -> Pt {
+    let k = ink.k;
+    let x = |v: f32| px + v * k;
+    let y = |v: f32| py - v * k;
+    let p = |dx: f32, up: f32| (x(dx), y(up));
+    let cat = species == Species::Cat;
+    let rise = breath * 2.0;
+    ell_o(dc, x(0.0), y(27.0 + rise * 0.4), 63.0 * k, (30.0 + rise * 0.4) * k, ink.fur, ink.line, ink.w(1.6));
+    if cat {
+        for i in 0..3 {
+            let dx = -6.0 + i as f32 * 24.0;
+            tube(dc, &bez2(p(dx, 54.0 - i as f32 * 3.0 + rise), p(dx + 5.0, 44.0), p(dx + 3.0, 36.0)), ink.dark, ink.w(4.5));
+        }
+    } else {
+        ell(dc, x(26.0), y(40.0), 15.0 * k, 12.0 * k, ink.dark);
+    }
+    arc(dc, x(34.0).round() as i32, y(30.0).round() as i32, (26.0 * k).round() as i32, (24.0 * k).round() as i32, 300.0, 170.0, ink.line, (ink.w(1.8)).round() as i32);
+    // tail wraps the front, tip by the nose
+    let pts = join(vec![
+        bez3(p(56.0, 20.0), p(62.0, 4.0), p(30.0, 2.0), p(-6.0, 4.0)),
+        bez3(p(-6.0, 4.0), p(-34.0, 5.0), p(-52.0, 10.0), p(-56.0, 20.0)),
+    ]);
+    tube(dc, &pts, ink.line, ink.w(14.5));
+    tube(dc, &pts, ink.fur, ink.w(12.0));
+    if cat {
+        for t in [0.3f32, 0.5, 0.7, 0.88] {
+            let (rx, ry) = pts[(t * (pts.len() - 1) as f32) as usize];
+            tube(dc, &[(rx - k, ry - 6.0 * k), (rx + k, ry + 5.0 * k)], ink.dark, ink.w(4.0));
+        }
+    }
+    ell_o(dc, x(-22.0), y(8.0), 20.0 * k, 7.0 * k, ink.light, ink.line, ink.w(1.6)); // front paws
+    let (hx, hy) = (-40.0, 30.0 + rise * 0.5);
+    if cat {
+        shape_o(dc, &[p(hx + 6.0, hy + 18.0), p(hx + 20.0, hy + 14.0), p(hx + 14.0, hy + 32.0)], ink.dark, ink.line, ink.w(1.6)); // far ear
+        shape_o(dc, &[p(hx - 20.0, hy + 12.0), p(hx - 2.0, hy + 18.0), p(hx - 16.0, hy + 38.0)], ink.fur, ink.line, ink.w(1.6));
+        shape(dc, &[p(hx - 15.0, hy + 16.0), p(hx - 5.0, hy + 19.0), p(hx - 14.0, hy + 31.0)], ink.pink);
+    }
+    ell_o(dc, x(hx), y(hy), 27.0 * k, 22.0 * k, ink.fur, ink.line, ink.w(1.6));
+    if cat {
+        ell(dc, x(hx - 20.0), y(hy - 8.0), 9.0 * k, 6.5 * k, ink.belly);
+        shape(dc, &[p(hx - 27.0, hy - 4.0), p(hx - 19.0, hy - 4.0), p(hx - 23.0, hy - 10.0)], rgb(232, 110, 130));
+        for dy in [-3.0f32, 1.0] {
+            tube(dc, &bez2(p(hx - 18.0, hy - 9.0 - dy), p(hx - 32.0, hy - 9.0 - dy * 1.6), p(hx - 44.0, hy - 8.0 - dy * 2.2)), mix(ink.ink, ink.fur, 0.35), ink.w(1.5));
+        }
+    } else {
+        rell(dc, x(hx - 14.0), y(hy + 2.0), 11.0 * k, 24.0 * k, -14.0, ink.dark, ink.line, ink.w(1.6));
+        ell_o(dc, x(hx - 20.0), y(hy - 8.0), 14.0 * k, 9.0 * k, ink.belly, ink.line, ink.w(1.2));
+        ell(dc, x(hx - 32.0), y(hy - 5.0), 6.5 * k, 5.5 * k, rgb(52, 40, 36));
+    }
+    arc(dc, x(hx - 8.0).round() as i32, y(hy + 2.0).round() as i32, (7.0 * k).round() as i32, (5.5 * k).round() as i32, 15.0, 150.0, ink.ink, (ink.w(2.4)).round() as i32);
+    pet_accessory(dc, ink, accessory, x(hx), py, hy, 0.0);
+    p(hx, hy)
+}
+
+/// Front down, rump up, tail high: the whole body lengthens.
+unsafe fn pet_stretch(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, sway: f32, accessory: Accessory) {
+    let k = ink.k;
+    let x = |v: f32| px + v * k;
+    let y = |v: f32| py - v * k;
+    let p = |dx: f32, up: f32| (x(dx), y(up));
+    let cat = species == Species::Cat;
+    let tail = bez3(p(-44.0, 62.0), p(-70.0, 78.0), p(-76.0 + sway * 6.0, 108.0), p(-60.0 + sway * 9.0, 122.0));
+    tube(dc, &tail, ink.line, ink.w(13.5));
+    tube(dc, &tail, if cat { ink.fur } else { ink.dark }, ink.w(11.0));
+    if cat {
+        for t in [0.5f32, 0.72, 0.9] {
+            let (rx, ry) = tail[(t * (tail.len() - 1) as f32) as usize];
+            tube(dc, &[(rx - 5.0 * k, ry - 2.0 * k), (rx + 5.0 * k, ry + 2.0 * k)], ink.dark, ink.w(3.6));
+        }
+    }
+    tube(dc, &[p(-34.0, 40.0), p(-34.0, 8.0)], ink.dark, ink.w(13.0)); // far hind leg
+    let body = join(vec![
+        bez3(p(-50.0, 66.0), p(-44.0, 82.0), p(-10.0, 76.0), p(22.0, 56.0)),
+        bez3(p(22.0, 56.0), p(44.0, 44.0), p(46.0, 30.0), p(30.0, 24.0)),
+        bez3(p(30.0, 24.0), p(-6.0, 20.0), p(-38.0, 30.0), p(-48.0, 48.0)),
+        bez3(p(-48.0, 48.0), p(-52.0, 56.0), p(-52.0, 62.0), p(-50.0, 66.0)),
+    ]);
+    shape_o(dc, &body, ink.fur, ink.line, ink.w(1.6));
+    if !cat {
+        ell(dc, x(-24.0), y(56.0), 14.0 * k, 11.0 * k, ink.dark);
+    }
+    tube(dc, &[p(-40.0, 40.0), p(-40.0, 8.0)], ink.fur, ink.w(13.0));
+    ell_o(dc, x(-38.0), y(5.0), 10.0 * k, 5.0 * k, ink.light, ink.line, ink.w(1.2));
+    // front legs stretched forward along the ground
+    for (dy, col) in [(7.0f32, ink.dark), (0.0, ink.fur)] {
+        tube(dc, &[p(30.0, 30.0 - dy), p(62.0, 9.0 - dy * 0.4)], col, ink.w(11.0));
+        ell_o(dc, x(68.0), y(6.0 - dy * 0.4), 10.0 * k, 5.0 * k, ink.light, ink.line, ink.w(1.2));
+    }
+    let (hx, hy) = (48.0, 48.0);
+    if cat {
+        shape_o(dc, &[p(hx - 14.0, hy + 10.0), p(hx + 2.0, hy + 15.0), p(hx - 8.0, hy + 34.0)], ink.fur, ink.line, ink.w(1.6));
+        shape(dc, &[p(hx - 9.0, hy + 14.0), p(hx - 1.0, hy + 16.0), p(hx - 7.0, hy + 28.0)], ink.pink);
+    }
+    ell_o(dc, x(hx), y(hy), 22.0 * k, 19.0 * k, ink.fur, ink.line, ink.w(1.6));
+    if cat {
+        ell(dc, x(hx + 15.0), y(hy - 7.0), 11.0 * k, 8.0 * k, ink.belly);
+        shape(dc, &[p(hx + 23.0, hy - 3.0), p(hx + 29.0, hy - 5.0), p(hx + 23.0, hy - 9.0)], rgb(232, 110, 130));
+        for dy in [-3.0f32, 1.0, 5.0] {
+            tube(dc, &bez2(p(hx + 18.0, hy - 8.0 - dy * 0.4), p(hx + 32.0, hy - 8.0 - dy), p(hx + 43.0, hy - 7.0 - dy * 1.5)), mix(ink.ink, ink.fur, 0.35), ink.w(1.5));
+        }
+    } else {
+        rell(dc, x(hx - 10.0), y(hy + 2.0), 10.0 * k, 22.0 * k, 12.0, ink.dark, ink.line, ink.w(1.6));
+        ell_o(dc, x(hx + 16.0), y(hy - 7.0), 15.0 * k, 9.0 * k, ink.belly, ink.line, ink.w(1.2));
+        ell(dc, x(hx + 30.0), y(hy - 3.0), 6.5 * k, 5.5 * k, rgb(52, 40, 36));
+    }
+    arc(dc, x(hx + 7.0).round() as i32, y(hy + 3.0).round() as i32, (6.0 * k).round() as i32, (5.0 * k).round() as i32, 200.0, 140.0, ink.ink, (ink.w(2.4)).round() as i32);
+    pet_accessory(dc, ink, accessory, x(hx), py, hy, 0.0);
+}
+
+/// Bow, collar, scarf or glasses, placed from the head centre height.
+unsafe fn pet_accessory(dc: HDC, ink: &PetInk, accessory: Accessory, px: f32, py: f32, hy: f32, fx: f32) {
+    let k = ink.k;
+    let x = |v: f32| px + v * k;
+    let y = |v: f32| py - v * k;
+    let p = |dx: f32, up: f32| (x(dx), y(up));
     match accessory {
         Accessory::None => {}
         Accessory::Bow => {
-            let (bx, by) = (hx + r - s(4), neck_y - s(46));
-            poly(dc, &[(bx, by), (bx - s(16), by - s(9)), (bx - s(16), by + s(9))], rgb(236, 72, 110));
-            poly(dc, &[(bx, by), (bx + s(16), by - s(9)), (bx + s(16), by + s(9))], rgb(236, 72, 110));
-            disc(dc, bx, by, s(5), rgb(200, 40, 84));
+            let (bx, by) = (fx + 27.0, hy + 34.0);
+            shape_o(dc, &[p(bx, by), p(bx - 16.0, by + 9.0), p(bx - 16.0, by - 9.0)], rgb(236, 72, 110), ink.line, ink.w(1.2));
+            shape_o(dc, &[p(bx, by), p(bx + 16.0, by + 9.0), p(bx + 16.0, by - 9.0)], rgb(236, 72, 110), ink.line, ink.w(1.2));
+            ell(dc, x(bx), y(by), 5.0 * k, 5.0 * k, rgb(200, 40, 84));
         }
         Accessory::Collar => {
-            arc(dc, hx, neck_y - s(14), r, s(16), 25.0, 130.0, rgb(220, 60, 60), s(7));
-            disc(dc, hx, neck_y + s(4), s(6), rgb(245, 190, 60));
-            disc(dc, hx, neck_y + s(4), s(2), rgb(180, 130, 30));
+            arc(dc, x(fx).round() as i32, y(hy - 14.0).round() as i32, (26.0 * k).round() as i32, (16.0 * k).round() as i32, 25.0, 130.0, rgb(220, 60, 60), (ink.w(7.0)).round() as i32);
+            ell(dc, x(fx), y(hy - 31.0), 6.0 * k, 6.0 * k, rgb(245, 190, 60));
+            ell(dc, x(fx), y(hy - 31.0), 2.0 * k, 2.0 * k, rgb(180, 130, 30));
         }
         Accessory::Scarf => {
-            oval(dc, RECT { left: hx - r, right: hx + r, top: neck_y - s(10), bottom: neck_y + s(6) }, acc);
-            fill(dc, RECT { left: hx + r - s(16), right: hx + r - s(2), top: neck_y, bottom: neck_y + s(30) }, acc, s(5));
-            seg(dc, hx + r - s(16), neck_y + s(24), hx + r - s(2), neck_y + s(24), mix(acc, rgb(255, 255, 255), 0.4), s(3).max(2));
+            ell_o(dc, x(fx), y(hy - 29.0), 28.0 * k, 9.0 * k, ink.acc, ink.line, ink.w(1.2));
+            shape_o(dc, &[p(fx + 12.0, hy - 32.0), p(fx + 26.0, hy - 32.0), p(fx + 26.0, hy - 58.0), p(fx + 12.0, hy - 58.0)], ink.acc, ink.line, ink.w(1.2));
+            tube(dc, &[p(fx + 12.0, hy - 52.0), p(fx + 26.0, hy - 52.0)], mix(ink.acc, rgb(255, 255, 255), 0.4), ink.w(3.0));
         }
         Accessory::Glasses => {
-            let ey = neck_y - s(34);
-            ring(dc, hx - s(14), ey, s(12), s(12), ink, s(3).max(2));
-            ring(dc, hx + s(14), ey, s(12), s(12), ink, s(3).max(2));
-            seg(dc, hx - s(2), ey - s(3), hx + s(2), ey - s(3), ink, s(3).max(2));
+            for side in [-1.0f32, 1.0] {
+                ring(dc, x(fx + side * 15.0).round() as i32, y(hy + 4.0).round() as i32, (12.0 * k).round() as i32, (12.0 * k).round() as i32, ink.ink, (ink.w(3.0)).round() as i32);
+            }
+            tube(dc, &[p(fx - 3.0, hy + 7.0), p(fx + 3.0, hy + 7.0)], ink.ink, ink.w(3.0));
         }
     }
 }

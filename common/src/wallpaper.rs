@@ -50,6 +50,18 @@ fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// The wallpaper picture Windows has now, as the registry names it
+/// (None = a solid colour or no picture).
+pub fn current_path() -> Option<PathBuf> {
+    value().map(PathBuf::from)
+}
+
+/// No picture: back to the solid background colour.
+pub fn clear_system() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW};
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, wide("").as_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != 0 }
+}
+
 /// Changes when another picture is chosen or the current one is rewritten.
 pub fn stamp() -> (Option<PathBuf>, Option<SystemTime>) {
     let src = source();

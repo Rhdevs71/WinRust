@@ -2642,6 +2642,10 @@ pub struct PersonalConfig {
     pub widgets: bool,
     // macOS flavour
     pub macos_dock_magnification: bool,
+    /// Enlarge in place (neighbours stay) instead of the wave that moves
+    /// neighbours aside. Default false: the existing wave is unchanged
+    /// unless a template (cartoon) or the user picks `inplace`.
+    pub dock_magnification_inplace: bool,
     pub dock_max_scale_pct: u32,
     pub dock_radius_px: i32,
     pub macos_menu_bar: bool,
@@ -2773,6 +2777,7 @@ impl Default for PersonalConfig {
             fence_list: Vec::new(),
             widgets: false,
             macos_dock_magnification: false,
+            dock_magnification_inplace: false,
             dock_max_scale_pct: 160,
             dock_radius_px: 90,
             macos_menu_bar: false,
@@ -3022,6 +3027,7 @@ impl PersonalConfig {
         }
         kv("widgets", b(self.widgets).into());
         kv("macos-dock-magnification", b(self.macos_dock_magnification).into());
+        kv("dock-magnification-mode", if self.dock_magnification_inplace { "inplace".into() } else { "wave".into() });
         kv("dock-max-scale", self.dock_max_scale_pct.to_string());
         kv("dock-radius", self.dock_radius_px.to_string());
         kv("macos-menu-bar", b(self.macos_menu_bar).into());
@@ -3292,6 +3298,7 @@ impl PersonalConfig {
                 }
                 "widgets" => flag(&mut cfg.widgets),
                 "macos-dock-magnification" => flag(&mut cfg.macos_dock_magnification),
+                "dock-magnification-mode" => cfg.dock_magnification_inplace = value.trim().eq_ignore_ascii_case("inplace"),
                 "dock-max-scale" => {
                     if let Ok(v) = value.parse::<u32>() {
                         cfg.dock_max_scale_pct = v.clamp(100, 300);

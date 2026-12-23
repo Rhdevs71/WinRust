@@ -196,6 +196,28 @@ pub fn parse_tab_config(text: &str) -> TabConfig {
                     }
                 }
             }
+            "place-lat-e5" => {
+                if let Ok(x) = v.parse::<i32>() {
+                    if (-9_000_000..=9_000_000).contains(&x) {
+                        c.lat = x as f64 / 100_000.0;
+                        c.city_is_default = false;
+                    }
+                }
+            }
+            "place-lon-e5" => {
+                if let Ok(x) = v.parse::<i32>() {
+                    if (-18_000_000..=18_000_000).contains(&x) {
+                        c.lon = x as f64 / 100_000.0;
+                        c.city_is_default = false;
+                    }
+                }
+            }
+            "place-name" => {
+                if !v.is_empty() {
+                    c.city = v.chars().take(48).collect();
+                    c.city_is_default = false;
+                }
+            }
             "island-prayer-city" => {
                 if !v.is_empty() {
                     c.city = v.chars().take(48).collect();
@@ -1535,7 +1557,11 @@ pub enum SendRequest {
     List,
     /// One shelf file by index: `/<token>/<index>`
     File(usize),
-    /// Anything else, a wrong token, or not a GET: refused.
+    /// Phone uploads a file/image: POST `/<token>/upload`
+    Upload,
+    /// A received image thumbnail/original by safe name.
+    Received(String),
+    /// Anything else, a wrong token: refused.
     Refuse,
 }
 
@@ -1545,7 +1571,8 @@ pub enum SendRequest {
 /// the tab closes the session (off = no listener at all). Pure.
 pub fn parse_send_request(first_line: &str, token: &str) -> SendRequest {
     let mut parts = first_line.split_whitespace();
-    if parts.next() != Some("GET") {
+    let method = parts.next().unwrap_or("");
+    if method != "GET" && method != "POST" {
         return SendRequest::Refuse;
     }
     let Some(path) = parts.next() else { return SendRequest::Refuse };
@@ -1556,11 +1583,17 @@ pub fn parse_send_request(first_line: &str, token: &str) -> SendRequest {
         return SendRequest::Refuse;
     }
     match seg.next() {
-        None | Some("") => SendRequest::List,
-        Some(n) => match n.parse::<usize>() {
+        None | Some("") if method == "GET" => SendRequest::List,
+        Some("upload") if method == "POST" && seg.next().is_none() => SendRequest::Upload,
+        Some("recv") if method == "GET" => match seg.next() {
+            Some(name) if seg.next().is_none() && !name.is_empty() => SendRequest::Received(safe_filename(name)),
+            _ => SendRequest::Refuse,
+        },
+        Some(n) if method == "GET" => match n.parse::<usize>() {
             Ok(i) if seg.next().is_none() => SendRequest::File(i),
             _ => SendRequest::Refuse,
         },
+        _ => SendRequest::Refuse,
     }
 }
 
@@ -1582,6 +1615,33 @@ pub fn safe_filename(name: &str) -> String {
     } else {
         clean
     }
+}
+
+/// One file part of a multipart/form-data upload: (safe filename, bytes).
+/// Bounded and strict: no filename or no boundary means no file, never a
+/// guess. The caller caps total size and owns saving/cancel/resend state.
+pub fn parse_multipart_file(headers: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
+    let boundary = headers.lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
+        .and_then(|l| l.split("boundary=").nth(1))
+        .map(|b| b.trim().trim_matches('"').to_string())?;
+    if boundary.is_empty() || boundary.len() > 128 {
+        return None;
+    }
+    let marker = format!("--{boundary}").into_bytes();
+    let find = |hay: &[u8], needle: &[u8], from: usize| {
+        hay.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|i| i + from)
+    };
+    let start = find(body, &marker, 0)?;
+    let head_end = find(body, b"\r\n\r\n", start)? + 4;
+    let head = String::from_utf8_lossy(&body[start..head_end]).into_owned();
+    let name = head.split("filename=").nth(1)?.trim_start_matches('"').split('"').next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let end_marker = format!("\r\n--{boundary}").into_bytes();
+    let end = find(body, &end_marker, head_end)?;
+    Some((safe_filename(name), body[head_end..end].to_vec()))
 }
 
 /// HTML-escapes a file name for the list page. Pure.

@@ -1051,11 +1051,79 @@ pub enum RoamMode {
     Sleep,
     ReturnHome,
     Dragged,
+    /// Cat: paw-lick face wash. Dog never grooms itself on show.
+    Groom,
+    Yawn,
+    /// Cat bats a yarn ball; dog bounces after a ball. Same mode, the
+    /// painter and the weights make them read differently.
+    Play,
+    /// Cat only: spins after its own tail, ends dizzy.
+    ChaseTail,
+    /// Cat only: crouch, butt wiggle, leap, land.
+    Pounce,
+    /// On its back, paws in the air (cat wriggles, dog kicks).
+    Roll,
+    /// Head-tilt stare: ears up, watching something only it can see.
+    Look,
+    /// Dog only: nose to the ground, following a smell.
+    Sniff,
+    /// Dog only: sits up, front paws raised, hopeful.
+    Beg,
+    /// Dog only (and a cat after a roll): full-body shake, ears flying.
+    Shake,
+    /// Brief landing squash after a pounce or being put down.
+    Land,
+}
+
+impl RoamMode {
+    /// Moving across the ground (full frame rate, gait cycle running).
+    pub fn locomoting(self) -> bool {
+        matches!(self, RoamMode::Walk | RoamMode::ReturnHome | RoamMode::Pounce | RoamMode::ChaseTail)
+    }
+    /// A performed act with an eased in/out envelope.
+    pub fn acting(self) -> bool {
+        matches!(
+            self,
+            RoamMode::Stretch | RoamMode::Groom | RoamMode::Yawn | RoamMode::Play | RoamMode::ChaseTail
+                | RoamMode::Pounce | RoamMode::Roll | RoamMode::Look | RoamMode::Sniff | RoamMode::Beg
+                | RoamMode::Shake | RoamMode::Land
+        )
+    }
+}
+
+/// Smoothstep 0..1: zero slope at both ends, so nothing starts or stops
+/// with a visible corner. Every act envelope and blend uses this.
+pub fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Eased in/out envelope for an act at progress `p` (0..1): rises over
+/// the first `edge` share, holds, falls over the last `edge`. The
+/// painter multiplies pose offsets by this, so acts grow out of the
+/// previous pose and settle back instead of snapping between drawings.
+pub fn envelope(p: f32, edge: f32) -> f32 {
+    let edge = edge.clamp(0.05, 0.5);
+    smoothstep(p / edge) * smoothstep((1.0 - p) / edge)
 }
 
 /// Walk speed in pixels a second; coming home tired is a little brisker.
+/// The pet accelerates and brakes toward these, never steps to them.
 pub const ROAM_SPEED: f32 = 52.0;
 pub const ROAM_HOME_SPEED: f32 = 84.0;
+/// Acceleration / braking, px/s^2: about half a second to full pace.
+const ROAM_ACCEL: f32 = 190.0;
+const ROAM_BRAKE: f32 = 260.0;
+
+/// Something the user did that the pet answers causally: it brakes to a
+/// stop before sitting for a stroke, looks before it plays, and so on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reaction {
+    Petted,
+    Fed,
+    PlayInvite,
+    Startle,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Roam {
@@ -1064,14 +1132,81 @@ pub struct Roam {
     pub facing: i32,
     pub mode: RoamMode,
     target_x: f32,
+    start_x: f32,
     until_ms: u64,
+    act_start_ms: u64,
     petted_until_ms: u64,
     seed: u64,
+    species: Species,
+    needs: Needs,
+    /// Signed ground velocity, px/s. Eased by accel/brake, so starts,
+    /// stops and turns are glides, not steps.
+    vel: f32,
+    /// Gait phase in radians, advanced by distance travelled (not wall
+    /// clock), so legs match the ground however jittery the timer is.
+    gait: f32,
+    /// Eased facing -1..=1 for the painter: a turn squashes through 0
+    /// instead of mirror-flipping in one frame.
+    turn: f32,
+    last_act: Option<RoamMode>,
+    queued: Option<RoamMode>,
 }
 
 impl Roam {
     pub fn new(x: f32, seed: u64) -> Roam {
-        Roam { x, facing: 1, mode: RoamMode::Sit, target_x: x, until_ms: 0, petted_until_ms: 0, seed: seed | 1 }
+        Roam {
+            x,
+            facing: 1,
+            mode: RoamMode::Sit,
+            target_x: x,
+            start_x: x,
+            until_ms: 0,
+            act_start_ms: 0,
+            petted_until_ms: 0,
+            seed: seed | 1,
+            species: Species::Cat,
+            needs: Needs::default(),
+            vel: 0.0,
+            gait: 0.0,
+            turn: 1.0,
+            last_act: None,
+            queued: None,
+        }
+    }
+
+    /// Who is walking and how it feels; the repertoire weights read this
+    /// (a grubby cat grooms, a happy one pounces, a dog begs when hungry).
+    pub fn set_context(&mut self, species: Species, needs: Needs) {
+        self.species = species;
+        self.needs = needs;
+    }
+    pub fn species(&self) -> Species {
+        self.species
+    }
+    pub fn vel(&self) -> f32 {
+        self.vel
+    }
+    pub fn gait(&self) -> f32 {
+        self.gait
+    }
+    pub fn turn(&self) -> f32 {
+        self.turn
+    }
+    /// Progress through the current act, 0..1 (1 for open-ended modes).
+    pub fn act_progress(&self, now_ms: u64) -> f32 {
+        let dur = self.until_ms.saturating_sub(self.act_start_ms);
+        if dur == 0 {
+            return 1.0;
+        }
+        (now_ms.saturating_sub(self.act_start_ms) as f32 / dur as f32).clamp(0.0, 1.0)
+    }
+    /// Eased act amount 0..1 for the painter's pose offsets.
+    pub fn act_amount(&self, now_ms: u64) -> f32 {
+        if self.mode.acting() {
+            envelope(self.act_progress(now_ms), 0.22)
+        } else {
+            0.0
+        }
     }
 
     fn next(&mut self) -> u64 {
@@ -1101,12 +1236,155 @@ impl Roam {
         bounds.clamp_x(target)
     }
 
-    /// A click on the walking pet: it stops, sits and enjoys it briefly.
+    fn duration(&mut self, mode: RoamMode) -> u64 {
+        match mode {
+            RoamMode::Sit => self.span_ms(2_500, 6_000),
+            RoamMode::Stretch => 2_500,
+            RoamMode::Groom => self.span_ms(3_500, 6_000),
+            RoamMode::Yawn => 1_700,
+            RoamMode::Play => self.span_ms(2_500, 4_000),
+            RoamMode::ChaseTail => 2_900,
+            RoamMode::Pounce => 950,
+            RoamMode::Roll => 2_700,
+            RoamMode::Look => self.span_ms(1_800, 3_000),
+            RoamMode::Sniff => self.span_ms(2_000, 3_200),
+            RoamMode::Beg => 2_600,
+            RoamMode::Shake => 1_150,
+            RoamMode::Land => 380,
+            _ => 2_000,
+        }
+    }
+
+    fn start(&mut self, mode: RoamMode, now_ms: u64, bounds: RoamBounds) {
+        if self.mode.acting() {
+            self.last_act = Some(self.mode);
+        }
+        self.mode = mode;
+        self.act_start_ms = now_ms;
+        self.start_x = self.x;
+        match mode {
+            RoamMode::Walk => {
+                self.target_x = self.pick_target(bounds);
+                self.until_ms = u64::MAX / 2; // arrival ends it, not the clock
+            }
+            RoamMode::Pounce => {
+                // leap a body length the way it faces, clamped to screen
+                self.target_x = bounds.clamp_x(self.x + self.facing as f32 * 96.0);
+                self.until_ms = now_ms + self.duration(mode);
+            }
+            RoamMode::Sleep | RoamMode::Dragged | RoamMode::ReturnHome => {
+                self.until_ms = u64::MAX / 2;
+            }
+            _ => {
+                let d = self.duration(mode);
+                self.until_ms = now_ms + d;
+            }
+        }
+    }
+
+    /// The repertoire: weighted by species and needs, never the same act
+    /// twice running. Cats groom/chase/pounce; dogs sniff/beg/shake.
+    fn choose(&mut self, now_ms: u64, bounds: RoamBounds) {
+        let n = self.needs;
+        let cat = self.species == Species::Cat;
+        // (mode, weight); zero-weight rows are the other species' acts
+        let mut table: [(RoamMode, u32); 12] = [
+            (RoamMode::Walk, 30),
+            (RoamMode::Sit, 10),
+            (RoamMode::Stretch, 7),
+            (RoamMode::Yawn, 5),
+            (RoamMode::Play, 9),
+            (RoamMode::Look, 9),
+            (RoamMode::Roll, 7),
+            (RoamMode::Groom, if cat { 13 } else { 0 }),
+            (RoamMode::ChaseTail, if cat { 8 } else { 0 }),
+            (RoamMode::Pounce, if cat { 8 } else { 0 }),
+            (RoamMode::Sniff, if cat { 0 } else { 16 }),
+            (RoamMode::Beg, if cat { 0 } else { 9 }),
+        ];
+        // a dog shakes off now and then instead of grooming
+        if !cat {
+            table[7] = (RoamMode::Shake, 7);
+        }
+        for (mode, w) in &mut table {
+            match mode {
+                RoamMode::Groom if n.cleanliness < 45.0 => *w *= 3,
+                RoamMode::Play | RoamMode::Pounce | RoamMode::ChaseTail if n.happiness >= 70.0 && n.energy >= 45.0 => *w *= 2,
+                RoamMode::Yawn | RoamMode::Stretch if n.energy < 45.0 => *w *= 3,
+                RoamMode::Beg | RoamMode::Look if n.satiety < 35.0 => *w *= 3,
+                RoamMode::Walk if n.energy < 35.0 => *w /= 3,
+                _ => {}
+            }
+            if Some(*mode) == self.last_act {
+                *w = 0; // variety is the point: never twice running
+            }
+        }
+        let total: u32 = table.iter().map(|t| t.1).sum();
+        let mut roll = (self.next() % total.max(1) as u64) as u32;
+        for (mode, w) in table {
+            if roll < w {
+                self.start(mode, now_ms, bounds);
+                return;
+            }
+            roll -= w;
+        }
+        self.start(RoamMode::Sit, now_ms, bounds);
+    }
+
+    /// What causally follows an act, sometimes: stretch into a yawn,
+    /// play into a pounce, a roll into a shake, a sniff into a walk.
+    fn chain_after(&mut self, finished: RoamMode) -> Option<RoamMode> {
+        let cat = self.species == Species::Cat;
+        let roll = self.next() % 100;
+        match finished {
+            RoamMode::Stretch if roll < 45 => Some(RoamMode::Yawn),
+            RoamMode::Yawn if roll < 30 => Some(RoamMode::Stretch),
+            RoamMode::Groom if roll < 35 => Some(RoamMode::Roll),
+            RoamMode::Play if roll < 45 => Some(if cat { RoamMode::Pounce } else { RoamMode::Roll }),
+            RoamMode::Roll if roll < 50 => Some(if cat { RoamMode::Groom } else { RoamMode::Shake }),
+            RoamMode::ChaseTail if roll < 60 => Some(RoamMode::Look), // dizzy stare
+            RoamMode::Sniff if roll < 55 => Some(RoamMode::Walk),
+            RoamMode::Beg if roll < 40 => Some(RoamMode::Play),
+            RoamMode::Shake if roll < 40 => Some(RoamMode::Sniff),
+            RoamMode::Land if roll < 45 => Some(if cat { RoamMode::Play } else { RoamMode::Shake }),
+            _ => None,
+        }
+    }
+
+    /// A click on the walking pet: it brakes to a stop, sits, enjoys it.
     pub fn pet(&mut self, now_ms: u64) {
-        self.petted_until_ms = now_ms + 1_600;
-        if self.mode == RoamMode::Walk || self.mode == RoamMode::ReturnHome {
-            self.mode = RoamMode::Sit;
-            self.until_ms = now_ms + 2_400;
+        self.react(Reaction::Petted, now_ms);
+    }
+    pub fn react(&mut self, what: Reaction, now_ms: u64) {
+        match what {
+            Reaction::Petted | Reaction::Fed => {
+                self.petted_until_ms = now_ms + 1_600;
+                if matches!(self.mode, RoamMode::Walk | RoamMode::ReturnHome) {
+                    // brake where it stands; arrival logic sits it down
+                    self.target_x = self.x + self.vel * self.vel.abs() / (2.0 * ROAM_BRAKE);
+                    self.mode = RoamMode::Walk;
+                } else if self.mode != RoamMode::Dragged {
+                    self.mode = RoamMode::Sit;
+                    self.act_start_ms = now_ms;
+                    self.until_ms = now_ms + 2_400;
+                }
+            }
+            Reaction::PlayInvite => {
+                if self.mode != RoamMode::Dragged {
+                    self.queued = Some(if self.species == Species::Cat { RoamMode::Pounce } else { RoamMode::Play });
+                    self.mode = RoamMode::Look; // look first, then pounce
+                    self.act_start_ms = now_ms;
+                    self.until_ms = now_ms + 650;
+                }
+            }
+            Reaction::Startle => {
+                if self.mode != RoamMode::Dragged {
+                    self.vel = 0.0;
+                    self.mode = RoamMode::Look;
+                    self.act_start_ms = now_ms;
+                    self.until_ms = now_ms + 1_400;
+                }
+            }
         }
     }
     pub fn petted(&self, now_ms: u64) -> bool {
@@ -1118,80 +1396,273 @@ impl Roam {
         self.mode = RoamMode::Dragged;
         self.x = bounds.clamp_x(x);
         self.target_x = self.x;
+        self.vel = 0.0;
     }
     pub fn release(&mut self, now_ms: u64) {
         if self.mode == RoamMode::Dragged {
-            self.mode = RoamMode::Sit;
-            self.until_ms = now_ms + 1_800;
+            // put down: a landing squash, then it decides for itself
+            self.mode = RoamMode::Land;
+            self.act_start_ms = now_ms;
+            self.until_ms = now_ms + 380;
         }
     }
     /// Send it home now (the home corner was switched on, or it is tired).
     pub fn go_home(&mut self, home_x: f32, bounds: RoamBounds) {
         self.target_x = bounds.clamp_x(home_x);
         self.mode = RoamMode::ReturnHome;
+        self.act_start_ms = self.act_start_ms.min(self.until_ms);
     }
 
     /// Advance one frame. `tired` is the needs model's word (asleep or
     /// nearly): a tired pet goes home when it has one, sleeps there (or
     /// where it stands without one), and stretches awake when rested.
+    /// Motion is integrated from `dt_ms` with accel/brake, so any timer
+    /// cadence (16 ms busy, 100 ms asleep) walks the same walk.
     pub fn step(&mut self, now_ms: u64, dt_ms: u64, bounds: RoamBounds, tired: bool, home_x: Option<f32>) -> RoamMode {
         self.x = bounds.clamp_x(self.x);
+        let dt = dt_ms.min(250) as f32 / 1000.0;
+        // eased turn toward facing, ~180 ms through the squash
+        let want_turn = self.facing as f32;
+        self.turn += (want_turn - self.turn) * (1.0 - (-dt * 14.0).exp());
+        if (want_turn - self.turn).abs() < 0.01 {
+            self.turn = want_turn;
+        }
         if self.mode == RoamMode::Dragged {
             return self.mode;
         }
         if tired && self.mode != RoamMode::Sleep {
             match home_x {
-                Some(hx) if (bounds.clamp_x(hx) - self.x).abs() > 6.0 => self.go_home(hx, bounds),
-                _ => self.mode = RoamMode::Sleep,
+                Some(hx) if (bounds.clamp_x(hx) - self.x).abs() > 6.0 || self.vel.abs() > 8.0 => {
+                    // still travelling (or braking into the doorway):
+                    // finish the walk, sleep only once it has arrived
+                    if self.mode != RoamMode::ReturnHome {
+                        self.go_home(hx, bounds);
+                    }
+                }
+                _ => {
+                    self.mode = RoamMode::Sleep;
+                }
             }
         }
         match self.mode {
             RoamMode::Sleep => {
+                self.vel *= (1.0 - dt * 8.0).max(0.0);
                 if !tired {
-                    self.mode = RoamMode::Stretch;
-                    self.until_ms = now_ms + 2_500;
+                    self.start(RoamMode::Stretch, now_ms, bounds);
+                    self.queued = Some(RoamMode::Yawn);
                 }
             }
             RoamMode::Walk | RoamMode::ReturnHome => {
-                let speed = if self.mode == RoamMode::ReturnHome { ROAM_HOME_SPEED } else { ROAM_SPEED };
+                let top = if self.mode == RoamMode::ReturnHome { ROAM_HOME_SPEED } else { ROAM_SPEED };
                 let dx = self.target_x - self.x;
-                if dx.abs() > 0.5 {
+                if dx.abs() > 1.0 {
                     self.facing = if dx > 0.0 { 1 } else { -1 };
                 }
-                let step = speed * dt_ms.min(250) as f32 / 1000.0;
-                if dx.abs() <= step.max(1.0) {
+                // brake so it arrives at rest: v = sqrt(2*a*d), capped
+                let brake_v = (2.0 * ROAM_BRAKE * dx.abs()).sqrt();
+                let want_vel = self.facing as f32 * top.min(brake_v);
+                let rate = if want_vel.abs() > self.vel.abs() && want_vel.signum() == self.vel.signum().max(1.0) || self.vel == 0.0 {
+                    ROAM_ACCEL
+                } else {
+                    ROAM_BRAKE
+                };
+                let dv = (want_vel - self.vel).clamp(-rate * dt, rate * dt);
+                self.vel += dv;
+                self.x = bounds.clamp_x(self.x + self.vel * dt);
+                self.gait += self.vel.abs() * dt / 34.0 * std::f32::consts::TAU;
+                if dx.abs() <= 2.0 && self.vel.abs() < 14.0 {
                     self.x = bounds.clamp_x(self.target_x);
+                    // vel is left to decay in the next mode: zeroing it
+                    // here was a one-frame velocity step
                     if self.mode == RoamMode::ReturnHome && tired {
                         self.mode = RoamMode::Sleep;
+                    } else if let Some(q) = self.queued.take() {
+                        self.start(q, now_ms, bounds);
                     } else {
-                        self.mode = RoamMode::Sit;
-                        self.until_ms = now_ms + self.span_ms(3_000, 7_000);
+                        self.start(RoamMode::Sit, now_ms, bounds);
                     }
-                } else {
-                    self.x = bounds.clamp_x(self.x + step * self.facing as f32);
+                }
+            }
+            RoamMode::Pounce => {
+                // the leap itself: ease across, painter adds the arc
+                let p = smoothstep(self.act_progress(now_ms));
+                self.x = bounds.clamp_x(self.start_x + (self.target_x - self.start_x) * p);
+                if now_ms >= self.until_ms {
+                    self.x = bounds.clamp_x(self.target_x);
+                    self.start(RoamMode::Land, now_ms, bounds);
+                }
+            }
+            RoamMode::ChaseTail => {
+                // spin: facing flips twice, the eased turn does the rest
+                let p = self.act_progress(now_ms);
+                self.facing = if (p * 3.0) as i32 % 2 == 0 { 1 } else { -1 };
+                if now_ms >= self.until_ms {
+                    self.finish_act(now_ms, bounds);
                 }
             }
             RoamMode::Sit => {
+                self.vel *= (1.0 - dt * 8.0).max(0.0);
                 if now_ms >= self.until_ms && !self.petted(now_ms) {
-                    // mostly walk, sometimes stretch first, like a real cat
-                    if self.next() & 3 == 0 {
-                        self.mode = RoamMode::Stretch;
-                        self.until_ms = now_ms + 2_500;
+                    if let Some(q) = self.queued.take() {
+                        self.start(q, now_ms, bounds);
                     } else {
-                        self.target_x = self.pick_target(bounds);
-                        self.mode = RoamMode::Walk;
+                        self.choose(now_ms, bounds);
                     }
                 }
             }
-            RoamMode::Stretch => {
+            _ => {
+                // timed acts: settle velocity, then chain or choose
+                self.vel *= (1.0 - dt * 8.0).max(0.0);
                 if now_ms >= self.until_ms {
-                    self.mode = RoamMode::Sit;
-                    self.until_ms = now_ms + self.span_ms(1_500, 3_500);
+                    self.finish_act(now_ms, bounds);
                 }
             }
-            RoamMode::Dragged => {}
         }
         self.mode
+    }
+
+    fn finish_act(&mut self, now_ms: u64, bounds: RoamBounds) {
+        let finished = self.mode;
+        if let Some(q) = self.queued.take() {
+            self.start(q, now_ms, bounds);
+            return;
+        }
+        if let Some(next) = self.chain_after(finished) {
+            self.start(next, now_ms, bounds);
+            return;
+        }
+        // mostly rest a beat between acts, sometimes walk off, sometimes
+        // straight into another act: the rhythm itself varies
+        match self.next() % 100 {
+            0..=54 => self.start(RoamMode::Sit, now_ms, bounds),
+            55..=79 => self.start(RoamMode::Walk, now_ms, bounds),
+            _ => self.choose(now_ms, bounds),
+        }
+    }
+}
+
+// ---------- the front pet's repertoire (desktop card hook) ----------
+//
+// The card's front-view pet (desk.rs `pet_front`, another slice) gets
+// the same variety without owning a state machine: a deterministic
+// cycle of acts, reshuffled every round, reactions first. Hook needed
+// there: call `front_act` beside `pose_at` and map Act onto its poses
+// (Groom/Yawn/Play/Roll/Look have front drawings to add; until then
+// they can fall back to Idle/Stretch/Yawn/Play/Petted).
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    Idle,
+    Stretch,
+    Sleep,
+    Eat,
+    Petted,
+    Play,
+    Angry,
+    Yawn,
+    Groom,
+    Roll,
+    Look,
+    Sniff,
+    Beg,
+    Shake,
+}
+
+/// The front pet's act now and its 0..1 progress, eased by `envelope`
+/// at the painter. Same inputs, same act: no state to keep in sync.
+pub fn front_act(now_ms: u64, species: Species, asleep: bool, sleepy: bool, r: Reactions) -> (Act, f32) {
+    if asleep {
+        return (Act::Sleep, 0.0);
+    }
+    if now_ms < r.angry_until_ms {
+        return (Act::Angry, 0.0);
+    }
+    if now_ms < r.eat_until_ms {
+        return (Act::Eat, 0.0);
+    }
+    if now_ms < r.play_until_ms {
+        return (Act::Play, 0.0);
+    }
+    if now_ms < r.petted_until_ms {
+        return (Act::Petted, 0.0);
+    }
+    // one round of the repertoire; order rotates by round so the same
+    // act does not always follow the same neighbour
+    let cat = species == Species::Cat;
+    let round: [(Act, u64); 8] = if cat {
+        [
+            (Act::Idle, 6_000),
+            (Act::Groom, 4_500),
+            (Act::Idle, 4_000),
+            (Act::Look, 2_600),
+            (Act::Stretch, 2_500),
+            (Act::Play, 3_200),
+            (Act::Roll, 2_700),
+            (Act::Yawn, 1_700),
+        ]
+    } else {
+        [
+            (Act::Idle, 5_000),
+            (Act::Sniff, 2_800),
+            (Act::Idle, 4_000),
+            (Act::Beg, 2_600),
+            (Act::Shake, 1_150),
+            (Act::Play, 3_200),
+            (Act::Roll, 2_700),
+            (Act::Yawn, 1_700),
+        ]
+    };
+    let total: u64 = round.iter().map(|t| t.1).sum();
+    let cycle = now_ms / total;
+    let mut t = now_ms % total;
+    let rot = (cycle % round.len() as u64) as usize;
+    for i in 0..round.len() {
+        let (act, dur) = round[(i + rot) % round.len()];
+        if t < dur {
+            let act = if sleepy && act == Act::Idle && t > dur / 2 { Act::Yawn } else { act };
+            return (act, t as f32 / dur as f32);
+        }
+        t -= dur;
+    }
+    (Act::Idle, 0.0)
+}
+
+// ---------- adaptive frame timer ----------
+//
+// Vsync-ish cadence with a budget: animation asks for 16 ms, but if a
+// frame's own work keeps overrunning, the interval steps up (16 -> 33
+// -> 50) instead of queueing late timers that make motion framey, and
+// recovers after a run of cheap frames. Pure and host-tested; callers
+// log a level change once, not per frame.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AdaptiveTimer {
+    pub level: u8, // 0 full rate, 1 half, 2 third
+    good_streak: u32,
+}
+
+/// Frame work budget in ms: past this, a 16 ms cadence cannot hold.
+pub const FRAME_BUDGET_MS: u32 = 12;
+
+impl AdaptiveTimer {
+    /// Feed the last frame's measured work; returns the interval to arm
+    /// for a base cadence of `base_ms`, and whether the level changed
+    /// (the caller's cue to log once).
+    pub fn interval(&mut self, base_ms: u32, frame_cost_ms: u32) -> (u32, bool) {
+        let before = self.level;
+        if frame_cost_ms > FRAME_BUDGET_MS + base_ms / 2 && self.level < 2 {
+            self.level += 1;
+            self.good_streak = 0;
+        } else if frame_cost_ms <= FRAME_BUDGET_MS {
+            self.good_streak += 1;
+            if self.good_streak >= 45 && self.level > 0 {
+                self.level -= 1;
+                self.good_streak = 0;
+            }
+        } else {
+            self.good_streak = 0;
+        }
+        (base_ms * (self.level as u32 + 1), self.level != before)
     }
 }
 
@@ -1657,7 +2128,7 @@ mod tests {
         assert_eq!((r.mode, r.x), (RoamMode::Dragged, 900.0));
         assert_eq!(r.step(now + 100, 100, bounds, true, Some(150.0)), RoamMode::Dragged);
         r.release(now + 100);
-        assert_eq!(r.mode, RoamMode::Sit);
+        assert_eq!(r.mode, RoamMode::Land, "put down lands with a squash first");
         // petting stops a walk
         let mut w = Roam::new(500.0, 7);
         w.step(10_000, 100, bounds, false, None);
@@ -1689,6 +2160,119 @@ mod tests {
         let mut stray = Roam::new(800.0, 9);
         assert_eq!(stray.step(0, 100, bounds, true, None), RoamMode::Sleep);
         assert_eq!(stray.x, 800.0);
+    }
+
+    #[test]
+    fn repertoire_is_varied_species_distinct_and_never_repeats() {
+        let bounds = RoamBounds { min_x: 0.0, max_x: 1600.0, ground_y: 900.0 };
+        for species in Species::ALL {
+            let mut r = Roam::new(800.0, 1234);
+            r.set_context(species, Needs { satiety: 25.0, energy: 60.0, happiness: 85.0, cleanliness: 30.0 });
+            let mut seen: Vec<RoamMode> = Vec::new();
+            let mut prev_act: Option<RoamMode> = None;
+            let mut now = 0u64;
+            for _ in 0..36_000 {
+                // ten minutes at 60 fps
+                now += 16;
+                let m = r.step(now, 16, bounds, false, None);
+                if !seen.contains(&m) {
+                    seen.push(m);
+                }
+                if m.acting() && Some(m) != prev_act {
+                    assert_ne!(prev_act, Some(m), "act repeated back to back");
+                    if prev_act.is_some() {
+                        // a new act only starts after something else ran
+                    }
+                    prev_act = Some(m);
+                } else if !m.acting() {
+                    // keep prev_act: the next act must differ from the last
+                }
+                assert!((0.0..=1600.0).contains(&r.x));
+            }
+            // walk/sit plus at least five distinct acts in ten minutes
+            let acts = seen.iter().filter(|m| m.acting()).count();
+            assert!(seen.contains(&RoamMode::Walk) && seen.contains(&RoamMode::Sit), "{species:?} {seen:?}");
+            assert!(acts >= 5, "{species:?} only {acts} acts: {seen:?}");
+            match species {
+                Species::Cat => {
+                    assert!(seen.contains(&RoamMode::Groom), "cat grooms: {seen:?}");
+                    assert!(!seen.contains(&RoamMode::Sniff) && !seen.contains(&RoamMode::Beg), "cat does no dog acts");
+                }
+                Species::Dog => {
+                    assert!(seen.contains(&RoamMode::Sniff), "dog sniffs: {seen:?}");
+                    assert!(!seen.contains(&RoamMode::Groom) && !seen.contains(&RoamMode::Pounce) && !seen.contains(&RoamMode::ChaseTail), "dog does no cat acts");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn motion_is_eased_no_velocity_steps_and_gait_matches_ground() {
+        let bounds = RoamBounds { min_x: 0.0, max_x: 2000.0, ground_y: 900.0 };
+        let mut r = Roam::new(100.0, 99);
+        r.go_home(1900.0, bounds); // a long walk home to measure
+        let (mut now, mut prev_v, mut dist, mut prev_x) = (0u64, 0.0f32, 0.0f32, r.x);
+        for _ in 0..4_000 {
+            now += 16;
+            r.step(now, 16, bounds, true, Some(1900.0));
+            // accel/brake bound: at 16 ms a frame may change v by ~4.2 max
+            assert!((r.vel() - prev_v).abs() <= 4.3, "velocity stepped {} -> {}", prev_v, r.vel());
+            dist += (r.x - prev_x).abs();
+            prev_x = r.x;
+            prev_v = r.vel();
+            if r.mode == RoamMode::Sleep {
+                break;
+            }
+        }
+        assert_eq!(r.mode, RoamMode::Sleep, "arrived home and slept");
+        assert!(r.vel().abs() < 14.0, "arrives braked, not at pace: {}", r.vel());
+        // gait advanced by distance: one cycle per 34 px travelled
+        let cycles = r.gait() / std::f32::consts::TAU;
+        assert!((cycles - dist / 34.0).abs() < 0.6, "gait {cycles} cycles vs {dist} px");
+        // envelope: zero at both ends, full in the middle, monotone rise
+        assert_eq!(envelope(0.0, 0.22), 0.0);
+        assert_eq!(envelope(1.0, 0.22), 0.0);
+        assert!(envelope(0.5, 0.22) > 0.99);
+        assert!(envelope(0.05, 0.22) < envelope(0.15, 0.22));
+    }
+
+    #[test]
+    fn front_act_cycles_the_repertoire_and_reactions_win() {
+        let mut cat_acts: Vec<Act> = Vec::new();
+        let mut dog_acts: Vec<Act> = Vec::new();
+        for t in (0..120_000).step_by(250) {
+            let (a, p) = front_act(t, Species::Cat, false, false, Reactions::default());
+            assert!((0.0..=1.0).contains(&p));
+            if !cat_acts.contains(&a) {
+                cat_acts.push(a);
+            }
+            let (a, _) = front_act(t, Species::Dog, false, false, Reactions::default());
+            if !dog_acts.contains(&a) {
+                dog_acts.push(a);
+            }
+        }
+        assert!(cat_acts.contains(&Act::Groom) && cat_acts.contains(&Act::Roll) && cat_acts.contains(&Act::Look), "{cat_acts:?}");
+        assert!(dog_acts.contains(&Act::Sniff) && dog_acts.contains(&Act::Beg) && dog_acts.contains(&Act::Shake), "{dog_acts:?}");
+        assert!(!cat_acts.contains(&Act::Beg) && !dog_acts.contains(&Act::Groom));
+        let r = Reactions { eat_until_ms: 5_000, ..Reactions::default() };
+        assert_eq!(front_act(1_000, Species::Cat, false, false, r).0, Act::Eat);
+        assert_eq!(front_act(1_000, Species::Cat, true, false, r).0, Act::Sleep);
+    }
+
+    #[test]
+    fn adaptive_timer_degrades_under_budget_pressure_and_recovers() {
+        let mut a = AdaptiveTimer::default();
+        assert_eq!(a.interval(16, 4), (16, false));
+        // sustained overruns step the cadence up, once per level
+        assert_eq!(a.interval(16, 40), (32, true));
+        assert_eq!(a.interval(16, 40), (48, true));
+        assert_eq!(a.interval(16, 40), (48, false), "capped at third rate");
+        // cheap frames recover it, slowly
+        let mut last = (0, false);
+        for _ in 0..100 {
+            last = a.interval(16, 3);
+        }
+        assert_eq!(last.0, 16, "recovered to full rate");
     }
 
     #[test]

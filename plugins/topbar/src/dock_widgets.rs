@@ -279,10 +279,16 @@ pub(crate) unsafe fn paint_dock_widgets(hwnd: HWND, primary: bool, dc: HDC, r: R
 pub(crate) unsafe fn paint_dock_widgets_vert(hwnd: HWND, dc: HDC, r: RECT, now: u64) {
     let c = cfg();
     let count = c.countdown().is_some() as usize + c.habit_name().is_some() as usize;
-    let rects = if c.display.shows_on(true) {
-        dw::vertical_pill_rects((r.left, r.top, r.right, r.bottom), count, sc(c.pill_size.vertical_height()), sc(6))
-    } else {
-        Vec::new()
+    // step the pill height down (preferred size first, then smaller)
+    // before hiding: a short free length shrinks the pills instead of
+    // dropping them and their click rects without a trace
+    let candidates: Vec<i32> = dw::PillSize::ALL.iter().rev()
+        .filter(|s| s.vertical_height() <= c.pill_size.vertical_height())
+        .map(|s| sc(s.vertical_height())).collect();
+    let fitted = dw::fitted_vertical_pill_height(r.bottom - r.top, count, sc(6), &candidates);
+    let rects = match (c.display.shows_on(true), fitted) {
+        (true, Some(pill_h)) => dw::vertical_pill_rects((r.left, r.top, r.right, r.bottom), count, pill_h, sc(6)),
+        _ => Vec::new(),
     };
     if rects.is_empty() {
         RECTS.with_borrow_mut(|v| v.retain(|(h, _)| *h != hwnd as isize));

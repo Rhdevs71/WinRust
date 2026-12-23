@@ -115,6 +115,15 @@ impl Habit {
     pub fn due(&self, today: i64, hour: u32) -> bool {
         !self.checked_today(today) && hour >= 12
     }
+    /// Check-ins in the last `days` days including today, and the best
+    /// streak inside that window (for the popup's history line).
+    pub fn history(&self, today: i64, days: i64) -> (u32, u32) {
+        let mut count = 0; let mut best = 0; let mut run = 0;
+        for d in (today - days + 1)..=today {
+            if self.done.contains(&d) { count += 1; run += 1; best = best.max(run); } else { run = 0; }
+        }
+        (count, best)
+    }
     pub fn toggle(&mut self, today: i64) {
         if !self.done.remove(&today) {
             self.done.insert(today);
@@ -149,6 +158,25 @@ impl GlowStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillSize { Small, Medium, Large }
+impl PillSize {
+    pub const ALL: [PillSize; 3] = [PillSize::Small, PillSize::Medium, PillSize::Large];
+    pub fn as_str(self) -> &'static str { match self { PillSize::Small => "s", PillSize::Medium => "m", PillSize::Large => "l" } }
+    pub fn parse(s: &str) -> PillSize { match s.trim() { "s" => PillSize::Small, "l" => PillSize::Large, _ => PillSize::Medium } }
+    /// Logical pill width; Medium is the original 118.
+    pub fn width(self) -> i32 { match self { PillSize::Small => 96, PillSize::Medium => 118, PillSize::Large => 148 } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayMode { All, Primary, Others }
+impl DisplayMode {
+    pub const ALL: [DisplayMode; 3] = [DisplayMode::All, DisplayMode::Primary, DisplayMode::Others];
+    pub fn as_str(self) -> &'static str { match self { DisplayMode::All => "all", DisplayMode::Primary => "primary", DisplayMode::Others => "others" } }
+    pub fn parse(s: &str) -> DisplayMode { match s.trim() { "primary" => DisplayMode::Primary, "others" => DisplayMode::Others, _ => DisplayMode::All } }
+    pub fn shows_on(self, primary: bool) -> bool { match self { DisplayMode::All => true, DisplayMode::Primary => primary, DisplayMode::Others => !primary } }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockWidgets {
     pub countdown_on: bool,
@@ -160,6 +188,8 @@ pub struct DockWidgets {
     pub glow_on: bool,
     pub glow_style: GlowStyle,
     pub glow_intensity: u8, // percent 0..=100
+    pub pill_size: PillSize,
+    pub display: DisplayMode,
 }
 
 impl Default for DockWidgets {
@@ -174,6 +204,8 @@ impl Default for DockWidgets {
             glow_on: false,
             glow_style: GlowStyle::Halo,
             glow_intensity: 55,
+            pill_size: PillSize::Medium,
+            display: DisplayMode::All,
         }
     }
 }
@@ -204,6 +236,8 @@ impl DockWidgets {
                 "dock-glow" => c.glow_on = v == "1",
                 "dock-glow-style" => c.glow_style = GlowStyle::parse(v),
                 "dock-glow-intensity" => c.glow_intensity = v.parse::<u8>().unwrap_or(55).min(100),
+                "dock-pill-size" => c.pill_size = PillSize::parse(v),
+                "dock-display" => c.display = DisplayMode::parse(v),
                 _ => {}
             }
         }
@@ -230,6 +264,8 @@ impl DockWidgets {
             ("dock-glow", if self.glow_on { "1".into() } else { "0".into() }),
             ("dock-glow-style", self.glow_style.as_str().into()),
             ("dock-glow-intensity", self.glow_intensity.min(100).to_string()),
+            ("dock-pill-size", self.pill_size.as_str().into()),
+            ("dock-display", self.display.as_str().into()),
         ]
     }
 
@@ -321,18 +357,24 @@ mod tests {
         assert_eq!(h.streak(15), 2);
         h.toggle(15);
         assert!(!h.checked_today(15));
+        assert_eq!(h.history(14, 7), (4, 3));
+        assert_eq!(h.history(14, 1), (1, 1));
     }
 
     #[test]
     fn config_round_trip_defaults_off() {
         let d = DockWidgets::default();
         assert!(!d.any_on());
-        let text = "dock-countdown=1\ndock-countdowns=Trip|2027-01-10|2026-12-23;Exam|2027-02-01|2026-12-23\ndock-countdown-sel=1\ndock-habit=1\ndock-habits=Read;Run\ndock-habit-sel=1\ndock-glow=1\ndock-glow-style=edge\ndock-glow-intensity=80\n";
+        let text = "dock-countdown=1\ndock-countdowns=Trip|2027-01-10|2026-12-23;Exam|2027-02-01|2026-12-23\ndock-countdown-sel=1\ndock-habit=1\ndock-habits=Read;Run\ndock-habit-sel=1\ndock-glow=1\ndock-glow-style=edge\ndock-glow-intensity=80\ndock-pill-size=l\ndock-display=others\n";
         let c = DockWidgets::from_personal_text(text);
         assert_eq!(c.countdown().map(|x| x.label.as_str()), Some("Exam"));
         assert_eq!(c.habit_name(), Some("Run"));
         assert_eq!(c.glow_style, GlowStyle::Edge);
         assert_eq!(c.glow_intensity, 80);
+        assert_eq!(c.pill_size, PillSize::Large);
+        assert_eq!(c.pill_size.width(), 148);
+        assert!(c.display.shows_on(false) && !c.display.shows_on(true));
+        assert_eq!(DockWidgets::default().pill_size.width(), 118);
         let pairs = c.to_pairs();
         let again = DockWidgets::from_personal_text(&pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"));
         assert_eq!(again, c);

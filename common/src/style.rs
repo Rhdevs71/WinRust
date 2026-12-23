@@ -10,6 +10,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, H
 mod windows_looks;
 pub use windows_looks::{WindowsLooks, following_windows, refresh_windows_look, set_windows_looks, windows_looks};
 
+pub mod glass;
+pub use glass::{GlassMaterial, GlassSurface, GlassTokens, alpha_for_opacity, glass_surface, glass_tokens};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Style {
     Normal,
@@ -269,6 +272,7 @@ pub fn reload() {
         c.invalidate();
     }
     GLASS_AT.store(0, Relaxed);
+    glass::invalidate();
     crate::theme_file::reload_active();
     DOCK_APPS_AT.store(0, Relaxed);
     COLORS_AT.store(0, Relaxed);

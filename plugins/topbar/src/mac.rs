@@ -973,7 +973,8 @@ pub(crate) unsafe fn wash(dc: HDC, r: RECT, a: f32, rad: i32) {
 
 /// A field on the glass (the search pill): lighter than the glass around it.
 pub(crate) unsafe fn field(dc: HDC, r: RECT, lit: f32, rad: i32) {
-    let a = if style().light() { 0.5 + 0.3 * lit } else { 0.09 + 0.08 * lit };
+    // the lit step is the shared glass highlight amount (0.08 by default)
+    let a = if style().light() { 0.5 + 0.3 * lit } else { 0.09 + i18n::style::glass_tokens().highlight_mix * lit };
     fill_round(dc, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, rad as f32, rgb(255, 255, 255), a);
 }
 
@@ -1047,7 +1048,7 @@ pub(crate) unsafe fn magnifier_pub(dc: HDC, cx: i32, cy: i32, s: i32, c: u32) {
 unsafe fn divider(dc: HDC, x: i32, top: i32, bottom: i32) {
     let h = bottom - top;
     let air = (h as f32 * 0.28).min(sc(13) as f32); // a small dock keeps a line worth the name
-    fill_round(dc, x as f32, top as f32 + air, sc(1).max(1) as f32, h as f32 - 2.0 * air, 0.0, pal().text, 0.2);
+    fill_round(dc, x as f32, top as f32 + air, sc(i18n::style::glass_tokens().border_width as i32).max(1) as f32, h as f32 - 2.0 * air, 0.0, pal().text, 0.2);
 }
 
 /// The product name of an exe ("Google Chrome"), else its file name; cached.
@@ -1125,7 +1126,7 @@ pub(crate) unsafe fn real_name(exe: &str, w: HWND, pin_id: &str) -> String {
     match found {
         Some(n) => n,
         None if low.is_empty() || is_host(exe) => String::new(),
-        None if low.ends_with("\\explorer.exe") => t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器").into(),
+        None if low.ends_with("\\explorer.exe") => t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器", cs: "Průzkumník souborů", es: "Explorador de archivos", de: "Explorer", fr: "Explorateur de fichiers", tr: "Dosya Gezgini", tw: "檔案總管", ko: "파일 탐색기").into(),
         None => app_name(exe),
     }
 }
@@ -1147,7 +1148,7 @@ unsafe fn button_app(i: usize) -> Option<(String, HWND, String, String)> {
 /// The name label of dock button `i`: the app's name (not a window title, as on a Mac).
 pub(crate) unsafe fn label(i: i32) -> String {
     if i == 0 {
-        return t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始").into();
+        return t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始", cs: "Start", es: "Inicio", de: "Start", fr: "Démarrer", tr: "Başlat", tw: "開始", ko: "시작").into();
     }
     let Some((exe, w, pin_id, stem)) = button_app(i as usize) else { return String::new() };
     let name = real_name(&exe, w, &pin_id);
@@ -1192,10 +1193,12 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         RECT { left: x + m, top: oy + sc(3), right: x + w - m, bottom: oy + h - sc(3) }
     };
     let lit = |k: i32, on: bool| hv(k, on) * 0.1 + press_t(k) * 0.07;
+    // a hovered tile's corner: the shared glass radius plus one (sc(9) by default)
+    let tile_rad = sc(i18n::style::glass_tokens().radius as i32 + 1);
 
     // Start
     let start_w = l.btn_width(0);
-    wash(dc, tile(l.start_x, start_w), lit(0, hot == 0 || fly::is_open(fly::Kind::Start)), sc(9));
+    wash(dc, tile(l.start_x, start_w), lit(0, hot == 0 || fly::is_open(fly::Kind::Start)), tile_rad);
     // the lead marks swell with the same wave as the apps (mag_scale_at)
     let start_s = (rest * 0.68 * mag_scale_at(l.start_x + start_w / 2, 1.45)).round();
     start_mark(dc, l.start_x as f32 + start_w as f32 / 2.0, (oy + h / 2 + (rest * 0.68) as i32 / 2) as f32 - start_s / 2.0, start_s, ink, 0.9 - 0.3 * press_t(0));
@@ -1203,14 +1206,14 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     // search: a pill, or just the magnifier
     let (sx, sw, pill) = search();
     if sw > 0 && !pill {
-        wash(dc, tile(sx - sc(2), sw + sc(4)), lit(SEARCH, hot == SEARCH), sc(9));
+        wash(dc, tile(sx - sc(2), sw + sc(4)), lit(SEARCH, hot == SEARCH), tile_rad);
         let s_s = (rest * 0.6 * mag_scale_at(sx + sw / 2, 1.45)).round();
         magnifier(dc, (sx + sw / 2) as f32, (oy + h / 2 + (rest * 0.6) as i32 / 2) as f32 - s_s / 2.0, s_s, ink, 0.9 - 0.3 * press_t(SEARCH));
     }
     // Task View: two windows, one behind the other
     let (tx, tw) = taskview();
     if tw > 0 {
-        wash(dc, tile(tx - sc(2), tw + sc(4)), lit(TASKVIEW, hot == TASKVIEW || IsWindowVisible(SWWND.get()) != 0), sc(9));
+        wash(dc, tile(tx - sc(2), tw + sc(4)), lit(TASKVIEW, hot == TASKVIEW || IsWindowVisible(SWWND.get()) != 0), tile_rad);
         let t_s = (rest * 0.62 * mag_scale_at(tx + tw / 2, 1.45)).round();
         windows_mark(dc, (tx + tw / 2) as f32, (oy + h / 2 + (rest * 0.62) as i32 / 2) as f32 - t_s / 2.0, t_s, ink, 0.9 - 0.3 * press_t(TASKVIEW));
     }
@@ -1219,7 +1222,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
         magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32 * mag_scale_at(r.left + sc(19), 1.3), ink, 0.6);
         SelectObject(dc, f_txt);
-        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
+        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", cs: "Hledat", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
     }
     if n > 1 {
         divider(dc, apps_x0() - divider_room() / 2, oy, oy + h);
@@ -1264,7 +1267,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let room = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - sc(1) as f32).max(app_rest);
             let s = (full.min(room) * (0.7 + 0.3 * appear(key))).round();
             let tile_top = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(3) as f32).max(0.0) as i32;
-            wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
+            wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, if act { 0.13 } else { 0.0 } + lit(k, hot == k), tile_rad);
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
             let ic = match b.pin {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
@@ -1292,7 +1295,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let tints = [rgb(96, 165, 250), rgb(52, 199, 123), rgb(250, 176, 96), rgb(196, 141, 250)];
         for (i, (_, label)) in stacks().iter().enumerate() {
             let x = l.stacks.0 + i as i32 * cell();
-            wash(dc, tile(x, cell()), lit(STACK - i as i32, hot == STACK - i as i32), sc(9));
+            wash(dc, tile(x, cell()), lit(STACK - i as i32, hot == STACK - i as i32), tile_rad);
             let f_s = rest * 0.72 * mag_scale_at(x + cell() / 2, 1.35);
             folder_mark(dc, x as f32 + cell() as f32 / 2.0, (mid - sc(7)) as f32 + (rest * 0.72 - f_s) / 2.0, f_s, tints[i % tints.len()]);
             SelectObject(dc, f_small);

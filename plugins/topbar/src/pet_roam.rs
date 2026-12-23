@@ -761,8 +761,10 @@ unsafe fn draw_home(dc: HDC, c: &PetConfig, w: i32, h: i32, ink: Ink) {
     let u = sc(30);
     // rug and basket
     oval(dc, RECT { left: cx - u * 2 - u / 2, right: cx + u * 2 + u / 2, top: ground - u / 2, bottom: ground + u / 6 }, mix(ink.acc, ink.bg, 0.65));
-    // house body and roof
-    fill(dc, RECT { left: cx - u * 2, right: cx + u * 2, top: ground - u * 3, bottom: ground }, mix(ink.bg, ink.acc, 0.18), sc(14));
+    // house body and roof; its corner is the shared glass radius plus the
+    // house's own extra (the old sc(14) at the default tokens)
+    let house_rad = sc(6 + i18n::style::glass_tokens().radius as i32);
+    fill(dc, RECT { left: cx - u * 2, right: cx + u * 2, top: ground - u * 3, bottom: ground }, mix(ink.bg, ink.acc, 0.18), house_rad);
     poly(dc, &[(cx - u * 2 - u / 3, ground - u * 3), (cx + u * 2 + u / 3, ground - u * 3), (cx, ground - u * 4 - u / 2)], ink.acc);
     // round doorway the pet sleeps in, dark inside with a cushion
     oval(dc, RECT { left: cx - u - u / 4, right: cx + u + u / 4, top: ground - u * 2 - u / 2, bottom: ground }, mix(ink.bg, rgb(0, 0, 0), 0.45));
@@ -963,7 +965,7 @@ pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
             let (bw, bh) = (u + u / 2, u * 2 / 3);
             let (bx, by) = (cx + u, r.top + u / 3);
             arc(dc, bx + bw / 2, by + bh / 2, bw / 2, bh / 2, 0.0, 360.0, ink.dim, (u / 9).max(1));
-            fill(dc, RECT { left: bx + 2, right: bx + bw / 5, top: by + 2, bottom: by + bh - 2 }, rgb(232, 72, 72), 2);
+            fill(dc, RECT { left: bx + 2, right: bx + bw / 5, top: by + 2, bottom: by + bh - 2 }, rgb(232, 72, 72), i18n::style::glass_tokens().border_width as i32 * 2);
         }
         DockMood::Hungry => {
             // a thought of dinner: fish for a cat, bone for a dog

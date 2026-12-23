@@ -329,6 +329,7 @@ pub(super) unsafe fn tick(hwnd: HWND) {
     // only while switched on and destroys it when switched off (macui::sync, desk::sync)
     macui::sync(&cfg);
     desk::sync_if_changed();
+    crate::widgetfree_ui::sync_if_changed();
     crate::pet_roam::sync();
 }
 

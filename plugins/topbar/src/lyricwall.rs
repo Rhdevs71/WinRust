@@ -59,6 +59,26 @@ pub(crate) fn plain_window(total: usize, h: i32, line_px: i32) -> (usize, usize)
     (0, fit) // untimed text has no position: the start of it, honestly
 }
 
+
+/// The one empty-state line for a track without lyrics, shared by the
+/// karaoke card and the island's Music tab so the two never drift apart.
+pub(crate) fn lyrics_empty_text() -> &'static str {
+    t!(
+        "Текста песни нет рядом с файлом (.lrc)",
+        "No lyrics file beside the track (.lrc)",
+        ja: "この曲の歌詞ファイルがありません (.lrc)",
+        pt: "Sem arquivo de letra junto a esta faixa (.lrc)",
+        zh: "此曲旁没有歌词文件 (.lrc)",
+        cs: "Vedle skladby není soubor s textem (.lrc)",
+        es: "No hay archivo de letra junto a esta pista (.lrc)",
+        de: "Keine Textdatei neben diesem Titel (.lrc)",
+        fr: "Aucun fichier de paroles à côté de ce titre (.lrc)",
+        tr: "Bu parçanın yanında söz dosyası yok (.lrc)",
+        tw: "此曲旁沒有歌詞檔案 (.lrc)",
+        ko: "이 곡 옆에 가사 파일이 없습니다 (.lrc)"
+    )
+}
+
 #[cfg(not(test))]
 use super::*;
 #[cfg(not(test))]
@@ -90,6 +110,12 @@ unsafe fn line(dc: HDC, s: &str, r: RECT, c: u32, px: i32, weight: i32) {
 pub(crate) unsafe fn paint_lyrics(dc: HDC, r: RECT, view: &LyricView, title: &str, accent: u32) {
     let p = pal();
     let acc = if accent == 0 { p.accent } else { accent };
+    // the bar's corner and the quiet parts' alpha follow the shared glass
+    // tokens (radius 2 and full alpha at the defaults, so the card is
+    // unchanged until a theme squares the corners or fades the bar)
+    let tokens = winrust_common::style::glass_tokens();
+    let bar_rad = (tokens.radius as f32 * 0.25).min(2.0);
+    let quiet_a = tokens.surface_alpha as f32 / 255.0;
     let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
     let lay = karaoke_layout(w, h);
     let at = |b: (i32, i32, i32, i32)| RECT { left: r.left + b.0, top: r.top + b.1, right: r.left + b.0 + b.2, bottom: r.top + b.1 + b.3 };
@@ -100,21 +126,7 @@ pub(crate) unsafe fn paint_lyrics(dc: HDC, r: RECT, view: &LyricView, title: &st
             if !title.is_empty() {
                 line(dc, title, at(lay.current), p.text, lay.next_px + 4, 600);
             }
-            let msg = t!(
-                "Нет текста песни рядом с файлом",
-                "No lyrics file beside this track",
-                ja: "この曲の歌詞ファイルがありません",
-                pt: "Sem arquivo de letra junto a esta faixa",
-                zh: "此曲旁没有歌词文件",
-                cs: "Vedle skladby není soubor s textem",
-                es: "No hay archivo de letra junto a esta pista",
-                de: "Keine Textdatei neben diesem Titel",
-                fr: "Aucun fichier de paroles à côté de ce titre",
-                tr: "Bu parçanın yanında söz dosyası yok",
-                tw: "此曲旁沒有歌詞檔案",
-                ko: "이 곡 옆에 가사 파일이 없습니다"
-            );
-            line(dc, msg, at(lay.next), p.dim, lay.next_px, 400);
+            line(dc, lyrics_empty_text(), at(lay.next), p.dim, lay.next_px, 400);
         }
         LyricView::Plain(lines) => {
             let (first, count) = plain_window(lines.len(), h - 32, lay.next_px + 8);
@@ -128,7 +140,7 @@ pub(crate) unsafe fn paint_lyrics(dc: HDC, r: RECT, view: &LyricView, title: &st
         LyricView::BeforeFirst { next, .. } => {
             // the intro: the first line waits, dimmed, with an empty bar
             line(dc, next, at(lay.current), p.dim, lay.current_px, 600);
-            mac::fill_round(dc, (r.left + lay.bar.0) as f32, (r.top + lay.bar.1) as f32, lay.bar.2 as f32, lay.bar.3 as f32, 2.0, p.dim, 0.35);
+            mac::fill_round(dc, (r.left + lay.bar.0) as f32, (r.top + lay.bar.1) as f32, lay.bar.2 as f32, lay.bar.3 as f32, bar_rad, p.dim, 0.35 * quiet_a);
         }
         LyricView::Line { current, next, progress, .. } => {
             if current.is_empty() {
@@ -136,7 +148,7 @@ pub(crate) unsafe fn paint_lyrics(dc: HDC, r: RECT, view: &LyricView, title: &st
                 let cy = r.top + lay.current.1 + lay.current.3 / 2;
                 let cx = r.left + w / 2;
                 for i in -1..=1 {
-                    mac::fill_round(dc, (cx + i * 18 - 4) as f32, (cy - 4) as f32, 8.0, 8.0, 4.0, p.dim, 0.7);
+                    mac::fill_round(dc, (cx + i * 18 - 4) as f32, (cy - 4) as f32, 8.0, 8.0, 4.0, p.dim, 0.7 * quiet_a);
                 }
             } else {
                 // the sung part in the accent, the rest in the text colour:
@@ -156,10 +168,10 @@ pub(crate) unsafe fn paint_lyrics(dc: HDC, r: RECT, view: &LyricView, title: &st
                 }
             }
             // the progress bar under it all
-            mac::fill_round(dc, (r.left + lay.bar.0) as f32, (r.top + lay.bar.1) as f32, lay.bar.2 as f32, lay.bar.3 as f32, 2.0, p.dim, 0.35);
+            mac::fill_round(dc, (r.left + lay.bar.0) as f32, (r.top + lay.bar.1) as f32, lay.bar.2 as f32, lay.bar.3 as f32, bar_rad, p.dim, 0.35 * quiet_a);
             let done = sweep_w(lay.bar.2, *progress);
             if done > 0 {
-                mac::fill_round(dc, (r.left + lay.bar.0) as f32, (r.top + lay.bar.1) as f32, done as f32, lay.bar.3 as f32, 2.0, acc, 1.0);
+                mac::fill_round(dc, (r.left + lay.bar.0) as f32, (r.top + lay.bar.1) as f32, done as f32, lay.bar.3 as f32, bar_rad, acc, 1.0);
             }
         }
     }

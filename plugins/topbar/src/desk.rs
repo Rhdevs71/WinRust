@@ -112,14 +112,19 @@ fn on_color(c: u32) -> u32 {
 /// The card surface's corner diameter for its shape: rounded keeps the house
 /// radius (rounder on glass), pill rounds the short side fully, square is
 /// square, round is most of the way to a pill. The card's own choice wins
-/// over the bar style, so this draws through `fill_card`, not `fill`.
+/// over the bar style, so this draws through `fill_card`, not `fill`. The
+/// rounded radius is the shared glass token plus the card's own extra, so a
+/// theme that rounds (or squares) the bar rounds the cards with it; at the
+/// default tokens it is the old 26 (glass) / 18.
 fn shape_rad(st: &DeskState, cr: RECT, glass: bool) -> i32 {
     let short = (cr.right - cr.left).min(cr.bottom - cr.top);
+    let tokens = i18n::style::glass_tokens();
     match st.shape {
         1 => short,
         2 => 0,
         3 => (short * 3 / 4).max(s(36)),
-        _ => s(if glass { 26 } else { 18 }),
+        _ if glass => s(14 + tokens.radius_large as i32),
+        _ => s(10 + tokens.radius as i32),
     }
 }
 
@@ -319,7 +324,7 @@ unsafe fn apply(kind: DeskWidget, st: &DeskState) {
     let alpha = if glass_on() {
         winrust_common::personal::frosted_glass(crate::personal_ui::cfg().frost_intensity_pct, !style().light(), None).alpha
     } else {
-        (st.opacity as u32 * 255 / 100) as u8
+        i18n::style::alpha_for_opacity(st.opacity)
     };
     SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
     if kind == DeskWidget::Note {
@@ -944,7 +949,9 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     } else {
         mix(p.bg, p.hover, 0.55)
     };
-    let surface = if st.accent == 0 { base } else { mix(base, acc, 0.16) };
+    // a chosen accent tints the surface by the shared solid-glass amount
+    let tint = i18n::style::glass_surface(i18n::style::GlassMaterial::Solid, true, p.line, p.text, acc).tint_mix;
+    let surface = if st.accent == 0 { base } else { mix(base, acc, tint) };
     let rad = shape_rad(&st, cr, glass);
     fill_card(dc, cr, surface, rad);
     if glass {
@@ -955,7 +962,7 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     }
     // pill and round cards curve away at the sides: the content steps in
     let pad = if matches!(st.shape, 1 | 3) { s(26) } else { s(14) };
-    fill(dc, RECT { left: cr.left + pad, right: cr.left + pad + s(24), top: cr.top + s(12), bottom: cr.top + s(16) }, acc, s(4));
+    fill(dc, RECT { left: cr.left + pad, right: cr.left + pad + s(24), top: cr.top + s(12), bottom: cr.top + s(16) }, acc, s(i18n::style::glass_tokens().radius as i32 / 2));
     let inner = RECT { left: cr.left + pad, right: cr.right - pad, top: cr.top + s(20), bottom: cr.bottom - if matches!(st.shape, 1 | 3) { s(24) } else { s(10) } };
     let title = match kind {
         DeskWidget::Clock => t!("Часы", "Clock", ja: "時計", pt: "Relógio", zh: "时钟", cs: "Hodiny", es: "Reloj", de: "Uhr", fr: "Horloge", tr: "Saat", tw: "時鐘", ko: "시계"),
@@ -1022,7 +1029,7 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
                     line(dc, &format!("{:.0}°", w.temp), RECT { bottom: body.top + s(52), ..body }, p.text, 40, 600, DT_LEFT);
                     let label = crate::widgetcfg::weather_label(w.code);
                     let sub = if stale {
-                        format!("{label} · {}", t!("данные устарели", "stale"))
+                        format!("{label} · {}", t!("данные устарели", "stale", ja: "古いデータ", pt: "desatualizado", zh: "数据已过期", cs: "zastaralé", es: "desactualizado", de: "veraltet", fr: "périmé", tr: "güncel değil", tw: "資料已過期", ko: "오래된 데이터"))
                     } else {
                         format!("{label} · {}", w.place)
                     };
@@ -1275,9 +1282,9 @@ unsafe fn paint_photo(dc: HDC, body: RECT, kind: DeskWidget) {
     if draw_photo(dc, body, kind).is_none() {
         let c = crate::widgets::cfg();
         let msg = if c.photo_dir.trim().is_empty() {
-            t!("Укажите папку в настройках панели", "Set a folder in the bar settings")
+            t!("Укажите папку в настройках панели", "Set a folder in the bar settings", ja: "バーの設定でフォルダを指定", pt: "Defina uma pasta nas configurações da barra", zh: "在栏设置中指定文件夹", cs: "Nastavte složku v nastavení lišty", es: "Define una carpeta en los ajustes de la barra", de: "Ordner in den Leisten-Einstellungen festlegen", fr: "Définissez un dossier dans les réglages de la barre", tr: "Çubuk ayarlarında klasör belirleyin", tw: "在列設定中指定資料夾", ko: "바 설정에서 폴더를 지정하세요")
         } else {
-            t!("В папке нет фото", "No photos in that folder")
+            t!("В папке нет фото", "No photos in that folder", ja: "そのフォルダに写真がありません", pt: "Sem fotos nessa pasta", zh: "该文件夹中没有照片", cs: "V této složce nejsou fotky", es: "Sin fotos en esa carpeta", de: "Keine Fotos in diesem Ordner", fr: "Aucune photo dans ce dossier", tr: "Bu klasörde fotoğraf yok", tw: "該資料夾中沒有照片", ko: "해당 폴더에 사진이 없음")
         };
         line(dc, msg, RECT { bottom: body.top + s(40), ..body }, pal().dim, 13, 400, DT_LEFT);
     }
@@ -1539,9 +1546,9 @@ unsafe fn paint_polaroid(dc: HDC, body: RECT, t: &SYSTEMTIME, acc: u32) {
             poly(dc, &[(photo.left + (photo.right - photo.left) / 3, photo.bottom), (photo.right - s(30), photo.top + (photo.bottom - photo.top) * 3 / 5), (photo.right, photo.bottom)], mix(rgb(52, 128, 84), p.bg, 0.1));
             let c = crate::widgets::cfg();
             if c.photo_dir.trim().is_empty() {
-                t!("Укажите папку в настройках панели", "Set a folder in the bar settings").to_string()
+                t!("Укажите папку в настройках панели", "Set a folder in the bar settings", ja: "バーの設定でフォルダを指定", pt: "Defina uma pasta nas configurações da barra", zh: "在栏设置中指定文件夹", cs: "Nastavte složku v nastavení lišty", es: "Define una carpeta en los ajustes de la barra", de: "Ordner in den Leisten-Einstellungen festlegen", fr: "Définissez un dossier dans les réglages de la barre", tr: "Çubuk ayarlarında klasör belirleyin", tw: "在列設定中指定資料夾", ko: "바 설정에서 폴더를 지정하세요").to_string()
             } else {
-                t!("В папке нет фото", "No photos in that folder").to_string()
+                t!("В папке нет фото", "No photos in that folder", ja: "そのフォルダに写真がありません", pt: "Sem fotos nessa pasta", zh: "该文件夹中没有照片", cs: "V této složce nejsou fotky", es: "Sin fotos en esa carpeta", de: "Keine Fotos in diesem Ordner", fr: "Aucune photo dans ce dossier", tr: "Bu klasörde fotoğraf yok", tw: "該資料夾中沒有照片", ko: "해당 폴더에 사진이 없음").to_string()
             }
         }
     };
@@ -1854,7 +1861,7 @@ unsafe fn paint_living_weather(dc: HDC, body: RECT, acc: u32) {
             let tx = scene.right + s(8);
             line(dc, &format!("{:.0}°", w.temp), RECT { left: tx, right: body.right, top: body.top + s(14), bottom: body.top + s(66) }, p.text, 42, 600, DT_LEFT);
             let label = crate::widgetcfg::weather_label(w.code);
-            let sub = if stale { format!("{label} · {}", t!("данные устарели", "stale")) } else { format!("{label} · {}", w.place) };
+            let sub = if stale { format!("{label} · {}", t!("данные устарели", "stale", ja: "古いデータ", pt: "desatualizado", zh: "数据已过期", cs: "zastaralé", es: "desactualizado", de: "veraltet", fr: "périmé", tr: "güncel değil", tw: "資料已過期", ko: "오래된 데이터")) } else { format!("{label} · {}", w.place) };
             line(dc, &sub, RECT { left: tx, right: body.right, top: body.top + s(70), bottom: body.top + s(104) }, p.dim, 13, 400, DT_LEFT);
         }
         None => {

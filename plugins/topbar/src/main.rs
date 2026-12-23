@@ -26,6 +26,7 @@ mod widgets; // the mods' widgets on the bar
 mod widgetcfg; // widget choices/order/placement: pure, host-tested
 mod weather; // Open-Meteo over WinHTTP, cached half-hourly
 mod desk; // desktop widget cards behind the icons
+mod widgetfree_ui; // free-form desktop widgets: any kind, anywhere, any tilt (widgetfree::Layout)
 mod lyricwall; // karaoke lyrics card paint
 mod pet_roam; // roaming/dock pet, home corner, desktop weather
 mod decl; // third-party declarative widgets (.wrwidget): text only, off by default
@@ -1065,6 +1066,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh_status();
             note_front();
             desk::sync_if_changed(); // a hand-edited topbar-widgets.txt applies live
+            widgetfree_ui::sync_if_changed(); // free widgets follow the same file; off = no window, no timer
             pet_roam::sync();
             if widgets::poll() {
                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
@@ -1456,6 +1458,7 @@ fn main() {
         personal_ui::init(hwnd); // opt-in personalisation; no personal.txt = nothing written
         island::update(); // the Dynamic Island, when it is switched on
         desk::sync(); // desktop widget cards that are switched on
+        widgetfree_ui::sync(); // free-form widgets that are switched on
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         mac::welcome(); // a first install of Oxid: its welcome page, once
         SetTimer(hwnd, 3, 250, None); // fullscreen watch

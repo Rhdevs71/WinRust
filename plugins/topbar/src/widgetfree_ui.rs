@@ -1511,7 +1511,7 @@ fn word_text_in(hour: u32, minute: u32, lang: i18n::Lang) -> String {
     let (mins, named, past) = word_clock(hour, minute);
     let idx = (named % 12) as usize; // 0 = twelve, 1..=11
     let next = ((named + 1) % 12) as usize;
-    let step = (mins / 5) as usize; // 0..=6, minutes word index
+    let step = ((mins / 5) as usize).min(5); // 30 has its own phrase in every language
     match lang {
         Lang::Ru => {
             // "пять минут одиннадцатого", "без пяти одиннадцать", "половина…"

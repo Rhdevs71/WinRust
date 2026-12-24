@@ -732,9 +732,9 @@ unsafe fn mod_got(h: HWND, file: &str, checked: bool, text: Option<String>) {
         return note(&tf!("Мод {file} изменён после проверки модератором и не будет установлен.", "The mod {file} changed after the moderator checked it and will not be installed.", ja: "MOD {file} はモデレーターの確認後に変更されているため、インストールしません。", pt: "O mod {file} mudou depois da verificação do moderador e não será instalado.", zh: "模组 {file} 在审核后被修改过，不会安装。", es: "El mod {file} cambió después de que el moderador lo revisara y no se instalará.", de: "Der Mod {file} wurde nach der Prüfung durch den Moderator geändert und wird nicht installiert.", fr: "Le mod {file} a été modifié après sa vérification par un modérateur et ne sera pas installé.", tr: "{file} modu, moderatörün incelemesinden sonra değişmiş; yüklenmeyecek.", tw: "模組 {file} 在審核人員檢查後已遭修改，因此不會安裝。"), MB_ICONERROR);
     }
     let mark = if checked {
-        t!("✓ Проверено модератором WinRust", "✓ Checked by a WinRust moderator", ja: "✓ WinRust モデレーターが確認済み", pt: "✓ Verificado por um moderador da WinRust", zh: "✓ 已由 WinRust 审核员审核", es: "✓ Revisado por un moderador de WinRust", de: "✓ Von einem WinRust-Moderator geprüft", fr: "✓ Vérifié par un modérateur WinRust", tr: "✓ WinRust moderatörü tarafından kontrol edildi", tw: "✓ 已由 WinRust 審核人員檢查")
+        t!("Проверено модератором WinRust", "Checked by a WinRust moderator", ja: "WinRust モデレーターが確認済み", pt: "Verificado por um moderador da WinRust", zh: "已由 WinRust 审核员审核", es: "Revisado por un moderador de WinRust", de: "Von einem WinRust-Moderator geprüft", fr: "Vérifié par un modérateur WinRust", tr: "WinRust moderatörü tarafından kontrol edildi", tw: "已由 WinRust 審核人員檢查")
     } else {
-        t!("⚠ Не проверено модератором: ставьте, только если доверяете автору", "⚠ Not checked by a moderator: install only if you trust the author", ja: "⚠ モデレーター未確認: 作者を信頼できる場合のみインストールしてください", pt: "⚠ Não verificado por um moderador: instale só se confiar no autor", zh: "⚠ 未经审核：仅在信任作者时安装", es: "⚠ Sin revisar por un moderador: instálalo solo si confías en el autor", de: "⚠ Nicht von einem Moderator geprüft: Installieren Sie ihn nur, wenn Sie dem Autor vertrauen", fr: "⚠ Non vérifié par un modérateur : installez-le uniquement si vous faites confiance à son auteur", tr: "⚠ Moderatör kontrolünden geçmedi: yalnızca yazara güveniyorsan yükle", tw: "⚠ 未經審核人員檢查：僅在信任作者時安裝")
+        t!("Не проверено модератором: ставьте, только если доверяете автору", "Not checked by a moderator: install only if you trust the author", ja: "モデレーター未確認: 作者を信頼できる場合のみインストールしてください", pt: "Não verificado por um moderador: instale só se confiar no autor", zh: "未经审核：仅在信任作者时安装", es: "Sin revisar por un moderador: instálalo solo si confías en el autor", de: "Nicht von einem Moderator geprüft: Installieren Sie ihn nur, wenn Sie dem Autor vertrauen", fr: "Non vérifié par un modérateur : installez-le uniquement si vous faites confiance à son auteur", tr: "Moderatör kontrolünden geçmedi: yalnızca yazara güveniyorsan yükle", tw: "未經審核人員檢查：僅在信任作者時安裝")
     };
     let body = if file.ends_with(".rhai") {
         let perms = match script::check(&text) {
@@ -1280,14 +1280,14 @@ unsafe fn save_png(bmp: HBITMAP) -> Option<(std::path::PathBuf, u64)> {
 // Mod hotkeys: ids from MOD_KEY0 up, re-registered on every open so an edited mod file takes effect without a restart.
 const MOD_KEY0: i32 = 100;
 
-static LAST_HOTKEY_SIG: std::sync::Mutex<Option<([u32; 3], bool)>> = std::sync::Mutex::new(None);
+static LAST_HOTKEY_SIG: std::sync::Mutex<Option<([u32; 4], bool)>> = std::sync::Mutex::new(None);
 
-fn launcher_hotkey_sig(table: &winrust_common::shortcuts::Table, bar: bool) -> ([u32; 3], bool) {
+fn launcher_hotkey_sig(table: &winrust_common::shortcuts::Table, bar: bool) -> ([u32; 4], bool) {
     use winrust_common::shortcuts::Action;
-    ([table[Action::SearchOpen as usize].pack(), table[Action::SearchRun as usize].pack(), table[Action::SearchWinS as usize].pack()], bar)
+    ([table[Action::SearchOpen as usize].pack(), table[Action::SearchRun as usize].pack(), table[Action::SearchWinS as usize].pack(), table[Action::SearchPointAsk as usize].pack()], bar)
 }
 
-/// (Re)registers the configurable hotkeys (winrust_common::shortcuts): 1 search, 2 Run, 4 search again. Win+key ones are
+/// (Re)registers the configurable hotkeys (winrust_common::shortcuts): 1 search, 2 Run, 4 search again, 5 PointAsk. Win+key ones are
 /// left to topbar's keyboard hook while it runs (it posts the same WM_HOTKEY).
 /// Returns `None` when the relevant shortcuts and topbar state are unchanged (unless `force`), else `Some(search_open_ok)`.
 unsafe fn sync_hotkeys(h: HWND, force: bool) -> Option<bool> {
@@ -1303,7 +1303,7 @@ unsafe fn sync_hotkeys(h: HWND, force: bool) -> Option<bool> {
         *last = Some(sig);
     }
     let mut ok = true;
-    for (id, a) in [(1, Action::SearchOpen), (2, Action::SearchRun), (4, Action::SearchWinS)] {
+    for (id, a) in [(1, Action::SearchOpen), (2, Action::SearchRun), (4, Action::SearchWinS), (5, Action::SearchPointAsk)] {
         UnregisterHotKey(h, id);
         let s = table[a as usize];
         if s.is_none() || (id != 1 && bar && s.mods & sc::MOD_WIN != 0) {
@@ -1531,6 +1531,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_HOTKEY if wp >= MOD_KEY0 as usize => {
             if let Some(cmd) = st(|s| s.mod_keys.get(wp - MOD_KEY0 as usize).cloned()) {
                 run_mod_cmd(&cmd);
+            }
+            0
+        }
+        WM_HOTKEY if wp == 5 => {
+            // PointAsk (default Win+Shift+Q): the same area capture the capsule's "? question" opens,
+            // straight from anywhere; finish/cancel bring the card up with the result
+            if CAP.with(|c| c.borrow().is_none()) {
+                start_capture(h, String::new());
             }
             0
         }

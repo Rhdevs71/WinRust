@@ -251,7 +251,7 @@ impl Tool {
 }
 
 macro_rules! actions {
-    ($( $v:ident, $id:literal, $tool:ident, $global:literal, ($m:expr, $k:expr), ($ru:literal, $en:literal, $ja:literal, $pt:literal, $zh:literal); )*) => {
+    ($( $v:ident, $id:literal, $tool:ident, $global:literal, ($m:expr, $k:expr), ($ru:literal, $en:literal, $ja:literal, $pt:literal, $zh:literal $(, $lang:ident: $txt:literal)*); )*) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         #[repr(usize)]
         pub enum Action { $($v),* }
@@ -262,7 +262,7 @@ macro_rules! actions {
             /// A system-wide hotkey (else it works in the program's window only).
             pub fn global(self) -> bool { match self { $(Action::$v => $global),* } }
             pub fn default(self) -> Shortcut { match self { $(Action::$v => sc($m, $k)),* } }
-            pub fn label(self) -> &'static str { match self { $(Action::$v => t!($ru, $en, ja: $ja, pt: $pt, zh: $zh)),* } }
+            pub fn label(self) -> &'static str { match self { $(Action::$v => t!($ru, $en, ja: $ja, pt: $pt, zh: $zh $(, $lang: $txt)*)),* } }
         }
     };
 }
@@ -273,6 +273,7 @@ actions! {
     SearchOpen, "search.open", Search, true, (A, 0x20), ("Открыть поиск", "Open search", "検索を開く", "Abrir pesquisa", "打开文件搜索");
     SearchWinS, "search.win_s", Search, true, (W, 0x53), ("Поиск (второй вариант)", "Open search (alternative)", "検索を開く（予備）", "Abrir pesquisa (alternativa)", "打开搜索（备用）");
     SearchRun, "search.run", Search, true, (W, 0x52), ("Окно «Выполнить»", "Open Run", "「ファイル名を指定して実行」を開く", "Abrir Executar", "打开运行框");
+    SearchPointAsk, "search.point_ask", Search, true, (W | S, 0x51), ("Спросить про область экрана", "Ask about a screen area", "画面の範囲について質問", "Perguntar sobre uma área da tela", "询问屏幕区域", cs: "Zeptat se na oblast obrazovky", es: "Preguntar sobre un área de la pantalla", de: "Zu einem Bildschirmbereich fragen", fr: "Question sur une zone de l'écran", tr: "Ekran alanı hakkında sor", tw: "詢問螢幕區域", ko: "화면 영역에 대해 묻기", id: "Tanya tentang area layar");
     ShellOpenFiles, "shell.open_files", Topbar, true, (W, 0x45), ("Открыть файловый менеджер", "Open the file manager", "ファイルマネージャーを開く", "Abrir gerenciador de arquivos", "打开文件管理器");
     ShellShowDesktop, "shell.show_desktop", Topbar, true, (W, 0x44), ("Показать рабочий стол", "Show the desktop", "デスクトップを表示", "Mostrar área de trabalho", "显示桌面");
     ShellOpenSettings, "shell.open_settings", Topbar, true, (W, 0x49), ("Открыть параметры", "Open settings", "設定を開く", "Abrir configurações", "打开设置");

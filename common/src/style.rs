@@ -1093,8 +1093,8 @@ impl CartoonTheme {
         ]
     }
     /// The whole one-click data: the pet, a solid cream dock pill (bar
-    /// effects off, no frosted glass forced on cards), a cream glass island
-    /// (`island-material=1`), enlarge-in-place dock magnification, the paw
+    /// effects off, no frosted glass forced on cards), a solid cartoon
+    /// island (`island-material=0`, never glass), enlarge-in-place dock magnification, the paw
     /// cursor/wallpaper packs, and sounds off by default (opt-in only).
     /// Both themes write the same key set, so switching between them — or
     /// away, through the ownership ledger — leaves no residue; a manual
@@ -1106,7 +1106,7 @@ impl CartoonTheme {
             ("bar-effect-window", "off".into()),
             ("bar-effect-start", "off".into()),
             ("bar-effect-opacity", "100".into()),
-            ("island-material", "1".into()),
+            ("island-material", "0".into()),
             ("island-color", "0".into()),
             ("macos-frosted-glass", "0".into()),
             ("macos-menu-bar", "0".into()),
@@ -1705,7 +1705,7 @@ mod tests {
             assert_eq!(get("bar-effect-window"), Some("off"));
             assert_eq!(get("bar-effect-start"), Some("off"));
             assert_eq!(get("bar-effect-opacity"), Some("100"));
-            assert_eq!(get("island-material"), Some("1"));
+            assert_eq!(get("island-material"), Some("0"));
             assert_eq!(get("dock-magnification-mode"), Some("inplace"));
             assert_eq!(get("macos-frosted-glass"), Some("0"));
             assert_eq!(get("cursor-pack"), Some(theme.id));

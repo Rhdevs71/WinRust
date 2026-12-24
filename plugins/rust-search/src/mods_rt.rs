@@ -175,7 +175,7 @@ pub unsafe fn tick() {
         std::thread::spawn(move || {
             let text = match sc.call(&f, ()) {
                 Ok(v) => Script::rows(v).into_iter().next().map(|r| r.0).unwrap_or_default(),
-                Err(_) => "⚠".into(), // the reason is in the mod's log
+                Err(_) => "!".into(), // the reason is in the mod's log
             };
             {
                 let mut w = WIDGETS.lock().unwrap();

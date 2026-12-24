@@ -159,6 +159,48 @@ pub fn cycle_column(current: Option<Zone>, right: bool) -> Zone {
     }
 }
 
+/// Quarters mode (`tiling-zones=quarters`): repeated presses of one
+/// side walk that side's half through its quarters and back:
+/// left half -> top-left -> bottom-left -> left half, right mirrored.
+/// Any other current zone (or none) starts at the side's half, so the
+/// first press always lands somewhere predictable.
+pub fn cycle_quarter(current: Option<Zone>, right: bool) -> Zone {
+    match (current, right) {
+        (Some(Zone::LeftHalf), false) => Zone::TopLeftQuarter,
+        (Some(Zone::TopLeftQuarter), false) => Zone::BottomLeftQuarter,
+        (Some(Zone::RightHalf), true) => Zone::TopRightQuarter,
+        (Some(Zone::TopRightQuarter), true) => Zone::BottomRightQuarter,
+        (_, true) => Zone::RightHalf,
+        _ => Zone::LeftHalf,
+    }
+}
+
+/// The tiling-zones choice as stored (`tiling-zones` in personal.txt):
+/// the last recognised value wins, anything else is halves, the
+/// behaviour the shell has always had.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZoneMode {
+    Halves,
+    Thirds,
+    Quarters,
+}
+
+pub fn zone_mode_in(text: &str) -> ZoneMode {
+    let mut mode = ZoneMode::Halves;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("tiling-zones") {
+                mode = match v.trim().to_ascii_lowercase().as_str() {
+                    "thirds" => ZoneMode::Thirds,
+                    "quarters" => ZoneMode::Quarters,
+                    _ => ZoneMode::Halves,
+                };
+            }
+        }
+    }
+    mode
+}
+
 /// Lay `count` windows out with no choice asked of the user: one fills,
 /// two split in halves, three take thirds, four take quarters, more
 /// wrap into a grid of thirds by rows. Returns one zone per window
@@ -438,6 +480,23 @@ mod tests {
         assert_eq!(auto_zones(0), Vec::<Zone>::new());
         assert_eq!(auto_zones(3), vec![Zone::LeftThird, Zone::CenterThird, Zone::RightThird]);
         assert_eq!(auto_zones(9), Zone::QUARTERS.to_vec());
+    }
+
+    #[test]
+    fn quarters_mode_cycles_half_through_quarters() {
+        assert_eq!(cycle_quarter(None, false), Zone::LeftHalf);
+        assert_eq!(cycle_quarter(Some(Zone::LeftHalf), false), Zone::TopLeftQuarter);
+        assert_eq!(cycle_quarter(Some(Zone::TopLeftQuarter), false), Zone::BottomLeftQuarter);
+        assert_eq!(cycle_quarter(Some(Zone::BottomLeftQuarter), false), Zone::LeftHalf);
+        assert_eq!(cycle_quarter(Some(Zone::RightHalf), true), Zone::TopRightQuarter);
+        assert_eq!(cycle_quarter(Some(Zone::TopRightQuarter), true), Zone::BottomRightQuarter);
+        assert_eq!(cycle_quarter(Some(Zone::BottomRightQuarter), true), Zone::RightHalf);
+        // pressing the other side starts at that side's half
+        assert_eq!(cycle_quarter(Some(Zone::TopLeftQuarter), true), Zone::RightHalf);
+        assert_eq!(zone_mode_in(""), ZoneMode::Halves);
+        assert_eq!(zone_mode_in("tiling-zones=quarters\n"), ZoneMode::Quarters);
+        assert_eq!(zone_mode_in("tiling-zones=thirds\ntiling-zones=halves\n"), ZoneMode::Halves);
+        assert_eq!(zone_mode_in("tiling-zones=junk\n"), ZoneMode::Halves);
     }
 
     #[test]

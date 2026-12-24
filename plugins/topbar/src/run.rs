@@ -409,6 +409,21 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     return 1;
                 }
             }
+            // PointAsk (default Win+Shift+Q): the launcher registers a non-Win binding itself, so this
+            // hook only forwards the Win bindings it deferred; no launcher, no eating the key
+            if cur & sc::MOD_WIN != 0 && is(Action::SearchPointAsk) {
+                let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
+                if !h.is_null() {
+                    if down0 {
+                        eat_win();
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(h, &mut pid);
+                        AllowSetForegroundWindow(pid);
+                        PostMessageW(h, WM_HOTKEY, 5, 0); // id 5: PointAsk area capture
+                    }
+                    return 1;
+                }
+            }
             // Win+V: clipboard history is Explorer's; without it, ours (#171)
             // (a shortcut of the user's own is ours also while Explorer runs: Explorer does not know it)
             if (!EXPLORER_UP.load(Relaxed) || sc::cached(Action::BarClip) != Action::BarClip.default()) && is(Action::BarClip) {

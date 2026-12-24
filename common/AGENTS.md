@@ -33,6 +33,7 @@ Use it with `#[macro_use] extern crate winrust_common;` at the crate root.
 | `mods.rs` | `.txt` mods (see `mods/README.md`) |
 | `mem.rs`, `eco.rs`, `audio.rs`, `utf16.rs` | memory lists, efficiency mode, Core Audio (feature `audio`), UTF-16 rules |
 | `dwrite.rs` | shared DirectWrite + Direct2D text rendering and measurement onto GDI DCs (feature `dwrite`), with GDI fallback |
+| `dictation.rs` | pure live-dictation model: `dictation`/`dictation-lang` personal.txt keys (off by default), the 13 UI languages to BCP-47, session state machine, honest fallback reasons (consent/language/mic/network), transcript insert plan (unicode keys vs clipboard paste); the recogniser wiring is topbar `dictation.rs` |
 | `record.rs`, `hud.rs` | pure rules for the island recorder (personal.txt keys, size cap, MJPEG AVI writer — no encoder crate in the workspace, GDI+ JPEG is the frame codec; limits stated in the UI) and for who shows the volume/brightness HUD (Windows flyout cannot be suppressed by any supported API/policy; `island-hud` defers ours instead) |
 
 ## Rules

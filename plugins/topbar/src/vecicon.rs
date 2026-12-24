@@ -45,6 +45,8 @@ pub(crate) enum VecIcon {
     BatteryCharge,
     Cable, // wired network, beside the drawn wifi arcs
     Record, // a ring around a filled disc: recording, or the button that starts it
+    Mic,    // dictation: a microphone in its cradle
+    MicOff, // the same, crossed: dictation off or refused
 }
 
 /// The speaker for a level: muted and zero are different states and read
@@ -320,6 +322,15 @@ pub(crate) unsafe fn draw_vec_icon(dc: HDC, icon: VecIcon, cx: i32, cy: i32, siz
         VecIcon::Record => {
             ring(g, pen, 0.0, 0.0, 0.38, 0.38);
             disc(g, br, 0.0, 0.0, 0.17, 0.17);
+        }
+        VecIcon::Mic | VecIcon::MicOff => {
+            ring(g, pen, 0.0, -0.14, 0.14, 0.24); // the capsule
+            arc(g, pen, 0.0, -0.04, 0.28, 0.0, 180.0); // the cradle under it
+            line(g, pen, 0.0, 0.24, 0.0, 0.40); // the stem
+            line(g, pen, -0.16, 0.42, 0.16, 0.42); // the foot
+            if icon == VecIcon::MicOff {
+                line(g, pen, -0.34, -0.40, 0.34, 0.40);
+            }
         }
         VecIcon::Cable => {
             rect(g, pen, -0.30, -0.40, 0.30, 0.02); // the plug head

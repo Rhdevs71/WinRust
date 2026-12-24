@@ -231,10 +231,10 @@ pub(super) unsafe fn win_arrow(key: usize, shift: bool) {
 }
 
 /// Settings' tiling-zones choice (personal.txt); absent = halves.
-fn tiling_thirds() -> bool {
+fn tiling_mode() -> winrust_common::tiling::ZoneMode {
     i18n::style::data_file("personal.txt")
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|t| t.lines().any(|l| l.trim().eq_ignore_ascii_case("tiling-zones=thirds")))
+        .map_or(winrust_common::tiling::ZoneMode::Halves, |t| winrust_common::tiling::zone_mode_in(&t))
 }
 
 unsafe fn arrow(key: usize, shift: bool) {
@@ -263,11 +263,13 @@ unsafe fn arrow(key: usize, shift: bool) {
         }
         return;
     }
-    // Tepi tiling zones: with tiling-zones=thirds (Settings), repeated
-    // Win+Left/Right walks the column half -> third -> two-thirds via
-    // the shared tiling model instead of restoring; default halves keep
-    // the exact winkeys behaviour below.
-    if sizable && matches!(key, Arrow::Left | Arrow::Right) && tiling_thirds() {
+    // Tepi tiling zones: with tiling-zones=thirds or quarters
+    // (Settings), repeated Win+Left/Right walks the side via the shared
+    // tiling model instead of restoring — thirds: half -> third ->
+    // two-thirds; quarters: half -> top quarter -> bottom quarter.
+    // Default halves keep the exact winkeys behaviour below.
+    let mode = tiling_mode();
+    if sizable && matches!(key, Arrow::Left | Arrow::Right) && mode != winrust_common::tiling::ZoneMode::Halves {
         use winrust_common::{personal::Rect, tiling};
         let fr = arr(frame(w));
         let work_r = Rect::new(work[0], work[1], work[2] - work[0], work[3] - work[1]);
@@ -275,7 +277,11 @@ unsafe fn arrow(key: usize, shift: bool) {
         if state == State::Normal {
             remember(w);
         }
-        let z = tiling::zone_rect(work_r, tiling::cycle_column(cur, key == Arrow::Right), 0);
+        let zone = match mode {
+            tiling::ZoneMode::Quarters => tiling::cycle_quarter(cur, key == Arrow::Right),
+            _ => tiling::cycle_column(cur, key == Arrow::Right),
+        };
+        let z = tiling::zone_rect(work_r, zone, 0);
         place_frame(w, [z.x, z.y, z.x + z.w, z.y + z.h]);
         return;
     }

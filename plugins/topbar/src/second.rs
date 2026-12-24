@@ -528,6 +528,7 @@ pub(super) unsafe fn button_at_cursor(hwnd: HWND) -> i32 {
 }
 
 unsafe fn paint(hwnd: HWND) {
+    let _perf = crate::perf::span(winrust_common::perf::Surface::Bar);
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();

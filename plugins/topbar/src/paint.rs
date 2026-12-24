@@ -732,6 +732,7 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
 }
 
 pub(super) unsafe fn paint(hwnd: HWND) {
+    let _perf = crate::perf::span(winrust_common::perf::Surface::Bar);
     let _t = liquid::Span::new("bar-frame");
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
@@ -770,6 +771,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     if mac_dock() {
         {
+            // the dock paint is a sub-span of this bar frame, logged as its own surface
+            let _dock = crate::perf::span(winrust_common::perf::Surface::Dock);
             let _c = liquid::Span::new("  bar-content");
             mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
             let pw = crate::pet_roam::dock_pet_width();

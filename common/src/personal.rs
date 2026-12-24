@@ -2636,6 +2636,8 @@ pub struct PersonalConfig {
     pub hot_corners: bool,
     pub hot_corner_margin: i32,
     pub panic_button: bool,
+    /// Measurement logging (frame/CPU) to %LOCALAPPDATA%\WinRust\perf.log; off = nothing recorded.
+    pub perf_log: bool,
     pub heatmap: bool,
     pub fences: bool,
     pub fence_list: Vec<Fence>,
@@ -2772,6 +2774,7 @@ impl Default for PersonalConfig {
             hot_corners: false,
             hot_corner_margin: 4,
             panic_button: false,
+            perf_log: false,
             heatmap: false,
             fences: false,
             fence_list: Vec::new(),
@@ -3008,6 +3011,7 @@ impl PersonalConfig {
         kv("hot-corners", b(self.hot_corners).into());
         kv("hot-corner-margin", self.hot_corner_margin.to_string());
         kv("panic-button", b(self.panic_button).into());
+        kv("perf-log", b(self.perf_log).into());
         kv("heatmap", b(self.heatmap).into());
         kv("fences", b(self.fences).into());
         for fence in &self.fence_list {
@@ -3289,6 +3293,7 @@ impl PersonalConfig {
                     }
                 }
                 "panic-button" => flag(&mut cfg.panic_button),
+                "perf-log" => flag(&mut cfg.perf_log),
                 "heatmap" => flag(&mut cfg.heatmap),
                 "fences" => flag(&mut cfg.fences),
                 "fence" => {

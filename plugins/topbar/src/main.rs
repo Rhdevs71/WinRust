@@ -26,6 +26,7 @@ mod widgets; // the mods' widgets on the bar
 mod widgetcfg; // widget choices/order/placement: pure, host-tested
 mod weather; // Open-Meteo over WinHTTP, cached half-hourly
 mod desk; // desktop widget cards behind the icons
+mod dictation; // live dictation (Windows.Media.SpeechRecognition) from the island, off by default
 mod widgetfree_ui; // free-form desktop widgets: any kind, anywhere, any tilt (widgetfree::Layout)
 mod tepi_glass; // compositor glass backdrop, dock cards, click-through (common tepi_glass decides)
 mod lyricwall; // karaoke lyrics card paint
@@ -44,6 +45,8 @@ mod slider; // the sliders' arithmetic, kept pure so it can be tested without Wi
 mod file_manager;
 mod mac; // the macOS style's dock
 mod macui; // macOS surfaces: menu bar, Mission Control, Launchpad, Spotlight, Stage Manager, stacks, genie
+mod diff_view; // the agent permission diff, whole, in its own window
+mod perf; // measurement logging hooks (frame/CPU), zero while the Settings switch is off
 mod personal_ui; // personalisation wiring (scheduled theme, mood, wallpaper accent, hot corners, panic): opt-in via personal.txt
 mod liquid; // its Liquid Glass, drawn by rust-glass
 mod fade; // the glass going over from one look to the next, pure

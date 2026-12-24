@@ -360,6 +360,7 @@ struct State {
     last_top: u64,
     burst: u64,     // a volume key was pressed: look often until this tick
     timer_end: u64, // the tick the timer runs out at, 0 = no timer
+    sleep: winrust_common::sleep_timer::SleepTimer, // the sleep timer model; timer_end mirrors its deadline while it runs
     // live activities: the sources, and what the pill / strip last showed of them
     cloud: Vec<Activity>,                // TeleDrive's top transfer and its auto backup, from the activity file
     filejob: Option<Activity>,           // the explorer's running file job, from its own file beside it
@@ -388,7 +389,7 @@ thread_local! {
     static ST: RefCell<State> = const { RefCell::new(State {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, block: false, enter: 0, left: 0, pt: (0, 0), moved: 0,
         hot: None, hud: None, track: String::new(), phase: 0.0, shown: false, through: true, dirty: false, last_frame: 0, last_draw: 0,
-        last_poll: 0, last_watch: 0, last_top: 0, burst: 0, timer_end: 0, vol: None, out: String::new(), ac: None, bright: None,
+        last_poll: 0, last_watch: 0, last_top: 0, burst: 0, timer_end: 0, sleep: winrust_common::sleep_timer::SleepTimer::new(), vol: None, out: String::new(), ac: None, bright: None,
         no_lcd: false, last_bright: 0, cloud: Vec::new(), filejob: None, download: None, agent: None, note: None, ram: None, update: false, top: None, strip: Vec::new(),
         last_act_file: 0, last_dl_scan: 0, dl_seen: Vec::new(), prefs: Prefs { pos: 0, size_pct: 100, material: 0, color: 0, anim: 0, expr: false, show_transfer: true, show_music: true, show_timer: true, show_notes: true, show_system: true, priority: 0, fullscreen: 0, maximized: 0, click: 0 }, prefs_at: 0,
     }) };
@@ -1138,7 +1139,8 @@ pub(crate) unsafe fn update() {
         // files dropped on the open tab frame land on the Tools shelf; the
         // message filter lets an elevated bar hear drops from ordinary apps
         DragAcceptFiles(h, 1);
-        for msg in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */] {
+        // the guide message too: Settings (unelevated) sends Try now here
+        for msg in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */, guide_msg()] {
             ChangeWindowMessageFilterEx(h, msg, MSGFLT_ALLOW, null_mut());
         }
     }
@@ -1311,10 +1313,69 @@ pub(crate) fn keys(kind: usize) {
     }
 }
 
+/// What the sleep timer will do, in the UI language (Settings writes
+/// `sleep-timer-action`; pause is the default).
+fn sleep_action_label(action: winrust_common::sleep_timer::SleepAction) -> &'static str {
+    use winrust_common::sleep_timer::SleepAction;
+    match action {
+        SleepAction::PauseMusic => t!("пауза музыки", "pause music", ja: "音楽を一時停止", pt: "pausar a música", zh: "暂停音乐", cs: "pozastavit hudbu", es: "pausar la música", de: "Musik pausieren", fr: "mettre la musique en pause", tr: "müziği duraklat", tw: "暫停音樂", ko: "음악 일시정지", id: "jeda musik"),
+        SleepAction::Lock => t!("блокировка экрана", "lock the screen", ja: "画面をロック", pt: "bloquear a tela", zh: "锁定屏幕", cs: "zamknout obrazovku", es: "bloquear la pantalla", de: "Bildschirm sperren", fr: "verrouiller l'écran", tr: "ekranı kilitle", tw: "鎖定螢幕", ko: "화면 잠금", id: "kunci layar"),
+        SleepAction::PauseAndLock => t!("пауза музыки и блокировка", "pause music and lock", ja: "音楽を止めてロック", pt: "pausar a música e bloquear", zh: "暂停音乐并锁定", cs: "pozastavit hudbu a zamknout", es: "pausar la música y bloquear", de: "Musik pausieren und sperren", fr: "pause et verrouillage", tr: "müziği duraklat ve kilitle", tw: "暫停音樂並鎖定", ko: "음악 일시정지 후 잠금", id: "jeda musik lalu kunci layar"),
+    }
+}
+
+/// "+5 min" on the timer: extends the sleep timer when one runs (its
+/// warning re-arms), else the plain countdown, capped as before.
+fn timer_add_5(s: &mut State) {
+    let t = now();
+    if s.sleep.is_active() {
+        s.sleep.extend(t, 5);
+        s.timer_end = t + s.sleep.remaining_ms(t);
+    } else {
+        s.timer_end = if s.timer_end == 0 { t + 300_000 } else { (s.timer_end + 300_000).min(t + 7_200_000) };
+    }
+}
+
+/// The sleep timer reaching zero does the thing, not just a beep:
+/// pause is the explicit media pause, lock is the same workstation
+/// lock the power menu uses.
+fn sleep_fire(action: winrust_common::sleep_timer::SleepAction) {
+    if action.pauses_music() {
+        crate::quick::media(5); // explicit pause, never a toggle
+    }
+    if action.locks() {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).creation_flags(0x0800_0000).spawn();
+    }
+}
+
 /// Looks for what the island shows by itself: the volume, the sound output, the charger, the brightness, the timer.
 /// Cheap (no drawing, nothing asked of another process but the screen's brightness twice a second), called about
 /// ten times a second.
 unsafe fn watch(t: u64) {
+    // the sleep timer first: warn in its last minute, execute at zero.
+    // While it runs, timer_end mirrors its deadline, so the plain
+    // "timer finished" ring below must not also fire for it.
+    use winrust_common::sleep_timer::SleepEvent;
+    let sleep_event = ST.with_borrow_mut(|s| {
+        let event = s.sleep.tick(t);
+        match event {
+            Some(SleepEvent::Warn { .. }) => {
+                let text = format!("{}: {} · {}", t!("Таймер сна скоро сработает", "Sleep timer fires soon", ja: "スリープタイマーがまもなく作動します", pt: "O timer de sono dispara em breve", zh: "睡眠定时即将触发", cs: "Časovač spánku brzy spustí akci", es: "El temporizador de sueño actúa pronto", de: "Schlaf-Timer löst gleich aus", fr: "La minuterie de sommeil agit bientôt", tr: "Uyku zamanlayıcı birazdan çalışacak", tw: "睡眠定時即將觸發", ko: "수면 타이머가 곧 실행됩니다", id: "Timer tidur segera berjalan"), sleep_action_label(s.sleep.action()), t!("правый клик по таймеру — отмена", "right-click the timer to cancel", ja: "タイマーを右クリックで取消", pt: "clique direito no timer para cancelar", zh: "右键计时器可取消", cs: "pravý klik na časovač zruší", es: "clic derecho en el temporizador para cancelar", de: "Rechtsklick auf den Timer bricht ab", fr: "clic droit sur le minuteur pour annuler", tr: "iptal için zamanlayıcıya sağ tıklayın", tw: "右鍵計時器可取消", ko: "취소하려면 타이머를 우클릭", id: "klik kanan timer untuk batal"));
+                s.flash(VecIcon::Timer, text, -1, 8000);
+            }
+            Some(SleepEvent::Fire { action }) => {
+                s.timer_end = 0;
+                let text = format!("{}: {}", t!("Таймер сна сработал", "Sleep timer fired", ja: "スリープタイマーが作動しました", pt: "Timer de sono disparou", zh: "睡眠定时已触发", cs: "Časovač spánku spustil akci", es: "Temporizador de sueño actuó", de: "Schlaf-Timer ausgelöst", fr: "Minuterie de sommeil déclenchée", tr: "Uyku zamanlayıcı çalıştı", tw: "睡眠定時已觸發", ko: "수면 타이머 실행됨", id: "Timer tidur berjalan"), sleep_action_label(action));
+                s.flash(VecIcon::Timer, text, -1, 6000);
+            }
+            None => {}
+        }
+        event
+    });
+    if let Some(SleepEvent::Fire { action }) = sleep_event {
+        sleep_fire(action);
+    }
     let rang = ST.with_borrow_mut(|s| {
         let rang = s.timer_end != 0 && t >= s.timer_end;
         if rang {
@@ -1725,30 +1786,28 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     mask.clear();
     mask.extend(px.iter().map(|p| (p >> 8 & 0xFF) as u8)); // green channel = coverage
 
-    // 2. the content: a cartoon theme's island is cream translucent glass
-    // (mockup: floating surface, one bright rim, no ghost); black in the
-    // macOS style, else the bar's colours
+    // 2. the content: a cartoon theme's island is the solid cartoon
+    // surface with its outline, never glass (the animal theme is a
+    // whole cartoon UI, not a tint on glass); black in the macOS
+    // style, else the bar's colours
     let p = pal();
     let cartoon = i18n::style::cartoon_tokens();
     let (bg, line, white, dim, accent) = if let Some(t) = cartoon {
-        (t.glass_fill, t.glass_rim, t.pal.text, t.pal.dim, t.paw)
+        (t.surface, t.outline, t.pal.text, t.pal.dim, t.paw)
     } else if crate::mac() {
         (rgb(6, 6, 8), rgb(46, 46, 50), rgb(255, 255, 255), rgb(152, 152, 160), p.accent)
     } else {
         (p.bg, p.line, p.text, p.dim, p.accent)
     };
     let (white, dim) = if pr.color == 6 && cartoon.is_none() { (rgb(245, 245, 248), rgb(172, 172, 180)) } else { (white, dim) }; // mono's pill is dark on any theme
-    // the chosen material and colour over that. Cartoon defaults to glass
-    // material (template pair island-material=1) with its own accent; a
-    // manual material/colour edit during the theme is pinned by ownership
-    // and honoured here, never forced back to solid.
-    let look_prefs = if cartoon.is_some() { Prefs { color: 0, ..pr } } else { pr };
-    let (bg, line, accent, bg_alpha) = look(look_prefs, bg, line, accent, white, dim);
-    // cartoon glass: cream fill at the token alpha, one rim colour. The
-    // layered window has no DWM blur, so alpha stays readable (see tokens).
-    let (bg, line, bg_alpha) = match cartoon {
-        Some(t) if pr.material == 1 => (t.glass_fill, t.glass_rim, t.glass_alpha),
-        _ => (bg, line, bg_alpha),
+    // the chosen material and colour over that — except under a
+    // cartoon theme, where the island stays the opaque cartoon
+    // surface with its one outline whatever material/colour pair an
+    // older template or a manual edit left behind. The manual values
+    // are not rewritten; they apply again when the theme goes off.
+    let (bg, line, accent, bg_alpha) = match cartoon {
+        Some(t) => (t.surface, t.outline, accent, 255),
+        None => look(pr, bg, line, accent, white, dim),
     };
     // the line at rest is a neutral grey, seen on a light and on a dark screen alike; it turns into the pill as it grows
     // (a cartoon outline stays itself at rest: it is the shape's edge)
@@ -2270,10 +2329,7 @@ unsafe fn strip_click(i: u8) {
         return;
     }
     if kind == ActKind::Timer {
-        ST.with_borrow_mut(|s| {
-            let t = now();
-            s.timer_end = if s.timer_end == 0 { t + 300_000 } else { (s.timer_end + 300_000).min(t + 7_200_000) };
-        });
+        ST.with_borrow_mut(timer_add_5);
         return;
     }
     ST.with_borrow_mut(|s| {
@@ -2323,7 +2379,35 @@ unsafe fn strip_click(i: u8) {
     }
 }
 
+/// The Settings guide's Try now message (`help_guide::GUIDE_ISLAND_MSG`):
+/// wparam is a tab index in `Tab::ALL` order, or usize::MAX to just open.
+fn guide_msg() -> u32 {
+    static MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let cached = MSG.load(Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let m = unsafe { RegisterWindowMessageW(wide(winrust_common::help_guide::GUIDE_ISLAND_MSG).as_ptr()) };
+    MSG.store(m, Relaxed);
+    m
+}
+
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == guide_msg() && msg != 0 {
+        // open on the asked tab (when the user's order carries it) and
+        // stay open long enough to be looked at, like a click pin
+        if let Some(tab) = tabs::Tab::ALL.get(wp) {
+            if tab_cfg().order.contains(tab) {
+                TAB.with_borrow_mut(|s| s.tab = *tab);
+            }
+        }
+        ST.with_borrow_mut(|s| {
+            (s.pinned, s.block, s.dirty) = (true, false, true);
+            (s.moved, s.left) = (now(), now());
+        });
+        arm_timer_now(h, FRAME_MS);
+        return 0;
+    }
     match msg {
         WM_TIMER if wp == TIMER => {
             let t = now();
@@ -2395,7 +2479,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 watch(t);
             }
             let frame_t0 = now();
+            let perf_span = crate::perf::span(winrust_common::perf::Surface::Island);
             let moving = step(fs) || changed;
+            // only a frame that actually moved/painted counts; rest ticks are not frames
+            if moving || changed {
+                drop(perf_span);
+            } else if let Some(span) = perf_span {
+                span.discard();
+            }
             let frame_cost = now().saturating_sub(frame_t0) as u32;
             // full frame rate only while the shape moves; the equalizer alone gets 20 fps; at rest ten looks a second
             let (hover, alpha, burst) = ST.with_borrow(|s| (s.hover, s.alpha, t < s.burst));
@@ -2505,10 +2596,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     ShowWindow(h, SW_HIDE);
                     SetTimer(h, SNIP_TIMER, 120, None);
                 }
-                Some((_, Btn::Timer)) => ST.with_borrow_mut(|s| {
-                    let t = now();
-                    s.timer_end = if s.timer_end == 0 { t + 300_000 } else { (s.timer_end + 300_000).min(t + 7_200_000) };
-                }),
+                Some((_, Btn::Timer)) => ST.with_borrow_mut(timer_add_5),
                 Some((_, Btn::Strip(i))) => strip_click(i),
                 Some((_, Btn::Date)) => {
                     // the island folds away, and the month opens under where it rests (the line or the clock pill)
@@ -2529,7 +2617,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_RBUTTONUP => {
             ST.with_borrow_mut(|s| {
                 if s.hot == Some(Btn::Timer) && s.timer_end != 0 {
-                    s.timer_end = 0; // on the running timer: stop it
+                    s.timer_end = 0; // on the running timer: stop it (and the sleep timer with it)
+                    s.sleep.cancel();
                 } else {
                     (s.hover, s.pinned, s.block) = (false, false, true); // anywhere else: close
                     s.hud = None;
@@ -3148,11 +3237,13 @@ struct Row {
     thumb: bool,
     lit: bool,
     bar: Option<f32>,
+    /// Label colour override (diff lines); None = the usual ink.
+    tone: Option<u32>,
 }
 
 impl Row {
     fn new(label: String, value: String) -> Row {
-        Row { label, value, btn: None, icon: None, btn_icon: None, cover: false, thumb: false, lit: false, bar: None }
+        Row { label, value, btn: None, icon: None, btn_icon: None, cover: false, thumb: false, lit: false, bar: None, tone: None }
     }
     fn btn(mut self, text: &str, act: u16) -> Row {
         self.btn = Some((text.to_string(), act));
@@ -3177,6 +3268,10 @@ impl Row {
     }
     fn lit(mut self) -> Row {
         self.lit = true;
+        self
+    }
+    fn tone(mut self, color: u32) -> Row {
+        self.tone = Some(color);
         self
     }
 }
@@ -3504,19 +3599,33 @@ fn tools_rows() -> Vec<Row> {
         t!("Сжать фото/PDF с полки", "Compress shelf photo/PDF", ja: "棚の写真/PDFを圧縮", pt: "Comprimir foto/PDF da prateleira", zh: "压缩暂存架照片/PDF", cs: "Komprimovat foto/PDF z police", es: "Comprimir foto/PDF del estante", de: "Foto/PDF vom Regal komprimieren", fr: "Compresser photo/PDF de l'étagère", tr: "Raftaki foto/PDF'yi sıkıştır", tw: "壓縮暫存架照片/PDF", ko: "선반 사진/PDF 압축", id: "Kompres foto/PDF di rak").to_string(),
         format!("{target_kb} KB"),
     ).btn(t!("Сжать", "Compress", ja: "圧縮", pt: "Comprimir", zh: "压缩", cs: "Komprimovat", es: "Comprimir", de: "Komprimieren", fr: "Compresser", tr: "Sıkıştır", tw: "壓縮", ko: "압축", id: "Kompres"), 511));
-    // Coding-agent permission: the whole request with its diff head,
-    // one primary action row (Allow / Always / Deny write the decision
-    // file winrust-agent waits on).
+    // Coding-agent permission: the whole request, the decision rows first
+    // (never truncated away), then its first diff lines coloured inline and the full diff one button away (Allow /
+    // Always / Deny write the decision file winrust-agent waits on).
     if let Some(req) = read_agent_permission() {
-        let diff_head = req.diff.first().map(|d| d.text.clone()).unwrap_or_default();
+        use winrust_common::agent_activity::DiffKind;
         rows.push(Row::new(
             format!("{} · {}", req.tool, req.summary),
-            if diff_head.is_empty() { req.command.clone() } else { diff_head },
+            req.command.clone(),
         ).btn(t!("Разрешить", "Allow", ja: "許可", pt: "Permitir", zh: "允许", cs: "Povolit", es: "Permitir", de: "Erlauben", fr: "Autoriser", tr: "İzin ver", tw: "允許", ko: "허용", id: "Izinkan"), 530).lit());
         rows.push(Row::new(String::new(), String::new())
             .btn(t!("Всегда", "Always", ja: "常に許可", pt: "Sempre", zh: "总是允许", cs: "Vždy", es: "Siempre", de: "Immer", fr: "Toujours", tr: "Her zaman", tw: "總是允許", ko: "항상 허용", id: "Selalu"), 531));
         rows.push(Row::new(String::new(), String::new())
             .btn(t!("Запретить", "Deny", ja: "拒否", pt: "Negar", zh: "拒绝", cs: "Odmítnout", es: "Denegar", de: "Ablehnen", fr: "Refuser", tr: "Reddet", tw: "拒絕", ko: "거부", id: "Tolak"), 532));
+        for line in req.diff.iter().take(4) {
+            let tone = match line.kind {
+                DiffKind::Add => rgb(46, 160, 67),
+                DiffKind::Del => rgb(207, 34, 46),
+                DiffKind::Context => rgb(140, 140, 150),
+            };
+            rows.push(Row::new(format!("{} {}", line.sign(), line.text), String::new()).tone(tone));
+        }
+        if req.diff.len() > 4 {
+            rows.push(Row::new(
+                format!("+{} {}", req.diff.len() - 4, t!("строк diff", "more diff lines", ja: "行の diff がさらに", pt: "linhas de diff a mais", zh: "行 diff", cs: "dalších řádků diffu", es: "líneas de diff más", de: "weitere Diff-Zeilen", fr: "lignes de diff de plus", tr: "diff satırı daha", tw: "行 diff", ko: "줄의 diff 더 있음", id: "baris diff lagi")),
+                String::new(),
+            ).btn("Diff", 533));
+        }
     }
     if shelf.is_empty() {
         rows.push(Row::new(t!("Полка пуста: перетащите файл или добавьте из буфера", "Shelf empty: drop a file or add from the clipboard", ja: "棚は空です：ファイルをドロップするかクリップボードから追加", pt: "Prateleira vazia: solte um arquivo ou adicione da área de transferência", zh: "暂存架为空：拖入文件或从剪贴板添加", cs: "Police je prázdná: přetáhněte soubor nebo přidejte ze schránky", es: "Estante vacío: suelta un archivo o añade desde el portapapeles", de: "Regal leer: Datei ablegen oder aus der Zwischenablage hinzufügen", fr: "Étagère vide : déposez un fichier ou ajoutez depuis le presse-papiers", tr: "Raf boş: dosya bırakın veya panodan ekleyin", tw: "暫存架為空：拖入檔案或從剪貼簿加入", ko: "선반이 비어 있습니다: 파일을 놓거나 클립보드에서 추가하세요").to_string(), String::new()));
@@ -3534,6 +3643,22 @@ fn tools_rows() -> Vec<Row> {
     rows.push(Row::new(t!("Добавить из буфера обмена", "Add from clipboard", ja: "クリップボードから追加", pt: "Adicionar da área de transferência", zh: "从剪贴板添加", cs: "Přidat ze schránky", es: "Añadir desde el portapapeles", de: "Aus Zwischenablage hinzufügen", fr: "Ajouter depuis le presse-papiers", tr: "Panodan ekle", tw: "從剪貼簿加入", ko: "클립보드에서 추가").to_string(), String::new()).btn("+", 501));
     rows.push(Row::new(t!("Отправить на телефон (Wi-Fi)", "Send to phone (Wi-Fi)", ja: "スマホへ送信 (Wi-Fi)", pt: "Enviar ao telefone (Wi-Fi)", zh: "发送到手机 (Wi-Fi)", cs: "Odeslat do telefonu (Wi-Fi)", es: "Enviar al teléfono (Wi-Fi)", de: "Ans Handy senden (Wi-Fi)", fr: "Envoyer au téléphone (Wi-Fi)", tr: "Telefona gönder (Wi-Fi)", tw: "傳送到手機 (Wi-Fi)", ko: "휴대폰으로 보내기 (Wi-Fi)").to_string(), if send_url.is_empty() { on_off(false).to_string() } else { send_url.clone() })
         .btn(if send_url.is_empty() { t!("Старт", "Start", ja: "スタート", pt: "Iniciar", zh: "开始", cs: "Start", es: "Inicio", de: "Start", fr: "Démarrer", tr: "Başlat", tw: "開始", ko: "시작") } else { t!("Стоп", "Stop", ja: "停止", pt: "Parar", zh: "停止", cs: "Zastavit", es: "Detener", de: "Stopp", fr: "Arrêter", tr: "Durdur", tw: "停止", ko: "중지") }, 503));
+    // per-file send progress: while the phone downloads, and for a
+    // few seconds after, the file's own row with its percent and bar
+    let send = send_snapshot();
+    if send.state == 1 || (send.state != 0 && now().saturating_sub(send.at) < 8000) {
+        let title = match send.state {
+            1 => t!("Отправка на телефон", "Sending to phone", ja: "スマホへ送信中", pt: "Enviando ao telefone", zh: "正在发送到手机", cs: "Odesílání do telefonu", es: "Enviando al teléfono", de: "Senden ans Handy", fr: "Envoi vers le téléphone", tr: "Telefona gönderiliyor", tw: "正在傳送到手機", ko: "휴대폰으로 보내는 중", id: "Mengirim ke HP"),
+            2 => t!("Отправлено на телефон", "Sent to phone", ja: "スマホへ送信しました", pt: "Enviado ao telefone", zh: "已发送到手机", cs: "Odesláno do telefonu", es: "Enviado al teléfono", de: "Ans Handy gesendet", fr: "Envoyé au téléphone", tr: "Telefona gönderildi", tw: "已傳送到手機", ko: "휴대폰으로 보냄", id: "Terkirim ke HP"),
+            _ => t!("Отправка не удалась", "Sending failed", ja: "送信に失敗しました", pt: "O envio falhou", zh: "发送失败", cs: "Odeslání se nezdařilo", es: "El envío falló", de: "Senden fehlgeschlagen", fr: "L'envoi a échoué", tr: "Gönderim başarısız", tw: "傳送失敗", ko: "보내기 실패", id: "Pengiriman gagal"),
+        };
+        let mut row = Row::new(format!("{title}: {}", send.name), format!("{}%", send.pct));
+        row.bar = Some(send.pct as f32 / 100.0);
+        if send.state == 1 {
+            row = row.lit();
+        }
+        rows.push(row);
+    }
     // QR receive card: progress + cancel while an upload lands, the
     // saved image's thumbnail + Open (and send-another) once done,
     // resend after a cancel/refusal. The state is the shared one the
@@ -3621,12 +3746,12 @@ fn control_rows() -> Vec<Row> {
         t!("Режим совещания (микрофон)", "Meeting mode (microphone)", ja: "会議モード（マイク）", pt: "Modo reunião (microfone)", zh: "会议模式（麦克风）", cs: "Režim schůzky (mikrofon)", es: "Modo reunión (micrófono)", de: "Besprechungsmodus (Mikrofon)", fr: "Mode réunion (micro)", tr: "Toplantı modu (mikrofon)", tw: "會議模式（麥克風）", ko: "회의 모드(마이크)").to_string(),
         format!("{} · {}", on_off(cfg.meeting_mode), if meeting { t!("микрофон занят", "mic in use", ja: "マイク使用中", pt: "microfone em uso", zh: "麦克风使用中", cs: "mikrofon se používá", es: "micrófono en uso", de: "Mikrofon aktiv", fr: "micro en cours", tr: "mikrofon kullanımda", tw: "麥克風使用中", ko: "마이크 사용 중") } else { t!("микрофон свободен", "mic free", ja: "マイク空き", pt: "microfone livre", zh: "麦克风空闲", cs: "mikrofon volný", es: "micrófono libre", de: "Mikrofon frei", fr: "micro libre", tr: "mikrofon boşta", tw: "麥克風閒置", ko: "마이크 사용 가능") }),
     ).btn(toggle_text(), 612));
+    // dictation: the Settings toggle is the truth (off = no mic, the
+    // button only says where to turn it on); the engine and its
+    // honest states live in dictation.rs
+    let (dictation_value, dictation_icon) = crate::dictation::row_value();
     rows.push(Row::new(t!("Диктовка", "Dictation", ja: "音声入力", pt: "Ditado", zh: "听写", cs: "Diktování", es: "Dictado", de: "Diktat", fr: "Dictée", tr: "Dikte", tw: "聽寫", ko: "받아쓰기", id: "Dikte").to_string(),
-        match crate::tepi_glass::dictation_state(true) {
-            crate::tepi_glass::DictationState::Ready => "Win+H".to_string(),
-            crate::tepi_glass::DictationState::NeedsConsent => t!("нужно согласие в параметрах речи", "needs consent in speech settings", ja: "音声設定で同意が必要", pt: "precisa de consentimento", zh: "需要在语音设置中同意", cs: "vyžaduje souhlas", es: "necesita consentimiento", de: "Zustimmung nötig", fr: "consentement requis", tr: "onay gerekli", tw: "需要在語音設定中同意", ko: "음성 설정 동의 필요", id: "perlu persetujuan di pengaturan suara").to_string(),
-            crate::tepi_glass::DictationState::Off => on_off(false).to_string(),
-        }).btn("Win+H", 613));
+        dictation_value).icon(dictation_icon).btn_icon(dictation_icon, 613));
     rows.push(Row::new(t!("Таймер сна", "Sleep timer", ja: "スリープタイマー", pt: "Timer de sono", zh: "睡眠定时", cs: "Časovač spánku", es: "Temporizador de sueño", de: "Schlaf-Timer", fr: "Minuterie de sommeil", tr: "Uyku zamanlayıcı", tw: "睡眠定時", ko: "수면 타이머", id: "Timer tidur").to_string(),
         "15/30/60/90".to_string()).btn("+15", 614));
     rows.truncate(TAB_ROWS_MAX + 5);
@@ -3782,10 +3907,17 @@ unsafe fn tab_action(act: u16) {
             }
         }
         401..=404 => {
+            // a plain countdown replaces the sleep timer, never runs beside it
             let mins = [5u64, 10, 15, 25][(act - 401) as usize];
-            ST.with_borrow_mut(|s| s.timer_end = now() + mins * 60_000);
+            ST.with_borrow_mut(|s| {
+                s.sleep.cancel();
+                s.timer_end = now() + mins * 60_000;
+            });
         }
-        405 => ST.with_borrow_mut(|s| s.timer_end = 0),
+        405 => ST.with_borrow_mut(|s| {
+            s.sleep.cancel();
+            s.timer_end = 0;
+        }),
         410 => {
             TAB.with_borrow_mut(|s| s.pomo = s.pomo.start_pause(now()));
             save_pomo();
@@ -3835,6 +3967,12 @@ unsafe fn tab_action(act: u16) {
         530 => decide_agent(winrust_common::agent_activity::Decision::AllowOnce),
         531 => decide_agent(winrust_common::agent_activity::Decision::AlwaysAllow),
         532 => decide_agent(winrust_common::agent_activity::Decision::Deny),
+        533 => {
+            // the full diff in its own window; the decision stays here
+            if let Some(req) = read_agent_permission() {
+                unsafe { crate::diff_view::open(format!("{} · {}", req.tool, req.summary), req.diff) };
+            }
+        }
         505 => {
             let bar = BAR.load(Relaxed) as HWND;
             if !bar.is_null() {
@@ -3893,20 +4031,24 @@ unsafe fn tab_action(act: u16) {
             }
         }
         612 => set_personal_key("island-meeting", if cfg.meeting_mode { "0" } else { "1" }),
-        613 => {
-            // dictation via Windows speech recognition, honest consent state
-            match crate::tepi_glass::dictation_state(true) {
-                crate::tepi_glass::DictationState::Ready => unsafe { crate::tepi_glass::dictation_start() },
-                _ => set_status(t!("Диктовка: включите онлайн-распознавание речи в параметрах Windows", "Dictation: turn on online speech recognition in Windows settings", ja: "音声入力：Windows設定でオンライン音声認識を有効化", pt: "Ditado: ative o reconhecimento de voz online", zh: "听写：在Windows设置中开启在线语音识别", cs: "Diktování: zapněte online rozpoznávání řeči", es: "Dictado: activa el reconocimiento de voz en línea", de: "Diktat: Online-Spracherkennung aktivieren", fr: "Dictée : activez la reconnaissance vocale en ligne", tr: "Dikte: çevrimiçi konuşma tanımayı açın", tw: "聽寫：在Windows設定中開啟線上語音辨識", ko: "받아쓰기: 온라인 음성 인식 켜기", id: "Dikte: aktifkan pengenalan suara online di pengaturan Windows").to_string()),
-            }
-        }
+        613 => set_status(crate::dictation::toggle()),
         614 => {
-            // sleep timer: +15 min on the island timer; at zero the timer
-            // ring is the warning card, Cancel is the timer's own stop
+            // sleep timer: starts the model with the Settings action
+            // (pause / lock / both); pressing again adds 15 minutes.
+            // watch() warns in the last minute and executes at zero.
+            use winrust_common::sleep_timer::SleepAction;
             let mins: u64 = personal_value("sleep-timer-min").parse().unwrap_or(15);
-            let mut timer = winrust_common::sleep_timer::SleepTimer::new(); timer.start(now(), mins.max(1) as u32, winrust_common::sleep_timer::SleepAction::PauseMusic);
-            ST.with_borrow_mut(|s| s.timer_end = now() + timer.remaining_ms(now()));
-            set_status(format!("{} {mins}", t!("Таймер сна (мин):", "Sleep timer (min):", ja: "スリープタイマー（分）:", pt: "Timer de sono (min):", zh: "睡眠定时（分钟）:", cs: "Časovač spánku (min):", es: "Temporizador de sueño (min):", de: "Schlaf-Timer (Min.):", fr: "Minuterie de sommeil (min) :", tr: "Uyku zamanlayıcı (dk):", tw: "睡眠定時（分鐘）:", ko: "수면 타이머(분):", id: "Timer tidur (menit):")));
+            let action = SleepAction::parse(&personal_value("sleep-timer-action")).unwrap_or(SleepAction::PauseMusic);
+            let left = ST.with_borrow_mut(|s| {
+                if s.sleep.is_active() {
+                    s.sleep.extend(now(), 15);
+                } else {
+                    s.sleep.start(now(), mins.clamp(1, 720) as u32, action);
+                }
+                s.timer_end = now() + s.sleep.remaining_ms(now());
+                s.sleep.remaining_ms(now()) / 60_000
+            });
+            set_status(format!("{} {left} · {}", t!("Таймер сна (мин):", "Sleep timer (min):", ja: "スリープタイマー（分）:", pt: "Timer de sono (min):", zh: "睡眠定时（分钟）:", cs: "Časovač spánku (min):", es: "Temporizador de sueño (min):", de: "Schlaf-Timer (Min.):", fr: "Minuterie de sommeil (min) :", tr: "Uyku zamanlayıcı (dk):", tw: "睡眠定時（分鐘）:", ko: "수면 타이머(분):", id: "Timer tidur (menit):"), sleep_action_label(action)));
         }
         701 => TAB.with_borrow_mut(|s| s.sys_at = 0),
         _ => {}
@@ -4309,6 +4451,82 @@ fn receive_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("WinRustReceive"))
 }
 
+/// Per-file send progress, written by the LAN server thread while a
+/// phone downloads, read by the Tools tab: name, percent, and whether
+/// it is still going. `at` is the last change, so a finished row
+/// lingers a few seconds and then goes away by itself.
+#[derive(Clone)]
+struct SendInfo {
+    name: String,
+    pct: u8,
+    state: u8, // 0 idle, 1 sending, 2 done, 3 failed
+    at: u64,
+}
+
+static SEND_PROGRESS: std::sync::Mutex<SendInfo> = std::sync::Mutex::new(SendInfo { name: String::new(), pct: 0, state: 0, at: 0 });
+
+fn send_progress(name: &str, pct: u8, state: u8) {
+    if let Ok(mut info) = SEND_PROGRESS.lock() {
+        info.name = name.to_string();
+        info.pct = pct.min(100);
+        info.state = state;
+        info.at = now();
+    }
+}
+
+fn send_snapshot() -> SendInfo {
+    SEND_PROGRESS.lock().map(|v| v.clone()).unwrap_or(SendInfo { name: String::new(), pct: 0, state: 0, at: 0 })
+}
+
+/// Streams one file to the phone in 64 KiB chunks, reporting percent
+/// as it goes and stopping mid-file when the session is switched off.
+/// The whole file is never read into memory first. Returns whether
+/// any response byte went out: only a not-started failure may still
+/// be answered with a plain 404.
+fn stream_file(stream: &mut std::net::TcpStream, path: &std::path::Path, name: &str, disposition: bool) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let head = if disposition {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {total}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nConnection: close\r\n\r\n",
+            tabs::mime_of(name)
+        )
+    } else {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n", tabs::mime_of(name))
+    };
+    if stream.write_all(head.as_bytes()).is_err() {
+        send_progress(name, 0, 3);
+        return true; // a partial head may be out; no 404 after it
+    }
+    send_progress(name, 0, 1);
+    let mut sent: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if SEND_STOP.load(Relaxed) {
+            send_progress(name, (sent * 100 / total.max(1)) as u8, 3);
+            return true;
+        }
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    send_progress(name, (sent * 100 / total.max(1)) as u8, 3);
+                    return true;
+                }
+                sent += n as u64;
+                send_progress(name, (sent * 100 / total.max(1)).min(100) as u8, 1);
+            }
+            Err(_) => {
+                send_progress(name, (sent * 100 / total.max(1)) as u8, 3);
+                return true;
+            }
+        }
+    }
+    send_progress(name, 100, 2);
+    true
+}
+
 fn send_server(listener: std::net::TcpListener, token: String, files: Vec<String>) {
     use std::io::{Read, Write};
     while !SEND_STOP.load(Relaxed) {
@@ -4368,16 +4586,13 @@ fn send_server(listener: std::net::TcpListener, token: String, files: Vec<String
                         let _ = stream.write_all(head.as_bytes());
                         let _ = stream.write_all(body.as_bytes());
                     }
-                    tabs::SendRequest::File(i) => match files.get(i).and_then(|f| std::fs::read(f).ok().map(|b| (f.clone(), b))) {
-                        Some((path, bytes)) => {
-                            let name = tabs::safe_filename(&path);
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nConnection: close\r\n\r\n",
-                                tabs::mime_of(&name),
-                                bytes.len()
-                            );
-                            let _ = stream.write_all(head.as_bytes());
-                            let _ = stream.write_all(&bytes);
+                    tabs::SendRequest::File(i) => match files.get(i) {
+                        Some(path) => {
+                            let name = tabs::safe_filename(path);
+                            if !stream_file(&mut stream, std::path::Path::new(path), &name, true) {
+                                // missing/unreadable before any byte: the phone gets a plain 404
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            }
                         }
                         None => {
                             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -4416,15 +4631,8 @@ fn send_server(listener: std::net::TcpListener, token: String, files: Vec<String
                         let _ = stream.write_all(body.as_bytes());
                     }
                     tabs::SendRequest::Received(name) => {
-                        match std::fs::read(receive_dir().join(&name)) {
-                            Ok(bytes) => {
-                                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", tabs::mime_of(&name), bytes.len());
-                                let _ = stream.write_all(head.as_bytes());
-                                let _ = stream.write_all(&bytes);
-                            }
-                            Err(_) => {
-                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                            }
+                        if !stream_file(&mut stream, &receive_dir().join(&name), &name, false) {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         }
                     }
                     tabs::SendRequest::Refuse => {
@@ -4799,10 +5007,24 @@ fn refresh_today(t: u64) {
         s.agenda = agenda;
         s.tasks = tasks;
     });
-    // weather through the existing source, only while the Today tab is open
+    // Weather through the existing source, only while the Today tab is
+    // open (opening it is the explicit want, widget or not). The place:
+    // the bar's typed place / auto consent, else the city picked in
+    // Settings (its coordinates when saved, else its name). No place
+    // anywhere = nothing is fetched.
     let wcfg = crate::widgets::cfg();
-    if wcfg.weather_wanted() {
-        crate::weather::ensure_fresh(&wcfg.weather_loc);
+    let loc = wcfg.weather_key().or_else(|| {
+        let (lat, lon) = (personal_value("place-lat-e5"), personal_value("place-lon-e5"));
+        if let (Ok(lat), Ok(lon)) = (lat.parse::<i64>(), lon.parse::<i64>()) {
+            if lat != 0 || lon != 0 {
+                return Some(format!("{:.5},{:.5}", lat as f64 / 100_000.0, lon as f64 / 100_000.0));
+            }
+        }
+        let place = crate::personal_ui::cfg().weather_place;
+        (!place.trim().is_empty()).then(|| place.trim().to_string())
+    });
+    if let Some(loc) = loc {
+        crate::weather::ensure_fresh(&loc);
     }
 }
 
@@ -5088,7 +5310,7 @@ unsafe fn render_tabs(dc: HDC, w: i32, h: i32, top_pad: i32, fonts: &Fonts, bg: 
             rr.left + sc(8)
         };
         SelectObject(dc, fonts.semi);
-        text(dc, &row.label, RECT { left: label_x, top: rr.top, right: rr.right - value_w - sc(106), bottom: rr.bottom }, if row.lit { white } else { mix(white, dim, 0.25) }, DT_LEFT);
+        text(dc, &row.label, RECT { left: label_x, top: rr.top, right: rr.right - value_w - sc(106), bottom: rr.bottom }, row.tone.unwrap_or(if row.lit { white } else { mix(white, dim, 0.25) }), DT_LEFT);
         if !row.value.is_empty() {
             SelectObject(dc, fonts.small);
             text(dc, &row.value, RECT { left: rr.right - value_w - sc(104), top: rr.top, right: rr.right - value_w, bottom: rr.bottom }, dim, DT_RIGHT);

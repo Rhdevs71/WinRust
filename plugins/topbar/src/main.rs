@@ -175,6 +175,19 @@ mod floating_bar_tests {
         assert!(!super::floats(Style::Normal, Side::Left, true, true));
         assert!(!super::floats(Style::Normal, Side::Right, true, true));
     }
+
+    #[test]
+    fn one_strip_rule_for_every_monitor() {
+        // (autohide, dock pill, mac dock, mac floats, bar px, gap)
+        assert_eq!(super::reserve_for(false, false, false, false, 48, 0), 48);
+        assert_eq!(super::reserve_for(true, false, false, false, 48, 0), 0);
+        assert_eq!(super::reserve_for(false, true, false, false, 48, 8), 0);
+        assert_eq!(super::reserve_for(false, true, true, false, 56, 4), 60);
+        assert_eq!(super::reserve_for(false, true, true, true, 56, 4), 0);
+        assert_eq!(super::reserve_for(true, true, true, false, 56, 4), 0);
+        // a Dock style off the bottom edge is no pill (dock() is false): it reserves its strip
+        assert_eq!(super::reserve_for(false, false, false, false, 48, 8), 48);
+    }
 }
 
 const GOOD: u32 = winrust_common::style::GOOD;
@@ -218,6 +231,7 @@ const SYS_BAT_PCT: i32 = 40; // the percentage next to it
 const SYS_BAT: i32 = SYS_BAT_W + 8 + SYS_BAT_PCT; // 70: the battery and the percentage
 const SYS_END: i32 = 2; // air after the last icon, inside the pill
 const CLOCK_PAD: i32 = 6; // air on each side of the clock block
+const LOOK_SETTLE_TIMER: usize = 49; // coalesces a template transaction's style broadcasts (48 is the corner timer)
 const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block hug its edges
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
 const START_CHANGED: u32 = WM_APP + 22;
@@ -865,13 +879,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !popup.is_null() && IsWindowVisible(popup) != 0 { InvalidateRect(popup, null(), 0); }
         }
     }
-    // another program (Settings) changed the look: the bar moves, resizes and repaints at once
+    // Another program (Settings) changed the look. A template is a
+    // transaction of many file writes and broadcasts more than once on
+    // the way (the style setter broadcasts before side/size/personal
+    // land, the finished template broadcasts again): applying each
+    // broadcast at once placed the bar from a half-old, half-new look.
+    // Coalesce a burst into one settle 150 ms after the last broadcast.
     if msg == i18n::style::msg() && BAR.load(Relaxed) == hwnd as isize {
-        i18n::style::reload();
-        personal_ui::tick(hwnd); // Settings may have written personal.txt with the look
-        reload_icons();
-        relook(true);
-        second::invalidate();
+        SetTimer(hwnd, LOOK_SETTLE_TIMER, 150, None);
     }
     if msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
@@ -975,6 +990,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         CLOSE_HOST => if wp == 0 { release_host(hwnd); } else { restore_host(); },
         WM_TIMER if wp == HOST_TIMER => host_back(hwnd),
         WM_TIMER if wp == RESUME_TIMER => resume_settle(hwnd),
+        WM_TIMER if wp == LOOK_SETTLE_TIMER => {
+            KillTimer(hwnd, LOOK_SETTLE_TIMER);
+            i18n::style::reload();
+            personal_ui::tick(hwnd); // Settings may have written personal.txt with the look
+            reload_icons();
+            relook(true);
+            second::invalidate();
+        }
         WM_TIMER if wp == personal_ui::TICK_TIMER => personal_ui::tick(hwnd),
         WM_TIMER if wp == personal_ui::CORNER_TIMER => personal_ui::corner_tick(hwnd),
         WM_TIMER if wp == 7 => {
@@ -1120,9 +1143,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
             if personal_ui::look_changed() {
                 // a look written while the broadcast could not reach us (an
-                // older Settings, a missed message) still lands within a second
-                personal_ui::tick(hwnd);
-                relook(true);
+                // older Settings, a missed message) still lands within a
+                // second, through the same coalesced settle as a broadcast
+                SetTimer(hwnd, LOOK_SETTLE_TIMER, 150, None);
             }
             keep_in_place(hwnd);
             repaint_if_changed(hwnd, true);

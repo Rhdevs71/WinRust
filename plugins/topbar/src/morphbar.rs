@@ -60,9 +60,37 @@ fn work_area() -> (i32, i32, i32, i32) {
     }
 }
 
+/// `r` shifted the shortest way clear of the bar's own rectangle (plus
+/// `gap`): the work area alone does not keep the morph bar off the dock,
+/// because the floating pill and auto-hide reserve no strip, so a bottom
+/// morph bar expanded straight over the dock. No overlap, no move: a
+/// compact corner pill beside the centred dock stays in its corner.
+fn avoid_bar(r: (i32, i32, i32, i32), bar: (i32, i32, i32, i32), gap: i32) -> (i32, i32, i32, i32) {
+    if r.0 >= bar.2 || r.2 <= bar.0 || r.1 >= bar.3 || r.3 <= bar.1 {
+        return r;
+    }
+    let shifts = [(bar.0 - gap - r.2, 0), (bar.2 + gap - r.0, 0), (0, bar.1 - gap - r.3), (0, bar.3 + gap - r.1)];
+    let (dx, dy) = *shifts.iter().min_by_key(|(x, y)| x.abs() + y.abs()).unwrap();
+    (r.0 + dx, r.1 + dy, r.2 + dx, r.3 + dy)
+}
+
+/// The primary bar's resting rectangle, the one the morph bar must not cover.
+unsafe fn bar_rect_now() -> (i32, i32, i32, i32) {
+    if vert() {
+        (bar_x(), 0, bar_x() + bar_h(), GetSystemMetrics(SM_CYSCREEN))
+    } else if at_top() {
+        (0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h())
+    } else {
+        let (x, w) = bar_x_w();
+        let grow = if wave_dock() { mac::grow_px() } else { 0 };
+        (x, bar_top() - grow, x + w, bar_top() + bar_h())
+    }
+}
+
 fn place(hwnd: HWND) {
     let c = pills::cfg();
     let r = dw::morph_rect(PROGRESS.get(), work_area(), c.morph_corner, (sc(196), sc(46)), sc(84), sc(12));
+    let r = avoid_bar(r, unsafe { bar_rect_now() }, sc(8));
     // NOZORDER, not TOPMOST: the window is born topmost, and re-raising
     // it every animation frame put the morph bar over the island's live
     // activities (the island only re-tops on wake). Island wins ties.
@@ -74,6 +102,15 @@ fn place(hwnd: HWND) {
     let key = (hwnd as isize, r.2 - r.0, r.3 - r.1, surf.rad, surf.outline.is_some());
     if SURFACE_KEY.with(|k| k.replace(key)) != key {
         unsafe { pills::apply_pill_surface(hwnd, r.2 - r.0, r.3 - r.1) };
+    }
+}
+
+/// The bar moved (style/side/display): follow at once if the window
+/// exists, instead of sitting over the dock until the next tick.
+pub(crate) unsafe fn replace() {
+    let hwnd = WIN.get() as HWND;
+    if !hwnd.is_null() {
+        place(hwnd);
     }
 }
 
@@ -1121,6 +1158,16 @@ mod thumb_tests {
         assert_eq!(thumb_parse_cache(&data, 2, 1).unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(thumb_parse_cache(&data, 1, 2).is_none());
         assert!(thumb_parse_cache(b"nope", 2, 1).is_none());
+    }
+
+    #[test]
+    fn morph_never_covers_the_dock() {
+        let dock = (384, 1024, 1536, 1072); // centred pill, no reserved strip
+        assert_eq!(avoid_bar((12, 984, 1908, 1068), dock, 8), (12, 932, 1908, 1016));
+        assert_eq!(avoid_bar((1712, 1022, 1908, 1068), dock, 8), (1712, 1022, 1908, 1068));
+        assert_eq!(avoid_bar((1400, 1022, 1596, 1068), dock, 8), (1400, 970, 1596, 1016));
+        assert_eq!(avoid_bar((12, 12, 1908, 96), (0, 0, 1920, 48), 8), (12, 56, 1908, 140));
+        assert_eq!(avoid_bar((12, 984, 208, 1030), (0, 0, 60, 1080), 8), (68, 984, 264, 1030));
     }
 
     #[test]

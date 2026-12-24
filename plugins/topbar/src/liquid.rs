@@ -1,7 +1,10 @@
-//! Liquid Glass for the macOS style, drawn by rust-glass (vendor/rust-glass, MIT or Apache-2.0).
+//! Liquid Glass for panels and the shelf, drawn by rust-glass (vendor/rust-glass, MIT or Apache-2.0).
+//! The bar itself is not baked here any more: its glass is the compositor
+//! path (DWM acrylic + painted fill + one rim, `paint::bar_material`), so
+//! the bar never stacks a baked picture under a live accent.
 //!
 //! rust-glass bends, blurs and lights whatever is drawn below its glass, inside its own frame. A shell's glass sits over
-//! the desktop, so each surface (the dock, Start, menus, panels) is made like this:
+//! the desktop, so each surface (Start, menus, panels, the shelf) is made like this:
 //!
 //! 1. The screen behind the window is copied, once: when the surface appears, and for the dock again only when what is
 //!    behind it changed (the wallpaper, a window dragged under it). Never while painting a frame.
@@ -892,6 +895,7 @@ pub(crate) unsafe fn adopt(hwnd: HWND) {
         });
     }
     winrust_common::style::set_glass(hwnd, 0, None); // accent off: no acrylic/blur rectangle behind the shape
+    crate::tepi_glass::forget(hwnd); // the compositor path must not trust its cache across this transition
     let square: i32 = 1; // DWMWCP_DONOTROUND: the corners are in the picture, DWM adds no clip or shadow of its own
     DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
     let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
@@ -908,6 +912,7 @@ pub(crate) unsafe fn release(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
         let default = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT: the other styles get DWM's border back
         DwmSetWindowAttribute(hwnd, 34, &default as *const u32 as _, 4);
+        crate::tepi_glass::forget(hwnd); // accent state is the compositor path's to re-assert from here
         forget(hwnd);
     }
 }

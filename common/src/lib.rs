@@ -23,6 +23,7 @@ pub mod compress_target;
 pub mod control;
 pub mod cursor;
 pub mod desktop;
+pub mod dictation;
 pub mod dock_groups;
 pub mod dock_widgets;
 #[cfg(feature = "dwrite")]
@@ -45,6 +46,7 @@ pub mod mft;
 pub mod mft_runs;
 pub mod mods;
 pub mod ownership;
+pub mod perf;
 pub mod personal;
 pub mod pet;
 pub mod place;

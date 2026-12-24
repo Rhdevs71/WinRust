@@ -495,7 +495,42 @@ pub const FEATURES: &[Feature] = &[
             step(T::Settings("about"), W::Next, "Importing shows what will change before it applies.", "Saat impor, perubahan ditampilkan dulu sebelum diterapkan."),
         ],
     },
+    Feature {
+        id: "point-ask", category: C::System, route: T::None, opt_in: false,
+        title_en: "Ask about a screen area", title_id: "Tanya tentang area layar",
+        summary_en: "Press Win+Shift+Q (changeable in Shortcuts), drag over any part of the screen, and the capture is saved and copied so you can paste it into a chat. No answer is invented on the spot.",
+        summary_id: "Tekan Win+Shift+Q (bisa diubah di Pintasan), seret di bagian layar mana pun, tangkapannya disimpan dan disalin untuk ditempel ke chat. Tidak ada jawaban karangan di tempat.",
+        keywords: &["tanya layar", "point ask", "ask screen", "tangkap area", "screenshot tanya", "win shift q", "area layar"],
+        demo: &[
+            step(T::None, W::Next, "Press Win+Shift+Q anywhere, then drag a rectangle over the part you mean. A plain click takes a fixed area around the pointer.", "Tekan Win+Shift+Q di mana pun, lalu seret persegi di bagian yang kamu maksud. Klik biasa mengambil area tetap di sekitar penunjuk."),
+            step(T::None, W::Next, "The capture lands in your WinRust point-ask folder and on the clipboard, ready to paste with your question.", "Tangkapannya masuk folder point-ask WinRust dan clipboard, siap ditempel bersama pertanyaanmu."),
+        ],
+    },
+    Feature {
+        id: "perf-log", category: C::System, route: T::Settings("widgets"), opt_in: true,
+        title_en: "Performance measurement log", title_id: "Log pengukuran performa",
+        summary_en: "While on, the bar, island and dock frame times and the shell process CPU are measured and written to a capped log in your local app data. Off records nothing.",
+        summary_id: "Saat menyala, waktu frame bar, pulau, dan dock serta CPU proses shell diukur dan ditulis ke log terbatas di data aplikasi lokalmu. Mati berarti tidak ada yang dicatat.",
+        keywords: &["perf", "performa", "frame time", "cpu log", "log pengukuran", "measurement", "fps", "berat", "lambat"],
+        demo: &[
+            step(T::Settings("widgets"), W::ToggleOn, "Turn the measurement log on in Settings, then use the shell normally for a minute.", "Nyalakan log pengukuran di Pengaturan, lalu pakai shell seperti biasa selama semenit."),
+            step(T::Settings("widgets"), W::Observe(3), "The same row then shows the last measured average and worst frame per surface, and the process CPU.", "Baris yang sama lalu menampilkan rata-rata dan frame terburuk terakhir per permukaan, serta CPU prosesnya."),
+        ],
+    },
 ];
+
+/// Registered window message the Settings guide sends the island for
+/// Try now: `wparam` is the island tab index in
+/// `island_tabs::Tab::ALL` order, or `usize::MAX` for "just open".
+/// Settings is not elevated and the topbar is, so the island allows
+/// this message through UIPI explicitly.
+pub const GUIDE_ISLAND_MSG: &str = "WinRustGuideIsland";
+
+/// Tab index for a demo target key, in `island_tabs::Tab::ALL` order
+/// (music, prayer, today, timer, tools, control, system).
+pub fn island_tab_index(key: &str) -> Option<usize> {
+    ["music", "prayer", "today", "timer", "tools", "control", "system"].iter().position(|k| *k == key)
+}
 
 pub fn feature(id: &str) -> Option<&'static Feature> {
     FEATURES.iter().find(|f| f.id == id)
@@ -875,6 +910,8 @@ pub fn place_card(spot: RectF, work: RectF, card_w: f32, card_h: f32, gap: f32) 
 /// nobody has to guess whether a switch is safe to ignore. EN, ID.
 pub fn if_left(feature_id: &str) -> (&'static str, &'static str) {
     match feature_id {
+        "point-ask" => ("Nothing changes; the shortcut simply is not used.", "Tidak ada yang berubah; pintasannya cukup tidak dipakai."),
+        "perf-log" => ("Nothing is measured, sampled or written; the shell runs exactly as before.", "Tidak ada yang diukur, disampling, atau ditulis; shell berjalan persis seperti sebelumnya."),
         "island" => ("It stays a quiet pill and only opens for real events.", "Ia tetap pil tenang dan hanya membuka untuk kejadian nyata."),
         "prayer-azan" => ("No reminders and no sound; times are only shown when you open the tab.", "Tidak ada pengingat dan suara; jadwal hanya tampil saat tab dibuka."),
         "big-clock" | "word-clock" => ("No extra clock on the desktop; the bar clock stays as it is.", "Tidak ada jam tambahan di desktop; jam di bar tetap seperti semula."),

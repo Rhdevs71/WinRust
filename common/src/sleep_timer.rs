@@ -84,8 +84,8 @@ impl Default for SleepTimer {
 }
 
 impl SleepTimer {
-    pub fn new() -> SleepTimer {
-        SleepTimer::default()
+    pub const fn new() -> SleepTimer {
+        SleepTimer { phase: Phase::Idle, action: SleepAction::PauseMusic, started_ms: 0, deadline_ms: 0 }
     }
 
     /// Start (or replace) the timer. Minutes are clamped to

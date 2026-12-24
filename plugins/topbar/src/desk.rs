@@ -597,7 +597,14 @@ pub(crate) fn drop_monitor(mons: &[[i32; 4]], r: RECT) -> usize {
         let h = (r.bottom.min(m[3]) - r.top.max(m[1])).max(0) as i64;
         w * h
     };
-    mons.iter().enumerate().max_by_key(|(_, m)| area(m)).map(|(i, _)| i).unwrap_or(0)
+    // first monitor wins ties (max_by_key would pick the last), so a card
+    // off every monitor lands on the first, never an arbitrary one
+    let mut best = (0usize, 0i64);
+    for (i, m) in mons.iter().enumerate() {
+        let a = area(m);
+        if a > best.1 { best = (i, a); }
+    }
+    best.0
 }
 
 /// After a drag: the monitor the card ended on and its share of that monitor go back to the file.

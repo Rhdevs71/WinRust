@@ -1174,8 +1174,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetTimer(hwnd, 2, if mac_dock() { 380 } else { 450 }, None);
                 }
                 InvalidateRect(hwnd, null(), 0);
-            } else if wave_dock() {
-                InvalidateRect(hwnd, null(), 0); // dock magnification follows the pointer, not just the hovered button
+            } else if wave_dock() || inplace_bar() {
+                InvalidateRect(hwnd, null(), 0); // magnification follows the pointer, not just the hovered button
             }
         }
         WM_MOUSELEAVE => {

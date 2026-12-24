@@ -1,6 +1,8 @@
-//! macOS surfaces (personal.txt, every one off by default): the thin menu bar, Mission
-//! Control's window grid, Launchpad's app pages, Spotlight search, the Stage Manager
-//! strip, dock folder stacks and the genie minimise. A surface builds its window only
+//! macOS surfaces: the thin menu bar (always up in the macOS style — the dock is
+//! icons only, so tray/status/clock live here; elsewhere opt-in via personal.txt),
+//! Mission Control's window grid, Launchpad's app pages, Spotlight search, the
+//! Stage Manager strip (opt-in only, even in the macOS style), dock folder stacks
+//! and the genie minimise. A surface builds its window only
 //! while switched on and destroys it when switched off, so off costs nothing. Passive
 //! surfaces (menu bar, stage strip, genie) never take focus; the overlays the user
 //! explicitly opened (Mission Control, Launchpad, Spotlight, a stack) take it for the
@@ -25,15 +27,30 @@ enum Kind {
     Genie,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuAct {
     App,
     Mission,
     Launchpad,
     Spotlight,
     Stage,
+    Tray(i32), // tray hit id: 0 = chevron, k + 1 = kept icon k (tray::tray_id)
+    Bell,
     Quick,
     Clock,
+}
+
+/// Whether a surface may open: Mission/Launchpad/Spotlight come with the
+/// macOS style itself; Stage Manager is opt-in only, in every style.
+fn surface_on(cfg: &PersonalConfig, kind: Kind) -> bool {
+    match kind {
+        Kind::Mission => cfg.macos_mission_control || mac_dock(),
+        Kind::Launchpad => cfg.macos_launchpad || mac_dock(),
+        Kind::Spotlight => cfg.macos_spotlight || mac_dock(),
+        Kind::Stage => cfg.macos_stage_manager,
+        Kind::Stack => cfg.macos_dock_stacks,
+        _ => true,
+    }
 }
 
 enum Spot {
@@ -79,8 +96,6 @@ struct Ui {
     group_ids: Vec<Option<thumbs::Thumbnail>>,
     stage_sig: String,
     stage_forced: bool,
-    // menu bar hit rects from the last paint
-    menu_rects: Vec<(RECT, MenuAct)>,
     genie_hwnd: HWND,
     genie: Option<Genie>,
 }
@@ -147,7 +162,8 @@ fn kind_of(hwnd: HWND) -> Option<Kind> {
 pub(super) unsafe fn sync(cfg: &PersonalConfig) {
     let fs = FULLSCREEN.load(Relaxed);
     // menu bar: primary monitor, thin strip at the top; never over a top bar of our own
-    let want_menu = cfg.macos_menu_bar && !fs && !at_top() && !vert();
+    // the macOS style's dock has no tray/clock, so its menu bar is not optional there
+    let want_menu = (cfg.macos_menu_bar || mac_dock()) && !fs && !at_top() && !vert();
     UI.with_borrow_mut(|ui| {
         if want_menu && !ui.menu.is_null() {
             SetWindowPos(ui.menu, HWND_TOPMOST, 0, 0, GetSystemMetrics(SM_CXSCREEN), sc(MENU_H), SWP_NOACTIVATE);
@@ -162,7 +178,6 @@ pub(super) unsafe fn sync(cfg: &PersonalConfig) {
         } else if !want_menu && !ui.menu.is_null() {
             DestroyWindow(ui.menu);
             ui.menu = null_mut();
-            ui.menu_rects.clear();
         }
         // stage strip: created while on, shown only at the left edge (its timer decides)
         if cfg.macos_stage_manager && !fs && !ui.stage.is_null() {
@@ -191,13 +206,7 @@ pub(super) unsafe fn sync(cfg: &PersonalConfig) {
     });
     // an overlay whose switch went off closes like Esc
     let open = UI.with_borrow(|ui| ui.kind);
-    let still_on = match open {
-        Some(Kind::Mission) => cfg.macos_mission_control,
-        Some(Kind::Launchpad) => cfg.macos_launchpad,
-        Some(Kind::Spotlight) => cfg.macos_spotlight,
-        Some(Kind::Stack) => cfg.macos_dock_stacks,
-        _ => true,
-    };
+    let still_on = open.is_none_or(|kind| surface_on(cfg, kind));
     if !still_on {
         close_overlay(true);
     }
@@ -362,22 +371,84 @@ unsafe fn menu_items() -> Vec<(String, MenuAct)> {
         if name.is_empty() { win_title(fg) } else { name }
     };
     let mut items = vec![(app, MenuAct::App)];
-    if cfg.macos_mission_control {
+    if surface_on(&cfg, Kind::Mission) {
         items.push(("Mission Control".into(), MenuAct::Mission));
     }
-    if cfg.macos_launchpad {
+    if surface_on(&cfg, Kind::Launchpad) {
         items.push(("Launchpad".into(), MenuAct::Launchpad));
     }
-    if cfg.macos_spotlight {
+    if surface_on(&cfg, Kind::Spotlight) {
         items.push(("Spotlight".into(), MenuAct::Spotlight));
     }
-    if cfg.macos_stage_manager {
+    if surface_on(&cfg, Kind::Stage) {
         items.push(("Stage Manager".into(), MenuAct::Stage));
     }
     items
 }
 
+/// The menu bar's cells as they stand right now: left items, then the
+/// tray, the bell, the status group and the clock at the right end.
+/// Paint and click both lay out fresh from this one function — the old
+/// click path trusted rects cached at the last paint, so a longer app
+/// name, a toggled surface or a wider clock silently moved every hit
+/// target away from what was drawn.
+unsafe fn menu_layout(dc: HDC, cr: RECT) -> Vec<(RECT, MenuAct, String)> {
+    let measure = |label: &str, px: i32, weight: i32| {
+        let f = font(px, weight);
+        let w = text_size(dc, f, label).0;
+        DeleteObject(f);
+        w
+    };
+    let cell = |left: i32, right: i32| RECT { left, top: sc(2), right, bottom: cr.bottom - sc(2) };
+    // right side first, so the left items know where they must stop
+    let clock = mac::clock_line();
+    let clock_w = measure(&clock, 13, 500) + sc(12);
+    let clock_r = cell(cr.right - sc(8) - clock_w, cr.right - sc(8));
+    let (pct, _ac) = BAT.get();
+    let (vol, muted) = VOL.get();
+    let mut status = String::new();
+    if vol >= 0 {
+        status.push_str(&format!("{}%", if muted { 0 } else { vol }));
+    }
+    if pct >= 0 {
+        if !status.is_empty() {
+            status.push_str("  ");
+        }
+        status.push_str(&format!("{pct}%"));
+    }
+    let status_w = sc(24) + if status.is_empty() { 0 } else { measure(&status, 12, 400) + sc(8) };
+    let status_r = cell(clock_r.left - sc(6) - status_w, clock_r.left - sc(6));
+    let bell_w = if mac::bell_w() > 0 { sc(30) } else { 0 };
+    let bell_r = cell(status_r.left - bell_w, status_r.left);
+    let tray_n = tray::tray_count() as i32;
+    let tray_r = cell(bell_r.left - tray_n * sc(24), bell_r.left);
+    let mut cells: Vec<(RECT, MenuAct, String)> = Vec::new();
+    let mut x = sc(14);
+    for (label, act) in menu_items() {
+        let bold = act == MenuAct::App;
+        let tw = measure(&label, 13, if bold { 700 } else { 400 });
+        let r = cell(x - sc(6), x + tw + sc(6));
+        if !cells.is_empty() && r.right > tray_r.left - sc(12) {
+            break; // the tray/status/clock side keeps its room
+        }
+        cells.push((r, act, label));
+        x += tw + sc(22);
+    }
+    let has_chevron = tray::chevron_shown();
+    for k in 0..tray_n {
+        let left = tray_r.left + k * sc(24);
+        cells.push((cell(left, left + sc(24)), MenuAct::Tray(tray::tray_id(k, has_chevron)), String::new()));
+    }
+    if bell_w > 0 {
+        cells.push((bell_r, MenuAct::Bell, String::new()));
+    }
+    cells.push((status_r, MenuAct::Quick, status));
+    cells.push((clock_r, MenuAct::Clock, clock));
+    cells
+}
+
 unsafe fn paint_menu(hwnd: HWND) {
+    let _perf = crate::perf::span(winrust_common::perf::Surface::Bar);
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
@@ -385,72 +456,77 @@ unsafe fn paint_menu(hwnd: HWND) {
     let p = pal();
     fill(dc, cr, mix(p.bg, p.hover, 0.45), 0);
     fill(dc, RECT { left: 0, right: cr.right, top: cr.bottom - 1, bottom: cr.bottom }, mix(p.bg, p.text, 0.22), 0);
-    let mut rects: Vec<(RECT, MenuAct)> = Vec::new();
-    let mut x = sc(14);
-    for (label, act) in menu_items() {
-        let bold = act == MenuAct::App;
-        let f = font(13, if bold { 700 } else { 400 });
-        let (tw, _) = text_size(dc, f, &label);
-        DeleteObject(f);
-        let r = RECT { left: x - sc(6), top: sc(2), right: x + tw + sc(6), bottom: cr.bottom - sc(2) };
-        if !rects.is_empty() && r.right > cr.right - sc(320) {
-            break; // the status side keeps its room; extra items simply do not show
+    let mid = cr.bottom / 2;
+    for (r, act, label) in menu_layout(dc, cr) {
+        match act {
+            MenuAct::Tray(0) => chevron(dc, (r.left + r.right) / 2, mid, icon_sc(5), 180.0, p.text),
+            MenuAct::Tray(id) => {
+                let icon = tray::bar_idx().get((id - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.icon)));
+                if let Some(icon) = icon.filter(|i| !i.is_null()) {
+                    let size = sc(16);
+                    DrawIconEx(dc, (r.left + r.right - size) / 2, mid - size / 2, icon, size, size, 0, null_mut(), DI_NORMAL);
+                }
+            }
+            MenuAct::Bell => draw_vec_icon(dc, VecIcon::Bell, (r.left + r.right) / 2, mid, sc(16), p.text),
+            MenuAct::Quick => {
+                let [_, _, f_glyph, _] = bar_fonts();
+                net_icon(dc, r.left + sc(12), mid, sc(14), f_glyph);
+                if !label.is_empty() {
+                    line(dc, &label, RECT { left: r.left + sc(24), right: r.right, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
+                }
+            }
+            MenuAct::Clock => line(dc, &label, RECT { left: r.left + sc(6), right: r.right, top: 0, bottom: cr.bottom }, p.text, 13, 500, DT_LEFT),
+            _ => {
+                let bold = act == MenuAct::App;
+                line(dc, &label, RECT { left: r.left + sc(6), right: r.right - sc(6), top: 0, bottom: cr.bottom }, p.text, 13, if bold { 700 } else { 400 }, DT_LEFT);
+            }
         }
-        line(dc, &label, RECT { left: x, right: x + tw, top: 0, bottom: cr.bottom }, p.text, 13, if bold { 700 } else { 400 }, DT_LEFT);
-        rects.push((r, act));
-        x += tw + sc(22);
     }
-    // right side: connection, volume, battery, clock — the bar's own readings
-    let clock = mac::clock_line();
-    let f = font(13, 500);
-    let (cw, _) = text_size(dc, f, &clock);
-    DeleteObject(f);
-    let clock_r = RECT { left: cr.right - sc(14) - cw - sc(6), top: sc(2), right: cr.right - sc(8), bottom: cr.bottom - sc(2) };
-    line(dc, &clock, RECT { left: clock_r.left + sc(6), right: clock_r.right, top: 0, bottom: cr.bottom }, p.text, 13, 500, DT_LEFT);
-    rects.push((clock_r, MenuAct::Clock));
-    let mut rx = clock_r.left - sc(10);
-    let (pct, _ac) = BAT.get();
-    if pct >= 0 {
-        let label = format!("{pct}%");
-        let f = font(12, 400);
-        let (tw, _) = text_size(dc, f, &label);
-        DeleteObject(f);
-        line(dc, &label, RECT { left: rx - tw, right: rx, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
-        rx -= tw + sc(14);
-    }
-    let (vol, muted) = VOL.get();
-    if vol >= 0 {
-        let label = if muted { "0%".to_string() } else { format!("{vol}%") };
-        let f = font(12, 400);
-        let (tw, _) = text_size(dc, f, &label);
-        DeleteObject(f);
-        line(dc, &label, RECT { left: rx - tw, right: rx, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
-        rx -= tw + sc(6);
-    }
-    // the connection symbol, drawn by the same code as the bar's
-    let [_, _, f_glyph, _] = bar_fonts();
-    net_icon(dc, rx - sc(10), cr.bottom / 2, sc(14), f_glyph);
-    rects.push((RECT { left: rx - sc(120), top: sc(2), right: clock_r.left, bottom: cr.bottom - sc(2) }, MenuAct::Quick));
-    UI.with_borrow_mut(|ui| ui.menu_rects = rects);
     EndPaint(hwnd, &ps);
 }
 
-unsafe fn menu_click(x: i32, y: i32) {
-    let act = UI.with_borrow(|ui| ui.menu_rects.iter().find(|(r, _)| contains(*r, x, y)).map(|(_, a)| *a));
-    match act {
-        Some(MenuAct::App) => {
+unsafe fn menu_click(hwnd: HWND, x: i32, y: i32, left: bool) {
+    let _perf = crate::perf::span(winrust_common::perf::Surface::Bar);
+    // fresh rects at click time, never the last paint's (see menu_layout)
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let dc = CreateCompatibleDC(null_mut());
+    let cells = menu_layout(dc, cr);
+    DeleteDC(dc);
+    let hit = cells.into_iter().find(|(r, _, _)| contains(*r, x, y));
+    liquid::note(&format!("menu click {x},{y} left {left} -> {:?}", hit.as_ref().map(|(r, a, _)| (*a, r.left, r.right))));
+    match hit.map(|(r, a, _)| (r, a)) {
+        Some((_, MenuAct::App)) if left => {
             let fg = GetForegroundWindow();
             if !fg.is_null() {
                 bring(fg);
             }
         }
-        Some(MenuAct::Mission) => toggle_mission(),
-        Some(MenuAct::Launchpad) => toggle_launchpad(),
-        Some(MenuAct::Spotlight) => toggle_spotlight(),
-        Some(MenuAct::Stage) => toggle_stage(),
-        Some(MenuAct::Quick) => fly::toggle(fly::Kind::Quick),
-        Some(MenuAct::Clock) => fly::toggle(fly::Kind::Cal),
-        None => {}
+        Some((_, MenuAct::Mission)) if left => toggle_mission(),
+        Some((_, MenuAct::Launchpad)) if left => toggle_launchpad(),
+        Some((_, MenuAct::Spotlight)) if left => toggle_spotlight(),
+        Some((_, MenuAct::Stage)) if left => toggle_stage(),
+        Some((_, MenuAct::Tray(0))) => {
+            if left {
+                fly_toggle();
+            } else {
+                choose_shown();
+            }
+        }
+        Some((_, MenuAct::Tray(id))) => {
+            let ti = tray::bar_idx().get((id - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver))));
+            ti.into_iter().for_each(|ti| tray_click(ti, left));
+        }
+        Some((_, MenuAct::Bell)) if left => fly::toggle(fly::Kind::Cal),
+        Some((_, MenuAct::Quick)) if left => fly::toggle(fly::Kind::Quick),
+        Some((r, MenuAct::Clock)) => {
+            if left {
+                fly::toggle(fly::Kind::Cal);
+            } else {
+                clock_menu((r.left + r.right) / 2);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -601,7 +677,7 @@ pub(super) unsafe fn toggle_mission() {
         close_overlay(true);
         return;
     }
-    if !cfg().macos_mission_control || FULLSCREEN.load(Relaxed) {
+    if !surface_on(&cfg(), Kind::Mission) || FULLSCREEN.load(Relaxed) {
         return;
     }
     let mon = monitor_at_cursor();
@@ -672,7 +748,7 @@ pub(super) unsafe fn toggle_launchpad() {
         close_overlay(true);
         return;
     }
-    if !cfg().macos_launchpad || FULLSCREEN.load(Relaxed) {
+    if !surface_on(&cfg(), Kind::Launchpad) || FULLSCREEN.load(Relaxed) {
         return;
     }
     let mon = monitor_at_cursor();
@@ -778,7 +854,7 @@ pub(super) unsafe fn toggle_spotlight() {
         close_overlay(true);
         return;
     }
-    if !cfg().macos_spotlight || FULLSCREEN.load(Relaxed) {
+    if !surface_on(&cfg(), Kind::Spotlight) || FULLSCREEN.load(Relaxed) {
         return;
     }
     let mon = monitor_at_cursor();
@@ -1285,7 +1361,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONUP => {
             match kind {
-                Kind::Menu => menu_click(x, y),
+                Kind::Menu => menu_click(hwnd, x, y, true),
                 Kind::Stage => stage_click(x, y),
                 Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack => {
                     // the stack's "Open folder" corner
@@ -1307,6 +1383,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 Kind::Genie => {}
             }
+            0
+        }
+        WM_RBUTTONUP if kind == Kind::Menu => {
+            menu_click(hwnd, x, y, false); // tray icons keep their own menus up here too
             0
         }
         WM_RBUTTONUP if matches!(kind, Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack) => {
@@ -1367,5 +1447,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_manager_is_opt_in_only() {
+        let off = PersonalConfig::from_text("");
+        assert!(!surface_on(&off, Kind::Stage), "stage never comes with a style alone");
+        let on = PersonalConfig::from_text("macos-stage-manager=1\n");
+        assert!(surface_on(&on, Kind::Stage));
+        // the other surfaces follow their own switches outside the mac style
+        assert_eq!(surface_on(&off, Kind::Mission), mac_dock());
+        let on = PersonalConfig::from_text("macos-mission-control=1\nmacos-launchpad=1\nmacos-spotlight=1\n");
+        assert!(surface_on(&on, Kind::Mission) && surface_on(&on, Kind::Launchpad) && surface_on(&on, Kind::Spotlight));
     }
 }

@@ -90,25 +90,70 @@ pub(crate) unsafe fn sync() {
             refresh_icons();
         }
     }
-    // paint order is stacking order: each window goes in front of the one
-    // before it in its own layer (behind the icons, or at the desktop's
-    // bottom), so a higher z is never painted under a lower one
-    let (mut prev_locked, mut prev_free) = (HWND_BOTTOM, HWND_BOTTOM);
+    // Place and parent each window first, touching neither when it is
+    // already where the model says (apply). Stacking is enforced after,
+    // and only when it is actually wrong: the old chain re-stacked every
+    // widget on every sync starting at HWND_BOTTOM — behind Progman,
+    // invisible — so saving a drag (save -> sync) made the dropped
+    // widget vanish (run155).
+    let mut created_free = false;
     for w in &order {
-        let hwnd = match WINS.with_borrow(|v| v.iter().find(|win| win.id == w.id).map(|win| win.hwnd)) {
-            Some(hwnd) => hwnd,
+        let (hwnd, fresh) = match WINS.with_borrow(|v| v.iter().find(|win| win.id == w.id).map(|win| win.hwnd)) {
+            Some(hwnd) => (hwnd, false),
             None => match create(w) {
-                Some(hwnd) => hwnd,
+                Some(hwnd) => (hwnd, true),
                 None => continue,
             },
         };
-        let behind_icons = w.locked || w.click_through;
-        let after = if behind_icons { prev_locked } else { prev_free };
-        apply(w, hwnd, after);
-        if behind_icons {
-            prev_locked = hwnd;
-        } else {
-            prev_free = hwnd;
+        if fresh && !w.locked && !w.click_through {
+            created_free = true; // a fresh widget starts at the desktop's bottom, not above the apps
+        }
+        apply(w, hwnd);
+    }
+    restack(&order, created_free);
+}
+
+/// Enforce the model's stacking (paint order = bottom to top) in each
+/// layer, but only when the live z-order disagrees, a widget sits behind
+/// the shell desktop, or one was just created. Restacking never moves a
+/// window: unlocked widgets settle just above the shell desktop (never
+/// HWND_BOTTOM, which is behind it), locked ones as WorkerW children.
+unsafe fn restack(order: &[Free], created_free: bool) {
+    let hwnd_of = |w: &Free| WINS.with_borrow(|v| v.iter().find(|win| win.id == w.id).map(|win| win.hwnd));
+    for locked_layer in [false, true] {
+        // desired top-to-bottom in this layer
+        let want: Vec<HWND> = order
+            .iter()
+            .rev()
+            .filter(|w| (w.locked || w.click_through) == locked_layer)
+            .filter_map(hwnd_of)
+            .collect();
+        if want.is_empty() {
+            continue;
+        }
+        if locked_layer && workerw().is_null() {
+            continue; // no behind-the-icons layer: leave the z-order alone
+        }
+        // live top-to-bottom among our windows in this layer
+        let mut live: Vec<HWND> = Vec::new();
+        let mut w = if locked_layer { GetTopWindow(workerw()) } else { GetTopWindow(null_mut()) };
+        while !w.is_null() {
+            if want.contains(&w) {
+                live.push(w);
+            }
+            w = GetWindow(w, GW_HWNDNEXT);
+        }
+        let behind = !locked_layer && want.iter().any(|h| crate::desk::behind_desktop(*h));
+        if live == want && !behind && (locked_layer || !created_free) {
+            continue; // already stacked as saved: leave the z-order alone
+        }
+        // highest z first: each settle/bottom puts the next one under it
+        for hwnd in &want {
+            if locked_layer {
+                SetWindowPos(*hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            } else {
+                crate::desk::settle_above_desktop(*hwnd);
+            }
         }
     }
 }
@@ -253,28 +298,41 @@ unsafe fn workerw() -> HWND {
 }
 
 /// Size, place, layer, opacity, click-through and timer from the model.
-/// `after` is the window this one stacks in front of (HWND_BOTTOM first).
-unsafe fn apply(w: &Free, hwnd: HWND, after: HWND) {
+/// Stacking is restack()'s job, and only when it is wrong: this never
+/// re-stacks, and a widget already within permille rounding (<=2 px) of
+/// its saved place is not moved, so the save after a drag (save -> sync
+/// -> apply) shows it exactly where it was dropped.
+unsafe fn apply(w: &Free, hwnd: HWND) {
     let (bw, bh) = rotated_bounds(w.px_size().0, w.px_size().1, w.rotation);
     let (ww, wh) = (sc(bw), sc(bh));
     let mons = crate::appmenu::monitors();
     let m = mons.get(w.monitor).or_else(|| mons.first()).copied().unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]);
-    let (x, y) = place_abs(m, (ww, wh), w.rx, w.ry);
+    let (sx, sy) = place_abs(m, (ww, wh), w.rx, w.ry);
     // locked (or click-through) goes behind the icons; unlocked is a normal
-    // window at the desktop's bottom so it can be dragged
+    // window at the desktop's bottom so it can be dragged. Parenting
+    // changes only on a real transition, never on every sync.
     let parent = if w.locked || w.click_through { workerw() } else { null_mut() };
     let reparented = GetParent(hwnd) != parent;
     if reparented {
         SetParent(hwnd, parent);
     }
     let (x, y) = if parent.is_null() {
-        (x, y)
+        (sx, sy)
     } else {
         let mut pr: RECT = zeroed();
         GetWindowRect(parent, &mut pr);
-        (x - pr.left, y - pr.top)
+        (sx - pr.left, sy - pr.top)
     };
-    SetWindowPos(hwnd, after, x, y, ww, wh, SWP_NOACTIVATE);
+    let mut cur: RECT = zeroed();
+    GetWindowRect(hwnd, &mut cur);
+    let at_place = !reparented && (cur.left - sx).abs() <= 2 && (cur.top - sy).abs() <= 2;
+    if at_place && cur.right - cur.left == ww && cur.bottom - cur.top == wh {
+        // already shown where it is saved: touch neither place nor z-order
+    } else if at_place {
+        SetWindowPos(hwnd, null_mut(), 0, 0, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+    } else {
+        SetWindowPos(hwnd, null_mut(), x, y, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let want = if w.click_through { ex | WS_EX_TRANSPARENT as isize } else { ex & !(WS_EX_TRANSPARENT as isize) };
     if want != ex {
@@ -338,8 +396,7 @@ unsafe fn save_place(hwnd: HWND) {
     let mut r: RECT = zeroed();
     GetWindowRect(hwnd, &mut r);
     let mons = crate::appmenu::monitors();
-    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-    let i = mons.iter().position(|m| cx >= m[0] && cx < m[2] && cy >= m[1] && cy < m[3]).unwrap_or(0);
+    let i = crate::desk::drop_monitor(&mons, r); // largest overlap, not the centre point
     let m = mons.get(i).copied().unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]);
     let mut lay = layout();
     let grid = if lay.snap { lay.grid } else { 0 };
@@ -475,11 +532,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_EXITSIZEMOVE => {
+            // Save only: the widget stays exactly where it was dropped.
+            // HWND_BOTTOM here put it behind Progman and it vanished
+            // (run155); the save's sync restacks only if the model's
+            // stacking is actually wrong, and then just above the shell
+            // desktop, never behind it. No icon repaint is owed either:
+            // an unlocked widget was never in the icons' layer.
             save_place(hwnd);
-            if !w.locked && !w.click_through {
-                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-            }
-            refresh_icons();
             0
         }
         WM_DISPLAYCHANGE => {
@@ -1981,6 +2040,15 @@ unsafe fn paint_photo(dc: HDC, body: RECT, w: &Free) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_monitor_is_the_largest_overlap() {
+        let mons = [[0, 0, 1920, 1080], [1920, 0, 3840, 1080]];
+        let r = RECT { left: 1800, right: 2200, top: 100, bottom: 400 };
+        assert_eq!(crate::desk::drop_monitor(&mons, r), 1);
+        let r = RECT { left: 100, right: 400, top: 100, bottom: 400 };
+        assert_eq!(crate::desk::drop_monitor(&mons, r), 0);
+    }
 
     #[test]
     fn seven_segments_light_the_right_bars() {

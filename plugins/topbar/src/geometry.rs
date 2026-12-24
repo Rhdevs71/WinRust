@@ -48,6 +48,21 @@ pub(super) fn wave_dock() -> bool {
     dock() && !vert() && !at_top() && (mac() || (crate::personal_ui::magnification().is_some() && !show_labels())) // labeled cells do not wave: no stale spread/grow in the window size
 }
 
+/// Enlarge-in-place magnification on a plain horizontal bar (the Windows
+/// look, full strip or labelled pill): cells and labels keep their places,
+/// only the painted icon grows into extra window height above the bar.
+/// The macOS shelf and the unlabelled pill already magnify through
+/// `wave_dock`; a top/side bar has no room to grow into, so it stays out.
+pub(super) fn inplace_bar() -> bool {
+    !mac_dock() && !vert() && !at_top() && crate::personal_ui::magnification_inplace() && (show_labels() || !dock())
+}
+
+/// Extra window height magnification currently wants, whichever bar
+/// shape is magnifying (0 at rest and wherever magnification is off).
+pub(super) fn mag_grow_px() -> i32 {
+    if wave_dock() || inplace_bar() { mac::grow_px() } else { 0 }
+}
+
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 pub(super) unsafe fn bar_x() -> i32 {
     if i18n::style::side() == i18n::style::Side::Left { -bar_off() } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off() }
@@ -159,8 +174,8 @@ pub(super) fn apps_clearance() -> i32 {
 
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.
 pub(super) unsafe fn bar_y() -> i32 {
-    // a magnified dock grows upward from its resting top edge
-    let grow = if wave_dock() { mac::grow_px() } else { 0 };
+    // a magnified dock/bar grows upward from its resting top edge
+    let grow = mag_grow_px();
     if at_top() { -bar_off() } else { bar_top() - grow + bar_off() }
 }
 

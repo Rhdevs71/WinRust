@@ -1,7 +1,7 @@
-// The macOS style: one slim bar of Liquid Glass (liquid.rs) as wide as what is on it. Left to right: Start, a search
-// pill, the apps (a soft tile behind the one in front, a short line under each running one), the tray and status
-// icons, and the time and date on one line. No rim, no shadow, nothing that moves under the pointer: hovering only
-// lights a tile, so a frame is cheap. App icons are scaled smoothly from hi-res sources by GDI+.
+// The macOS style: one slim shelf of Liquid Glass (liquid.rs) as wide as its icons, centred on the screen.
+// Left to right: Start, the apps (a soft tile behind the one in front, a short line under each running one)
+// and the folder stacks. Search, the tray, the status group and the clock live in the top menu bar
+// (macui.rs), never in the dock. App icons are scaled smoothly from hi-res sources by GDI+.
 use super::*;
 use windows_sys::Win32::Graphics::GdiPlus::{
     ColorAdjustTypeDefault, ColorMatrix, ColorMatrixFlagsDefault, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromScan0, GdipCreateImageAttributes, GdipCreatePath, GdipDeletePath, GdipDisposeImage,
@@ -153,31 +153,22 @@ pub(crate) fn pad() -> i32 {
     sc(12)
 }
 
-/// A small button of the bar (search as an icon, Task View).
-fn small() -> i32 {
-    sc(40)
-}
-
-/// Search: its left edge and width (width 0 when it is switched off), and whether it is the pill (else an icon).
+/// Search has no dock cell any more (Spotlight/the menu bar own it):
+/// kept as a zero-width answer so hit tests and tooltips that still ask
+/// land nowhere instead of on an app.
 pub(crate) fn search() -> (i32, i32, bool) {
-    let x = pad() + cell();
-    match i18n::style::glass_cfg().search {
-        1 => (x + sc(8), sc(190), true),
-        2 => (x, small(), false),
-        _ => (x, 0, false),
-    }
+    (pad() + cell(), 0, false)
 }
 
-/// The Task View button: its left edge and width (0 when it is switched off). It follows search.
+/// Task View likewise: Mission Control in the menu bar owns the window
+/// grid in this style, so the dock keeps no cell for it.
 pub(crate) fn taskview() -> (i32, i32) {
-    let (sx, sw, pill) = search();
-    (sx + sw + if pill { sc(6) } else { 0 }, if i18n::style::glass_cfg().taskview { small() } else { 0 })
+    (pad() + cell(), 0)
 }
 
-/// Where the first app's cell starts: after Start, search, Task View and a divider.
+/// Where the first app's cell starts: after Start and a divider.
 pub(crate) fn apps_x0() -> i32 {
-    let (tx, tw) = taskview();
-    tx + tw + divider_room()
+    pad() + cell() + divider_room()
 }
 
 /// The middle of search or Task View, along the bar (for their labels).
@@ -205,7 +196,9 @@ fn apps_end(n: i32) -> i32 {
     if n > 1 { apps_x0() + (n - 1) * cell() } else { apps_x0() - divider_room() }
 }
 
-/// The width the bar wants: everything on it, and no more.
+/// The width the shelf wants: Start, the apps, the stacks and the
+/// opt-in extras, and no more — the shelf is centred by `bar_x_w`, so
+/// the icons sit in the middle of the screen at any count.
 pub(crate) unsafe fn target_w() -> i32 {
     let big = 100_000;
     let l = layout(big);
@@ -217,7 +210,8 @@ pub(crate) unsafe fn target_w() -> i32 {
     } else {
         apps_end(n)
     };
-    let w = end + divider_room() + extras_reserve() + (big - l.apps.0);
+    let extras = extras_reserve();
+    let w = end + if extras > 0 { divider_room() } else { 0 } + extras + pad();
     w.min(GetSystemMetrics(SM_CXSCREEN) - sc(16))
 }
 
@@ -558,6 +552,88 @@ unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: 
     // the spread the window really gained (rounded cells), so resting coordinates stay exact
     LAST_SPREAD.set(btn_w.iter().skip(1).map(|&w| (w - bw) as f32).sum());
     (btn_x, btn_w)
+}
+
+/// Whether the pointer is close enough to the app row for in-place
+/// magnification to be up: over the bar and within `radius` of the row's
+/// span. Pure, so the gate is testable without a pointer.
+pub(crate) fn inplace_want(over_bar: bool, px: f32, row: (f32, f32), radius: f32) -> bool {
+    over_bar && px >= row.0 - radius && px <= row.1 + radius
+}
+
+/// In-place magnification for a plain bar (geometry::inplace_bar): the
+/// same one damped pointer state the dock wave uses, fed with the app
+/// cells as they stand (`cells`: icon centre, the pitch the caps are
+/// measured from, resting icon size; a labelled cell passes its icon
+/// slot as the pitch, not its label width, so the grown icon stays off
+/// the label). Cells never move — layout and hit tests stay at rest,
+/// paint grows the icon via `mag_scale_at`, and MAG_GROW is the extra
+/// window height the capped peak icon needs. Called from layout, so
+/// paint, hit test and window size all read one state per frame.
+pub(crate) unsafe fn inplace_tick(cells: &[(i32, i32, i32)]) {
+    let Some((max, radius)) = personal_ui::magnification().filter(|_| personal_ui::magnification_inplace()) else {
+        return;
+    };
+    if cells.is_empty() {
+        MAG.set((0.0, 0.0, 0));
+        MAG_GROW.set(0.0);
+        return;
+    }
+    LAST_SPREAD.set(0.0); // in place: the window never widens, client x is resting x
+    thread_local! { static PTR: Cell<(u64, i32, i32, [i32; 4], bool)> = const { Cell::new((0, 0, 0, [0; 4], false)) }; }
+    let now0 = now_ms();
+    let (pt, wr, over_bar) = {
+        let (at, px0, py0, r, over) = PTR.get();
+        if now0.saturating_sub(at) < 8 && at != 0 {
+            (POINT { x: px0, y: py0 }, RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }, over)
+        } else {
+            let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
+            GetCursorPos(&mut pt);
+            let bar = BAR.load(Relaxed) as HWND;
+            let over = !bar.is_null() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom && pt.x >= wr.left && pt.x < wr.right;
+            PTR.set((now0, pt.x, pt.y, [wr.left, wr.top, wr.right, wr.bottom], over));
+            (pt, wr, over)
+        }
+    };
+    let want_px = (pt.x - wr.left) as f32;
+    let row = (cells.iter().map(|c| c.0 - c.1 / 2).min().unwrap_or(0) as f32, cells.iter().map(|c| c.0 + c.1 / 2).max().unwrap_or(0) as f32);
+    let want = if inplace_want(over_bar, want_px, row, radius) { 1.0 } else { 0.0 };
+    let now = now_ms();
+    let (mut px, mut strength, last) = MAG.get();
+    if last != now {
+        let dt = if last == 0 { 16.0 } else { now.saturating_sub(last).min(100) as f32 };
+        if want > 0.0 {
+            if strength <= 0.0 {
+                px = want_px; // entering from rest: start under the pointer
+            } else {
+                px += (want_px - px) * damp(dt, 40.0);
+            }
+        }
+        let tau = if want > strength { 75.0 } else { 120.0 };
+        strength += (want - strength) * damp(dt, tau);
+        if (want - strength).abs() < 0.002 {
+            strength = want;
+        }
+        if want > 0.0 && (want_px - px).abs() < 0.05 {
+            px = want_px;
+        }
+        MAG.set((px, strength, now));
+    }
+    if strength != want || (want > 0.0 && px != want_px) {
+        BUSY.set(true);
+    }
+    if strength <= 0.0 {
+        MAG_GROW.set(0.0);
+        return;
+    }
+    // the extra height follows the capped icon paint will draw nearest
+    // the pointer, not the uncapped wave peak
+    let near = cells.iter().min_by_key(|c| (c.0 as f32 - px).abs() as i32).copied().unwrap_or((0, 1, 1));
+    let peak = winrust_common::tepi_glass::DockCell { cx: px, cell_w: near.1.max(1) as f32, icon: near.2.max(1) as f32, baseline_y: 0.0 };
+    let capped = crate::tepi_glass::magnify_icons(&[peak], Some(px), strength.clamp(0.0, 1.0), inplace_params(max, radius, f32::MAX / 4.0))
+        .first()
+        .map_or(near.2 as f32, |i| i.size);
+    MAG_GROW.set((capped - near.2 as f32 + sc(4) as f32).max(0.0));
 }
 
 /// Damps the window's extra height toward what the wave wants this frame, by
@@ -1075,13 +1151,6 @@ pub(crate) unsafe fn wash(dc: HDC, r: RECT, a: f32, rad: i32) {
     fill_round(dc, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, rad as f32, c, a);
 }
 
-/// A field on the glass (the search pill): lighter than the glass around it.
-pub(crate) unsafe fn field(dc: HDC, r: RECT, lit: f32, rad: i32) {
-    // the lit step is the shared glass highlight amount (0.08 by default)
-    let a = if style().light() { 0.5 + 0.3 * lit } else { 0.09 + i18n::style::glass_tokens().highlight_mix * lit };
-    fill_round(dc, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, rad as f32, rgb(255, 255, 255), a);
-}
-
 /// Start: four rounded squares in the text colour.
 unsafe fn start_mark(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) {
     let gap = (s * 0.1).round().max(1.0);
@@ -1090,32 +1159,6 @@ unsafe fn start_mark(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) {
     for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
         fill_round(dc, x + i as f32 * (q + gap), y + j as f32 * (q + gap), q, q, q * 0.22, c, a);
     }
-}
-
-/// Task View: a window with another behind it, in outline.
-unsafe fn windows_mark(dc: HDC, cx: f32, cy: f32, s: f32, c: u32, a: f32) {
-    let g = canvas(dc);
-    if g.is_null() {
-        return;
-    }
-    let mut pen: *mut GpPen = null_mut();
-    let t = (s * 0.1).max(1.0);
-    GdipCreatePen1(argb(c, a), t, UnitPixel, &mut pen);
-    let (w, h, off) = (s * 0.72, s * 0.6, s * 0.26);
-    let (x, y) = (cx - s / 2.0, cy - (h + off) / 2.0);
-    // the one behind: only what shows past the front one (its top and right edges)
-    let back = round_path(x + off, y, w, h, s * 0.14);
-    windows_sys::Win32::Graphics::GdiPlus::GdipSetClipRectI(g, (x + w + t).floor() as i32, (y - t) as i32, s as i32, (h + off) as i32, windows_sys::Win32::Graphics::GdiPlus::CombineModeReplace);
-    windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath(g, pen, back);
-    windows_sys::Win32::Graphics::GdiPlus::GdipSetClipRectI(g, x as i32, (y - t) as i32, (s + t) as i32, (off - t * 0.5).ceil() as i32, windows_sys::Win32::Graphics::GdiPlus::CombineModeReplace);
-    windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath(g, pen, back);
-    windows_sys::Win32::Graphics::GdiPlus::GdipResetClip(g);
-    GdipDeletePath(back);
-    let front = round_path(x, y + off, w, h, s * 0.14);
-    windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath(g, pen, front);
-    GdipDeletePath(front);
-    GdipDeletePen(pen);
-    GdipDeleteGraphics(g);
 }
 
 /// A magnifier, drawn (the icon font is sized by the icon setting, a drawn one stays crisp at any size).
@@ -1288,10 +1331,10 @@ pub(crate) unsafe fn clock_line() -> String {
     format!("{}  \u{2022}  {}", clock_texts().0, String::from_utf16_lossy(&b[..n]))
 }
 
-/// Paints the bar over its glass. Returns the tray's left edge, where
-/// the dock extras' reserved zone ends.
+/// Paints the shelf over its glass. Returns the content's right edge,
+/// where the dock extras' reserved zone ends.
 pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
-    let [f_txt, f_small, f_glyph, _] = fonts;
+    let [_, f_small, _, _] = fonts;
     // the window may be taller than the resting dock (magnification): everything but the
     // magnified icons lives in the bottom `h` px, the extra room is above them
     let h = bar_height().min(cr.bottom);
@@ -1320,28 +1363,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
     let start_s = (rest * 0.68 * mag_scale_at(l.start_x + start_w / 2, 1.45, start_w as f32, rest * 0.68)).round();
     start_mark(dc, l.start_x as f32 + start_w as f32 / 2.0, (oy + h / 2 + (rest * 0.68) as i32 / 2) as f32 - start_s / 2.0, start_s, ink, 0.9 - 0.3 * press_t(0));
 
-    // search: a pill, or just the magnifier
-    let (sx, sw, pill) = search();
-    if sw > 0 && !pill {
-        wash(dc, tile(sx - sc(2), sw + sc(4)), lit(SEARCH, hot == SEARCH), tile_rad);
-        let s_s = (rest * 0.6 * mag_scale_at(sx + sw / 2, 1.45, sw as f32, rest * 0.6)).round();
-        magnifier(dc, (sx + sw / 2) as f32, (oy + h / 2 + (rest * 0.6) as i32 / 2) as f32 - s_s / 2.0, s_s, ink, 0.9 - 0.3 * press_t(SEARCH));
-    }
-    // Task View: two windows, one behind the other
-    let (tx, tw) = taskview();
-    if tw > 0 {
-        wash(dc, tile(tx - sc(2), tw + sc(4)), lit(TASKVIEW, hot == TASKVIEW || IsWindowVisible(SWWND.get()) != 0), tile_rad);
-        let t_s = (rest * 0.62 * mag_scale_at(tx + tw / 2, 1.45, tw as f32, rest * 0.62)).round();
-        windows_mark(dc, (tx + tw / 2) as f32, (oy + h / 2 + (rest * 0.62) as i32 / 2) as f32 - t_s / 2.0, t_s, ink, 0.9 - 0.3 * press_t(TASKVIEW));
-    }
-    if sw > 0 && pill {
-        let r = RECT { left: sx, top: oy + sc(6), right: sx + sw, bottom: oy + h - sc(6) };
-        field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
-        magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32 * mag_scale_at(r.left + sc(19), 1.3, sc(38) as f32, sc(13) as f32), ink, 0.6);
-        SelectObject(dc, f_txt);
-        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", cs: "Hledat", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
-    }
-    if n > 1 {
+    if n > 1 && (stacks_w() > 0 || extras_reserve() > 0) {
         divider(dc, apps_x0() - divider_room() / 2, oy, oy + h);
     }
     let _a = liquid::Span::new("    apps");
@@ -1411,7 +1433,9 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
     });
     RestoreDC(dc, saved);
     let apps_right = if n > 1 { (l.btn_pos(n - 1) + l.btn_width(n - 1)).min(apps_limit) } else { a0 - divider_room() };
-    divider(dc, apps_right + divider_room() / 2, oy, oy + h);
+    if l.stacks.1 > 0 || extras_reserve() > 0 {
+        divider(dc, apps_right + divider_room() / 2, oy, oy + h);
+    }
     // folder stacks: one cell per folder after the apps, a drawn folder and its name
     if l.stacks.1 > 0 {
         let tints = [rgb(96, 165, 250), rgb(52, 199, 123), rgb(250, 176, 96), rgb(196, 141, 250)];
@@ -1423,106 +1447,15 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
             SelectObject(dc, f_small);
             text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + cell() - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
         }
-        divider(dc, l.stacks.0 + l.stacks.1 + divider_room() / 2, oy, oy + h);
+        if extras_reserve() > 0 {
+            divider(dc, l.stacks.0 + l.stacks.1 + divider_room() / 2, oy, oy + h);
+        }
     }
 
     drop(_a);
-    let _r = liquid::Span::new("    right");
-    // the right group: the same pieces as the other styles, soft washes for hover
-    let (top, bot) = (oy + sc(6), oy + h - sc(6));
-    let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
-    // the chevron cell exists only while the overflow does, as in the other styles: painting it unconditionally
-    // shifted every icon one cell into the widgets and the chevron took the first icon's click (#1004)
-    let has_chevron = tray::chevron_shown();
-    if has_chevron {
-        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
-        wash(dc, cell(l.apps.0, sc(24)), lit(TAPP, hot == TAPP || open_tf), sc(8));
-        let turn = ease(hv(TF_KEY, open_tf));
-        let cc = cell(l.apps.0, sc(24));
-        chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), 180.0 + 180.0 * turn, mix(ink, pal().accent, turn));
-    }
-    let bar = bar_idx();
-    TAPPS.with_borrow(|t| {
-        for (k, &ix) in bar.iter().enumerate() {
-            let (i, ti) = (k + 1, &t[ix]);
-            let x = l.apps.0 + tray::tray_slot(k, has_chevron) as i32 * sc(24);
-            wash(dc, cell(x, sc(24)), lit(TAPP + i as i32, hot == TAPP + i as i32), sc(8));
-            if !ti.icon.is_null() {
-                let size = icon_sc(tray::tray_px()); // the chosen tray icon size, as in the other styles
-                DrawIconEx(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
-            }
-        }
-    });
-    SelectObject(dc, f_txt);
-    widgets::paint(dc, l.wid.0, top, bot);
-    paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
-    let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
-    let (st, _vink) = status();
-    wash(dc, cell(tb.left, st.lang), lit(LANG, hot == LANG), sc(8));
-    let grp = RECT { left: tb.left + st.pill, top, right: tb.right, bottom: bot };
-    let tg = hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick));
-    wash(dc, grp, tg * 0.1 + press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)) * 0.07, sc(8));
-    SelectObject(dc, f_small);
-    paint_language(dc, cell(tb.left, st.lang), mix(ink, pal().dim, 0.3));
-    net_icon(dc, tb.left + st.wifi.0, mid, st.wifi.1, f_glyph);
-    let (vol, muted) = VOL.get();
-    // the drawn speaker stands where the layout says, level with its neighbours
-    draw_vec_icon(dc, speaker_icon(vol, muted), tb.left + st.vol + sc(8), mid, sc(17), if muted { BAD } else { ink });
-    let (pct, ac) = BAT.get();
-    if pct >= 0 {
-        // the battery: a rounded outline, the charge as a fill, the percentage beside it
-        let x = tb.left + st.bat.0;
-        let (bw, bh) = (st.bat.1, st.bat.2);
-        let by = mid - bh / 2;
-        let g = canvas(dc);
-        if !g.is_null() {
-            let mut pen: *mut GpPen = null_mut();
-            GdipCreatePen1(argb(ink, 0.55), sc(1) as f32, UnitPixel, &mut pen);
-            let o = round_path(x as f32 + 0.5, by as f32 + 0.5, bw as f32 - 1.0, bh as f32 - 1.0, sc(3) as f32);
-            windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath(g, pen, o);
-            GdipDeletePen(pen);
-            GdipDeletePath(o);
-            let col = if ac { GOOD } else if pct <= 15 { BAD } else { ink };
-            let fw = ((bw - sc(4)) as f32 * pct as f32 / 100.0).max(sc(2) as f32);
-            let f = round_path(x as f32 + sc(2) as f32, by as f32 + sc(2) as f32, fw, (bh - sc(4)) as f32, sc(1) as f32 + 0.5);
-            let mut br: *mut GpSolidFill = null_mut();
-            GdipCreateSolidFill(argb(col, 1.0), &mut br);
-            GdipFillPath(g, br as *mut GpBrush, f);
-            GdipDeletePath(f);
-            let nub = round_path((x + bw) as f32 + sc(1) as f32 * 0.5, (by + bh / 2) as f32 - sc(2) as f32, sc(2) as f32, sc(4) as f32, sc(1) as f32);
-            windows_sys::Win32::Graphics::GdiPlus::GdipSetSolidFillColor(br, argb(ink, 0.55));
-            GdipFillPath(g, br as *mut GpBrush, nub);
-            GdipDeletePath(nub);
-            GdipDeleteBrush(br as *mut GpBrush);
-            GdipDeleteGraphics(g);
-        }
-        SelectObject(dc, f_small);
-        text(dc, &format!("{pct}%"), RECT { left: tb.left + st.pct, top, right: tb.right + sc(40), bottom: bot }, ink, DT_LEFT | DT_NOCLIP);
-    }
-    // the bell: lit in the accent with their number when notifications wait
-    let bw = bell_w();
-    if bw > 0 {
-        let b = cell(bell_x(&l), bw);
-        let count = NOTES.get();
-        wash(dc, b, lit(BELL, hot == BELL), sc(8));
-        let gl = RECT { right: if count > 0 { b.left + sc(30) } else { b.right }, ..b };
-        draw_vec_icon(dc, VecIcon::Bell, (gl.left + gl.right) / 2, mid, sc(17), if count > 0 { ink } else { mix(ink, pal().dim, 0.5) });
-        if count > 0 {
-            // the number in a small accent capsule
-            let s = if count > 9 { "9+".to_string() } else { count.to_string() };
-            let (pw, ph) = (sc(if count > 9 { 20 } else { 16 }) as f32, sc(16) as f32);
-            let px = (b.left + sc(27)) as f32;
-            fill_round(dc, px, mid as f32 - ph / 2.0, pw, ph, ph / 2.0, pal().accent, 1.0);
-            SelectObject(dc, f_small);
-            text(dc, &s, RECT { left: px as i32, top: b.top, right: (px + pw) as i32, bottom: b.bottom }, rgb(255, 255, 255), DT_CENTER);
-        }
-    }
-    // the clock: the time and the date on one line
-    let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
-    wash(dc, cb, lit(CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only()), sc(8));
-    SelectObject(dc, f_txt);
-    text(dc, &clock_line(), cb, ink, DT_CENTER);
-    l.apps.0
+    // no right group in the dock: tray, status and clock are the menu
+    // bar's (macui.rs). The return is where the opt-in extras' zone ends.
+    cr.right - pad()
 }
 
 /// The bar's corner radius for a bar `h` px tall (the roundness setting: nearly square .. capsule).
@@ -1682,7 +1615,7 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod dock_tests {
-    use super::{dock_cells, inplace_params, reveal_wanted, wave_row, WaveCell};
+    use super::{apps_x0, cell, divider_room, dock_cells, inplace_params, inplace_want, pad, reveal_wanted, search, taskview, wave_row, WaveCell};
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
@@ -1728,7 +1661,7 @@ mod dock_tests {
 
     #[test]
     fn wave_row_magnifies_lead_and_stacks_too() {
-        // a whole row: Start, search, two apps, a stack; every cell may wave
+        // a whole row: Start, a lead cell, two apps, a stack; every cell may wave
         let cell = |x: i32, w: i32| WaveCell { x, w, cx_rest: x as f32 + w as f32 / 2.0, icon: 38.0, air: (w - 38) as f32, magnify: true };
         let row = [cell(12, 56), cell(76, 48), cell(140, 56), cell(196, 56), cell(268, 56)];
         // pointer over Start: Start wins, the stack at the far end rests
@@ -1800,5 +1733,19 @@ mod dock_tests {
         for i in 1..6 {
             assert!(half[i] >= 56 && half[i] <= full[i], "half strength sits between rest and full: {half:?} {full:?}");
         }
+    }
+
+    #[test]
+    fn dock_has_no_search_or_taskview_cell_and_inplace_gate() {
+        // the dock is icons only: search/Task View answer zero width, and
+        // the first app starts right after Start plus the divider
+        assert_eq!(search().1, 0);
+        assert_eq!(taskview().1, 0);
+        assert_eq!(apps_x0(), pad() + cell() + divider_room());
+        // in-place magnification: up only over the bar near the row
+        assert!(inplace_want(true, 200.0, (100.0, 400.0), 90.0));
+        assert!(inplace_want(true, 490.0, (100.0, 400.0), 90.0));
+        assert!(!inplace_want(true, 491.0, (100.0, 400.0), 90.0));
+        assert!(!inplace_want(false, 200.0, (100.0, 400.0), 90.0));
     }
 }

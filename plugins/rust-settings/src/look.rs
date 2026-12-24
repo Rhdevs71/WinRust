@@ -90,6 +90,21 @@ pub(super) fn choose(id: u8, i: usize) {
     if !kept {
         write_denied_note();
     } else {
+        // a hand choice on this page is user-owned while a theme/profile
+        // layer is on, even when it lands on the layer's own value
+        personal::note_manual_keys(match id {
+            0 => &["@side"],
+            1 => &["@autohide"],
+            2 => &["@bar-size"],
+            3 => &["@icon-size"],
+            4 => &["@opacity"],
+            5 => &["@align-left"],
+            6 => &["@start-left"],
+            7 => &["@icons"],
+            8 => &["@theme", "@style", "@opacity", "@icons", "@radius"],
+            9 => &["@radius"],
+            _ => &[],
+        });
         refresh_snapshot();
         st::broadcast();
     }
@@ -107,6 +122,7 @@ pub(super) fn pick_style(x: i32, left: i32, right: i32, slot: u8) {
         if st::try_set_style(s).is_err() || st::style() != s {
             write_denied_note();
         } else {
+            personal::note_manual_keys(&["@style"]);
             refresh_snapshot();
         }
     }
@@ -131,6 +147,7 @@ pub(super) unsafe fn pick_color(hwnd: HWND, x: i32, left: i32, right: i32) {
         if st::try_set_custom_color(i, Some(cc.rgbResult)).is_err() || st::custom_colors().and_then(|c| c.get(i).copied()) != Some(cc.rgbResult) {
             write_denied_note();
         } else {
+            personal::note_manual_keys(&["@colors"]);
             refresh_snapshot();
         }
     }
@@ -140,6 +157,7 @@ pub(super) fn reset_colors() {
     if st::try_reset_custom().is_err() || st::custom_colors().is_some() || st::bar_opacity() != 100 {
         write_denied_note();
     } else {
+        personal::note_manual_keys(&["@colors", "@opacity"]);
         refresh_snapshot();
     }
 }
@@ -674,6 +692,9 @@ pub(super) fn pick_theme(x: i32, left: i32, right: i32, slot: u16) {
     if !kept {
         write_denied_note();
     } else {
+        // the theme file carries style/opacity/icons/radius with it:
+        // the whole hand pick is user-owned, not just the theme id
+        personal::note_manual_keys(&["@theme", "@style", "@opacity", "@icons", "@radius"]);
         refresh_snapshot();
     }
 }
@@ -791,7 +812,10 @@ pub(super) fn save_current_theme(name: &str) -> bool {
     forget_theme_cache();
     let t = theme_file::current(name);
     match theme_file::save_user(&t, None).and_then(|id| theme_file::apply(&id, &t)) {
-        Ok(()) => true,
+        Ok(()) => {
+            personal::note_manual_keys(&["@theme", "@style", "@opacity", "@icons", "@radius"]);
+            true
+        }
         Err(_) => { write_denied_note(); false }
     }
 }
@@ -801,6 +825,7 @@ pub(super) fn reset_theme() {
     if theme_file::clear_active().is_err() || st::try_reset_custom().is_err() {
         write_denied_note();
     } else {
+        personal::note_manual_keys(&["@theme", "@colors", "@opacity"]);
         refresh_snapshot();
     }
 }

@@ -307,7 +307,7 @@ pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
             let y = l.btn_pos(i as i32);
-            let r = cell(y, l.bw);
+            let r = cell(y, l.btn_width(i as i32)); // a widened Start plate is taller here too, not clipped to bw
             let mid = y + l.bw / 2;
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
@@ -654,7 +654,7 @@ pub(crate) fn bar_glass_fill() -> Option<u32> {
 ///
 /// One layer owns the translucency. A Blur/Acrylic effect is glass by the
 /// owner definition: DWM acrylic behind supplies backdrop blur and
-/// saturation with no tint of its own (accent alpha 0), and the painted
+/// saturation at the minimum live tint (accent alpha 1), and the painted
 /// white/light fill carries the alpha (0.18-0.35 in a light look, more body
 /// in a dark one so white text stays readable). The old shape stacked a
 /// near-opaque painted background over a strongly tinted acrylic, and the
@@ -666,50 +666,58 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
     // glass style too: returning early there left a Blur/Acrylic accent from the previous style
     // alive behind the Liquid Glass shape (a pale halo rectangle around the pill, washing the
     // glass out) and left LAST claiming that accent was still applied on the way back.
-    thread_local! { static SURFACE: std::cell::RefCell<crate::tepi_glass::BackdropSurface> = const { std::cell::RefCell::new(crate::tepi_glass::BackdropSurface::new()) } }
+    // One motion gate per bar window: a single shared gate let the main
+    // dock's grow animation force every second bar plain (and back).
+    thread_local! { static SURFACES: std::cell::RefCell<std::collections::HashMap<isize, crate::tepi_glass::BackdropSurface>> = std::cell::RefCell::new(std::collections::HashMap::new()) } // not const: HashMap::new is not a const fn
     let tokens = i18n::style::glass_tokens();
     // compositor glass (Tepi): BackdropSurface decides + applies the DWM
-    // accent, plain while the dock is growing/sliding so it never smears
-    let apply = |state: u32, accent_alpha: u8| {
+    // accent, plain while the dock is growing/sliding so it never smears.
+    // The accent tint colour is the white/light fill itself, never the
+    // accent-mixed token: the accent only enters glass when the user
+    // switched glass-accent on, and then through the painted fill.
+    let apply = |state: u32| -> winrust_common::tepi_glass::Backdrop {
         let want = match state {
             3 => winrust_common::tepi_glass::BackdropWant::Blur,
             4 => winrust_common::tepi_glass::BackdropWant::Acrylic,
             _ => winrust_common::tepi_glass::BackdropWant::Plain,
         };
-        SURFACE.with_borrow_mut(|surface| {
-            if crate::mac::grow_px() > 0 {
+        SURFACES.with_borrow_mut(|surfaces| {
+            if surfaces.len() > 16 {
+                surfaces.retain(|&k, _| unsafe { IsWindow(k as HWND) } != 0);
+            }
+            let surface = surfaces.entry(hwnd as isize).or_insert_with(crate::tepi_glass::BackdropSurface::new);
+            if crate::mac::grow_px() > 0 && hwnd as isize == BAR.load(Relaxed) {
                 surface.note_moving(now_ms());
             } else {
                 surface.settle();
             }
             let clarity = winrust_common::tepi_glass::Clarity::Balanced;
-            let _ = accent_alpha;
-            surface.frame(hwnd, want, clarity, tokens.tint, style().light(), now_ms());
-        });
+            surface.frame(hwnd, want, clarity, tokens.fill, style().light(), now_ms()).0
+        })
     };
     if i18n::style::active_cartoon().is_some() {
         GLASS_FILL.set(None);
-        apply(0, 0);
+        apply(0);
         return (255, 0);
     }
     if tokens.enabled {
         // Liquid Glass draws its own material; the DWM accent must be off, not merely ignored
         GLASS_FILL.set(None);
-        apply(0, 0);
+        apply(0);
         return (tokens.surface_alpha, 0);
     }
     let window_open = BTNS.with_borrow(|btns| btns.iter().any(|b| b.wins.iter().any(|&w| IsIconic(w) == 0)));
     let (effect, opacity, tint) = crate::personal_ui::bar_effect(fly::is_open(fly::Kind::Start), window_open);
     let effect_alpha = i18n::style::alpha_for_opacity(opacity);
     let light = style().light();
-    let (state, alpha, tint_pct, accent_alpha, glass_fill) = match effect {
-        BarEffect::Off => (0, tokens.surface_alpha, 0, 0, None),
-        BarEffect::Transparent => (0, effect_alpha, 0, 0, None),
+    let (state, alpha, tint_pct, glass_fill) = match effect {
+        BarEffect::Off => (0, tokens.surface_alpha, 0, None),
+        BarEffect::Transparent => (0, effect_alpha, 0, None),
         // glass: acrylic blur + saturation behind, white/light fill in front
         BarEffect::Blur | BarEffect::Acrylic => {
-            // compositor-drawn glass (Tepi): DWM acrylic behind, tint
-            // alpha 0, one translucent painted fill in front, no screen
-            // capture; plain when DWM/reduced-transparency says so
+            // compositor-drawn glass (Tepi): DWM acrylic behind at the
+            // minimum live tint, one translucent painted fill in front;
+            // plain when DWM/reduced-transparency says so
             let want = if effect == BarEffect::Acrylic { winrust_common::tepi_glass::BackdropWant::Acrylic } else { winrust_common::tepi_glass::BackdropWant::Blur };
             let backdrop = winrust_common::tepi_glass::decide(winrust_common::tepi_glass::BackdropInputs {
                 want,
@@ -718,16 +726,26 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
                 moving: false,
             });
             if backdrop == winrust_common::tepi_glass::Backdrop::Plain {
-                (0, tokens.surface_alpha, 0, 0, None)
+                (0, tokens.surface_alpha, 0, None)
             } else {
                 let alpha = if light { effect_alpha.clamp(46, 89) } else { effect_alpha.clamp(tokens.fill_alpha, 204) };
-                (backdrop.accent_state(), alpha, 0, 0, Some(tokens.fill))
+                // glass-accent is the one accent door into glass, and it
+                // tints the painted fill; off, the fill stays white/light
+                let fill = if crate::personal_ui::cfg().glass_accent { mix(tokens.fill, pal().accent, 0.18) } else { tokens.fill };
+                (backdrop.accent_state(), alpha, 0, Some(fill))
             }
         }
-        BarEffect::Tinted => (0, effect_alpha, tint, 0, None),
+        BarEffect::Tinted => (0, effect_alpha, tint, None),
     };
+    let backdrop = apply(state);
+    if glass_fill.is_some() && backdrop == winrust_common::tepi_glass::Backdrop::Plain {
+        // the gate fell back to plain this frame (dock growing): paint
+        // the plain surface at bar opacity, not a translucent glass fill
+        // floating over no blur
+        GLASS_FILL.set(None);
+        return (tokens.surface_alpha, 0);
+    }
     GLASS_FILL.set(glass_fill);
-    apply(state, accent_alpha);
     (alpha, tint_pct)
 }
 
@@ -774,14 +792,19 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             // the dock paint is a sub-span of this bar frame, logged as its own surface
             let _dock = crate::perf::span(winrust_common::perf::Surface::Dock);
             let _c = liquid::Span::new("  bar-content");
-            mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+            let tray_x = mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+            // the extras sit in the zone layout reserved left of the tray,
+            // never over the clock at the shelf's right end
             let pw = crate::pet_roam::dock_pet_width();
             let dw = crate::dock_widgets::dock_widgets_width(true);
-            if dw > 0 {
-                crate::dock_widgets::paint_dock_widgets(hwnd, true, dc, RECT { left: cr.right - dw - pw - sc(6), top: cr.bottom - mac::bar_height() + sc(4), right: cr.right - pw - sc(6), bottom: cr.bottom - sc(4) }, crate::quick::wall_ms());
+            let zone_r = tray_x - sc(5);
+            if dw == 0 {
+                crate::dock_widgets::clear_rects(hwnd);
+            } else {
+                crate::dock_widgets::paint_dock_widgets(hwnd, true, dc, RECT { left: zone_r - pw - dw, top: cr.bottom - mac::bar_height() + sc(4), right: zone_r - pw, bottom: cr.bottom - sc(4) }, crate::quick::wall_ms());
             }
             if pw > 0 {
-                crate::pet_roam::paint_dock_pet(dc, RECT { left: cr.right - pw - sc(6), top: cr.bottom - mac::bar_height(), right: cr.right - sc(6), bottom: cr.bottom }, crate::quick::wall_ms());
+                crate::pet_roam::paint_dock_pet(dc, RECT { left: zone_r - pw, top: cr.bottom - mac::bar_height(), right: zone_r, bottom: cr.bottom }, crate::quick::wall_ms());
             }
         }
         let _w = liquid::Span::new("  bar-follow");
@@ -874,7 +897,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
                 text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
-                let pw = sc(8) + (sc(16) as f32 * ta) as i32;
+                let pw = (sc(8) + (sc(16) as f32 * ta) as i32).min((bw - sc(4)).max(sc(4))); // never wider than its cell
                 let py = bot - sc(4);
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
                 app_mark(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, bw, &b.wins, col, act || att, false);
@@ -887,9 +910,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let isz = if wave && crate::personal_ui::magnification_inplace() {
                     // enlarge in place: cell stays, icon grows from centre
                     let cap = crate::personal_ui::magnification().map_or(1.0, |(m, _)| m);
-                    ((rest as f32 * crate::mac::mag_scale_at(x + bw / 2, cap)).min((bot - sc(2)) as f32) * (1.0 - 0.10 * tp)) as i32
+                    ((rest as f32 * crate::mac::mag_scale_at(x + bw / 2, cap, l.bw as f32, rest as f32)).min((bot - sc(6)).max(1) as f32) * (1.0 - 0.10 * tp)) as i32 // capped at the baseline: iy never leaves the window
                 } else if wave {
-                    ((rest as f32 * bw as f32 / l.bw.max(1) as f32).min((bot - sc(2)) as f32) * (1.0 - 0.10 * tp)) as i32
+                    ((rest as f32 * bw as f32 / l.bw.max(1) as f32).min((bot - sc(6)).max(1) as f32) * (1.0 - 0.10 * tp)) as i32
                 } else {
                     (rest as f32 * (1.0 - 0.10 * tp)) as i32
                 };
@@ -897,7 +920,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 task_icon(dc, ic, x + (bw - isz) / 2, iy, isz, att, &b.wins);
                 if !b.wins.is_empty() {
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                    let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
+                    let pw = (sc(6) + (sc(12) as f32 * ta) as i32).min((bw - sc(8)).max(sc(4))); // stretches when active, never past its cell (the second pill needs its air)
                     let py = bot - sc(4);
                     let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
                     let pill = app_mark(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, bw, &b.wins, col, act || att, false);
@@ -915,7 +938,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     // the dock widgets and pet sit just left of the tray hairline when enabled
     let pw = crate::pet_roam::dock_pet_width();
     let dw = crate::dock_widgets::dock_widgets_width(true);
-    if dw > 0 {
+    if dw == 0 {
+        crate::dock_widgets::clear_rects(hwnd);
+    } else {
         crate::dock_widgets::paint_dock_widgets(hwnd, true, dc, RECT { left: l.apps.0 - sc(5) - pw - dw, top, right: l.apps.0 - sc(5) - pw, bottom: bot }, crate::quick::wall_ms());
     }
     if pw > 0 {

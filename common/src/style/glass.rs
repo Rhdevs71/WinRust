@@ -12,8 +12,8 @@
 //! own, so the two never stack into a washed-out double translucency.
 //!
 //! A glass style or theme only changes the tokens through existing state:
-//! `enabled` mirrors [`Style::glass`] (cartoon main surfaces stay solid;
-//! only its floating island/menu/notification use cream glass tokens), the
+//! `enabled` mirrors [`Style::glass`] (cartoon surfaces stay solid cream
+//! everywhere, island included; the animal theme is not glass), the
 //! radius follows the theme / `radius.txt` with a generous floor while
 //! glass is enabled, and the colours follow the palette (which already
 //! carries the active theme and the user's own colours).
@@ -107,11 +107,13 @@ pub struct GlassTokens {
     pub tint_mix: f32,
     /// The background's alpha for the chosen bar opacity.
     pub surface_alpha: u8,
-    /// The DWM tint alpha behind a blur accent (none: the blur is bare).
+    /// The DWM tint alpha behind a blur accent: the minimum live value.
+    /// Never 0 -- a fully transparent acrylic/blur tint is the pale-halo
+    /// rectangle shape; 1 keeps the backdrop alive with no visible tint.
     pub blur_alpha: u8,
-    /// The DWM tint alpha behind an acrylic accent. Zero: acrylic supplies
-    /// blur and saturation only; the painted fill owns the translucency,
-    /// so the surface is never tinted twice.
+    /// The DWM tint alpha behind an acrylic accent, likewise 1: acrylic
+    /// supplies blur and saturation only; the painted fill owns the
+    /// translucency, so the surface is never tinted twice.
     pub acrylic_alpha: u8,
     /// The glass fill colour: white in a light look, the background lifted
     /// toward white in a dark one (white text stays readable on it).
@@ -183,8 +185,8 @@ impl GlassTokens {
             tint: blend(pal.bg, pal.accent, 0.35),
             tint_mix: 0.35,
             surface_alpha: alpha_for_opacity(opacity_pct),
-            blur_alpha: 0,
-            acrylic_alpha: 0,
+            blur_alpha: 1,
+            acrylic_alpha: 1,
             fill: if light { super::rgb(255, 255, 255) } else { blend(pal.bg, super::rgb(255, 255, 255), 0.12) },
             fill_alpha: if light { 89 } else { 190 }, // light: 0.35, the readable top of the range; dark: white text over a white/yellow wallpaper still clears 4.5:1
             blur_px: 18,
@@ -271,7 +273,7 @@ mod tests {
         let t = GlassTokens::derive(Style::Normal, &pal(), false, 8, 100);
         assert!(!t.enabled, "the normal style is not glass");
         assert_eq!(t.surface_alpha, 255);
-        assert_eq!((t.blur_alpha, t.acrylic_alpha), (0, 0), "acrylic adds no tint of its own");
+        assert_eq!((t.blur_alpha, t.acrylic_alpha), (1, 1), "minimum live tint, never the halo shape and never a second tint");
         assert_eq!((t.radius, t.radius_large, t.border_width), (8, 12, 1));
         assert_eq!((t.tint_mix, t.hover_mix, t.highlight_mix, t.side_mix, t.off_mix), (0.35, 0.045, 0.08, 0.03, 0.20));
         // the truncating blend the painters already used, channel by channel

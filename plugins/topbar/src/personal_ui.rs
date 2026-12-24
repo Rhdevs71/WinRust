@@ -37,7 +37,10 @@ thread_local! {
 }
 
 /// Re-reads personal.txt when its mtime moved (a deleted file is the all-off default again).
-/// A changed config forgets what was applied, so the new choices land on the next tick.
+/// What was already applied is forgotten only when the switch that applied
+/// it changed: an unrelated edit (a manual theme/accent/material choice
+/// during a mood, say) must not make the next tick re-apply the mood or
+/// the scheduled phase over the user's hand.
 fn reload() -> bool {
     let path = i18n::style::data_file("personal.txt");
     let mtime = path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
@@ -55,12 +58,19 @@ fn reload() -> bool {
             std::fs::File::open(p).ok()?.take(1024 * 1024).read_to_string(&mut t).ok()?;
             Some(t)
         });
-        st.cfg = text.map_or_else(PersonalConfig::default, |t| PersonalConfig::from_text(&t));
+        let cfg = text.map_or_else(PersonalConfig::default, |t| PersonalConfig::from_text(&t));
+        if !st.loaded || cfg.mood_profile != st.cfg.mood_profile {
+            st.profile_applied = None;
+        }
+        if !st.loaded || !cfg.scheduled_theme || !st.cfg.scheduled_theme {
+            st.dark_applied = None;
+        }
+        if !st.loaded || !cfg.accent_from_wallpaper || !st.cfg.accent_from_wallpaper {
+            st.wallpaper_seen = None;
+        }
+        st.cfg = cfg;
         st.mtime = mtime;
         st.loaded = true;
-        st.dark_applied = None;
-        st.profile_applied = None;
-        st.wallpaper_seen = None;
         st.corner = None;
         PANIC_ON.store(st.cfg.panic_button, Relaxed);
         crate::perf::set_enabled(st.cfg.perf_log);
@@ -122,49 +132,81 @@ pub(super) fn stack_folders() -> Vec<PathBuf> {
     folders
 }
 
-/// A desktop widget's own Hide menu: clears its personal switch in personal.txt
-/// (round-tripped through the model, so every other choice in the file survives).
+/// One key set in personal.txt text, every other line kept verbatim:
+/// the model does not carry every key in the file (pet-*, island-tabs,
+/// dock-*, retro-*, a newer build's keys), so a whole-file round trip
+/// through it would delete choices it never owned.
+fn set_personal_line(text: &str, key: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    for line in text.lines() {
+        if line.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key)) {
+            if !done {
+                out.push_str(&format!("{key}={value}\n"));
+                done = true;
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !done {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    out
+}
+
+/// A desktop widget's own Hide menu: clears its personal switch in
+/// personal.txt, one line only, so every other choice in the file —
+/// theme, profile, pet, island tabs, unknown keys — survives exactly.
 pub(super) fn hide_widget(kind: crate::widgetcfg::DeskWidget) {
     use crate::widgetcfg::DeskWidget;
+    if kind == DeskWidget::Pet {
+        return; // the pet's switch is its own pet-* keys; desk.rs clears those
+    }
     let _ = reload();
-    let mut cfg = cfg();
-    let slot = match kind {
-        DeskWidget::Clock => &mut cfg.widget_clock,
-        DeskWidget::Calendar => &mut cfg.widget_calendar,
-        DeskWidget::Weather => &mut cfg.widget_weather,
-        DeskWidget::Agenda => &mut cfg.widget_agenda,
-        DeskWidget::Network => &mut cfg.widget_network,
-        DeskWidget::Note => &mut cfg.widget_note,
-        DeskWidget::System => &mut cfg.widget_system,
-        DeskWidget::Photo => &mut cfg.widget_photo,
-        DeskWidget::AnalogClock => &mut cfg.widget_analog_clock,
-        DeskWidget::Disk => &mut cfg.widget_disk,
-        DeskWidget::Music => &mut cfg.widget_music,
-        DeskWidget::Countdown => &mut cfg.widget_countdown,
-        DeskWidget::SunMoon => &mut cfg.widget_sun_moon,
-        DeskWidget::Vinyl => &mut cfg.widget_vinyl,
-        DeskWidget::Orbit => &mut cfg.widget_orbit,
-        DeskWidget::Polaroid => &mut cfg.widget_polaroid,
-        DeskWidget::Plant => &mut cfg.widget_plant,
-        DeskWidget::Aquarium => &mut cfg.widget_aquarium,
-        DeskWidget::Rocket => &mut cfg.widget_rocket,
-        DeskWidget::LivingWeather => &mut cfg.widget_living_weather,
-        // the pet's switch is its own pet-* keys; desk.rs clears those
-        // itself before calling here, so there is no slot to flip
+    let cfg = cfg();
+    let on = match kind {
+        DeskWidget::Clock => cfg.widget_clock,
+        DeskWidget::Calendar => cfg.widget_calendar,
+        DeskWidget::Weather => cfg.widget_weather,
+        DeskWidget::Agenda => cfg.widget_agenda,
+        DeskWidget::Network => cfg.widget_network,
+        DeskWidget::Note => cfg.widget_note,
+        DeskWidget::System => cfg.widget_system,
+        DeskWidget::Photo => cfg.widget_photo,
+        DeskWidget::AnalogClock => cfg.widget_analog_clock,
+        DeskWidget::Disk => cfg.widget_disk,
+        DeskWidget::Music => cfg.widget_music,
+        DeskWidget::Countdown => cfg.widget_countdown,
+        DeskWidget::SunMoon => cfg.widget_sun_moon,
+        DeskWidget::Vinyl => cfg.widget_vinyl,
+        DeskWidget::Orbit => cfg.widget_orbit,
+        DeskWidget::Polaroid => cfg.widget_polaroid,
+        DeskWidget::Plant => cfg.widget_plant,
+        DeskWidget::Aquarium => cfg.widget_aquarium,
+        DeskWidget::Rocket => cfg.widget_rocket,
+        DeskWidget::LivingWeather => cfg.widget_living_weather,
         DeskWidget::Pet => return,
     };
-    if !*slot {
+    if !on {
         return;
     }
-    *slot = false;
     if let Some(path) = i18n::style::data_file("personal.txt") {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if std::fs::write(&path, cfg.to_text()).is_ok() {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let key = format!("widget-{}", kind.name());
+        let written = set_personal_line(&text, &key, "0");
+        if std::fs::write(&path, &written).is_ok() {
             STATE.with_borrow_mut(|st| {
-                st.cfg = cfg;
+                // in-memory model only; the file keeps every line, and
+                // the applied markers stay, so hiding a widget during a
+                // mood does not re-apply the mood over manual edits
+                st.cfg = PersonalConfig::from_text(&written);
                 st.mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                st.loaded = true;
             });
             unsafe { desk::sync() };
         }
@@ -200,11 +242,37 @@ fn write_accent(c: Rgb) {
     }
 }
 
-fn apply_theme(dark: bool) {
-    let id = if dark { "hutan-lumut" } else { "glass-terang" };
+/// The scheduled phase's theme: light is the glass look the schedule
+/// has always applied, dark the forest one.
+fn scheduled_theme_id(dark: bool) -> &'static str {
+    if dark { "hutan-lumut" } else { "glass-terang" }
+}
+
+/// A mood profile's theme, the same ids Settings' mood template applies
+/// (light moods the solid mint-segar, dark moods hutan-lumut): laying
+/// the preset over the template must change nothing, and a mood must
+/// never force glass — not the glass theme, style, opacity or icons.
+fn mood_theme_id(dark: bool) -> &'static str {
+    if dark { "hutan-lumut" } else { "mint-segar" }
+}
+
+fn apply_theme_id(id: &str) {
     if let Some(t) = i18n::theme_file::builtin(id) {
         let _ = i18n::theme_file::apply(&format!("builtin:{id}"), &t);
     }
+}
+
+fn apply_theme(dark: bool) {
+    apply_theme_id(scheduled_theme_id(dark));
+}
+
+/// The mood half of the tick: the mood's own theme, then flat icons
+/// (hutan-lumut's file names the glass set; the mood template settles
+/// flat, and this must not undo it or profile-off would keep glass as
+/// a supposed manual edit).
+fn apply_mood_theme(dark: bool) {
+    apply_theme_id(mood_theme_id(dark));
+    let _ = winrust_common::icons::try_set_variant(0);
 }
 
 unsafe fn now_minute() -> u32 {
@@ -339,7 +407,7 @@ pub(super) unsafe fn tick(hwnd: HWND) {
         Some(preset) => {
             if STATE.with_borrow(|st| st.profile_applied) != cfg.mood_profile {
                 if !cfg.scheduled_theme {
-                    apply_theme(preset.dark);
+                    apply_mood_theme(preset.dark);
                 }
                 write_accent(preset.accent);
                 STATE.with_borrow_mut(|st| st.profile_applied = cfg.mood_profile);
@@ -449,4 +517,37 @@ pub(super) fn look_changed() -> bool {
         last.set(Some(now));
         changed
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mood_theme_is_never_the_glass_theme() {
+        // the same ids Settings' mood template applies, so the tick
+        // laying the preset over it changes nothing; the scheduled
+        // phase keeps its own glass light theme
+        assert_eq!(mood_theme_id(false), "mint-segar");
+        assert_eq!(mood_theme_id(true), "hutan-lumut");
+        assert_eq!(scheduled_theme_id(false), "glass-terang");
+        assert_eq!(scheduled_theme_id(true), "hutan-lumut");
+        for dark in [false, true] {
+            let t = i18n::theme_file::builtin(mood_theme_id(dark)).expect("mood theme exists");
+            assert_eq!(t.bar_style, i18n::style::Style::Normal, "mood style is solid, never glass");
+            assert_eq!(t.opacity, 94);
+        }
+    }
+
+    #[test]
+    fn hiding_a_widget_keeps_every_other_line() {
+        let text = "mood-profile=kerja\npet-enabled=1\nisland-tabs=1\nwidget-clock=1\nwidget-clock=1\nretro=meadow\nfuture-key=keep\n";
+        let out = set_personal_line(text, "widget-clock", "0");
+        assert_eq!(
+            out,
+            "mood-profile=kerja\npet-enabled=1\nisland-tabs=1\nwidget-clock=0\nretro=meadow\nfuture-key=keep\n"
+        );
+        // a key that was absent is appended, nothing else moves
+        assert_eq!(set_personal_line("pet-enabled=1\n", "widget-music", "0"), "pet-enabled=1\nwidget-music=0\n");
+    }
 }

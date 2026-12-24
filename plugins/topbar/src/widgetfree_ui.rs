@@ -589,8 +589,14 @@ unsafe fn edit_note(owner: HWND, w: &Free) {
     if hwnd.is_null() {
         return;
     }
-    let tokens = glass_tokens();
-    i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
+    // cartoon/square: no acrylic leaking across styles (the editor
+    // paints its own solid colours either way)
+    if winrust_common::style::cartoon_tokens().is_some() || style().square() {
+        i18n::style::set_glass(hwnd, 0, None);
+    } else {
+        let tokens = glass_tokens();
+        i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
+    }
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, capped at the layout's

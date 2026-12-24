@@ -207,7 +207,10 @@ unsafe fn ring_outline(dc: HDC, r: RECT, rad: i32, c: u32) {
 /// run144: pale washed-out cards) — the default card is a solid rounded
 /// surface in the theme palette, readable on any wallpaper.
 fn glass_on() -> bool {
-    crate::personal_ui::cfg().macos_frosted_glass
+    // cartoon cards are solid cream: a frosted-glass switch left on by
+    // another style must not fade them (paint already excluded cartoon,
+    // but the layered alpha in apply() did not)
+    crate::personal_ui::cfg().macos_frosted_glass && i18n::style::cartoon_tokens().is_none()
 }
 
 /// What the cards were built from. Per-card scale/shape/accent ride inside
@@ -1078,7 +1081,7 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     let cartoon = i18n::style::cartoon_tokens();
     // cartoon widget cards are solid cream (mockup); frosted glass only
     // when the user manually turned it on (template default is off)
-    let glass = glass_on() && cartoon.is_none();
+    let glass = glass_on(); // already cartoon-free
     let acc = if st.accent == 0 { cartoon.map_or(acc, |t| t.paw) } else { acc };
     let base = if let Some(t) = cartoon {
         t.surface

@@ -45,7 +45,7 @@ pub(super) fn mac_dock() -> bool {
 /// pill keeps its own look; only the wave (spread cells, grown window) is
 /// shared, so a magnification switch that did nothing on the pill now waves.
 pub(super) fn wave_dock() -> bool {
-    dock() && !vert() && !at_top() && (mac() || crate::personal_ui::magnification().is_some())
+    dock() && !vert() && !at_top() && (mac() || (crate::personal_ui::magnification().is_some() && !show_labels())) // labeled cells do not wave: no stale spread/grow in the window size
 }
 
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
@@ -121,8 +121,24 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
         + if start_left { compact_w + gap } else { 0 }
         + if opt(Opt::NoGear) == 0 { sc(GEAR_X.1 + 6) } else { 0 };
     let right = sc(6) + clock_w() + sc(4) + sc(32) * power_keys().len() as i32
-        + sc(4) + sys_w() + widgets::width() + sc(24) * tray_count() as i32 + sc(16);
+        + sc(4) + sys_w() + widgets::width() + sc(24) * tray_count() as i32 + sc(16)
+        + (apps_clearance() - sc(8)).max(0); // the dock extras' zone, so a fit pill widens instead of covering buttons
     Some(fit::content_width(compact_n, labeled_n, gap, compact_w, label_max, left, right))
+}
+
+/// Width of the dock extras painted just left of the tray (countdown/habit
+/// pills + dock pet), 0 on a side bar (the pills stack in its free length
+/// there and the pet is not painted). Layout must reserve this: painting
+/// them over the row's last buttons is what turning them on used to do.
+pub(super) fn dock_extras_w() -> i32 {
+    if vert() { 0 } else { crate::dock_widgets::dock_widgets_width(true) + crate::pet_roam::dock_pet_width() }
+}
+
+/// How far left of the tray (`Layout::apps.0`) the app row must end: the
+/// usual air, plus the extras' zone and its hairline when they are on.
+pub(super) fn apps_clearance() -> i32 {
+    let e = dock_extras_w();
+    if e > 0 { e + sc(13) } else { sc(8) }
 }
 
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.

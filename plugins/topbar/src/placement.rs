@@ -62,7 +62,7 @@ pub(super) unsafe fn place(hwnd: HWND) {
     let corner: i32 = if mac() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: square / round / default
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
     mac_glass(hwnd);
-    SetWindowRgn(hwnd, if dock() && !style().square() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + mac::grow_px() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    pill_region(hwnd, w, dwm);
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
     } else {
@@ -72,6 +72,13 @@ pub(super) unsafe fn place(hwnd: HWND) {
     }
     InvalidateRect(hwnd, null(), 0);
     second::sync();
+}
+
+/// The Win10 pill's window region at width `w` (DWM rounding elsewhere).
+/// Re-applied on every wave resize: a region left at the resting size
+/// clips the grown pill and leaves a ghost edge where it used to end.
+pub(crate) unsafe fn pill_region(hwnd: HWND, w: i32, dwm: bool) {
+    SetWindowRgn(hwnd, if dock() && !style().square() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + if wave_dock() { mac::grow_px() } else { 0 } + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
 }
 
 /// The macOS style's frosted glass and hairline border on a bar or panel window, or neither in the other styles.

@@ -153,6 +153,20 @@ pub fn accent_spec(backdrop: Backdrop, tint_colorref: u32, tint_alpha: u8) -> Ac
     AccentSpec { state: backdrop.accent_state(), flags: 2, color_abgr: a << 24 | b << 16 | g << 8 | r }
 }
 
+/// Tint alpha for the DWM accent itself. Exactly one layer owns the
+/// translucency: the painted fill (see [`fill_alpha`]). The accent only
+/// supplies blur/saturation, so its tint is the minimum live value (1,
+/// never 0: a fully transparent acrylic tint is the pale-halo shape),
+/// never the fill alpha again -- passing the fill alpha here stacked a
+/// second, accent-coloured tint under the white fill and washed the
+/// pill out with a ghost rectangle. Plain is clean off (0).
+pub fn accent_tint_alpha(backdrop: Backdrop) -> u8 {
+    match backdrop {
+        Backdrop::Plain => 0,
+        Backdrop::Blur | Backdrop::Acrylic => 1,
+    }
+}
+
 /// Plain-while-moving, with settle hysteresis. Feed it movement events
 /// (`note_move`) and ask each frame whether the backdrop may be live.
 /// Without hysteresis the surface flickers glass/plain/glass during a slow
@@ -1286,6 +1300,13 @@ mod tests {
         assert_eq!(accent_spec(Backdrop::Blur, 0, 0).state, 3);
         assert!(accent_spec(Backdrop::Acrylic, 0, 0).color_abgr >> 24 >= 1, "tint alpha never 0 on live glass");
         assert_eq!(accent_spec(Backdrop::Plain, 0x00FF_FFFF, 255), AccentSpec { state: 0, flags: 0, color_abgr: 0 });
+        // one translucency owner: the accent tint is the live minimum,
+        // never the painted fill alpha stacked a second time
+        assert_eq!(accent_tint_alpha(Backdrop::Plain), 0);
+        for b in [Backdrop::Blur, Backdrop::Acrylic] {
+            assert_eq!(accent_tint_alpha(b), 1);
+            assert!(accent_tint_alpha(b) < fill_alpha(b, true));
+        }
     }
 
     #[test]

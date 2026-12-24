@@ -980,10 +980,11 @@ impl Theme {
 /// A built-in cartoon animal theme (additional, opt-in only; never the
 /// default and never forced over the existing themes): the pet is the
 /// mascot of the whole UI. Main surfaces are flat opaque cream with a
-/// cartoon outline and paw accents; only floating surfaces (island, menus,
-/// notifications) use cream translucent glass with one bright rim, per the
-/// revised mockup. Applying one writes `pairs()` (pet present on dock,
-/// desktop and home corner, solid cream dock pill, glass island, the paw
+/// cartoon outline and paw accents; floating surfaces (island, menus,
+/// notifications) are the same solid cream with one outline -- the animal
+/// theme is not glass, whatever island material a template left behind.
+/// Applying one writes `pairs()` (pet present on dock,
+/// desktop and home corner, solid cream dock pill and island, the paw
 /// cursor/wallpaper packs named, sounds off) plus `style`, `colors()`,
 /// `opacity` (100), `radius` and `icon_variant` (flat) through the template
 /// that owns them.
@@ -1039,10 +1040,9 @@ pub struct CartoonTokens {
     pub shadow_offset: i32,
     /// Main surfaces (dock pill, cards, settings, explorer) are solid cream.
     pub solid: bool,
-    /// Floating surfaces only: cream translucent glass fill (mockup slides
-    /// 2/4/5/7). Alpha is the island material's readable glass alpha; the
-    /// layered island has no DWM blur behind it, so it cannot use the bar's
-    /// 0.18-0.35 white fill without dark text sinking into the wallpaper.
+    /// Floating surfaces: the same solid cream as the main surfaces.
+    /// Alpha is always 255 and blur 0: a cartoon island/menu is never
+    /// glass, so no painter may fade it by a leftover island material.
     pub glass_fill: u32,
     pub glass_alpha: u8,
     /// The one bright rim of a floating glass surface (never a second edge).
@@ -1075,10 +1075,10 @@ impl CartoonTheme {
             shadow_offset: 2,
             solid: true,
             glass_fill: self.surface,
-            glass_alpha: 168,
+            glass_alpha: 255,
             glass_rim: mix(self.surface, rgb(255, 255, 255), 0.65),
-            glass_blur_px: 18,
-            glass_shadow_alpha: 56,
+            glass_blur_px: 0,
+            glass_shadow_alpha: 0,
         }
     }
     /// The personal.txt keys applying this theme writes for the pet.
@@ -1092,23 +1092,20 @@ impl CartoonTheme {
             ("pet-home", "1".into()),
         ]
     }
-    /// The whole one-click data: the pet, a solid cream dock pill (bar
-    /// effects off, no frosted glass forced on cards), a solid cartoon
-    /// island (`island-material=0`, never glass), enlarge-in-place dock magnification, the paw
-    /// cursor/wallpaper packs, and sounds off by default (opt-in only).
-    /// Both themes write the same key set, so switching between them — or
-    /// away, through the ownership ledger — leaves no residue; a manual
-    /// edit made while the theme is on is pinned and wins over these.
+    /// The whole one-click data: the pet, enlarge-in-place dock
+    /// magnification, the paw cursor/wallpaper packs, and sounds off by
+    /// default (opt-in only). No material key is set — not to glass and
+    /// not to off either: the painters draw the solid cartoon surface
+    /// while this theme is active whatever material the user chose by
+    /// hand, and that manual material applies again unchanged when the
+    /// theme goes off. Both themes write the same key set, so switching
+    /// between them — or away, through the ownership ledger — leaves no
+    /// residue; a manual edit made while the theme is on is pinned and
+    /// wins over these.
     pub fn pairs(&self) -> Vec<(&'static str, String)> {
         let mut v = self.pet_pairs();
         v.extend([
-            ("bar-effect-desktop", "off".into()),
-            ("bar-effect-window", "off".into()),
-            ("bar-effect-start", "off".into()),
-            ("bar-effect-opacity", "100".into()),
-            ("island-material", "0".into()),
             ("island-color", "0".into()),
-            ("macos-frosted-glass", "0".into()),
             ("macos-menu-bar", "0".into()),
             ("dock-magnification-mode", "inplace".into()),
             ("sound-cursor-per-theme", "1".into()),
@@ -1675,7 +1672,7 @@ mod tests {
     }
 
     #[test]
-    fn cartoon_themes_solid_main_cream_glass_floating() {
+    fn cartoon_themes_solid_cream_everywhere_never_glass() {
         assert_eq!(CARTOON_THEMES.len(), 2);
         let cat = cartoon_theme("SENJA-OREN").unwrap();
         let dog = cartoon_theme("gerimis-cokelat").unwrap();
@@ -1684,7 +1681,7 @@ mod tests {
         assert!(cat.preview_pet && dog.preview_pet, "the preview must draw the mascot");
         assert_ne!(cat.pal.accent, dog.pal.accent);
         assert_eq!(cat.colors()[4], cat.pal.accent);
-        // main surfaces solid cream, floating island cream glass: opaque
+        // every surface solid cream, floating island included: opaque
         // dock pill, flat icons, outline, one radius for every surface
         for theme in CARTOON_THEMES {
             assert_eq!(theme.opacity, 100, "{} must be opaque", theme.id);
@@ -1694,20 +1691,19 @@ mod tests {
             let t = theme.tokens();
             assert!(t.solid && t.outline_width >= 1 && t.shadow_offset > 0);
             assert_eq!(t.glass_fill, theme.surface);
-            assert!((100..=220).contains(&t.glass_alpha), "translucent but readable");
-            assert!((12..=24).contains(&t.glass_blur_px) && t.glass_shadow_alpha > 0);
+            assert_eq!(t.glass_alpha, 255, "cartoon floating surfaces are solid, never glass");
+            assert_eq!((t.glass_blur_px, t.glass_shadow_alpha), (0, 0), "no blur or glass shadow under cartoon");
             assert_eq!((t.pal, t.surface, t.paw, t.on_accent), (theme.pal, theme.surface, theme.paw, theme.on_accent));
-            // one-click data: same key set for both, materials forced solid,
-            // paw cursor named, sounds off until the user opts in
+            // one-click data: same key set for both, no material key set
+            // at all (the manual material is neither forced to glass nor
+            // forced off), paw cursor named, sounds off until opt-in
             let pairs = theme.pairs();
             let get = |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
-            assert_eq!(get("bar-effect-desktop"), Some("off"));
-            assert_eq!(get("bar-effect-window"), Some("off"));
-            assert_eq!(get("bar-effect-start"), Some("off"));
-            assert_eq!(get("bar-effect-opacity"), Some("100"));
-            assert_eq!(get("island-material"), Some("0"));
+            for k in ["bar-effect-desktop", "bar-effect-window", "bar-effect-start",
+                      "bar-effect-opacity", "bar-tint", "island-material", "macos-frosted-glass"] {
+                assert_eq!(get(k), None, "{} {k}", theme.id);
+            }
             assert_eq!(get("dock-magnification-mode"), Some("inplace"));
-            assert_eq!(get("macos-frosted-glass"), Some("0"));
             assert_eq!(get("cursor-pack"), Some(theme.id));
             assert_eq!(get("sound-pack"), Some("off"));
             assert_eq!(get("pet-focus-sound"), Some("0"));

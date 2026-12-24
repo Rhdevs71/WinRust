@@ -232,6 +232,14 @@ unsafe fn make_window(ex: u32) -> HWND {
     )
 }
 
+/// Which window hosts the one frame timer, by index into
+/// [pet, weather, home]: the first that exists. Turning one surface
+/// off must hand the timer to a survivor, never leave it dead with the
+/// destroyed window while another surface stays on. Pure.
+fn timer_host(pet: bool, weather: bool, home: bool) -> Option<usize> {
+    [pet, weather, home].into_iter().position(|on| on)
+}
+
 /// Creates, shows, hides or destroys the three windows to match the
 /// switches. Called from the bar's once-a-second tick (and after a style
 /// broadcast); while everything is off it is one cached config read and
@@ -254,6 +262,7 @@ pub(crate) unsafe fn sync() {
         return;
     }
     let mut created = false;
+    let mut destroyed = false;
     WIN.with_borrow_mut(|slot| {
         if slot.is_none() {
             let work = work_area_at(POINT { x: 0, y: 0 });
@@ -293,10 +302,21 @@ pub(crate) unsafe fn sync() {
                 KillTimer(*slot_h, TIMER);
                 DestroyWindow(*slot_h);
                 *slot_h = null_mut();
+                destroyed = true;
             }
         }
     });
-    if created {
+    if created || destroyed {
+        // a destroyed window may have hosted the frame timer: a forced
+        // frame re-hosts it on a survivor (frame() picks timer_host),
+        // so switching roam off never freezes weather/home, and the
+        // reverse. Off for everything took the early return above:
+        // no window, no timer.
+        WIN.with_borrow_mut(|slot| {
+            if let Some(w) = slot.as_mut() {
+                w.interval = 0; // force SetTimer on the (new) host
+            }
+        });
         frame(true);
     }
 }
@@ -346,8 +366,10 @@ unsafe fn frame(force: bool) {
                 w.roam.mode = if tired { RoamMode::Sleep } else { RoamMode::Sit };
             }
         }
-        // falling asleep at home is written back; waking is the decay's job
-        if w.roam.mode == RoamMode::Sleep && !st.asleep && now.saturating_sub(w.saved_ms) > 5_000 {
+        // falling asleep at home is written back; waking is the decay's
+        // job. Weather-only has no pet on screen: a stale Sleep mode
+        // from an earlier roam must not write the pet asleep.
+        if (c.roam || c.home) && w.roam.mode == RoamMode::Sleep && !st.asleep && now.saturating_sub(w.saved_ms) > 5_000 {
             w.saved_ms = now;
             care(|s| s.asleep = true);
         }
@@ -372,7 +394,8 @@ unsafe fn frame(force: bool) {
         }
         // timer cadence follows the pet; the timer lives on whichever
         // window exists, and dies with it
-        let host = [w.pet, w.weather, w.home].into_iter().find(|h| !h.is_null()).unwrap_or(null_mut());
+        let hosts = [w.pet, w.weather, w.home];
+        let host = timer_host(!w.pet.is_null(), !w.weather.is_null(), !w.home.is_null()).map_or(null_mut(), |i| hosts[i]);
         let (interval, level_changed) = w.adaptive.interval(frame_interval(w.roam.mode, kind.is_some(), fs), w.last_cost_ms);
         if level_changed {
             budget_log(w.adaptive.level, w.last_cost_ms, interval);
@@ -461,7 +484,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 w.roam.drag_to((nx + sc(PET_W) / 2) as f32, bounds);
                                 // the window follows the hand; the feet
                                 // land back on the bottom edge on release
-                                SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                                SetWindowPos(hwnd, null_mut(), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
                             }
                         }
                     }
@@ -1475,7 +1498,9 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
         let (dst, size, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
         UpdateLayeredWindow(hwnd, screen, &dst, &size, s.dc, &src, 0, &blend, ULW_ALPHA);
     });
-    SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // NOZORDER: born topmost, but re-raising every frame put the pet
+    // (and the full-screen weather sheet) over the island's activities
+    SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER);
     ReleaseDC(null_mut(), screen);
 }
 
@@ -1524,6 +1549,9 @@ pub(crate) fn dock_click() -> bool {
 /// bar's own DC. Reacts to focus scolding, music and a low battery
 /// through the pure dock mood; eyes follow the pointer when allowed.
 pub(crate) fn dock_click_at(x: i32, y: i32) -> bool {
+    if vert() || dock_pet_width() == 0 {
+        return false; // not painted there: no stale rect from a horizontal bar
+    }
     let (l, t, r, b) = DOCK_RECT.get();
     r > l && x >= l && x < r && y >= t && y < b && dock_click()
 }
@@ -1647,6 +1675,15 @@ mod tests {
         assert_eq!(frame_interval(RoamMode::Sit, false, false), 33);
         assert_eq!(frame_interval(RoamMode::Sleep, false, false), 120);
         assert_eq!(frame_interval(RoamMode::Walk, true, true), 1000);
+    }
+
+    #[test]
+    fn timer_host_hands_over_when_a_surface_goes_off() {
+        assert_eq!(timer_host(true, true, true), Some(0));
+        assert_eq!(timer_host(false, true, true), Some(1), "roam off: weather hosts, home still ticks");
+        assert_eq!(timer_host(false, false, true), Some(2), "weather off: home hosts");
+        assert_eq!(timer_host(true, false, false), Some(0));
+        assert_eq!(timer_host(false, false, false), None, "all off: no timer anywhere");
     }
 
     #[test]

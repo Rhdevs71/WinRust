@@ -546,9 +546,23 @@ fn restore_personal(text: &str) -> bool {
 
 /// A switch click. Manual edits are reported to the ownership ledger
 /// (a key edited by hand during a theme/profile becomes user-owned);
-/// mood and dock-preset clicks are layer applies, not manual edits.
+/// mood clicks are layer applies, not manual edits; a dock preset is a
+/// manual choice and pins the keys it sets.
 pub(super) fn toggle(id: u8) {
-    if matches!(id, 124..=127 | 217..=224 | 230..=234) {
+    if matches!(id, 124..=127) {
+        // a ready-made dock is the user's own choice, not a layer: pin
+        // every key it sets, so a theme/profile switch or profile-off
+        // does not overwrite or restore it away
+        toggle_inner(id);
+        note_manual_keys(&[
+            "@style", "@side", "@bar-size", "@icon-size", "@align-left",
+            "@start-left", "@autohide", "@floating", "@indicator",
+            "macos-dock-magnification", "macos-dock-stacks",
+            "dock-max-scale", "dock-radius",
+        ]);
+        return;
+    }
+    if matches!(id, 217..=224 | 230..=234) {
         toggle_inner(id);
         return;
     }
@@ -3108,9 +3122,12 @@ fn builtin_templates() -> Vec<Tpl> {
     ] {
         let mut t = tpl_base(name.into());
         // Style::Dock cream pill (mockup slides 2/5); pairs() is the whole
-        // theme layer (solid dock, glass island, cursor/wallpaper packs,
+        // theme layer (solid dock and island, cursor/wallpaper packs,
         // inplace magnification) and ownership restores the pre-theme
-        // values on leave while manual edits during the theme stay pinned
+        // values on leave while manual edits during the theme stay pinned.
+        // Material keys are not the theme's (see MATERIAL_KEYS): the
+        // painters draw the solid cartoon surface over whatever material
+        // the user chose by hand, before, during and after the theme.
         t.style = theme.style;
         t.radius = theme.radius;
         t.opacity = theme.opacity;
@@ -3125,6 +3142,7 @@ fn builtin_templates() -> Vec<Tpl> {
         for (k, v) in theme.pairs() {
             tpl_set(&mut t, k, &v);
         }
+        drop_material_pairs(&mut t);
         tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
         out.push(t);
     }
@@ -3223,7 +3241,12 @@ fn tpl_parse(text: &str, stem: &str) -> Tpl {
                     }
                 }
             }
-            _ => tpl_set(&mut tpl, k, v),
+            // only the keys a template controls: an unknown line in a
+            // saved file (a newer build's key, a hand-added automation
+            // switch) is ignored, never carried into the desktop by
+            // applying the template
+            _ if tpl.pairs.iter().any(|(pk, _)| pk == k) => tpl_set(&mut tpl, k, v),
+            _ => {}
         }
     }
     if tpl.name.is_empty() {
@@ -4103,6 +4126,12 @@ fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
         }
     }
     if !write_back.is_empty() && !apply_values(&write_back) {
+        // the surface write may already have stomped a pinned manual
+        // value that this write-back failed to restore: put the whole
+        // desktop back rather than leave it half in the new look with
+        // the ledger unpersisted
+        let _ = live_before.save();
+        look_rollback(&before);
         look::write_denied_note();
         return false;
     }
@@ -4134,6 +4163,26 @@ fn note_manual_diff(before: &Values) {
     let mut pinned = false;
     for (k, v) in &after {
         if values_get(before, k) != Some(v.as_str()) {
+            pinned = ledger.note_manual_edit(k, Some(v)) || pinned;
+        }
+    }
+    if pinned {
+        let _ = ledger_save(&ledger);
+    }
+}
+
+/// Reports a manual edit of exactly these controlled keys (the Look
+/// page's style/theme/colour controls and the dock presets, which write
+/// outside `toggle`/`choose`): each key is pinned at its live value even
+/// when the edit landed on the value a layer had applied, which snapshot
+/// detection alone cannot see. With no layer on a key this is a no-op,
+/// so the edit stays the baseline the next layer records and restores.
+pub(super) fn note_manual_keys(keys: &[&str]) {
+    let after = current_values();
+    let mut ledger = ledger_load();
+    let mut pinned = false;
+    for k in keys {
+        if let Some(v) = values_get(&after, k) {
             pinned = ledger.note_manual_edit(k, Some(v)) || pinned;
         }
     }
@@ -5218,11 +5267,21 @@ mod tests {
         for key in ["macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar"] {
             assert!(mac.pairs.iter().any(|(k, v)| k == key && v == "1"), "{key}");
         }
-        // every template controls the same keys (cartoon included: its
-        // pairs() are the theme layer, restored on leave, manual pins win)
+        // every template controls the same keys, with one exception: the
+        // cartoon themes never set a material key (not to glass, not to
+        // off), so the user's manual material stands before, during and
+        // after them; every other key is settled and restored on leave
         let keys: Vec<&str> = all[0].pairs.iter().map(|(k, _)| k.as_str()).collect();
-        for tpl in &all {
-            assert_eq!(tpl.pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), keys, "{}", tpl.name);
+        for (i, tpl) in all.iter().enumerate() {
+            let want: Vec<&str> = if (8..10).contains(&i) {
+                keys.iter().copied().filter(|k| !MATERIAL_KEYS.contains(k)).collect()
+            } else {
+                keys.clone()
+            };
+            assert_eq!(tpl.pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), want, "{}", tpl.name);
+        }
+        for tpl in &all[8..10] {
+            assert!(tpl.pairs.iter().all(|(k, _)| !MATERIAL_KEYS.contains(&k.as_str())), "{}", tpl.name);
         }
         for (tpl, theme) in [(&all[8], &st::CARTOON_THEMES[0]), (&all[9], &st::CARTOON_THEMES[1])] {
             assert_eq!(tpl.style, Style::Dock, "{}", tpl.name);
@@ -5299,6 +5358,13 @@ mod tests {
         assert!(back.desk_on[0]);
         assert!(back.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"));
         assert!(back.pairs.iter().any(|(k, v)| k == "widget-vinyl" && v == "1"));
+        // an unknown line in a saved file is ignored, never carried into
+        // the desktop by applying the template: the key set stays exactly
+        // the controlled set (tpl_pairs, which pair_value reads back)
+        let back = tpl_parse("tpl-name=X\nscheduled-theme=1\nfuture-key=keep\npet-name=Mochi\nmacos-menu-bar=1\n", "x");
+        let keys: Vec<&str> = back.pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, tpl_pairs().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>());
+        assert!(back.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"));
     }
 
     #[test]
@@ -5615,18 +5681,20 @@ mod tests {
         desktop.insert("island-color".into(), "2".into());
         let mut ledger = Ownership::new();
 
-        // theme on (Senja Oren): pairs() cover material (solid dock), the
-        // pre-theme manual tint is recorded and restored on theme off
+        // theme on (Senja Oren): no material key is the theme's, so the
+        // pre-theme manual tint stands during the theme (the painters
+        // draw the solid cartoon surface over it) and after it
         let senja = builtin_templates().into_iter().nth(8).unwrap();
         let desired = tpl_values(&senja);
-        assert_eq!(values_get(&desired, "bar-effect-desktop"), Some("off"));
-        assert_eq!(values_get(&desired, "island-material"), Some("0")); // cartoon island is solid, never glass
+        for k in MATERIAL_KEYS {
+            assert_eq!(values_get(&desired, k), None, "{k}");
+        }
         assert_eq!(values_get(&desired, "cursor-pack"), Some("senja-oren"));
         assert_eq!(values_get(&desired, "dock-magnification-mode"), Some("inplace"));
         let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
         apply_changes(&mut desktop, &changes);
-        assert_eq!(desktop["bar-effect-desktop"], "off");
+        assert_eq!(desktop["bar-effect-desktop"], "tinted", "manual material is not overwritten by the animal theme");
 
         // profile on over the theme, then a manual edit during it
         let kerja = tpl_values(&mood_template(MoodProfile::Kerja));
@@ -5634,7 +5702,7 @@ mod tests {
         let changes = ledger.apply(PROFILE_LAYER, &desktop, &refs);
         apply_changes(&mut desktop, &changes);
         assert_eq!(desktop["mood-profile"], "kerja");
-        assert_eq!(desktop["bar-effect-desktop"], "off", "a mood never forces material; theme value stays");
+        assert_eq!(desktop["bar-effect-desktop"], "tinted", "a mood never forces material; the manual value stays");
         desktop.insert("island-color".into(), "5".into());
         assert!(ledger.note_manual_edit("island-color", Some("5")));
 
@@ -5653,7 +5721,7 @@ mod tests {
         apply_changes(&mut desktop, &changes);
         assert_eq!(desktop["mood-profile"], "");
         assert_eq!(desktop["island-color"], "5");
-        assert_eq!(desktop["bar-effect-desktop"], "off");
+        assert_eq!(desktop["bar-effect-desktop"], "tinted", "profile-off restores exactly; manual material untouched");
         assert_eq!(desktop["pet-enabled"], "1", "back to the Senja theme underneath");
 
         // theme off: back to the manual state from before both layers,

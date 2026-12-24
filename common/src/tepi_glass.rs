@@ -167,6 +167,59 @@ pub fn accent_tint_alpha(backdrop: Backdrop) -> u8 {
     }
 }
 
+/// How often an unchanged accent is re-asserted. Other owners of the same
+/// window (placement's style switch, liquid adopt/release) write the accent
+/// through `style::set_glass`, which this cache cannot see: trusting the
+/// cache forever left a glass fill floating over no blur after such a
+/// transition stomped the accent off, and a plain surface over a live
+/// accent the other way. Re-asserting the same spec once a second repairs
+/// the stomp within a second without a call per frame.
+pub const ACCENT_REASSERT_MS: u64 = 1000;
+
+/// Whether the accent call must be made: the spec changed, or the last
+/// assertion is old enough that another owner may have stomped it.
+pub fn accent_due(last: Option<(AccentSpec, u64)>, spec: AccentSpec, now_ms: u64) -> bool {
+    match last {
+        Some((s, at)) => s != spec || now_ms.saturating_sub(at) >= ACCENT_REASSERT_MS,
+        None => true,
+    }
+}
+
+/// Who owns a bar window's DWM frame (corner preference + border colour).
+/// Glass paints its own one rim inside a rounded alpha mask, so DWM must
+/// add neither rounding (its clip and shadow were the second outline) nor
+/// a border: `DONOTROUND` + border-none. A plain pill has no painted rim,
+/// so DWM rounding is its one shape and shadow source. Everything else is
+/// the DWM default. Returns `(corner, border_none)` with corner in
+/// `DWMWCP_*` values (0 default, 1 do-not-round, 2 round).
+pub fn dwm_frame(glass: bool, pill: bool, square: bool) -> (i32, bool) {
+    if glass {
+        (1, true)
+    } else if pill && !square {
+        (2, false)
+    } else {
+        (0, false)
+    }
+}
+
+/// Coverage (0..=1) of pixel centre `(x, y)` by a rounded rect
+/// `(left, top, right, bottom)` with corner `radius`: the pill mask the
+/// bar's present step cuts its background with, so the glass fill is a
+/// rounded pill and never a translucent square corner. Anti-aliased by
+/// signed distance, like the liquid bake's cut corners.
+pub fn pill_coverage(x: f32, y: f32, rect: [f32; 4], radius: f32) -> f32 {
+    let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
+    if w <= 0.0 || h <= 0.0 {
+        return 0.0;
+    }
+    let r = radius.clamp(0.0, (w / 2.0).min(h / 2.0));
+    let (cx, cy) = (rect[0] + w / 2.0, rect[1] + h / 2.0);
+    let (qx, qy) = ((x - cx).abs() - (w / 2.0 - r), (y - cy).abs() - (h / 2.0 - r));
+    let (ax, ay) = (qx.max(0.0), qy.max(0.0));
+    let d = (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r;
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
 /// Plain-while-moving, with settle hysteresis. Feed it movement events
 /// (`note_move`) and ask each frame whether the backdrop may be live.
 /// Without hysteresis the surface flickers glass/plain/glass during a slow
@@ -1307,6 +1360,41 @@ mod tests {
             assert_eq!(accent_tint_alpha(b), 1);
             assert!(accent_tint_alpha(b) < fill_alpha(b, true));
         }
+    }
+
+    #[test]
+    fn accent_reasserts_after_an_external_stomp() {
+        let live = accent_spec(Backdrop::Acrylic, 0x00FF_FFFF, 1);
+        let off = accent_spec(Backdrop::Plain, 0, 0);
+        assert!(accent_due(None, live, 0), "never applied");
+        assert!(!accent_due(Some((live, 1000)), live, 1000 + ACCENT_REASSERT_MS - 1), "same spec, fresh: no per-frame call");
+        assert!(accent_due(Some((live, 1000)), live, 1000 + ACCENT_REASSERT_MS), "same spec, stale: another owner may have stomped it off");
+        assert!(accent_due(Some((live, 1000)), off, 1001), "transition to plain releases the accent at once");
+        assert!(accent_due(Some((off, 1000)), live, 1001), "transition to glass applies at once");
+    }
+
+    #[test]
+    fn dwm_frame_has_one_owner() {
+        // glass: painted rim + mask own the edge; DWM adds no rounding/shadow/border
+        assert_eq!(dwm_frame(true, true, false), (1, true));
+        assert_eq!(dwm_frame(true, false, false), (1, true));
+        // plain pill: DWM rounding is the one shape/shadow source
+        assert_eq!(dwm_frame(false, true, false), (2, false));
+        assert_eq!(dwm_frame(false, true, true), (0, false), "square styles stay square");
+        assert_eq!(dwm_frame(false, false, false), (0, false));
+    }
+
+    #[test]
+    fn pill_mask_cuts_the_corners() {
+        let rect = [0.0, 0.0, 100.0, 40.0];
+        assert_eq!(pill_coverage(50.5, 20.5, rect, 20.0), 1.0, "centre is solid");
+        assert_eq!(pill_coverage(50.5, 0.5, rect, 20.0), 1.0, "top edge centre is solid");
+        assert_eq!(pill_coverage(0.5, 0.5, rect, 20.0), 0.0, "corner is cut, no square halo");
+        assert_eq!(pill_coverage(99.5, 39.5, rect, 20.0), 0.0);
+        let edge = pill_coverage(6.5, 5.5, rect, 20.0);
+        assert!((0.0..1.0).contains(&edge), "arc pixels are anti-aliased: {edge}");
+        assert_eq!(pill_coverage(0.5, 0.5, rect, 0.0), 1.0, "radius 0 is the plain rect");
+        assert_eq!(pill_coverage(50.5, 20.5, [0.0, 0.0, 0.0, 40.0], 20.0), 0.0, "empty rect covers nothing");
     }
 
     #[test]

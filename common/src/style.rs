@@ -149,7 +149,13 @@ impl Style {
     /// Square corners everywhere.
     // only the terminal keeps the monospace, square look; tiling uses the same sans and rounded shapes as the rest
     pub fn square(self) -> bool {
-        active_cartoon().is_none() && matches!(self, Style::Terminal | Style::Win98)
+        active_cartoon().is_none() && self.square_corners()
+    }
+    /// The style's own corner shape, ignoring a cartoon theme laid over
+    /// the desktop right now: a template card for the Terminal look is
+    /// square even while Senja Oren is the look in force.
+    pub fn square_corners(self) -> bool {
+        matches!(self, Style::Terminal | Style::Win98)
     }
     /// Still unfinished: the menu marks it with a red BETA.
     pub fn beta(self) -> bool {
@@ -508,6 +514,17 @@ pub struct Pal {
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+impl Pal {
+    /// This palette with a set of user/template colours laid over it
+    /// (`u32::MAX` = unset, in `COLOR_NAMES` order): the same overlay
+    /// `pal()` applies to the live desktop, for a look that is only
+    /// being previewed (a template card carries its colours before it
+    /// is applied, and its card must show them, not the style's).
+    pub fn with_colors(self, colors: [u32; 7]) -> Pal {
+        custom_pal(&self, colors)
+    }
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
@@ -1025,8 +1042,15 @@ pub struct CartoonTheme {
 pub struct CartoonTokens {
     pub id: &'static str,
     pub species: crate::pet::Species,
+    /// The mascot's coat: a painter drawing the pet from tokens alone
+    /// (preview card, house corner) needs it, not only the species.
+    pub fur: crate::pet::Fur,
     pub pal: Pal,
     pub light: bool,
+    /// Always 100: the dock pill is solid cream, never translucent.
+    pub opacity: u8,
+    /// Flat icons (0), never the glass variant (1).
+    pub icon_variant: u8,
     pub outline: u32,
     pub outline_width: i32,
     pub radius: i32,
@@ -1060,8 +1084,11 @@ impl CartoonTheme {
         CartoonTokens {
             id: self.id,
             species: self.species,
+            fur: self.fur,
             pal: self.pal,
             light: self.light,
+            opacity: self.opacity,
+            icon_variant: self.icon_variant,
             outline: self.outline,
             outline_width: 2,
             radius: self.radius as i32,
@@ -1174,6 +1201,54 @@ pub fn cartoon_theme(id: &str) -> Option<&'static CartoonTheme> {
     };
     CARTOON_THEMES.iter().find(|t| t.id.eq_ignore_ascii_case(id))
 }
+
+/// The Terminal template's tokens, in one definition like the cartoon
+/// themes': amber on near-black, square corners, monospace, solid (no
+/// blur, no translucency, no soft shadow), bevel icons, a line under
+/// the running app. The palette is the `builtin:amber-terminal` theme
+/// file's, derived the way `ThemeFile::pal` derives it; a test holds
+/// the two together so the token and the applied look cannot drift.
+/// (The bare Terminal *style* without that theme stays green on black,
+/// `PALS` — the template is the amber look.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TerminalTokens {
+    pub pal: Pal,
+    /// Raised card surface: one step up from the background.
+    pub surface: u32,
+    pub outline: u32,
+    pub outline_width: i32,
+    /// Always 0: square corners everywhere.
+    pub radius: i32,
+    /// Always 100: solid, never glass.
+    pub opacity: u8,
+    pub fill_alpha: u8,
+    pub blur_px: u8,
+    pub shadow_alpha: u8,
+    pub font: &'static str,
+    pub mono: bool,
+    pub square: bool,
+    /// Bevel icons (2), as the theme file names them.
+    pub icon_variant: u8,
+    /// Running-app indicator: 2 = a line (not a pill, not a dot).
+    pub indicator: u32,
+}
+
+pub const TERMINAL_TOKENS: TerminalTokens = TerminalTokens {
+    pal: Pal { bg: rgb(18, 12, 2), line: rgb(74, 52, 5), hover: rgb(35, 25, 9), active: rgb(46, 35, 14), accent: rgb(255, 165, 0), text: rgb(255, 204, 102), dim: rgb(148, 118, 57) },
+    surface: rgb(35, 25, 9),
+    outline: rgb(74, 52, 5),
+    outline_width: 1,
+    radius: 0,
+    opacity: 100,
+    fill_alpha: 255,
+    blur_px: 0,
+    shadow_alpha: 0,
+    font: "Consolas",
+    mono: true,
+    square: true,
+    icon_variant: 2,
+    indicator: 2,
+};
 
 /// Which cartoon theme a palette belongs to, by its accent and species.
 /// Anything else is not a cartoon theme.
@@ -1690,6 +1765,9 @@ mod tests {
             assert_eq!(theme.icon_variant, 0, "flat icons, not the glass variant");
             let t = theme.tokens();
             assert!(t.solid && t.outline_width >= 1 && t.shadow_offset > 0);
+            // the tokens carry the whole theme, mascot coat included,
+            // so a surface painting from tokens alone matches the look
+            assert_eq!((t.fur, t.opacity, t.icon_variant), (theme.fur, 100, 0), "{}", theme.id);
             assert_eq!(t.glass_fill, theme.surface);
             assert_eq!(t.glass_alpha, 255, "cartoon floating surfaces are solid, never glass");
             assert_eq!((t.glass_blur_px, t.glass_shadow_alpha), (0, 0), "no blur or glass shadow under cartoon");
@@ -1736,6 +1814,38 @@ mod tests {
         assert_eq!(pet_glass_theme("kucing-glass").map(|t| t.id), Some("senja-oren"));
         assert_eq!(pet_glass_theme("Anjing-Glass").map(|t| t.id), Some("gerimis-cokelat"));
         assert_eq!(PET_GLASS_THEMES[0].id, "senja-oren");
+    }
+
+    #[test]
+    fn terminal_tokens_match_the_amber_theme_they_name() {
+        let t = TERMINAL_TOKENS;
+        // square, mono, solid: no blur, no translucency, no soft shadow
+        assert!(t.square && t.mono && Style::Terminal.square_corners() && Style::Terminal.mono());
+        assert_eq!((t.radius, t.opacity, t.fill_alpha, t.blur_px, t.shadow_alpha), (0, 100, 255, 0, 0));
+        assert_eq!((t.font, t.icon_variant, t.indicator), ("Consolas", 2, 2));
+        // the token palette is exactly what applying the template's
+        // theme file lays over the Terminal style, field for field, so
+        // a preview painted from tokens is the desktop after applying
+        let theme = crate::theme_file::builtin("amber-terminal").unwrap();
+        let base = PALS[ALL.iter().position(|s| *s == Style::Terminal).unwrap()];
+        assert_eq!(t.pal, theme.pal(&base));
+        assert_eq!((t.radius as u8, t.opacity, t.icon_variant), (theme.radius, theme.opacity, theme.icon_variant));
+        assert_eq!(t.font, theme.font);
+        assert_eq!((t.surface, t.outline), (t.pal.hover, t.pal.line));
+        // readable amber ink on the near-black ground
+        let lum = |c: u32| {
+            let f = |v: u32| { let v = v as f32 / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * f(c & 255) + 0.7152 * f(c >> 8 & 255) + 0.0722 * f(c >> 16 & 255)
+        };
+        assert!((lum(t.pal.text) + 0.05) / (lum(t.pal.bg) + 0.05) >= 4.5);
+        // Senja and Gerimis are two token sets, not one renamed: coat,
+        // accent, outline and ear all differ while both stay solid
+        let (senja, gerimis) = (CARTOON_THEMES[0].tokens(), CARTOON_THEMES[1].tokens());
+        assert_ne!(senja.fur, gerimis.fur);
+        assert_ne!(senja.pal.accent, gerimis.pal.accent);
+        assert_ne!(senja.outline, gerimis.outline);
+        assert_ne!(senja.ear, gerimis.ear);
+        assert!(senja.solid && gerimis.solid && senja.glass_alpha == 255 && gerimis.glass_alpha == 255);
     }
 
     #[test]

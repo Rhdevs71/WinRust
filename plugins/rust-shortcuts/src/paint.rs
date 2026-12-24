@@ -378,7 +378,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
 
                     text(mem, f_body, act.label(), RECT { left: rr.left + p(14), top: rr.top + p(6), right: left_end, bottom: rr.top + p(27) }, t.fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     let sub_line = match conflict {
-                        Some(o) => tf!("{} · ⚠ конфликт: {} ({})", "{} · ⚠ conflicts with {} ({})", ja: "{} · ⚠ 競合: {} ({})", pt: "{} · ⚠ conflito com {} ({})", zh: "{} · ⚠ 冲突：{} ({})", scope, o.tool().name(), o.label()),
+                        Some(o) => tf!("{} · конфликт: {} ({})", "{} · conflicts with {} ({})", ja: "{} · 競合: {} ({})", pt: "{} · conflito com {} ({})", zh: "{} · 冲突：{} ({})", scope, o.tool().name(), o.label()),
                         None => scope.to_string(),
                     };
                     text(mem, f_sm, &sub_line, RECT { left: rr.left + p(14), top: rr.top + p(26), right: left_end, bottom: rr.bottom - p(4) }, if conflict.is_some() { t.warn } else { t.dim }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);

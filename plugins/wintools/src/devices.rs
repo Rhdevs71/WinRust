@@ -84,7 +84,7 @@ fn load() {
             let label = match (d.absent, d.problem) {
                 (true, _) => format!("{} ({})", d.name, t!("отсутствует", "not connected")),
                 (false, 0) => d.name.clone(),
-                _ => format!("⚠ {}", d.name),
+                _ => format!("{} ({})", d.name, t!("проблема", "problem", ja: "問題あり", pt: "problema", zh: "有问题", cs: "problém", es: "problema", de: "Problem", fr: "problème", tr: "sorun", tw: "有問題", ko: "문제", id: "bermasalah")),
             };
             node(tree, top, &label, i as isize, false);
         }

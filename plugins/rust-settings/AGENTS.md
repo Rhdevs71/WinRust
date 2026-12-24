@@ -27,6 +27,7 @@ shell, no strings run as commands.
 | `ext.rs`, `menu.rs` | proxy, VPN, disk cleanup; the right-click menu extensions |
 | `startup.rs` | startup apps: Run keys and Startup folders, the StartupApproved on/off word |
 | `extra.rs` | Notifications (real QUNS state), Accounts (token session detail: type/groups/admin state, local users with groups and last sign-in), Time & language (NTP/auto-zone read), Accessibility (high contrast, colour filters, mono audio, live captions), Gaming, Clipboard (cloud-sync switches), privacy ConsentStore switches (master + per-app camera/microphone/location for apps with a recorded choice), mouse/touchpad/printer rows, multitasking rows (snap/Alt+Tab/desktops), activation state (WMI, background) and Recovery (advanced startup via InitiateShutdownW boot-options after a second click; reset stays in Windows' page) |
+| `guide_ui.rs` | the guided demo (`help-guide` switch gates it): a click-through highlight ring springs over the real Settings row/island/bar a step names, explanation card beside it, Try now opens the page or asks the island for its tab, honest note when there is no surface to open |
 | `backup.rs` | old values before a change (`%APPDATA%\WinRust\settings-backup.txt`), restored by the uninstaller (allowlist in `common::journal::settings_restorable`, incl. the DNS/fast-startup/pause HKLM values) |
 
 Row values are read when a page is built (`dynamic()`), never in paint: a hover/scroll animation

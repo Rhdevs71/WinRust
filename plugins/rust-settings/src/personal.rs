@@ -4956,10 +4956,11 @@ fn mood_template(mood: MoodProfile) -> Tpl {
             tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[2]);
             tpl_on(&mut t, &["pet-enabled", "pet-dock", "focus-mode", "pet-focus-enabled",
                 "dock-countdown", "dock-habit", "dock-morph"]);
-            // Kerja keeps its menu bar and dock wave of its own: its
-            // Glass base is a material look now and carries neither
+            // Kerja keeps its menu bar of its own: its Glass base is a
+            // material look now and carries none. The dock magnification
+            // mode stays the theme layer's (retained out above), so a
+            // mood never clears e.g. Senja Oren's in-place mode.
             tpl_set(&mut t, "macos-menu-bar", "1");
-            tpl_set(&mut t, "dock-magnification-mode", "wave");
             tpl_set(&mut t, "focus-minutes", "50");
             tpl_set(&mut t, "pet-focus-sound", "0");
         }

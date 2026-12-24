@@ -1,6 +1,7 @@
 //! topbar: a bar on every other monitor (#124), like Windows 11's: Start, the same pins and windows, the clock, and the
 //! tray icons chosen for that monitor (#305). The system group stays on the primary one.
-//! shortcut: always horizontal (a side bar or the dock is a plain strip here), no tooltips
+//! shortcut: always horizontal (a side bar is a plain strip here; the bottom dock is a pill here too, like the
+//! primary one, and reserves by the same rule), no tooltips
 //! or previews; a button with several windows steps through them. A right click opens the same menus as on the primary
 //! bar (app menu, the bar menu, Start, the clock), over this bar at the click.
 use super::*;
@@ -190,14 +191,14 @@ unsafe fn real_bar(m: [i32; 4]) -> [i32; 4] {
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     let known = GetMonitorInfoW(mon, &mut mi) != 0;
     let scale = SCALE.replace(dx as f32 / 96.0);
-    let h = height();
+    let (h, gap, min_w, pill) = (height(), dock_gap(), sc(720), dock());
     SCALE.set(scale);
     SetThreadDpiAwarenessContext(ctx);
     if known {
         let r = mi.rcMonitor;
-        bar_rect([r.left, r.top, r.right, r.bottom], h, at_top())
+        bar_on([r.left, r.top, r.right, r.bottom], h, at_top(), pill, gap, min_w)
     } else {
-        bar_rect(m, height(), at_top())
+        bar_on(m, height(), at_top(), dock(), dock_gap(), sc(720))
     }
 }
 
@@ -238,14 +239,27 @@ unsafe fn monitors() -> Vec<Monitor> {
 }
 
 fn height() -> i32 {
-    if vert() { sc(BAR_H) } else { bar_h() }
+    // horizontal even under a side bar, at the chosen bar size like the primary bar's height
+    if vert() { sc(BAR_H + [-6, 0, 8][i18n::style::bar_size() as usize % 3]) } else { bar_h() }
+}
+
+/// This bar's rectangle on monitor `m`: the floating dock is a centred
+/// pill above the bottom edge here too (same 3/5 width and gap as the
+/// primary pill), everything else is the full strip on its edge.
+fn bar_on(m: [i32; 4], h: i32, top: bool, pill: bool, gap: i32, min_w: i32) -> [i32; 4] {
+    if !pill {
+        return bar_rect(m, h, top);
+    }
+    let mw = m[2] - m[0];
+    let w = (mw * 3 / 5).max(min_w).min(mw);
+    let x = m[0] + (mw - w) / 2;
+    [x, m[3] - gap - h, x + w, m[3] - gap]
 }
 
 /// True when the bar has to place itself again: some other monitor's work area is not what its bar reserves (#601).
 /// `primary` is the primary monitor's (reserved, current) work area, `None` when it could not be read.
 pub(crate) unsafe fn drifted(primary: Option<([i32; 4], [i32; 4])>) -> bool {
-    let strip = if i18n::style::autohide() { 0 } else { height() };
-    workarea::drifted(primary, &work_areas(), strip, at_top())
+    workarea::drifted(primary, &work_areas(), reserve_strip(height()), at_top())
 }
 
 /// Creates, moves or removes the bars to match the monitors and settings. Called whenever the main bar is placed.
@@ -253,7 +267,7 @@ pub(crate) unsafe fn sync() {
     APPLIED.set(Some(hidden()));
     let want: Vec<[i32; 4]> = if enabled() { with_bar().into_iter().map(|(m, _)| m).collect() } else { Vec::new() };
     if bars().iter().map(|b| b.1).ne(want.iter().copied()) {
-        release();
+        release_except(&want); // monitors keeping a bar keep their reserved strip through the rebuild
         let hi = GetModuleHandleW(null());
         let class = wide("topbar_second");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
@@ -275,6 +289,10 @@ pub(crate) unsafe fn sync() {
         let ctx = SetThreadDpiAwarenessContext(PER_MONITOR_V2 as _);
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
         SetThreadDpiAwarenessContext(ctx);
+        // the pill's corners, as on the primary bar: DWM rounds, the region is the Windows 10 fallback
+        let corner: i32 = if mac() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 };
+        let dwm = DwmSetWindowAttribute(w, 33, &corner as *const i32 as _, 4) == 0;
+        pill_region_h(w, b[2] - b[0], b[3] - b[1], dwm);
         set_work_area(rect(wanted_work(m)));
         InvalidateRect(w, null(), 0);
     }
@@ -283,7 +301,7 @@ pub(crate) unsafe fn sync() {
 
 /// The work area a bar's monitor should have.
 fn wanted_work(m: [i32; 4]) -> [i32; 4] {
-    work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())
+    work(m, reserve_strip(height()), at_top())
 }
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
@@ -297,7 +315,7 @@ pub(crate) unsafe fn update(main: HWND) {
     GetCursorPos(&mut pt);
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
-        let b = bar_rect(m, height(), at_top());
+        let b = bar_on(m, height(), at_top(), dock(), dock_gap(), sc(720));
         let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
         let hides = match i18n::style::autohide_mode() {
@@ -322,13 +340,22 @@ pub(crate) unsafe fn invalidate() {
     }
 }
 
-/// Removes the bars and gives their strips back.
+/// Removes the bars and gives their strips back: only the monitors a bar
+/// here actually owned. A display without a bar (hidden, or Explorer's
+/// own taskbar) keeps whatever work area its owner set; restoring every
+/// other monitor used to hand those strips back over their owner.
 pub(crate) unsafe fn release() {
-    for (w, _) in BARS.take() {
+    release_except(&[]);
+}
+
+unsafe fn release_except(keep: &[[i32; 4]]) {
+    for (w, m) in BARS.take() {
         crate::dnd::unregister(w);
         DestroyWindow(w);
+        if !keep.contains(&m) {
+            set_work_area(rect(m));
+        }
     }
-    restore_work_areas();
 }
 
 /// Also for `--restore`: a killed bar's strips are still reserved.
@@ -835,6 +862,19 @@ mod tests {
         assert_eq!(bar_rect(m, 40, true), [1920, -200, 3840, -160]);
         assert_eq!(work(m, 40, false), [1920, -200, 3840, 840]);
         assert_eq!(work(m, 0, true), m); // auto-hide reserves nothing
+    }
+
+    #[test]
+    fn the_dock_is_a_pill_here_too() {
+        let m = [1920, 0, 3840, 1080];
+        // centred 3/5 pill above the gap, like the primary dock
+        assert_eq!(bar_on(m, 48, false, true, 8, 720), [2304, 1024, 3456, 1072]);
+        // a narrow monitor: the minimum width, never past the monitor
+        assert_eq!(bar_on([0, 0, 800, 600], 48, false, true, 8, 720), [40, 544, 760, 592]);
+        assert_eq!(bar_on([0, 0, 640, 480], 48, false, true, 8, 720), [0, 424, 640, 472]);
+        // not the dock: the full strip on its edge
+        assert_eq!(bar_on(m, 48, false, false, 8, 720), [1920, 1032, 3840, 1080]);
+        assert_eq!(bar_on(m, 48, true, false, 8, 720), [1920, 0, 3840, 48]);
     }
 
     #[test]

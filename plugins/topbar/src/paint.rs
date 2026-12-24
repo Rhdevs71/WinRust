@@ -447,6 +447,20 @@ pub(super) fn key_of(v: impl std::hash::Hash) -> u64 {
     h.finish() | 1 // never 0, the "empty" key
 }
 
+/// The floating pill's shape in client pixels: its rect and corner radius.
+/// The window may be taller than the resting pill (wave/magnification grow
+/// upward), so the pill sits at the bottom. None for a full strip or a
+/// side bar, whose background is the whole rect.
+pub(super) fn pill_shape(cr: RECT) -> Option<(RECT, i32)> {
+    if vert() || !(dock() || floating_bar()) {
+        return None;
+    }
+    let h = cr.bottom;
+    let oy = if mac_dock() { (h - mac::bar_height()).max(0) } else if wave_dock() { (h - bar_h()).max(0) } else { 0 };
+    let radius = if mac_dock() { mac::radius(mac::bar_height()) } else { (h - oy) / 2 };
+    Some((RECT { left: 0, top: oy, right: cr.right, bottom: h }, radius))
+}
+
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
 pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     let h = cr.bottom;
@@ -455,7 +469,8 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     // alpha snapshot is taken, so the tint fades with the background instead
     // of painting over it solid
     let base = if tint_pct > 0 { mix(p.bg, p.accent, tint_pct as f32 / 100.0) } else { p.bg };
-    let key = key_of((cr.right, h, vert(), at_top(), dock(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, (crate::retro::active().map(|r| r.key), i18n::style::active_cartoon().map(|t| t.id), bar_glass_fill())));
+    let pill = pill_shape(cr).map(|(r, rad)| (r.left, r.top, r.right, r.bottom, rad));
+    let key = key_of(((cr.right, h, pill), vert(), at_top(), dock(), floating_bar(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, (crate::retro::active().map(|r| r.key), i18n::style::active_cartoon().map(|t| t.id), bar_glass_fill())));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -469,11 +484,6 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     bmp = CreateCompatibleBitmap(wdc, cr.right, h);
     SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
     BG.set((dc, bmp, key));
-    if style().glass() {
-        // clear glass: DWM shows its blur where the bar is black, and draws the rim
-        fill(dc, cr, 0, 0);
-        return dc;
-    }
     // a retro template paints its own ground: gradient and bevel, solid
     if crate::retro::paint_ground(dc, cr) {
         winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
@@ -487,17 +497,28 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
         winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
         return dc;
     }
-    // a glass effect: one flat white/light fill; the rim and the specular
-    // top highlight are drawn over it in paint (they react to the pointer),
-    // and DWM acrylic behind supplies blur and saturation with no tint.
+    // glass, one path for every glass bar (the macOS style and a
+    // Blur/Acrylic effect alike): one flat white/light fill, rounded to
+    // the pill where the bar floats; the one rim and the specular top
+    // highlight are drawn over it in paint, DWM acrylic behind supplies
+    // blur and saturation with no tint, and present cuts the background
+    // to the same pill shape so no translucent square corner survives.
+    // The uniform clear first keeps the snapshot (and the rounded fill's
+    // anti-aliased edge) free of whatever the cached bitmap held before.
     if let Some(fill_c) = bar_glass_fill() {
         fill(dc, cr, fill_c, 0);
+        if let Some((r, rad)) = pill_shape(cr) {
+            fill(dc, r, fill_c, rad * 2);
+        }
         return dc;
     }
     // the floating pill is flat too: a gradient band across its full width
     // cut through the rounded corners and read as a ghost outline inside it
     if dock() && !vert() {
         fill(dc, cr, base, 0);
+        if let Some((r, rad)) = pill_shape(cr) {
+            fill(dc, r, base, rad * 2);
+        }
         winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
         return dc;
     }
@@ -621,14 +642,47 @@ pub(super) fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
     (out << 24) | ch(16) | ch(8) | ch(0)
 }
 
+thread_local! {
+    /// The pill shape the next `present` cuts its background to (rect +
+    /// radius), set by the main bar's paint when it floats translucent.
+    /// Consumed by that present, so a second bar's present (full strip,
+    /// no shape set) is never cut by the main bar's pill.
+    static PILL_MASK: Cell<Option<(RECT, i32)>> = const { Cell::new(None) };
+}
+
 /// Puts the back buffer on screen: a plain copy, or with per-pixel alpha `alpha` of 255 for the background.
+/// A floating translucent pill's background is cut to its rounded shape
+/// here: unchanged background outside the pill is transparent (the square
+/// translucent corner was the ghost halo), while anything drawn over it —
+/// a wave-magnified icon rising past the pill, the rim — stays solid.
 pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, alpha: u8) -> bool {
+    let mask = PILL_MASK.take();
     if bits.is_null() {
         return BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0;
     }
     GdiFlush();
     let px = std::slice::from_raw_parts_mut(bits, bg.len());
-    px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha));
+    match mask {
+        Some((r, rad)) if cr.right > 0 => {
+            let rect = [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
+            for (i, (p, &b)) in px.iter_mut().zip(bg).enumerate() {
+                let (x, y) = ((i as i32) % cr.right, (i as i32) / cr.right);
+                // interior fast path: only the corner squares need the distance
+                let cov = if x >= r.left + rad && x < r.right - rad && y >= r.top && y < r.bottom {
+                    1.0
+                } else {
+                    winrust_common::tepi_glass::pill_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, rad as f32)
+                };
+                let a = if cov >= 1.0 { alpha } else { (alpha as f32 * cov) as u8 };
+                *p = if cov < 1.0 && *p >> 24 == 0 && *p & 0x00FF_FFFF == b {
+                    composite_pixel(b, *p, a) // unchanged background: cut to the pill
+                } else {
+                    composite_pixel(b, *p, alpha) // drawn content keeps its own alpha
+                };
+            }
+        }
+        _ => px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha)),
+    }
     let size = SIZE { cx: cr.right, cy: cr.bottom };
     let from = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -647,25 +701,54 @@ pub(crate) fn bar_glass_fill() -> Option<u32> {
     GLASS_FILL.get()
 }
 
+/// Assert who owns this bar window's DWM frame (see
+/// `tepi_glass::dwm_frame`): glass paints its one rim, so DWM rounding,
+/// its shadow and its border are off — never a second outline around the
+/// pill; a plain pill keeps DWM rounding as its one shape/shadow source.
+/// Cached per window and re-asserted once a second, because placement's
+/// style switch writes the same attributes behind this cache's back.
+unsafe fn dwm_frame_apply(hwnd: HWND, glass: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    thread_local! { static FRAMES: std::cell::RefCell<std::collections::HashMap<isize, (i32, bool, u64)>> = std::cell::RefCell::new(std::collections::HashMap::new()) }
+    let pill = hwnd as isize == BAR.load(Relaxed) && (dock() || floating_bar());
+    let (corner, border_none) = winrust_common::tepi_glass::dwm_frame(glass, pill, style().square());
+    let now = now_ms();
+    let due = FRAMES.with_borrow_mut(|m| {
+        if m.len() > 16 {
+            m.retain(|&k, _| unsafe { IsWindow(k as HWND) } != 0);
+        }
+        let due = m.get(&(hwnd as isize)).is_none_or(|&(c, b, at)| (c, b) != (corner, border_none) || now.saturating_sub(at) >= winrust_common::tepi_glass::ACCENT_REASSERT_MS);
+        if due {
+            m.insert(hwnd as isize, (corner, border_none, now));
+        }
+        due
+    });
+    if due {
+        DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
+        let border = if border_none { 0xFFFF_FFFEu32 } else { 0xFFFF_FFFFu32 }; // COLOR_NONE / COLOR_DEFAULT
+        DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4); // DWMWA_BORDER_COLOR
+    }
+}
+
 /// The material in force for this paint: (background alpha, tint percent for
 /// the background layer). Off keeps the bar opacity setting; an effect's own
 /// opacity rules while it is on. The DWM blur/acrylic accent is applied here
-/// too, only when it actually changes.
+/// too, only when it actually changes (plus a once-a-second re-assert).
 ///
-/// One layer owns the translucency. A Blur/Acrylic effect is glass by the
-/// owner definition: DWM acrylic behind supplies backdrop blur and
-/// saturation at the minimum live tint (accent alpha 1), and the painted
+/// One glass path for the bar, whatever asked for it — the macOS style or
+/// a Blur/Acrylic effect: DWM acrylic behind supplies backdrop blur and
+/// saturation at the minimum live tint (accent alpha 1), the painted
 /// white/light fill carries the alpha (0.18-0.35 in a light look, more body
-/// in a dark one so white text stays readable). The old shape stacked a
-/// near-opaque painted background over a strongly tinted acrylic, and the
-/// pill washed pale with a ghost rectangle around it. A cartoon theme is
-/// the opposite: fully opaque, accent off, whatever effect a template left.
+/// in a dark one so white text stays readable), one rim over it, and the
+/// pill mask cuts the corners. The bar is never baked by liquid.rs any
+/// more, and no second translucency stacks under the fill. A cartoon theme
+/// is the opposite: fully opaque, accent off, whatever effect a template left.
 pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
     use winrust_common::personal::BarEffect;
-    // the accent call only on a change: paint runs at the display's rate. The cache covers the
-    // glass style too: returning early there left a Blur/Acrylic accent from the previous style
-    // alive behind the Liquid Glass shape (a pale halo rectangle around the pill, washing the
-    // glass out) and left LAST claiming that accent was still applied on the way back.
+    // the accent call only on a change (plus the re-assert): paint runs
+    // at the display's rate, and every material — cartoon included —
+    // goes through apply, so a transition always releases or applies the
+    // accent instead of leaving the previous style's alive.
     // One motion gate per bar window: a single shared gate let the main
     // dock's grow animation force every second bar plain (and back).
     thread_local! { static SURFACES: std::cell::RefCell<std::collections::HashMap<isize, crate::tepi_glass::BackdropSurface>> = std::cell::RefCell::new(std::collections::HashMap::new()) } // not const: HashMap::new is not a const fn
@@ -686,7 +769,10 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
                 surfaces.retain(|&k, _| unsafe { IsWindow(k as HWND) } != 0);
             }
             let surface = surfaces.entry(hwnd as isize).or_insert_with(crate::tepi_glass::BackdropSurface::new);
-            if crate::mac::grow_px() > 0 && hwnd as isize == BAR.load(Relaxed) {
+            // an effect-glass dock goes plain while it grows; the macOS
+            // dock's magnification is its resting hover state, so its
+            // glass stays live and the accent follows the resize
+            if !tokens.enabled && crate::mac::grow_px() > 0 && hwnd as isize == BAR.load(Relaxed) {
                 surface.note_moving(now_ms());
             } else {
                 surface.settle();
@@ -697,28 +783,26 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
     };
     if i18n::style::active_cartoon().is_some() {
         GLASS_FILL.set(None);
-        apply(0);
+        apply(0); // accent released on the transition, never left live under cartoon
+        dwm_frame_apply(hwnd, false);
         return (255, 0);
-    }
-    if tokens.enabled {
-        // Liquid Glass draws its own material; the DWM accent must be off, not merely ignored
-        GLASS_FILL.set(None);
-        apply(0);
-        return (tokens.surface_alpha, 0);
     }
     let window_open = BTNS.with_borrow(|btns| btns.iter().any(|b| b.wins.iter().any(|&w| IsIconic(w) == 0)));
     let (effect, opacity, tint) = crate::personal_ui::bar_effect(fly::is_open(fly::Kind::Start), window_open);
-    let effect_alpha = i18n::style::alpha_for_opacity(opacity);
+    // the glass style is acrylic glass by definition; its fill alpha is
+    // the token's, an effect's opacity rules only for the effect path
+    let effect_alpha = if tokens.enabled { tokens.fill_alpha } else { i18n::style::alpha_for_opacity(opacity) };
     let light = style().light();
     let (state, alpha, tint_pct, glass_fill) = match effect {
-        BarEffect::Off => (0, tokens.surface_alpha, 0, None),
-        BarEffect::Transparent => (0, effect_alpha, 0, None),
+        BarEffect::Off if !tokens.enabled => (0, tokens.surface_alpha, 0, None),
+        BarEffect::Transparent if !tokens.enabled => (0, effect_alpha, 0, None),
+        BarEffect::Tinted if !tokens.enabled => (0, effect_alpha, tint, None),
         // glass: acrylic blur + saturation behind, white/light fill in front
-        BarEffect::Blur | BarEffect::Acrylic => {
+        _ => {
             // compositor-drawn glass (Tepi): DWM acrylic behind at the
             // minimum live tint, one translucent painted fill in front;
             // plain when DWM/reduced-transparency says so
-            let want = if effect == BarEffect::Acrylic { winrust_common::tepi_glass::BackdropWant::Acrylic } else { winrust_common::tepi_glass::BackdropWant::Blur };
+            let want = if tokens.enabled || effect == BarEffect::Acrylic { winrust_common::tepi_glass::BackdropWant::Acrylic } else { winrust_common::tepi_glass::BackdropWant::Blur };
             let backdrop = winrust_common::tepi_glass::decide(winrust_common::tepi_glass::BackdropInputs {
                 want,
                 dwm_available: crate::tepi_glass::dwm_available(),
@@ -735,17 +819,18 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
                 (backdrop.accent_state(), alpha, 0, Some(fill))
             }
         }
-        BarEffect::Tinted => (0, effect_alpha, tint, None),
     };
     let backdrop = apply(state);
     if glass_fill.is_some() && backdrop == winrust_common::tepi_glass::Backdrop::Plain {
         // the gate fell back to plain this frame (dock growing): paint
         // the plain surface at bar opacity, not a translucent glass fill
-        // floating over no blur
+        // floating over no blur; DWM rounding is the pill's shape again
         GLASS_FILL.set(None);
+        dwm_frame_apply(hwnd, false);
         return (tokens.surface_alpha, 0);
     }
     GLASS_FILL.set(glass_fill);
+    dwm_frame_apply(hwnd, glass_fill.is_some());
     (alpha, tint_pct)
 }
 
@@ -760,23 +845,16 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     BUSY.set(false);
     let (alpha, tint_pct) = bar_material(hwnd);
     let dc = CreateCompatibleDC(wdc);
-    // glass: a DIB whose alpha the mask of solid shapes fills in before it is shown (mac.rs)
-    let (bmp, bits) = if style().glass() { mac::dib(wdc, cr.right, h) } else { back_buffer(wdc, cr.right, h, alpha < 255) };
+    // one path for every material, glass included: the cached background
+    // layer (the glass fill, rounded to the pill) copied in, content over
+    // it, present cuts the translucent background to the pill mask. The
+    // bar is never baked by liquid.rs.
+    let (bmp, bits) = back_buffer(wdc, cr.right, h, alpha < 255);
     let old = SelectObject(dc, bmp);
-    let _frame = style().glass().then(|| liquid::frame(dc, bits, cr.right, h));
-    let bg = if style().glass() {
-        let _b = liquid::Span::new("  bar-base");
-        // the glass is made for where the bar stands, also while it slides in or out
-        liquid::home(mac_dock().then(|| (bar_x_w().0, bar_top() - mac::grow_px())));
-        liquid::base(hwnd, bits, cr.right, h, mac::radius(if mac_dock() { mac::bar_height() } else { h }), liquid::Mat::Bar, true);
-        liquid::home(None);
-        Vec::new()
-    } else {
-        // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr, tint_pct), 0, 0, SRCCOPY);
-        background(bits, cr.right, h)
-    };
-    let _pm = winrust_common::dwrite::premultiplied_scope(!style().glass() && alpha < 255);
+    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
+    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr, tint_pct), 0, 0, SRCCOPY);
+    let bg = background(bits, cr.right, h);
+    let _pm = winrust_common::dwrite::premultiplied_scope(alpha < 255);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -805,6 +883,18 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             }
             if pw > 0 {
                 crate::pet_roam::paint_dock_pet(dc, RECT { left: zone_r - pw, top: cr.bottom - mac::bar_height(), right: zone_r, bottom: cr.bottom }, crate::quick::wall_ms());
+            }
+            // the one rim and specular over the compositor glass, drawn
+            // last like the pill's: DWM rounding/border are off (see
+            // dwm_frame_apply), so this is the dock's only edge
+            if bar_glass_fill().is_some() {
+                let tokens = i18n::style::glass_tokens();
+                let oy = (cr.bottom - mac::bar_height()).max(0);
+                let surf = RECT { left: 1, top: oy + 1, right: cr.right - 1, bottom: cr.bottom - 1 };
+                let rad = mac::radius(mac::bar_height()) * 2;
+                let boost = if HOT.get() >= 0 { 44 } else { 0 };
+                specular(dc, surf, rad, tokens.specular_alpha.saturating_add(boost));
+                stroke_round(dc, surf, tokens.rim, rad, 1.0, tokens.rim_alpha);
             }
         }
         let _w = liquid::Span::new("  bar-follow");
@@ -1051,11 +1141,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     }
 
-    if style().glass() {
-        liquid::present(hwnd, dc, bits, cr.right, h);
-    } else {
-        present(hwnd, wdc, dc, bits, &bg, cr, alpha);
-    }
+    // a translucent floating pill is cut to its rounded shape in present;
+    // an opaque one keeps DWM rounding as its shape (alpha 255, no mask)
+    PILL_MASK.set(if alpha < 255 { pill_shape(cr) } else { None });
+    present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);

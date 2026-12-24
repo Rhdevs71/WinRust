@@ -13,12 +13,14 @@
 //!
 //! 1. `common/src/lib.rs`: `pub mod tepi_glass;`
 //! 2. `plugins/topbar/src/main.rs`: `mod tepi_glass;`
-//! 3. Paint: where a surface wants live glass instead of the baked Liquid
-//!    Glass base, ask [`BackdropSurface::frame`] for the backdrop in force
-//!    and paint the fill at the returned alpha — **not** opaque. An opaque
-//!    base over a live accent is the ghost-halo rectangle `liquid::adopt`
-//!    and `paint::bar_material` already fight; live glass and the baked
-//!    base are alternatives per surface, never stacked. While the surface
+//! 3. Paint: the bar's glass is this compositor path only (accent blur +
+//!    painted fill + one rim, cut to the pill mask in `paint::present`);
+//!    the baked Liquid Glass base no longer paints the bar at all, it
+//!    remains for panels and the shelf. Ask [`BackdropSurface::frame`]
+//!    for the backdrop in force and paint the fill at the returned
+//!    alpha — **not** opaque. An opaque base over a live accent is the
+//!    ghost-halo rectangle; live glass and the baked base are
+//!    alternatives per surface, never stacked. While the surface
 //!    is dragged/resized (`WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`, or the
 //!    dock's slide animation), call `note_moving`/`settle` so the frame
 //!    falls back to a plain fill instead of smeared backdrop.
@@ -83,10 +85,15 @@ pub fn reduced_transparency() -> bool {
 }
 
 thread_local! {
-    /// Last accent applied per window: paint runs at display rate, the
-    /// accent call must not. Keyed by hwnd; entries for dead windows are
-    /// pruned when the map grows (same shape as liquid's cache).
-    static APPLIED: RefCell<HashMap<isize, tg::AccentSpec>> = RefCell::new(HashMap::new());
+    /// Last accent applied per window, and when: paint runs at display
+    /// rate, the accent call must not — but the cache alone cannot be
+    /// trusted forever, because placement's style switch and liquid
+    /// adopt/release write the same accent through `style::set_glass`
+    /// behind this cache's back. `accent_due` re-asserts an unchanged
+    /// spec once a second so a stomped accent (off under glass, or live
+    /// under a plain surface) repairs itself. Keyed by hwnd; entries for
+    /// dead windows are pruned when the map grows.
+    static APPLIED: RefCell<HashMap<isize, (tg::AccentSpec, u64)>> = RefCell::new(HashMap::new());
 }
 
 /// Apply (or remove) the DWM backdrop accent on `hwnd`, only when it
@@ -101,11 +108,16 @@ thread_local! {
 /// `hwnd` must be a live window handle for the duration of the call.
 pub unsafe fn apply_backdrop(hwnd: HWND, backdrop: tg::Backdrop, tint_colorref: u32, tint_alpha: u8) -> bool {
     let spec = tg::accent_spec(backdrop, tint_colorref, tint_alpha);
+    let now = unsafe { crate::now_ms() };
     let changed = APPLIED.with_borrow_mut(|m| {
         if m.len() > 16 {
             m.retain(|&k, _| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(k as HWND) } != 0);
         }
-        m.insert(hwnd as isize, spec) != Some(spec)
+        let due = tg::accent_due(m.get(&(hwnd as isize)).copied(), spec, now);
+        if due {
+            m.insert(hwnd as isize, (spec, now));
+        }
+        due
     });
     if !changed {
         return false;

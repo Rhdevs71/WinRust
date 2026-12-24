@@ -73,6 +73,22 @@ pub(super) fn dock_gap() -> i32 {
     if mac_dock() { sc(4) } else if dock() { sc(8) } else { 0 }
 }
 
+/// The one strip rule for every monitor (primary and second bars alike),
+/// from the same (style, side) pair: auto-hide and the floating pill
+/// reserve nothing (maximized windows take the whole screen and the bar
+/// slides/floats over them), the macOS dock keeps its shelf plus gap
+/// unless it is set to float, every other bar keeps exactly its height.
+/// `dock_pill` is `dock()` (already gated on the bottom edge, so a Dock
+/// style moved to the top/side is a plain strip there and reserves it).
+pub(super) fn reserve_for(autohide: bool, dock_pill: bool, mac_dock: bool, mac_floats: bool, bar_px: i32, gap: i32) -> i32 {
+    if autohide || (mac_dock && mac_floats) || (dock_pill && !mac_dock) { 0 } else if mac_dock { bar_px + gap } else { bar_px }
+}
+
+/// `reserve_for` at the current look, for a bar `bar_px` thick on its monitor.
+pub(super) fn reserve_strip(bar_px: i32) -> i32 {
+    reserve_for(i18n::style::autohide(), dock(), mac_dock(), mac_dock() && mac::floats(), bar_px, dock_gap())
+}
+
 /// Screen x and width of the bar: the whole screen, the dock, or a centered bar sized to its contents.
 pub(super) unsafe fn bar_x_w() -> (i32, i32) {
     let cx = GetSystemMetrics(SM_CXSCREEN);

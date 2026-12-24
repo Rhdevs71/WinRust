@@ -18,11 +18,8 @@ pub(super) unsafe fn place(hwnd: HWND) {
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
     ab.hWnd = hwnd;
-    // the reserved strip: the bar itself plus the dock's gap under it
-    // the dock reserves nothing: maximized windows take the whole screen and the dock slides away over them
-    // the macOS dock keeps its strip like a Mac's Dock: windows (maximized ones too) stop above it, nothing is covered
-    // (or, with "full screen" chosen in Oxid's settings, floats over them: mac::fit_app then sizes the exceptions)
-    let strip = if i18n::style::autohide() || (mac_dock() && mac::floats()) { 0 } else if mac_dock() { bar_h() + dock_gap() } else if dock() { 0 } else { bar_h() };
+    // the reserved strip, by the one rule every monitor shares (geometry::reserve_for)
+    let strip = reserve_strip(bar_h());
     if vert() {
         let left = i18n::style::side() == i18n::style::Side::Left;
         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
@@ -72,13 +69,20 @@ pub(super) unsafe fn place(hwnd: HWND) {
     }
     InvalidateRect(hwnd, null(), 0);
     second::sync();
+    morphbar::replace(); // the morph bar keeps clear of the bar's new place, not the old one
 }
 
 /// The Win10 pill's window region at width `w` (DWM rounding elsewhere).
 /// Re-applied on every wave resize: a region left at the resting size
 /// clips the grown pill and leaves a ghost edge where it used to end.
 pub(crate) unsafe fn pill_region(hwnd: HWND, w: i32, dwm: bool) {
-    SetWindowRgn(hwnd, if dock() && !style().square() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + if wave_dock() { mac::grow_px() } else { 0 } + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    pill_region_h(hwnd, w, bar_h() + if wave_dock() { mac::grow_px() } else { 0 }, dwm);
+}
+
+/// `pill_region` at an explicit height: a second monitor's pill is as
+/// tall as that monitor's bar, not the primary one's.
+pub(crate) unsafe fn pill_region_h(hwnd: HWND, w: i32, h: i32, dwm: bool) {
+    SetWindowRgn(hwnd, if dock() && !style().square() && !dwm { CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h) } else { null_mut() }, 1);
 }
 
 /// The macOS style's frosted glass and hairline border on a bar or panel window, or neither in the other styles.

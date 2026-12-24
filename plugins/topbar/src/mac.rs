@@ -217,7 +217,7 @@ pub(crate) unsafe fn target_w() -> i32 {
     } else {
         apps_end(n)
     };
-    let w = end + divider_room() + (big - l.apps.0);
+    let w = end + divider_room() + extras_reserve() + (big - l.apps.0);
     w.min(GetSystemMetrics(SM_CXSCREEN) - sc(16))
 }
 
@@ -283,11 +283,38 @@ pub(crate) fn stacks() -> Vec<(std::path::PathBuf, String)> {
 }
 
 /// Width the stack cells take, divider included (0 = no stacks).
+/// Counts the stacks actually painted (`stacks()`: existing folders,
+/// at most four), not the configured list: counting the config reserved
+/// dead cells for missing/extra folders and mapped their clicks onto
+/// the fourth stack. Cached by the same key as `stacks()`.
 pub(crate) fn stacks_w() -> i32 {
-    // layout asks every frame: count from the config, no Vec clone
+    thread_local! {
+        static CACHE: RefCell<Option<((bool, Vec<String>), i32)>> = const { RefCell::new(None) };
+    }
     let cfg = personal_ui::cfg();
-    let n = if cfg.macos_dock_stacks { cfg.stack_folders.len() as i32 } else { 0 };
+    let n = CACHE.with_borrow(|c| {
+        c.as_ref()
+            .filter(|(k, _)| k.0 == cfg.macos_dock_stacks && k.1 == cfg.stack_folders)
+            .map(|(_, n)| *n)
+    });
+    let n = match n {
+        Some(n) => n,
+        None => {
+            let n = stacks().len() as i32;
+            CACHE.with_borrow_mut(|c| *c = Some(((cfg.macos_dock_stacks, cfg.stack_folders.clone()), n)));
+            n
+        }
+    };
     if n == 0 { 0 } else { n * cell() + divider_room() }
+}
+
+/// Room the dock extras (countdown/habit pills + pet, painted left of
+/// the tray) take in the mac dock: their width plus air, 0 while off.
+/// `layout` keeps the apps/stacks clear of it and `target_w` widens the
+/// shelf by it, so turning them on never covers the clock or an app.
+pub(crate) fn extras_reserve() -> i32 {
+    let e = dock_extras_w();
+    if e > 0 { e + sc(8) } else { 0 }
 }
 
 /// One cell of a dock row for the wave engine: where it rests, how wide it
@@ -365,13 +392,30 @@ fn dock_cells(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, pad:
     (xs, ws, tallest)
 }
 
+/// The in-place caps, one place: a small gap to the neighbour's column,
+/// a bounded overlap allowance (Tepi's default), and the headroom the
+/// window actually has. Pure, so the caps are testable.
+pub(crate) fn inplace_params(max: f32, radius: f32, headroom: f32) -> winrust_common::tepi_glass::MagnifyParams {
+    winrust_common::tepi_glass::MagnifyParams {
+        max_scale: max,
+        radius_px: radius,
+        min_gap_px: 4.0,
+        overlap_px: 12.0,
+        headroom_px: headroom.max(0.0),
+    }
+}
+
 /// How much a mark at window centre `cx` grows right now (1.0 = rest): the
 /// same damped pointer state the app cells use, so Start, search, Task View
 /// and the folder stacks swell with the wave instead of standing still
 /// inside it. Their cells do not move (the layout and hit tests own those);
 /// the mark grows bottom-anchored into the window's extra height, capped so
 /// a stack's label is never covered.
-pub(crate) fn mag_scale_at(cx: i32, cap: f32) -> f32 {
+/// `pitch`/`icon` are the mark's resting cell width and icon size: the
+/// in-place caps are measured from them. Passing the radius for both
+/// (the old call) made every cap vacuous, so an in-place icon could
+/// swallow its neighbours whole and grow past the window's headroom.
+pub(crate) fn mag_scale_at(cx: i32, cap: f32, pitch: f32, icon: f32) -> f32 {
     let Some((max, radius)) = personal_ui::magnification() else { return 1.0 };
     let (px, strength, _) = MAG.get();
     if strength <= 0.0 {
@@ -381,9 +425,10 @@ pub(crate) fn mag_scale_at(cx: i32, cap: f32) -> f32 {
     // back by half the spread the grown window gained
     let rest_cx = cx as f32 - LAST_SPREAD.get() / 2.0;
     if personal_ui::magnification_inplace() {
-        // Tepi in-place: the shared magnify_row model, centre fixed
-        let cell = winrust_common::tepi_glass::DockCell { cx: rest_cx, cell_w: radius, icon: 1.0, baseline_y: 0.0 };
-        let params = winrust_common::tepi_glass::MagnifyParams { max_scale: max, radius_px: radius, min_gap_px: 0.0, overlap_px: radius, headroom_px: radius };
+        // Tepi in-place: the shared magnify_row model, centre fixed,
+        // pitch/headroom caps from the real cell and the grown window
+        let cell = winrust_common::tepi_glass::DockCell { cx: rest_cx, cell_w: pitch.max(1.0), icon: icon.max(1.0), baseline_y: 0.0 };
+        let params = inplace_params(max.min(cap.max(1.0)), radius, grow_px() as f32 + sc(12) as f32);
         if let Some(icon) = crate::tepi_glass::magnify_icons(&[cell], Some(px), strength.clamp(0.0, 1.0), params).first() {
             return icon.scale.clamp(1.0, cap.max(1.0));
         }
@@ -422,11 +467,11 @@ pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
 /// it, and the whole row is offset by half the spread because that window
 /// widens symmetrically around its centre. `a0` is the first app cell in
 /// resting coordinates; the returned positions are in the grown window.
-pub(crate) unsafe fn spread_floating(a0: i32, bw: i32, gap: i32, n: i32, start_x: i32, icon: i32) -> (Vec<i32>, Vec<i32>) {
+pub(crate) unsafe fn spread_floating(a0: i32, bw: i32, gap: i32, n: i32, start_x: i32, start_w: i32, icon: i32) -> (Vec<i32>, Vec<i32>) {
     let app_rest = (icon as f32).max(sc(10) as f32);
     let air = (bw as f32 - app_rest).max(sc(4) as f32);
     let off = (LAST_SPREAD.get() / 2.0).round() as i32;
-    spread_inner(a0, bw, gap, a0 + off, n, bw, start_x + off, app_rest, air)
+    spread_inner(a0, bw, gap, a0 + off, n, start_w, start_x + off, app_rest, air)
 }
 
 unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, start_x: i32, app_rest: f32, air: f32) -> (Vec<i32>, Vec<i32>) {
@@ -498,10 +543,16 @@ unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: 
     if personal_ui::magnification_inplace() {
         // enlarge in place: cells (layout + hit test) stay at rest, only
         // the painted icon grows (mag_scale_at) into the extra height;
-        // neighbours never shift
+        // neighbours never shift. The extra height follows the capped
+        // scale the paint will use, not the wave's tallest, or the
+        // window grows taller than any icon needs.
         LAST_SPREAD.set(0.0);
         let (xs, ws) = rest_cells();
-        MAG_GROW.set((tallest - app_rest + sc(4) as f32).max(0.0));
+        let peak = winrust_common::tepi_glass::DockCell { cx: px, cell_w: bw as f32, icon: app_rest, baseline_y: 0.0 };
+        let capped = crate::tepi_glass::magnify_icons(&[peak], Some(px), strength.clamp(0.0, 1.0), inplace_params(max, radius, f32::MAX / 4.0))
+            .first()
+            .map_or(app_rest, |i| i.size);
+        MAG_GROW.set((capped - app_rest + sc(4) as f32).max(0.0));
         return (xs, ws);
     }
     // the spread the window really gained (rounded cells), so resting coordinates stay exact
@@ -558,6 +609,12 @@ pub(crate) unsafe fn width_step(hwnd: HWND) {
     let (x, w) = bar_x_w();
     let h = bar_h() + grow_px();
     SetWindowPos(hwnd, null_mut(), x, bar_y(), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    // the pill region follows the wave resize (no-op where DWM rounds:
+    // place() already cleared it there and this keeps it cleared only
+    // when the corner preference failed, matching place()'s verdict)
+    let corner: i32 = if mac() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 };
+    let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
+    pill_region(hwnd, w, dwm);
     // dirty only what the resize actually changed: the strip past the
     // old width/height (or the whole bar when it shrank, since content
     // reflows left). A full invalidate repainted every icon per resize.
@@ -1231,8 +1288,9 @@ pub(crate) unsafe fn clock_line() -> String {
     format!("{}  \u{2022}  {}", clock_texts().0, String::from_utf16_lossy(&b[..n]))
 }
 
-/// Paints the bar over its glass.
-pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+/// Paints the bar over its glass. Returns the tray's left edge, where
+/// the dock extras' reserved zone ends.
+pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
     let [f_txt, f_small, f_glyph, _] = fonts;
     // the window may be taller than the resting dock (magnification): everything but the
     // magnified icons lives in the bottom `h` px, the extra room is above them
@@ -1259,27 +1317,27 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let start_w = l.btn_width(0);
     wash(dc, tile(l.start_x, start_w), lit(0, hot == 0 || fly::is_open(fly::Kind::Start)), tile_rad);
     // the lead marks swell with the same wave as the apps (mag_scale_at)
-    let start_s = (rest * 0.68 * mag_scale_at(l.start_x + start_w / 2, 1.45)).round();
+    let start_s = (rest * 0.68 * mag_scale_at(l.start_x + start_w / 2, 1.45, start_w as f32, rest * 0.68)).round();
     start_mark(dc, l.start_x as f32 + start_w as f32 / 2.0, (oy + h / 2 + (rest * 0.68) as i32 / 2) as f32 - start_s / 2.0, start_s, ink, 0.9 - 0.3 * press_t(0));
 
     // search: a pill, or just the magnifier
     let (sx, sw, pill) = search();
     if sw > 0 && !pill {
         wash(dc, tile(sx - sc(2), sw + sc(4)), lit(SEARCH, hot == SEARCH), tile_rad);
-        let s_s = (rest * 0.6 * mag_scale_at(sx + sw / 2, 1.45)).round();
+        let s_s = (rest * 0.6 * mag_scale_at(sx + sw / 2, 1.45, sw as f32, rest * 0.6)).round();
         magnifier(dc, (sx + sw / 2) as f32, (oy + h / 2 + (rest * 0.6) as i32 / 2) as f32 - s_s / 2.0, s_s, ink, 0.9 - 0.3 * press_t(SEARCH));
     }
     // Task View: two windows, one behind the other
     let (tx, tw) = taskview();
     if tw > 0 {
         wash(dc, tile(tx - sc(2), tw + sc(4)), lit(TASKVIEW, hot == TASKVIEW || IsWindowVisible(SWWND.get()) != 0), tile_rad);
-        let t_s = (rest * 0.62 * mag_scale_at(tx + tw / 2, 1.45)).round();
+        let t_s = (rest * 0.62 * mag_scale_at(tx + tw / 2, 1.45, tw as f32, rest * 0.62)).round();
         windows_mark(dc, (tx + tw / 2) as f32, (oy + h / 2 + (rest * 0.62) as i32 / 2) as f32 - t_s / 2.0, t_s, ink, 0.9 - 0.3 * press_t(TASKVIEW));
     }
     if sw > 0 && pill {
         let r = RECT { left: sx, top: oy + sc(6), right: sx + sw, bottom: oy + h - sc(6) };
         field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
-        magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32 * mag_scale_at(r.left + sc(19), 1.3), ink, 0.6);
+        magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32 * mag_scale_at(r.left + sc(19), 1.3, sc(38) as f32, sc(13) as f32), ink, 0.6);
         SelectObject(dc, f_txt);
         text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", cs: "Hledat", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
     }
@@ -1323,7 +1381,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             // so its top never leaves the window while the shelf is still growing
             let air = (l.bw as f32 - app_rest).max(sc(4) as f32);
             let full = if personal_ui::magnification_inplace() {
-                app_rest * mag_scale_at(cx.round() as i32, personal_ui::magnification().map_or(1.0, |(m, _)| m))
+                app_rest * mag_scale_at(cx.round() as i32, personal_ui::magnification().map_or(1.0, |(m, _)| m), l.bw as f32, app_rest)
             } else {
                 (bw_i as f32 - air).max(app_rest)
             };
@@ -1360,7 +1418,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         for (i, (_, label)) in stacks().iter().enumerate() {
             let x = l.stacks.0 + i as i32 * cell();
             wash(dc, tile(x, cell()), lit(STACK - i as i32, hot == STACK - i as i32), tile_rad);
-            let f_s = rest * 0.72 * mag_scale_at(x + cell() / 2, 1.35);
+            let f_s = rest * 0.72 * mag_scale_at(x + cell() / 2, 1.35, cell() as f32, rest * 0.72);
             folder_mark(dc, x as f32 + cell() as f32 / 2.0, (mid - sc(7)) as f32 + (rest * 0.72 - f_s) / 2.0, f_s, tints[i % tints.len()]);
             SelectObject(dc, f_small);
             text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + cell() - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
@@ -1464,6 +1522,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     wash(dc, cb, lit(CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only()), sc(8));
     SelectObject(dc, f_txt);
     text(dc, &clock_line(), cb, ink, DT_CENTER);
+    l.apps.0
 }
 
 /// The bar's corner radius for a bar `h` px tall (the roundness setting: nearly square .. capsule).
@@ -1623,7 +1682,7 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod dock_tests {
-    use super::{dock_cells, reveal_wanted, wave_row, WaveCell};
+    use super::{dock_cells, inplace_params, reveal_wanted, wave_row, WaveCell};
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
@@ -1713,6 +1772,25 @@ mod dock_tests {
         assert!(!reveal_wanted(true, false, true, 1079, 1080, 1020, 4));
         assert!(!reveal_wanted(true, false, false, 1080, 1080, 1020, 4)); // off-screen pointer
         assert!(reveal_wanted(true, false, false, 1079, 1080, 1020, 999)); // strip clamps
+    }
+
+    #[test]
+    fn inplace_caps_bound_overlap_and_headroom() {
+        // a crowded cell (pitch 40, icon 36) at max 2.0: the pitch cap,
+        // not the requested scale, decides; the centre never moves
+        let cell = winrust_common::tepi_glass::DockCell { cx: 100.0, cell_w: 40.0, icon: 36.0, baseline_y: 50.0 };
+        let got = winrust_common::tepi_glass::magnify_row(&[cell], Some(100.0), 1.0, inplace_params(2.0, 90.0, 1_000.0));
+        assert_eq!(got[0].cx, 100.0);
+        assert_eq!(got[0].bottom, 50.0);
+        assert!(got[0].scale < 1.4, "pitch cap binds: {}", got[0].scale);
+        assert!(got[0].size <= 40.0 + 12.0 - 4.0 + 0.01, "overlap allowance is the bound: {}", got[0].size);
+        // headroom binds when the window has not grown yet
+        let cell = winrust_common::tepi_glass::DockCell { cx: 100.0, cell_w: 56.0, icon: 38.0, baseline_y: 50.0 };
+        let got = winrust_common::tepi_glass::magnify_row(&[cell], Some(100.0), 1.0, inplace_params(1.6, 90.0, 10.0));
+        assert!((got[0].size - 48.0).abs() < 0.01, "icon + headroom: {}", got[0].size);
+        // a roomy cell still reaches the requested scale
+        let got = winrust_common::tepi_glass::magnify_row(&[cell], Some(100.0), 1.0, inplace_params(1.6, 90.0, 1_000.0));
+        assert!((got[0].scale - 1.6).abs() < 0.01);
     }
 
     #[test]

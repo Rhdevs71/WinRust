@@ -63,7 +63,18 @@ fn work_area() -> (i32, i32, i32, i32) {
 fn place(hwnd: HWND) {
     let c = pills::cfg();
     let r = dw::morph_rect(PROGRESS.get(), work_area(), c.morph_corner, (sc(196), sc(46)), sc(84), sc(12));
-    unsafe { SetWindowPos(hwnd, HWND_TOPMOST, r.0, r.1, r.2 - r.0, r.3 - r.1, SWP_NOACTIVATE) };
+    // NOZORDER, not TOPMOST: the window is born topmost, and re-raising
+    // it every animation frame put the morph bar over the island's live
+    // activities (the island only re-tops on wake). Island wins ties.
+    unsafe { SetWindowPos(hwnd, null_mut(), r.0, r.1, r.2 - r.0, r.3 - r.1, SWP_NOACTIVATE | SWP_NOZORDER) };
+    // corner region + accent follow size and look, only on a change:
+    // the region is what stops the acrylic ghost rectangle at corners
+    thread_local! { static SURFACE_KEY: Cell<(isize, i32, i32, i32, bool)> = const { Cell::new((0, 0, 0, 0, false)) } }
+    let surf = pills::pill_surface();
+    let key = (hwnd as isize, r.2 - r.0, r.3 - r.1, surf.rad, surf.outline.is_some());
+    if SURFACE_KEY.with(|k| k.replace(key)) != key {
+        unsafe { pills::apply_pill_surface(hwnd, r.2 - r.0, r.3 - r.1) };
+    }
 }
 
 /// Called from the personalisation tick: window exists only while on.
@@ -74,7 +85,9 @@ pub(crate) unsafe fn sync() {
         if !hwnd.is_null() {
             close_pop();
             WIN.set(0);
-            DestroyWindow(hwnd);
+            DestroyWindow(hwnd); // both timers die with the window
+            PROGRESS.set(0.0);
+            TARGET.set(0.0);
         }
         return;
     }
@@ -89,9 +102,7 @@ pub(crate) unsafe fn sync() {
             return;
         }
         WIN.set(hwnd as isize);
-        let tokens = i18n::style::glass_tokens();
-        i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
-        place(hwnd);
+        place(hwnd); // applies the surface accent + corner region
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TICK_TIMER, 1000, None); // 1 s: clock/drink/volume, only while on
     } else {
@@ -257,11 +268,9 @@ unsafe fn paint(hwnd: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let c = pills::cfg();
-    let tokens = i18n::style::glass_tokens();
     let progress = PROGRESS.get();
-    let rad = sc(tokens.radius_large as i32).max(sc(14));
-    // dark frosted body; the glow colour tints the accent when glow is on
-    fill(dc, cr, mix(pal().bg, pal().text, 0.05), rad);
+    // frosted body (solid cream under cartoon); glow tints the accent
+    pills::paint_pill_surface(dc, cr);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -321,7 +330,7 @@ unsafe fn paint(hwnd: HWND) {
             break; // narrow screen: later tiles wait for a wider bar
         }
         let r = RECT { left: tx, top: ty, right: tx + tile_w, bottom: ty + th };
-        fill(dc, r, mix(pal().bg, pal().text, 0.07), sc(12));
+        fill(dc, r, i18n::style::cartoon_tokens().map_or_else(|| mix(pal().bg, pal().text, 0.07), |t| t.paw_soft), sc(12));
         let cx = r.left + sc(22);
         let cy = (r.top + r.bottom) / 2;
         let label_x = r.left + sc(42);
@@ -503,8 +512,7 @@ unsafe fn toggle_pop(bar: HWND, kind: u8) {
     }
     POP.set((hwnd as isize, kind));
     POP_HWND.store(hwnd as isize, Relaxed);
-    let tokens = i18n::style::glass_tokens();
-    i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
+    pills::apply_pill_surface(hwnd, w, hh);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     InvalidateRect(hwnd, null(), 0);
@@ -993,8 +1001,7 @@ unsafe fn paint_pop(hwnd: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let c = pills::cfg();
-    let tokens = i18n::style::glass_tokens();
-    fill(dc, cr, mix(pal().bg, pal().text, 0.04), sc(tokens.radius_large as i32).max(sc(12)));
+    pills::paint_pill_surface(dc, cr);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_bold);

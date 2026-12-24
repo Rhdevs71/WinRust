@@ -461,7 +461,7 @@ pub(super) fn layout(w: i32) -> Layout {
         let stacks_w = mac::stacks_w();
         // room at rest: the grown window is wider by the magnification spread, and measuring the
         // cell from that width un-compresses it, which spreads further, which widens again
-        let room = (apps.0 - mac::divider_room() - stacks_w - a0 - mac::spread_px()).max(0);
+        let room = (apps.0 - mac::divider_room() - stacks_w - a0 - mac::spread_px() - mac::extras_reserve()).max(0); // dock pills/pet sit left of the tray
         let bw = fit::dock_cell(n - 1, room, start_w, sc(16));
         let (btn_x, btn_w) = unsafe { mac::spread(a0, bw, n) };
         let apps_end = if n > 1 { btn_x[(n - 1) as usize] + btn_w[(n - 1) as usize] } else { a0 - mac::divider_room() };
@@ -496,7 +496,7 @@ pub(super) fn layout(w: i32) -> Layout {
         let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
         let idle_pins = labeled.iter().skip(1).filter(|&&on| !on).count() as i32;
         let compact_n = lead + i32::from(!sl) + idle_pins;
-        let right_edge = apps.0 - sc(8);
+        let right_edge = apps.0 - apps_clearance(); // clear of the tray and of the dock extras' zone
         let base_left = sc(GEAR_X.0) + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
         let extra = crate::retro::start_extra(); // a labelled retro Start is wider than its slot
         let avail = (right_edge - (base_left + if sl { icon_max + extra + gap } else { extra })).max(1);
@@ -540,11 +540,15 @@ pub(super) fn layout(w: i32) -> Layout {
     let gear_air = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
     let extra = crate::retro::start_extra(); // a labelled retro Start is wider than its slot
     let left_min = sc(GEAR_X.0) + if sl { pitch + extra + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
-    let room = (apps.0 - sc(8) - left_min).max(sc(16)); // from the left end of the row to the tray icons
+    // the wave spreads rightward from a left-anchored row, eating the
+    // clearance to the tray/extras by the whole spread: reserve the
+    // current spread so a full pill slides left instead of overlapping
+    let clearance = apps_clearance() + if wave { mac::spread_px() } else { 0 };
+    let room = (apps.0 - clearance - left_min).max(sc(16)); // from the left end of the row to the tray icons
     let bw = if fit_mode() || group_n * (pitch + gap) - gap <= room { pitch } else { (((room + gap) / group_n) - gap).clamp(sc(16), pitch) };
     let group_w = group_n * (bw + gap) - gap + if sl { 0 } else { extra };
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
-    let right_limit = (apps.0 - sc(8) - group_w).max(left_min);
+    let right_limit = (apps.0 - clearance - group_w).max(left_min);
     let start_left_x = if sl { sc(GEAR_X.0) } else { 0 };
     let gear_x = if sl { sc(GEAR_X.0) + bw + extra + gap } else { sc(GEAR_X.0) };
     // the floating pill's wave: layout is measured in resting coordinates
@@ -553,8 +557,9 @@ pub(super) fn layout(w: i32) -> Layout {
     let x0 = if i18n::style::align_left() { left_min } else { ((w - group_w) / 2).clamp(left_min, right_limit) };
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
     if wave {
-        let a0 = x0 + (lead + i32::from(!sl)) * (bw + gap);
-        let (btn_x, btn_w) = unsafe { mac::spread_floating(a0, bw, gap, btns_len, start_x, icon_px()) };
+        // a widened (retro) Start shifts the apps in the wave too, as at rest
+        let a0 = x0 + (lead + i32::from(!sl)) * (bw + gap) + if sl { 0 } else { extra };
+        let (btn_x, btn_w) = unsafe { mac::spread_floating(a0, bw, gap, btns_len, start_x, bw + extra, icon_px()) };
         let off = (mac::spread_px() / 2).max(0);
         let shift = |(a, b): (i32, i32)| (a + off, b + off);
         return Layout {

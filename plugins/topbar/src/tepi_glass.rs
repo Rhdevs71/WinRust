@@ -174,10 +174,12 @@ impl BackdropSurface {
             reduced_transparency: reduced_transparency(),
             moving: self.gate.moving(now_ms),
         });
-        // Tint alpha follows the fill: the accent tints the blur, the
-        // painted fill bodies it; one owner per layer, no stacking.
+        // One translucency owner: the painted fill carries the alpha,
+        // the DWM accent only blurs/saturates at the minimum live tint.
+        // Passing the fill alpha as the accent tint stacked a second
+        // tint under the fill (ghost halo, accent leaking into glass).
         let fill = tg::fill_alpha_clarity(backdrop, clarity, light);
-        unsafe { apply_backdrop(hwnd, backdrop, tint_colorref, fill) };
+        unsafe { apply_backdrop(hwnd, backdrop, tint_colorref, tg::accent_tint_alpha(backdrop)) };
         (backdrop, fill)
     }
 }

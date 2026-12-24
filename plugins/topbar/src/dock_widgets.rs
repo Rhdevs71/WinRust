@@ -8,7 +8,7 @@ use super::*;
 use winrust_common::dock_widgets::{self as dw, DockWidgets, GlowStyle, Habit};
 
 thread_local! {
-    static CFG: RefCell<Option<(Option<(std::time::SystemTime, u64)>, DockWidgets)>> = const { RefCell::new(None) };
+    static CFG: RefCell<Option<(Option<(std::time::SystemTime, u64)>, DockWidgets, u64)>> = const { RefCell::new(None) }; // stamp, cfg, checked-at ms
     // pill rects per bar window (primary + second bars), client coords
     static RECTS: RefCell<Vec<(isize, [(i32, i32, i32, i32); 2])>> = const { RefCell::new(Vec::new()) };
     static POPUP: Cell<(isize, u8)> = const { Cell::new((0, 0)) }; // hwnd, kind 1=countdown 2=habit
@@ -22,17 +22,25 @@ fn stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
 }
 
 pub(crate) fn cfg() -> DockWidgets {
+    // layout asks for the pills' width every frame: serve the cache for
+    // 250 ms instead of stat-ing personal.txt per layout (pet_roam does
+    // the same), the stamp still catches edits after that
+    let now = crate::quick::wall_ms();
+    if let Some(c) = CFG.with_borrow(|slot| slot.as_ref().filter(|(_, _, at)| now.saturating_sub(*at) < 250).map(|(_, c, _)| c.clone())) {
+        return c;
+    }
     let path = winrust_common::style::data_file("personal.txt");
     let now_stamp = path.as_ref().and_then(|p| stamp(p));
     CFG.with_borrow_mut(|slot| {
-        if let Some((was, cfg)) = slot.as_ref() {
+        if let Some((was, cfg, at)) = slot.as_mut() {
+            *at = now;
             if *was == now_stamp {
                 return cfg.clone();
             }
         }
         let text = path.as_ref().map(|p| std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default();
         let cfg = DockWidgets::from_personal_text(&text);
-        *slot = Some((now_stamp, cfg.clone()));
+        *slot = Some((now_stamp, cfg.clone(), now));
         cfg
     })
 }
@@ -66,18 +74,10 @@ pub(crate) fn dock_widgets_width(primary: bool) -> i32 {
     if !c.display.shows_on(primary) {
         return 0;
     }
-    let pill = sc(c.pill_size.width() + 6);
-    let mut w = 0;
-    if c.countdown().is_some() {
-        w += pill;
-    }
-    if c.habit_name().is_some() {
-        w += pill;
-    }
-    if w > 0 {
-        w += sc(6);
-    }
-    w
+    // exactly what paint_dock_widgets draws: pills of pill_w with one
+    // gap between them, no slack the layout then has to guess about
+    let n = c.countdown().is_some() as i32 + c.habit_name().is_some() as i32;
+    if n == 0 { 0 } else { n * pill_w(&c) + (n - 1) * sc(6) }
 }
 
 fn pill_w(c: &DockWidgets) -> i32 {
@@ -151,6 +151,67 @@ pub(crate) fn glow_color(cfg: &DockWidgets, now: u64) -> Option<u32> {
     Some(next)
 }
 
+/// The one surface rule for the morph bar, its popover and the dock-pill
+/// popup. Cartoon is solid cream with its outline and no DWM accent,
+/// whatever glass a template left; a square style stays square with no
+/// accent; every other style gets the frosted body over a minimum-tint
+/// acrylic. The window region is cut to the painted radius in
+/// `apply_pill_surface`: without it the acrylic filled the whole
+/// rectangular window and the rounded corners showed a ghost rectangle.
+pub(crate) struct PillSurface {
+    pub fill: u32,
+    pub outline: Option<u32>,
+    pub rad: i32,
+}
+
+/// Dock pill body: solid cartoon cream under an animal theme, the
+/// lifted theme surface otherwise. Glow tinting still applies on top
+/// only when the user switched glow on.
+pub(crate) fn pill_body() -> u32 {
+    i18n::style::cartoon_tokens().map_or_else(|| mix(pal().bg, pal().text, 0.07), |t| t.surface)
+}
+
+pub(crate) fn pill_surface() -> PillSurface {
+    if let Some(t) = i18n::style::cartoon_tokens() {
+        return PillSurface { fill: t.surface, outline: Some(t.outline), rad: sc(t.radius) };
+    }
+    let tokens = i18n::style::glass_tokens();
+    let rad = if style().square() { 0 } else { sc(tokens.radius_large as i32).max(sc(12)) };
+    PillSurface { fill: mix(pal().bg, pal().text, 0.05), outline: None, rad }
+}
+
+/// Applies the accent + corner region for a pill surface window of
+/// `w` x `h`. Called on creation and whenever the window is resized or
+/// the look may have changed (morph sync), never per paint.
+pub(crate) unsafe fn apply_pill_surface(hwnd: HWND, w: i32, h: i32) {
+    let s = pill_surface();
+    if s.outline.is_some() || style().square() {
+        i18n::style::set_glass(hwnd, 0, None); // cartoon/square: no acrylic leaking across styles
+    } else {
+        let tokens = i18n::style::glass_tokens();
+        i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
+    }
+    if s.rad > 0 && w > 0 && h > 0 {
+        SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, s.rad * 2, s.rad * 2), 1);
+    } else {
+        SetWindowRgn(hwnd, null_mut(), 1);
+    }
+}
+
+/// Paints the pill surface body: one outline rim under the fill for
+/// cartoon, the flat frosted fill otherwise. No second edge.
+pub(crate) unsafe fn paint_pill_surface(dc: HDC, cr: RECT) {
+    let s = pill_surface();
+    match s.outline {
+        Some(outline) => {
+            fill(dc, cr, outline, s.rad);
+            let d = sc(2).max(1);
+            fill(dc, RECT { left: cr.left + d, top: cr.top + d, right: cr.right - d, bottom: cr.bottom - d }, s.fill, (s.rad - d).max(0));
+        }
+        None => fill(dc, cr, s.fill, s.rad),
+    }
+}
+
 /// Paints the glow behind/around `r` (the pills' area, or the whole bar
 /// edge for Edge style) and the pills themselves inside `r`.
 pub(crate) unsafe fn paint_dock_widgets(hwnd: HWND, primary: bool, dc: HDC, r: RECT, now: u64) {
@@ -193,7 +254,7 @@ pub(crate) unsafe fn paint_dock_widgets(hwnd: HWND, primary: bool, dc: HDC, r: R
     if let Some(cd) = c.countdown() {
         let pr = RECT { left: x, top: r.top, right: x + pill_w(&c), bottom: r.bottom };
         rects[0] = (pr.left, pr.top, pr.right, pr.bottom);
-        fill(dc, pr, pill_bg(mix(pal().bg, pal().text, 0.07)), rad);
+        fill(dc, pr, pill_bg(pill_body()), rad);
         let (days, hours) = cd.left(today, secs);
         let reached = cd.reached(today);
         let cx = pr.left + sc(20);
@@ -226,7 +287,7 @@ pub(crate) unsafe fn paint_dock_widgets(hwnd: HWND, primary: bool, dc: HDC, r: R
     if let Some(name) = c.habit_name() {
         let pr = RECT { left: x, top: r.top, right: x + pill_w(&c), bottom: r.bottom };
         rects[1] = (pr.left, pr.top, pr.right, pr.bottom);
-        fill(dc, pr, pill_bg(mix(pal().bg, pal().text, 0.07)), rad);
+        fill(dc, pr, pill_bg(pill_body()), rad);
         let all = habits(&c);
         let h = all.get(c.habit_sel).cloned().unwrap_or(Habit { name: name.to_string(), done: Default::default() });
         let done = h.checked_today(today);
@@ -334,7 +395,7 @@ pub(crate) unsafe fn paint_dock_widgets_vert(hwnd: HWND, dc: HDC, r: RECT, now: 
         slot += 1;
         out[0] = (x1, y1, x2, y2);
         let pr = RECT { left: x1, top: y1, right: x2, bottom: y2 };
-        fill(dc, pr, pill_bg(mix(pal().bg, pal().text, 0.07)), rad);
+        fill(dc, pr, pill_bg(pill_body()), rad);
         let cx = (x1 + x2) / 2;
         let cy = y1 + sc(16);
         let rr = sc(10);
@@ -365,7 +426,7 @@ pub(crate) unsafe fn paint_dock_widgets_vert(hwnd: HWND, dc: HDC, r: RECT, now: 
         let (x1, y1, x2, y2) = rects[slot];
         out[1] = (x1, y1, x2, y2);
         let pr = RECT { left: x1, top: y1, right: x2, bottom: y2 };
-        fill(dc, pr, pill_bg(mix(pal().bg, pal().text, 0.07)), rad);
+        fill(dc, pr, pill_bg(pill_body()), rad);
         let all = habits(&c);
         let h = all.get(c.habit_sel).cloned().unwrap_or(Habit { name: name.to_string(), done: Default::default() });
         let done = h.checked_today(today);
@@ -406,6 +467,12 @@ pub(crate) unsafe fn paint_dock_widgets_vert(hwnd: HWND, dc: HDC, r: RECT, now: 
         v.retain(|(h, _)| *h != hwnd as isize && *h != 0);
         v.push((hwnd as isize, out));
     });
+}
+
+/// The pills are not painted on this bar (switched off, or no room):
+/// their click rects go with them, never invisible click targets.
+pub(crate) fn clear_rects(hwnd: HWND) {
+    RECTS.with_borrow_mut(|v| v.retain(|(h, _)| *h != hwnd as isize));
 }
 
 fn rects_for(hwnd: HWND) -> [(i32, i32, i32, i32); 2] {
@@ -503,8 +570,7 @@ unsafe fn toggle_popup(bar: HWND, pill: (i32, i32, i32, i32), kind: u8) {
         return;
     }
     POPUP.set((hwnd as isize, kind));
-    let tokens = i18n::style::glass_tokens();
-    i18n::style::set_glass(hwnd, pal().bg, Some(tokens.blur_alpha));
+    apply_pill_surface(hwnd, w, hh);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     InvalidateRect(hwnd, null(), 0);
@@ -548,9 +614,7 @@ unsafe fn paint_popup(hwnd: HWND) {
     let dc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    let tokens = i18n::style::glass_tokens();
-    let rad = sc(tokens.radius_large as i32).max(sc(12));
-    fill(dc, cr, mix(pal().bg, pal().text, 0.04), rad);
+    paint_pill_surface(dc, cr);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_bold);

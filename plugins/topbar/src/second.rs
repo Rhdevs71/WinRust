@@ -471,7 +471,10 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
 /// of the whole tray here, as before, squeezed the buttons on bars that show only a few of them.
 unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
     let gap = sc(BTN_GAP);
-    let side = side_w(kept);
+    // the dock pills painted left of the tray are reserved here, or the
+    // row runs under them and their click rects steal button clicks
+    let dw = crate::dock_widgets::dock_widgets_width(false);
+    let side = side_w(kept) + if dw > 0 { dw + sc(12) } else { 0 };
     if !crate::uncombine() {
         let (x0, bw) = row(width, list.len() as i32, gap, sc(16), sc(BTN_W + crate::spacing_delta()), side, i18n::style::align_left());
         return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
@@ -638,11 +641,11 @@ unsafe fn paint(hwnd: HWND) {
 
     // dock widgets on this display too, when the display mode allows it
     let dw = crate::dock_widgets::dock_widgets_width(false);
-    if dw > 0 {
-        let right = tray_x(cr.right, kept.len(), 0) - sc(6);
-        if right - dw > sc(60) {
-            crate::dock_widgets::paint_dock_widgets(hwnd, false, dc, RECT { left: right - dw, top, right, bottom: bot }, crate::quick::wall_ms());
-        }
+    let right = tray_x(cr.right, kept.len(), 0) - sc(6);
+    if dw > 0 && right - dw > sc(60) {
+        crate::dock_widgets::paint_dock_widgets(hwnd, false, dc, RECT { left: right - dw, top, right, bottom: bot }, crate::quick::wall_ms());
+    } else {
+        crate::dock_widgets::clear_rects(hwnd);
     }
     let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
     if hot == CLOCK {

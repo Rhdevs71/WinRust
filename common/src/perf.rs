@@ -165,7 +165,15 @@ pub fn trim_log(text: &str, cap: usize) -> &str {
     if text.len() <= cap {
         return text;
     }
-    let cut = text.len() - cap;
+    let mut cut = text.len() - cap;
+    while cut < text.len() && !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    // A cut landing exactly on a line start keeps that whole line;
+    // it already fits the cap, so do not skip to the next one.
+    if cut == 0 || text.as_bytes()[cut - 1] == b'\n' {
+        return &text[cut..];
+    }
     match text[cut..].find('\n') {
         Some(at) => &text[cut + at + 1..],
         None => "",
@@ -278,6 +286,8 @@ mod tests {
         let text = "aaaa\nbbbb\ncccc\ndddd\n";
         assert_eq!(trim_log(text, 100), text);
         assert_eq!(trim_log(text, 10), "cccc\ndddd\n");
+        assert_eq!(trim_log(text, 5), "dddd\n");
+        assert_eq!(trim_log(text, 9), "dddd\n");
         assert_eq!(trim_log(text, 4), "");
         assert_eq!(trim_log("one-very-long-line\n", 8), "");
     }

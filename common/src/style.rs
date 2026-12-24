@@ -525,6 +525,12 @@ impl Pal {
     pub fn with_colors(self, colors: [u32; 7]) -> Pal {
         custom_pal(&self, colors)
     }
+    /// This palette as the seven custom colours (`COLOR_NAMES` order),
+    /// so a template carrying its own palette applies exactly the
+    /// colours its gallery card previews.
+    pub fn colors(self) -> [u32; 7] {
+        [self.bg, self.line, self.hover, self.active, self.accent, self.text, self.dim]
+    }
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
@@ -1250,6 +1256,31 @@ pub const TERMINAL_TOKENS: TerminalTokens = TerminalTokens {
     indicator: 2,
 };
 
+/// The Aurora Malam template's tokens, in one definition like the
+/// cartoon themes': a deep night sky with an aurora-green accent, soft
+/// rounded corners, glass icons, a pill under the running app. The
+/// template carries this palette as its own colours (no theme file),
+/// so the gallery card painted from these tokens is the desktop
+/// applying it leaves behind — preview and applied look cannot drift.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LookTokens {
+    pub pal: Pal,
+    pub radius: i32,
+    pub opacity: u8,
+    /// Glass icons (1).
+    pub icon_variant: u8,
+    /// Running-app indicator: 0 = a pill.
+    pub indicator: u32,
+}
+
+pub const AURORA_MALAM_TOKENS: LookTokens = LookTokens {
+    pal: Pal { bg: rgb(11, 16, 38), line: rgb(36, 48, 79), hover: rgb(22, 32, 60), active: rgb(30, 43, 74), accent: rgb(46, 230, 168), text: rgb(234, 246, 255), dim: rgb(159, 179, 200) },
+    radius: 14,
+    opacity: 92,
+    icon_variant: 1,
+    indicator: 0,
+};
+
 /// Which cartoon theme a palette belongs to, by its accent and species.
 /// Anything else is not a cartoon theme.
 pub fn classify_cartoon(accent: u32, species: crate::pet::Species) -> Option<&'static CartoonTheme> {
@@ -1846,6 +1877,21 @@ mod tests {
         assert_ne!(senja.outline, gerimis.outline);
         assert_ne!(senja.ear, gerimis.ear);
         assert!(senja.solid && gerimis.solid && senja.glass_alpha == 255 && gerimis.glass_alpha == 255);
+    }
+
+    #[test]
+    fn aurora_malam_tokens_are_one_readable_look() {
+        let t = AURORA_MALAM_TOKENS;
+        assert_eq!((t.radius, t.opacity, t.icon_variant, t.indicator), (14, 92, 1, 0));
+        // the colours a template applies are the palette it previews
+        assert_eq!(t.pal.with_colors(t.pal.colors()), t.pal);
+        assert_ne!(t.pal, TERMINAL_TOKENS.pal);
+        let lum = |c: u32| {
+            let f = |v: u32| { let v = v as f32 / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * f(c & 255) + 0.7152 * f(c >> 8 & 255) + 0.0722 * f(c >> 16 & 255)
+        };
+        assert!((lum(t.pal.text) + 0.05) / (lum(t.pal.bg) + 0.05) >= 4.5);
+        assert!((lum(t.pal.accent) + 0.05) / (lum(t.pal.bg) + 0.05) >= 3.0);
     }
 
     #[test]

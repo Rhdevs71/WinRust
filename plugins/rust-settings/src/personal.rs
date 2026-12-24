@@ -2992,14 +2992,16 @@ fn tpl_widgets(tpl: &mut Tpl, names: &[&str]) {
     }
 }
 
-/// The ten built-in templates. A template with a colour theme carries
+/// The built-in templates. A template with a colour theme carries
 /// that theme's own style, radius, opacity and icons, so what the gallery
 /// shows is exactly what applying it leaves behind.
 fn builtin_templates() -> Vec<Tpl> {
     let mut out = Vec::new();
     // Windows: the plain taskbar, centred, nothing floating
     out.push(tpl_base("Windows".into()));
-    // macOS: the whole package, dock and menu bar and island together
+    // macOS: the whole package, dock and menu bar and island together.
+    // Stage Manager is the one surface left off by default: it rearranges
+    // every window, so the template settles it 0 and the user opts in.
     let mut t = tpl_base("macOS".into());
     t.style = Style::Mac;
     t.radius = 16;
@@ -3010,7 +3012,7 @@ fn builtin_templates() -> Vec<Tpl> {
     t.island = [1, 0, 2, 0];
     tpl_on(&mut t, &[
         "macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar", "macos-frosted-glass",
-        "macos-mission-control", "macos-launchpad", "macos-spotlight", "macos-stage-manager",
+        "macos-mission-control", "macos-launchpad", "macos-spotlight",
         "macos-genie", "macos-rounded-icons", "hot-corners", "island-expression",
     ]);
     tpl_set(&mut t, "hot-corner-top-left", "mission-control");
@@ -3027,21 +3029,27 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "island-tabs", "1");
     tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
     out.push(t);
-    // Terminal: square, amber on black, no island, no widgets. Its
-    // numbers come from the one token definition in common::style, so
-    // the template, its preview card and the applied desktop agree.
-    let mut t = tpl_base(t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", cs: "Terminál", es: "Terminal", de: "Terminal", fr: "Terminal", tr: "Terminal", tw: "終端機", ko: "터미널").into());
-    t.theme = Some("builtin:amber-terminal".into());
-    t.style = Style::Terminal;
-    t.radius = st::TERMINAL_TOKENS.radius as u8;
-    t.opacity = st::TERMINAL_TOKENS.opacity;
-    t.icon_variant = st::TERMINAL_TOKENS.icon_variant;
-    t.align_left = true;
-    t.start_left = true;
-    t.indicator = st::TERMINAL_TOKENS.indicator;
+    // Aurora Malam: a deep night sky with an aurora-green accent, the
+    // island and the night widgets. Its numbers come from the one token
+    // definition in common::style and it carries that palette as its own
+    // colours, so the gallery card and the applied desktop agree exactly.
+    let mut t = tpl_base("Aurora Malam".into());
+    t.style = Style::Dock;
+    t.radius = st::AURORA_MALAM_TOKENS.radius as u8;
+    t.opacity = st::AURORA_MALAM_TOKENS.opacity;
+    t.icon_variant = st::AURORA_MALAM_TOKENS.icon_variant;
+    t.icon_size = 70;
+    t.indicator = st::AURORA_MALAM_TOKENS.indicator;
+    t.colors = st::AURORA_MALAM_TOKENS.pal.colors();
+    t.island = [1, 0, 2, 0];
+    tpl_on(&mut t, &["macos-dock-magnification", "island-expression"]);
+    tpl_set(&mut t, "dock-magnification-mode", "inplace");
+    tpl_set(&mut t, "dock-max-scale", "140");
+    tpl_set(&mut t, "island-tabs", "1");
+    tpl_widgets(&mut t, &["clock", "sun-moon", "music"]);
     out.push(t);
     // Kopi: warm and calm, the island and the everyday widgets
-    let mut t = tpl_base(t!("Кофе", "Coffee", ja: "コーヒー", pt: "Café", zh: "咖啡", cs: "Káva", es: "Café", de: "Kaffee", fr: "Café", tr: "Kahve", tw: "咖啡", ko: "커피").into());
+    let mut t = tpl_base(t!("Кофе", "Coffee", ja: "コーヒー", pt: "Café", zh: "咖啡", cs: "Káva", es: "Café", de: "Kaffee", fr: "Café", tr: "Kahve", tw: "咖啡", ko: "커피", id: "Kopi").into());
     t.theme = Some("builtin:kopi-susu".into());
     t.radius = 12;
     t.opacity = 95;
@@ -3059,9 +3067,11 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[1]);
     tpl_widgets(&mut t, &["clock", "calendar", "weather"]);
     out.push(t);
-    // Focus: the bar steps aside, the island stays quiet, no widgets
+    // Focus on Grafit Biru: the bar steps aside, the island stays
+    // quiet, no widgets; radius/opacity/icons are the theme file's own
     let mut t = tpl_base(t!("Фокус", "Focus", ja: "集中", pt: "Foco", zh: "专注", cs: "Soustředění", es: "Concentración", de: "Fokus", fr: "Concentration", tr: "Odak", tw: "專注", ko: "집중").into());
     t.theme = Some("builtin:grafit-biru".into());
+    t.radius = 8;
     t.opacity = 94;
     t.icon_variant = 0;
     t.autohide = st::AutoHide::Smart;
@@ -3096,22 +3106,22 @@ fn builtin_templates() -> Vec<Tpl> {
     out.push(t);
     // Glass: a material, not a shell. Where macOS above is the whole
     // package (menu bar, stacks, Mission Control, Launchpad, Spotlight,
-    // Stage Manager, genie, hot corners, wave magnification, dot
+    // genie, hot corners, wave magnification, dot
     // indicator, five widgets, appearance following Windows), Glass is
     // only light frosted surfaces: no menu bar and none of the macOS
     // surfaces, the dock magnifies in place under a pill indicator and
-    // hides itself, the island and every bar state are clear acrylic,
+    // stays put (autohide off), the island and bar states are acrylic,
     // and three quiet widgets stand on the desktop. The two templates
     // share the Oxid dock style and nothing structural beyond it.
     let mut t = tpl_base(t!("Стекло", "Glass", ja: "ガラス", pt: "Vidro", zh: "玻璃", cs: "Sklo", es: "Cristal", de: "Glas", fr: "Verre", tr: "Cam", tw: "玻璃", ko: "유리").into());
     t.theme = Some("builtin:glass-terang".into());
     t.style = Style::Mac;
     t.radius = 16; // the theme file's own radius, as corner_radius reads it
-    t.opacity = 75;
+    t.opacity = 80; // and its opacity, so card and desktop agree
     t.icon_variant = 1;
     t.icon_size = 70;
     t.indicator = 0;
-    t.autohide = st::AutoHide::Smart;
+    t.autohide = st::AutoHide::Off;
     t.island = [1, 0, 2, 0];
     tpl_on(&mut t, &["macos-dock-magnification", "macos-frosted-glass", "macos-rounded-icons", "island-expression"]);
     tpl_set(&mut t, "dock-magnification-mode", "inplace");
@@ -3139,6 +3149,20 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-window", "transparent");
     tpl_set(&mut t, "bar-effect-start", "transparent");
     tpl_set(&mut t, "bar-effect-opacity", "15");
+    out.push(t);
+    // Sakura: soft pink and calm, the island and the everyday widgets;
+    // radius/opacity/icons are the builtin:sakura theme file's own, like
+    // Kopi Susu and Grafit Biru above, so card and desktop agree
+    let mut t = tpl_base("Sakura".into());
+    t.theme = Some("builtin:sakura".into());
+    t.radius = 14;
+    t.opacity = 92;
+    t.icon_variant = 0;
+    t.indicator = 1;
+    t.island = [1, 0, 2, 0];
+    tpl_on(&mut t, &["island-expression"]);
+    tpl_set(&mut t, "island-tabs", "1");
+    tpl_widgets(&mut t, &["clock", "calendar", "weather"]);
     out.push(t);
     // Senja Oren / Gerimis Cokelat (additional opt-in templates after the
     // eight existing looks): the pet is the mascot, Style::Dock cream pill
@@ -5319,16 +5343,16 @@ mod tests {
     #[test]
     fn builtin_templates_are_eight_whole_looks() {
         let all = builtin_templates();
-        assert_eq!(all.len(), 13); // eight looks, Senja Oren + Gerimis Cokelat, three retro
+        assert_eq!(all.len(), 14); // nine looks incl. Sakura, Senja Oren + Gerimis Cokelat, three retro
         let mut names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 14);
         // Senja Oren + Gerimis Cokelat carry their mascot and its colours
-        assert_eq!(all[8].pet, Some(winrust_common::pet::Species::Cat));
-        assert_eq!(all[9].pet, Some(winrust_common::pet::Species::Dog));
-        assert_eq!(all[8].colors, st::PET_GLASS_THEMES[0].colors());
-        assert!(all[..8].iter().all(|t| t.pet.is_none()));
+        assert_eq!(all[10].pet, Some(winrust_common::pet::Species::Cat));
+        assert_eq!(all[10].pet, Some(winrust_common::pet::Species::Dog));
+        assert_eq!(all[9].colors, st::PET_GLASS_THEMES[0].colors());
+        assert!(all[..9].iter().all(|t| t.pet.is_none()));
         // macOS is the whole package, not a lone switch
         let mac = &all[1];
         assert_eq!(mac.style, Style::Mac);
@@ -5343,17 +5367,17 @@ mod tests {
         // after them; every other key is settled and restored on leave
         let keys: Vec<&str> = all[0].pairs.iter().map(|(k, _)| k.as_str()).collect();
         for (i, tpl) in all.iter().enumerate() {
-            let want: Vec<&str> = if (8..10).contains(&i) {
+            let want: Vec<&str> = if (9..11).contains(&i) {
                 keys.iter().copied().filter(|k| !MATERIAL_KEYS.contains(k)).collect()
             } else {
                 keys.clone()
             };
             assert_eq!(tpl.pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), want, "{}", tpl.name);
         }
-        for tpl in &all[8..10] {
+        for tpl in &all[9..11] {
             assert!(tpl.pairs.iter().all(|(k, _)| !MATERIAL_KEYS.contains(&k.as_str())), "{}", tpl.name);
         }
-        for (tpl, theme) in [(&all[8], &st::CARTOON_THEMES[0]), (&all[9], &st::CARTOON_THEMES[1])] {
+        for (tpl, theme) in [(&all[9], &st::CARTOON_THEMES[0]), (&all[10], &st::CARTOON_THEMES[1])] {
             assert_eq!(tpl.style, Style::Dock, "{}", tpl.name);
             assert_eq!(tpl.opacity, theme.opacity, "{}", tpl.name);
             for (k, v) in theme.pairs() {
@@ -5381,8 +5405,10 @@ mod tests {
         assert_eq!(enabled(&all[3]), 3); // Coffee
         assert_eq!(enabled(&all[5]), 2); // Game
         assert_eq!(enabled(&all[6]), 3); // Glass: three quiet widgets, not the macOS five
+        assert_eq!(enabled(&all[2]), 3); // Aurora Malam: clock, sun-moon, music
+        assert_eq!(enabled(&all[8]), 3); // Sakura: clock, calendar, weather
         // and the quiet ones enable none, on either switch
-        for tpl in [&all[0], &all[2], &all[4], &all[7]] {
+        for tpl in [&all[0], &all[4], &all[7]] {
             assert_eq!(enabled(tpl), 0, "{}", tpl.name);
         }
     }
@@ -5461,9 +5487,11 @@ mod tests {
         assert_eq!((mac.style, glass.style), (Style::Mac, Style::Mac));
         // macOS is the whole shell package, Glass carries none of it
         for key in ["macos-dock-stacks", "macos-menu-bar", "macos-mission-control", "macos-launchpad",
-                    "macos-spotlight", "macos-stage-manager", "macos-genie", "macos-rounded-icons", "hot-corners"] {
+                    "macos-spotlight", "macos-genie", "macos-rounded-icons", "hot-corners"] {
             assert_eq!(pair(mac, key), Some("1"), "macOS {key}");
         }
+        // Stage Manager is opt-in: the macOS template leaves it off
+        assert_eq!(pair(mac, "macos-stage-manager"), Some("0"));
         for key in ["macos-dock-stacks", "macos-menu-bar", "macos-mission-control", "macos-launchpad",
                     "macos-spotlight", "macos-stage-manager", "macos-genie", "hot-corners"] {
             assert_eq!(pair(glass, key), Some("0"), "Glass {key}");
@@ -5474,7 +5502,7 @@ mod tests {
         assert_ne!(pair(mac, "dock-max-scale"), pair(glass, "dock-max-scale"));
         assert_ne!(pair(mac, "dock-radius"), pair(glass, "dock-radius"));
         assert_eq!((mac.indicator, glass.indicator), (1, 0)); // dot vs pill
-        assert_eq!((mac.autohide, glass.autohide), (st::AutoHide::Off, st::AutoHide::Smart));
+        assert_eq!((mac.autohide, glass.autohide), (st::AutoHide::Off, st::AutoHide::Off)); // neither hides its dock
         assert_ne!(mac.desk_on, glass.desk_on);
         assert_eq!(pair(mac, "bar-effect-window"), Some("blur"));
         assert_eq!(pair(glass, "bar-effect-window"), Some("acrylic"));
@@ -5526,7 +5554,7 @@ mod tests {
     fn manual_pins_survive_switching_the_whole_gallery() {
         use winrust_common::ownership::{apply_changes, Owner};
         // a manual material and island colour, pinned before any layer:
-        // macOS and Glass want acrylic, Terminal wants off, Senja and
+        // macOS and Glass want acrylic, Aurora wants off, Senja and
         // Gerimis set no material at all — none of them may move the pin
         let mut desktop = current_seed();
         desktop.insert("bar-effect-desktop".into(), "tinted".into());
@@ -5535,7 +5563,7 @@ mod tests {
         assert!(ledger.mark_user_owned("bar-effect-desktop", Some("tinted")));
         assert!(ledger.mark_user_owned("island-color", Some("5")));
         let all = builtin_templates();
-        for tpl in [&all[1], &all[6], &all[2], &all[8], &all[9], &all[0]] {
+        for tpl in [&all[1], &all[6], &all[2], &all[9], &all[10], &all[0]] {
             let desired = tpl_values(tpl);
             let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
@@ -5557,14 +5585,37 @@ mod tests {
     fn template_cards_show_the_look_applying_leaves() {
         let cards = template_cards();
         // Senja/Gerimis cards are their cream, not the Dock midnight
-        assert_eq!(cards[8].pal, st::CARTOON_THEMES[0].pal);
-        assert_eq!(cards[9].pal, st::CARTOON_THEMES[1].pal);
-        assert!(cards[8].pet == Some(winrust_common::pet::Species::Cat));
-        assert!(cards[9].pet == Some(winrust_common::pet::Species::Dog));
-        // Terminal card is the amber token palette, square
-        assert_eq!(cards[2].pal, st::TERMINAL_TOKENS.pal);
-        assert!(cards[2].square);
-        assert!(!cards[8].square && !cards[9].square);
+        assert_eq!(cards[10].pal, st::CARTOON_THEMES[0].pal);
+        assert_eq!(cards[10].pal, st::CARTOON_THEMES[1].pal);
+        assert!(cards[10].pet == Some(winrust_common::pet::Species::Cat));
+        assert!(cards[10].pet == Some(winrust_common::pet::Species::Dog));
+        // Aurora Malam card is its real token palette, rounded
+        assert_eq!(cards[2].pal, st::AURORA_MALAM_TOKENS.pal);
+        assert!(!cards[2].square);
+        assert_eq!(cards[2].name, "Aurora Malam");
+        assert!(!cards[9].square && !cards[10].square);
+    }
+
+    #[test]
+    fn sakura_kopi_grafit_match_their_theme_files() {
+        // each of the three carries its theme file's own radius, opacity
+        // and icons, and its card previews that theme's palette exactly
+        let all = builtin_templates();
+        let cards = template_cards();
+        for (i, id) in [(3, "kopi-susu"), (4, "grafit-biru"), (8, "sakura")] {
+            let theme = winrust_common::theme_file::builtin(id).unwrap();
+            assert_eq!(all[i].theme.as_deref(), Some(format!("builtin:{id}").as_str()), "{id}");
+            assert_eq!((all[i].radius, all[i].opacity, all[i].icon_variant),
+                       (theme.radius, theme.opacity, theme.icon_variant), "{id}");
+            let base = st::PALS[st::ALL.iter().position(|s| *s == all[i].style).unwrap()];
+            assert_eq!(cards[i].pal, theme.pal(&base), "{id}");
+        }
+        assert_eq!(all[8].name, "Sakura");
+        // Aurora Malam applies exactly the colours its card previews
+        assert_eq!(all[2].colors, st::AURORA_MALAM_TOKENS.pal.colors());
+        assert_eq!((all[2].radius as i32, all[2].opacity, all[2].icon_variant, all[2].indicator),
+                   (st::AURORA_MALAM_TOKENS.radius, st::AURORA_MALAM_TOKENS.opacity,
+                    st::AURORA_MALAM_TOKENS.icon_variant, st::AURORA_MALAM_TOKENS.indicator));
     }
 
     #[test]
@@ -5669,14 +5720,14 @@ mod tests {
             assert!(!tpl.maker.on, "{}", tpl.name);
         }
         // pet glass keeps the pet present; every other template settles it off
-        for tpl in &all[8..10] {
+        for tpl in &all[9..11] {
             for (k, v) in [("pet-enabled", "1"), ("pet-dock", "1"), ("pet-roam", "1"), ("pet-home", "1")] {
                 assert!(tpl.pairs.iter().any(|(pk, pv)| pk == k && pv == v), "{} {k}", tpl.name);
             }
         }
-        assert!(all[8].pairs.iter().any(|(k, v)| k == "pet-species" && v == "cat"));
-        assert!(all[9].pairs.iter().any(|(k, v)| k == "pet-species" && v == "dog"));
-        for tpl in all[..8].iter().chain(&all[10..]) {
+        assert!(all[9].pairs.iter().any(|(k, v)| k == "pet-species" && v == "cat"));
+        assert!(all[10].pairs.iter().any(|(k, v)| k == "pet-species" && v == "dog"));
+        for tpl in all[..9].iter().chain(&all[11..]) {
             assert!(tpl.pairs.iter().any(|(k, v)| k == "pet-enabled" && v == "0"), "{}", tpl.name);
         }
         // a saved template round-trips the free-widget and maker switches
@@ -5874,7 +5925,7 @@ mod tests {
         // theme on (Senja Oren): no material key is the theme's, so the
         // pre-theme manual tint stands during the theme (the painters
         // draw the solid cartoon surface over it) and after it
-        let senja = builtin_templates().into_iter().nth(8).unwrap();
+        let senja = builtin_templates().into_iter().nth(9).unwrap();
         let desired = tpl_values(&senja);
         for k in MATERIAL_KEYS {
             assert_eq!(values_get(&desired, k), None, "{k}");
@@ -5955,7 +6006,7 @@ mod tests {
         assert_eq!(titles, ["Senja di Bukit", "Sakura Sore", "Pagi Cerah", "Ungu Senja", "Gerimis di Teras", "Sore Cokelat", "Taman Basah", "Senja Kelabu"]);
         assert!(PET_WALLPAPER_IDS.iter().all(|id| !(210..=216).contains(id) && !(230..=234).contains(id) && !(240..=249).contains(id)));
         let all = builtin_templates();
-        for (tpl, first) in [(&all[8], "senja-bukit"), (&all[9], "gerimis-teras")] {
+        for (tpl, first) in [(&all[9], "senja-bukit"), (&all[10], "gerimis-teras")] {
             let values = tpl_values(tpl);
             let path = values_get(&values, "@wallpaper").expect("pet theme carries a wallpaper");
             assert!(path.contains(first), "{path}");
@@ -5971,7 +6022,7 @@ mod tests {
         desktop.insert("@wallpaper".into(), "C:\\mine\\photo.jpg".into());
         let mut ledger = Ownership::new();
         assert!(ledger.mark_user_owned("@wallpaper", Some("C:\\mine\\photo.jpg")));
-        for tpl in [&all[8], &all[9], &all[0]] {
+        for tpl in [&all[9], &all[10], &all[0]] {
             let desired = tpl_values(tpl);
             let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
@@ -5985,7 +6036,7 @@ mod tests {
         let mut desktop = current_seed();
         desktop.insert("@wallpaper".into(), "C:\\mine\\photo.jpg".into());
         let mut ledger = Ownership::new();
-        let desired = tpl_values(&all[8]);
+        let desired = tpl_values(&all[9]);
         let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
         apply_changes(&mut desktop, &changes);

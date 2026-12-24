@@ -47,6 +47,7 @@ mod live;
 mod thumbs;
 mod look;
 mod personal;
+mod guide_ui; // the guided demo: highlight ring over the real UI + explanation card
 mod rows;
 mod security;
 mod startup;

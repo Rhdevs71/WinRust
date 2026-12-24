@@ -103,7 +103,9 @@ pub(super) fn search_hits(query: &str, titles: &[String], history: &PageHistory)
     // Tepi help guide: everyday words ("azan", "kucing di layar") find
     // the feature and open the page that controls it. Guide hits rank
     // after exact page hits and never duplicate a page already shown.
-    for hit in winrust_common::help_guide::search(query, 8) {
+    // the guide switch (help-guide) gates these hits for real
+    let guide_hits = if crate::personal::guide_on() { winrust_common::help_guide::search(query, 8) } else { Vec::new() };
+    for hit in guide_hits {
         use winrust_common::help_guide::Target as T;
         let slug = match hit.feature.route {
             T::Settings(slug) => slug,

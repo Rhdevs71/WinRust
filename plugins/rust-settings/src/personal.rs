@@ -364,6 +364,50 @@ fn tab_rows() -> Vec<Row> {
     rows
 }
 
+
+// ---------------------------------------------------------------- dictation
+//
+// Live dictation (common::dictation): off by default, and off means
+// the topbar opens no microphone and runs no recogniser — the island
+// button only points here. The language follows the UI language
+// until one of the 13 is picked; whether Windows can dictate in it
+// is the topbar's honest check at start, not a promise made here.
+// Templates never control these keys: a look must not switch a
+// microphone on.
+
+fn dictation_cfg() -> winrust_common::dictation::DictationConfig {
+    winrust_common::dictation::parse_dictation_config(&personal_text())
+}
+
+fn dictation_lang_names() -> Vec<String> {
+    let mut names = vec![t!("Как язык интерфейса", "Same as the interface", ja: "インターフェースと同じ", pt: "Igual à interface", zh: "与界面语言相同", cs: "Jako jazyk rozhraní", es: "Como la interfaz", de: "Wie die Oberfläche", fr: "Comme l'interface", tr: "Arayüzle aynı", tw: "與介面語言相同", ko: "인터페이스와 동일", id: "Sama seperti antarmuka").to_string()];
+    names.extend(winrust_common::dictation::ALL_LANGS.iter().map(|l| {
+        format!("{} ({})", l.name(), winrust_common::dictation::bcp47(*l))
+    }));
+    names
+}
+
+fn dictation_rows() -> Vec<Row> {
+    let cfg = dictation_cfg();
+    vec![
+        Row::Header(t!("Диктовка", "Dictation", ja: "音声入力", pt: "Ditado", zh: "听写", cs: "Diktování", es: "Dictado", de: "Diktat", fr: "Dictée", tr: "Dikte", tw: "聽寫", ko: "받아쓰기", id: "Dikte").into()),
+        Row::Switch(
+            t!("Диктовка с острова", "Dictation from the island", ja: "アイランドから音声入力", pt: "Ditado pela ilha", zh: "从灵动岛听写", cs: "Diktování z ostrova", es: "Dictado desde la isla", de: "Diktat von der Insel", fr: "Dictée depuis l'île", tr: "Adadan dikte", tw: "從靈動島聽寫", ko: "아일랜드에서 받아쓰기", id: "Dikte dari island").into(),
+            Some(cfg.enabled),
+            Op::Personal(158),
+        ),
+        Row::Cycle(
+            t!("Язык диктовки", "Dictation language", ja: "音声入力の言語", pt: "Idioma do ditado", zh: "听写语言", cs: "Jazyk diktování", es: "Idioma del dictado", de: "Diktatsprache", fr: "Langue de dictée", tr: "Dikte dili", tw: "聽寫語言", ko: "받아쓰기 언어", id: "Bahasa dikte").into(),
+            value(159),
+            Op::Personal(159),
+        ),
+        Row::Info(
+            t!("Микрофон только по нажатию", "Microphone only on press", ja: "マイクは押したときだけ", pt: "Microfone só ao pressionar", zh: "仅按下时使用麦克风", cs: "Mikrofon jen po stisknutí", es: "Micrófono solo al pulsar", de: "Mikrofon nur auf Druck", fr: "Micro uniquement sur pression", tr: "Mikrofon yalnızca basınca", tw: "僅按下時使用麥克風", ko: "누를 때만 마이크", id: "Mikrofon hanya saat ditekan").into(),
+            t!("выкл — микрофона нет", "off means no microphone", ja: "オフではマイクなし", pt: "desligado, sem microfone", zh: "关闭即不用麦克风", cs: "vypnuto znamená bez mikrofonu", es: "apagado, sin micrófono", de: "aus heißt kein Mikrofon", fr: "désactivé, pas de micro", tr: "kapalıysa mikrofon yok", tw: "關閉即不用麥克風", ko: "꺼짐이면 마이크 없음", id: "mati berarti tanpa mikrofon").into(),
+        ),
+    ]
+}
+
 // ---------------------------------------------------------------- switches
 
 fn switch_key(id: u8) -> Option<&'static str> {
@@ -524,6 +568,13 @@ fn toggle_inner(id: u8) {
     }
     if matches!(id, 150..=154 | 160..=166) {
         tab_toggle(id);
+        return;
+    }
+    if id == 158 {
+        // the dictation toggle the island reads: off stops a live
+        // session too (the engine re-reads this key while running)
+        let cfg = dictation_cfg();
+        write_personal(&[("dictation", if cfg.enabled { "0".into() } else { "1".into() })]);
         return;
     }
     if matches!(id, 170 | 175 | 179 | 184) {
@@ -926,7 +977,7 @@ fn position_names() -> [&'static str; 4] {
 }
 
 pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
-    if matches!(id, 225..=229 | 235..=239 | 254 | 255) {
+    if matches!(id, 196..=198 | 225..=229 | 235..=239 | 254 | 255) {
         return tepi_choices(id);
     }
     if matches!(id, 210..=216) {
@@ -937,6 +988,13 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
     }
     if matches!(id, 171..=174 | 176..=178 | 180..=195) {
         return dock_widget_choices(id);
+    }
+    if id == 159 {
+        let cfg = dictation_cfg();
+        let cur = cfg.lang.map(|l| {
+            1 + winrust_common::dictation::ALL_LANGS.iter().position(|x| *x == l).unwrap_or(0)
+        }).unwrap_or(0);
+        return Some((dictation_lang_names(), Some(cur)));
     }
     if id == 155 {
         let order = tab_order_text(&tab_cfg().order);
@@ -1039,7 +1097,7 @@ pub(super) fn choose(id: u8, i: usize) {
 }
 
 fn choose_inner(id: u8, i: usize) {
-    if matches!(id, 225..=229 | 235..=239 | 254 | 255) {
+    if matches!(id, 196..=198 | 225..=229 | 235..=239 | 254 | 255) {
         tepi_choose(id, i);
         return;
     }
@@ -1053,6 +1111,18 @@ fn choose_inner(id: u8, i: usize) {
     }
     if matches!(id, 171..=174 | 176..=178 | 180..=195) {
         dock_widget_choose(id, i);
+        return;
+    }
+    if id == 159 {
+        let value = if i == 0 {
+            "auto".to_string()
+        } else {
+            match winrust_common::dictation::ALL_LANGS.get(i - 1) {
+                Some(l) => winrust_common::dictation::lang_code(*l).to_string(),
+                None => return,
+            }
+        };
+        write_personal(&[("dictation-lang", value)]);
         return;
     }
     if id == 155 {
@@ -2702,6 +2772,7 @@ pub(super) fn pages() -> (Vec<Row>, Vec<Row>, Vec<Row>) {
         cycle(t!("Качество записи", "Recording quality", ja: "録画の画質", pt: "Qualidade da gravação", zh: "录制质量", cs: "Kvalita záznamu", es: "Calidad de grabación", de: "Qualität der Aufnahme", fr: "Qualité de l'enregistrement", tr: "Kayıt kalitesi", tw: "錄製品質", ko: "녹화 품질", id: "Kualitas rekaman"), 253),
     ]);
     widgets.extend(tab_rows());
+    widgets.extend(dictation_rows());
     let material = vec![
         head(t!("Материал панели задач", "Taskbar material", ja: "タスクバーの素材", pt: "Material da barra de tarefas", zh: "任务栏材质", cs: "Materiál hlavního panelu", es: "Material de la barra de tareas", de: "Taskleisten-Material", fr: "Matériau de la barre des tâches", tr: "Görev çubuğu malzemesi", tw: "工作列材質", ko: "작업 표시줄 재질")),
         cycle(t!("На рабочем столе", "On the desktop", ja: "デスクトップでは", pt: "Na área de trabalho", zh: "在桌面时", cs: "Na ploše", es: "En el escritorio", de: "Auf dem Desktop", fr: "Sur le bureau", tr: "Masaüstünde", tw: "在桌面時", ko: "바탕 화면에서"), 40),
@@ -4304,6 +4375,64 @@ fn tepi_key(key: &str) -> String {
         .map(|(_, v)| v.trim().to_string()).unwrap_or_default()
 }
 
+/// The help-guide switch (row 239), read for real: off hides the demo
+/// row and the guide's search hits, on shows them. Cached on the
+/// file's mtime so search keystrokes do not re-read personal.txt.
+pub(super) fn guide_on() -> bool {
+    static CACHE: std::sync::Mutex<Option<(Option<std::time::SystemTime>, bool)>> = std::sync::Mutex::new(None);
+    let mtime = personal_path().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((at, on)) = *cache {
+            if at == mtime {
+                return on;
+            }
+        }
+    }
+    let on = tepi_key("help-guide") == "1";
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((mtime, on));
+    }
+    on
+}
+
+/// Sleep-timer action names, in `SleepAction` order.
+fn sleep_action_names() -> [String; 3] {
+    [
+        t!("Пауза музыки", "Pause music", ja: "音楽を一時停止", pt: "Pausar a música", zh: "暂停音乐", cs: "Pozastavit hudbu", es: "Pausar la música", de: "Musik pausieren", fr: "Mettre la musique en pause", tr: "Müziği duraklat", tw: "暫停音樂", ko: "음악 일시정지", id: "Jeda musik").into(),
+        t!("Блокировка экрана", "Lock the screen", ja: "画面をロック", pt: "Bloquear a tela", zh: "锁定屏幕", cs: "Zamknout obrazovku", es: "Bloquear la pantalla", de: "Bildschirm sperren", fr: "Verrouiller l'écran", tr: "Ekranı kilitle", tw: "鎖定螢幕", ko: "화면 잠금", id: "Kunci layar").into(),
+        t!("Пауза и блокировка", "Pause and lock", ja: "止めてロック", pt: "Pausar e bloquear", zh: "暂停并锁定", cs: "Pozastavit a zamknout", es: "Pausar y bloquear", de: "Pausieren und sperren", fr: "Pause et verrouillage", tr: "Duraklat ve kilitle", tw: "暫停並鎖定", ko: "일시정지 후 잠금", id: "Jeda lalu kunci").into(),
+    ]
+}
+
+/// The last measured window as one row value: average/worst frame per
+/// surface and process CPU, or the honest "nothing measured yet".
+fn perf_summary_value() -> String {
+    use winrust_common::perf::Surface;
+    let Some(sum) = winrust_common::perf::read_summary() else {
+        return t!("пока нет данных: включите и подождите минуту", "no data yet: switch on and wait a minute", ja: "データなし: オンにして1分待ってください", pt: "sem dados ainda: ligue e espere um minuto", zh: "暂无数据：开启后等待一分钟", cs: "zatím žádná data: zapněte a počkejte minutu", es: "sin datos aún: actívalo y espera un minuto", de: "noch keine Daten: einschalten und eine Minute warten", fr: "pas encore de données : activez et attendez une minute", tr: "henüz veri yok: açıp bir dakika bekleyin", tw: "尚無資料：開啟後等待一分鐘", ko: "아직 데이터 없음: 켜고 1분 기다리세요", id: "belum ada data: nyalakan lalu tunggu semenit").into();
+    };
+    let ms = |us: u64| format!("{:.1}", us as f64 / 1000.0);
+    let mut parts: Vec<String> = Vec::new();
+    for (surface, name) in [(Surface::Bar, "bar"), (Surface::Island, "island"), (Surface::Dock, "dock")] {
+        let s = sum.get(surface);
+        if s.frames > 0 {
+            parts.push(format!("{name} {}/{} ms", ms(s.avg_us()), ms(s.worst_us)));
+        }
+    }
+    if let Some(cpu) = sum.cpu_pct_x10 {
+        parts.push(format!("CPU {:.1}%", cpu as f64 / 10.0));
+    }
+    if parts.is_empty() {
+        perf_summary_value_empty()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn perf_summary_value_empty() -> String {
+    t!("пока нет данных", "no data yet", ja: "データなし", pt: "sem dados ainda", zh: "暂无数据", cs: "zatím žádná data", es: "sin datos aún", de: "noch keine Daten", fr: "pas encore de données", tr: "henüz veri yok", tw: "尚無資料", ko: "아직 데이터 없음", id: "belum ada data").into()
+}
+
 // ---------------------------------------------------------------- place picker
 //
 // Row 254 picks the country (all 246), row 255 the city inside it (the
@@ -4455,7 +4584,12 @@ fn place_save(city: &winrust_common::cities::City) {
         ("island-prayer-city", sel.name.clone()),
         ("island-prayer-lat", sel.lat().to_string()),
         ("island-prayer-lon", sel.lon().to_string()),
+        // the picked city is the weather place too: desk/pet/free
+        // widgets read weather-place, the bar/island read the widgets
+        // file below — both must move or a stale typed place wins
+        ("weather-place", sel.name.clone()),
     ]);
+    write_widgets(&[("weather", format!("{:.5},{:.5}", sel.lat(), sel.lon()))]);
     if let Ok(mut b) = PLACE_BROWSE.lock() {
         b.cc = sel.country_code.clone();
     }
@@ -4464,6 +4598,15 @@ fn place_save(city: &winrust_common::cities::City) {
 fn tepi_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
     let cur = |key: &str, vals: &[&str]| vals.iter().position(|v| *v == tepi_key(key));
     Some(match id {
+        // measurement logging (frame/CPU), off records nothing
+        196 => (vec!["Off".into(), "On".into()], cur("perf-log", &["0", "1"])),
+        // guided demo: pick a feature, the overlay walks it on the real UI
+        197 => {
+            let id_lang = winrust_common::lang!() == winrust_common::Lang::Id;
+            (winrust_common::help_guide::FEATURES.iter().map(|f| if id_lang { f.title_id } else { f.title_en }.to_string()).collect(), None)
+        }
+        // sleep timer action at zero
+        198 => (sleep_action_names().into_iter().collect(), cur("sleep-timer-action", &["pause", "lock", "pause-lock"])),
         // sleep timer minutes (0 = off)
         225 => (vec!["0".into(), "15".into(), "30".into(), "60".into(), "90".into()], cur("sleep-timer-min", &["0", "15", "30", "60", "90"])),
         // compress target KB
@@ -4507,6 +4650,17 @@ fn tepi_choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
 
 fn tepi_choose(id: u8, i: usize) {
     let pair: (&str, String) = match (id, i) {
+        (196, i) => ("perf-log", i.min(1).to_string()),
+        (197, i) => {
+            // the demo only runs while the guide switch is on
+            if guide_on() {
+                if let Some(f) = winrust_common::help_guide::FEATURES.get(i) {
+                    crate::guide_ui::start(f.id);
+                }
+            }
+            return;
+        }
+        (198, i) => ("sleep-timer-action", ["pause", "lock", "pause-lock"].get(i).unwrap_or(&"pause").to_string()),
         (225, i) => ("sleep-timer-min", ["0", "15", "30", "60", "90"].get(i).unwrap_or(&"0").to_string()),
         (226, i) => ("compress-target-kb", ["200", "500", "1000", "2000"].get(i).unwrap_or(&"500").to_string()),
         (227, i) => ("qr-receive", i.min(1).to_string()),
@@ -4554,7 +4708,7 @@ fn tepi_rows() -> Vec<Row> {
         format!("{city} \u{b7} {}", winrust_common::cities::ATTRIBUTION)
     };
     let guide_hits = winrust_common::help_guide::search("azan", 8).len();
-    vec![
+    let mut rows = vec![
         Row::Header(t!("Помощники", "Helpers", ja: "ヘルパー", pt: "Ajudantes", zh: "助手", cs: "Pomocníci", es: "Ayudantes", de: "Helfer", fr: "Assistants", tr: "Yardımcılar", tw: "助手", ko: "도우미", id: "Pembantu").into()),
         Row::Cycle(t!("Страна (погода и молитва)", "Country (weather and prayer)", ja: "国（天気と祈り）", pt: "País (clima e oração)", zh: "国家（天气和祈祷）", cs: "Země (počasí a modlitba)", es: "País (clima y oración)", de: "Land (Wetter und Gebet)", fr: "Pays (météo et prière)", tr: "Ülke (hava ve namaz)", tw: "國家（天氣和祈禱）", ko: "국가(날씨와 기도)", id: "Negara (cuaca dan salat)").into(),
                   country, Op::Personal(254)),
@@ -4563,6 +4717,7 @@ fn tepi_rows() -> Vec<Row> {
         Row::Info(t!("Справка по функциям", "Feature guide", ja: "機能ガイド", pt: "Guia de recursos", zh: "功能指南", cs: "Průvodce funkcemi", es: "Guía de funciones", de: "Funktionsführer", fr: "Guide des fonctions", tr: "Özellik kılavuzu", tw: "功能指南", ko: "기능 가이드", id: "Panduan fitur").into(),
                   format!("{} · azan: {guide_hits}", winrust_common::help_guide::FEATURES.len())),
         cycle(t!("Таймер сна (мин)", "Sleep timer (min)", ja: "スリープタイマー（分）", pt: "Timer de sono (min)", zh: "睡眠定时（分钟）", cs: "Časovač spánku (min)", es: "Temporizador de sueño (min)", de: "Schlaf-Timer (Min.)", fr: "Minuterie de sommeil (min)", tr: "Uyku zamanlayıcı (dk)", tw: "睡眠定時（分鐘）", ko: "수면 타이머(분)", id: "Timer tidur (menit)"), 225),
+        cycle(t!("Таймер сна: действие", "Sleep timer action", ja: "スリープタイマーの動作", pt: "Ação do timer de sono", zh: "睡眠定时动作", cs: "Akce časovače spánku", es: "Acción del temporizador de sueño", de: "Schlaf-Timer-Aktion", fr: "Action de la minuterie de sommeil", tr: "Uyku zamanlayıcı eylemi", tw: "睡眠定時動作", ko: "수면 타이머 동작", id: "Aksi timer tidur"), 198),
         cycle(t!("Сжатие фото/PDF до", "Compress photo/PDF to", ja: "写真/PDFを圧縮", pt: "Comprimir foto/PDF para", zh: "压缩照片/PDF到", cs: "Komprimovat foto/PDF na", es: "Comprimir foto/PDF a", de: "Foto/PDF komprimieren auf", fr: "Compresser photo/PDF à", tr: "Fotoğraf/PDF sıkıştır", tw: "壓縮照片/PDF到", ko: "사진/PDF 압축", id: "Kompres foto/PDF ke"), 226),
         cycle(t!("Приём с телефона по QR", "Receive from phone by QR", ja: "QRでスマホから受信", pt: "Receber do celular por QR", zh: "通过二维码从手机接收", cs: "Příjem z telefonu přes QR", es: "Recibir del teléfono por QR", de: "Vom Handy per QR empfangen", fr: "Recevoir du téléphone par QR", tr: "Telefondan QR ile al", tw: "透過 QR 從手機接收", ko: "QR로 휴대폰에서 받기", id: "Terima dari HP via QR"), 227),
         cycle(t!("Диктовка (распознавание Windows)", "Dictation (Windows speech)", ja: "音声入力（Windows）", pt: "Ditado (voz do Windows)", zh: "听写（Windows语音）", cs: "Diktování (řeč Windows)", es: "Dictado (voz de Windows)", de: "Diktat (Windows-Sprache)", fr: "Dictée (voix Windows)", tr: "Dikte (Windows konuşma)", tw: "聽寫（Windows語音）", ko: "받아쓰기(Windows 음성)", id: "Dikte (suara Windows)"), 228),
@@ -4572,7 +4727,22 @@ fn tepi_rows() -> Vec<Row> {
         cycle(t!("Напоминать за (мин)", "Remind before (min)", ja: "リマインド（分前）", pt: "Lembrar antes (min)", zh: "提前提醒（分钟）", cs: "Připomenout před (min)", es: "Recordar antes (min)", de: "Erinnern vor (Min.)", fr: "Rappeler avant (min)", tr: "Önce hatırlat (dk)", tw: "提前提醒（分鐘）", ko: "미리 알림(분)", id: "Ingatkan sebelum (menit)"), 237),
         cycle(t!("Активность агентов в острове", "Agent activity in island", ja: "島のエージェント活動", pt: "Atividade de agentes na ilha", zh: "岛上的代理活动", cs: "Aktivita agentů v ostrově", es: "Actividad de agentes en la isla", de: "Agentenaktivität in der Insel", fr: "Activité des agents dans l'île", tr: "Adada ajan etkinliği", tw: "島上的代理活動", ko: "섬의 에이전트 활동", id: "Aktivitas agen di island"), 238),
         cycle(t!("Гид по функциям", "Feature guide demo", ja: "機能ガイドデモ", pt: "Demo do guia", zh: "功能指南演示", cs: "Demo průvodce", es: "Demo de la guía", de: "Führer-Demo", fr: "Démo du guide", tr: "Kılavuz demosu", tw: "指南演示", ko: "가이드 데모", id: "Demo panduan fitur"), 239),
-    ]
+    ];
+    // the guided demo itself, only while the switch above is on: pick
+    // a feature and the overlay highlights the real UI step by step
+    if guide_on() {
+        rows.push(Row::Cycle(
+            t!("Начать демо с подсказками", "Start a guided demo", ja: "ガイド付きデモを開始", pt: "Iniciar demo guiada", zh: "开始引导演示", cs: "Spustit průvodce demem", es: "Iniciar demo guiada", de: "Geführte Demo starten", fr: "Lancer une démo guidée", tr: "Rehberli demoyu başlat", tw: "開始引導演示", ko: "가이드 데모 시작", id: "Mulai demo terpandu").into(),
+            t!("выбрать функцию", "pick a feature", ja: "機能を選択", pt: "escolher um recurso", zh: "选择功能", cs: "vybrat funkci", es: "elegir una función", de: "Funktion wählen", fr: "choisir une fonction", tr: "bir özellik seç", tw: "選擇功能", ko: "기능 선택", id: "pilih fitur").into(),
+            Op::Personal(197),
+        ));
+    }
+    rows.push(cycle(t!("Журнал измерений (кадры/CPU)", "Measurement log (frame/CPU)", ja: "測定ログ（フレーム/CPU）", pt: "Log de medição (quadro/CPU)", zh: "测量日志（帧/CPU）", cs: "Protokol měření (snímky/CPU)", es: "Registro de medición (cuadro/CPU)", de: "Messprotokoll (Frame/CPU)", fr: "Journal de mesure (image/CPU)", tr: "Ölçüm günlüğü (kare/CPU)", tw: "測量日誌（幀/CPU）", ko: "측정 로그(프레임/CPU)", id: "Log pengukuran (frame/CPU)"), 196));
+    rows.push(Row::Info(
+        t!("Последнее измерение (сред./худш.)", "Last measurement (avg/worst)", ja: "最後の測定（平均/最悪）", pt: "Última medição (média/pior)", zh: "上次测量（平均/最差）", cs: "Poslední měření (prům./nejhorší)", es: "Última medición (media/peor)", de: "Letzte Messung (Ø/schlimmster)", fr: "Dernière mesure (moy./pire)", tr: "Son ölçüm (ort./en kötü)", tw: "上次測量（平均/最差）", ko: "마지막 측정(평균/최악)", id: "Pengukuran terakhir (rata-rata/terburuk)").into(),
+        perf_summary_value(),
+    ));
+    rows
 }
 
 // ---------------------------------------------------------------- mood profiles
@@ -5450,7 +5620,7 @@ mod tests {
         let senja = builtin_templates().into_iter().nth(8).unwrap();
         let desired = tpl_values(&senja);
         assert_eq!(values_get(&desired, "bar-effect-desktop"), Some("off"));
-        assert_eq!(values_get(&desired, "island-material"), Some("1"));
+        assert_eq!(values_get(&desired, "island-material"), Some("0")); // cartoon island is solid, never glass
         assert_eq!(values_get(&desired, "cursor-pack"), Some("senja-oren"));
         assert_eq!(values_get(&desired, "dock-magnification-mode"), Some("inplace"));
         let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();

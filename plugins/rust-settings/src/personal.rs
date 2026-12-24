@@ -2902,6 +2902,12 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("mood-profile", ""), ("focus-mode", "0"), ("focus-minutes", "50"),
         ("game-mode", "0"), ("playlist", "0"), ("playlist-rotation", "30"),
         ("pet-focus-enabled", "0"), ("pet-focus-sound", "1"),
+        // the two switches that would otherwise fight a template on the
+        // next tick (the clock flipping the theme at sunset, the
+        // wallpaper repainting the accent): a template settles them off
+        // like a mood does, and `pair_value` reads exactly this key set
+        // back — no controlled key lives outside `tpl_pairs`
+        ("scheduled-theme", "0"), ("accent-from-wallpaper", "0"),
         // cartoon asset packs: neutral = none, so leaving a cartoon theme
         // clears its cursor/wallpaper/sound pack names (manual pins win)
         ("sound-cursor-per-theme", "0"), ("cursor-pack", ""), ("sound-pack", ""),
@@ -3010,6 +3016,10 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "hot-corner-top-left", "mission-control");
     tpl_set(&mut t, "hot-corner-top-right", "spotlight");
     tpl_set(&mut t, "hot-corner-bottom-left", "launchpad");
+    // the dock wave: neighbours move aside, capsule radius, dot mark
+    tpl_set(&mut t, "dock-magnification-mode", "wave");
+    tpl_set(&mut t, "dock-max-scale", "160");
+    tpl_set(&mut t, "dock-radius", "90");
     tpl_set(&mut t, "bar-effect-desktop", "acrylic");
     tpl_set(&mut t, "bar-effect-window", "blur");
     tpl_set(&mut t, "bar-effect-start", "acrylic");
@@ -3017,14 +3027,18 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "island-tabs", "1");
     tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
     out.push(t);
-    // Terminal: square, amber on black, no island, no widgets
+    // Terminal: square, amber on black, no island, no widgets. Its
+    // numbers come from the one token definition in common::style, so
+    // the template, its preview card and the applied desktop agree.
     let mut t = tpl_base(t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", cs: "Terminál", es: "Terminal", de: "Terminal", fr: "Terminal", tr: "Terminal", tw: "終端機", ko: "터미널").into());
     t.theme = Some("builtin:amber-terminal".into());
     t.style = Style::Terminal;
-    t.radius = 0;
+    t.radius = st::TERMINAL_TOKENS.radius as u8;
+    t.opacity = st::TERMINAL_TOKENS.opacity;
+    t.icon_variant = st::TERMINAL_TOKENS.icon_variant;
     t.align_left = true;
     t.start_left = true;
-    t.indicator = 2;
+    t.indicator = st::TERMINAL_TOKENS.indicator;
     out.push(t);
     // Kopi: warm and calm, the island and the everyday widgets
     let mut t = tpl_base(t!("Кофе", "Coffee", ja: "コーヒー", pt: "Café", zh: "咖啡", cs: "Káva", es: "Café", de: "Kaffee", fr: "Café", tr: "Kahve", tw: "咖啡", ko: "커피").into());
@@ -3080,24 +3094,37 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[4]);
     tpl_widgets(&mut t, &["system", "music"]);
     out.push(t);
-    // Glass: light frosted surfaces, menu bar and island in glass
+    // Glass: a material, not a shell. Where macOS above is the whole
+    // package (menu bar, stacks, Mission Control, Launchpad, Spotlight,
+    // Stage Manager, genie, hot corners, wave magnification, dot
+    // indicator, five widgets, appearance following Windows), Glass is
+    // only light frosted surfaces: no menu bar and none of the macOS
+    // surfaces, the dock magnifies in place under a pill indicator and
+    // hides itself, the island and every bar state are clear acrylic,
+    // and three quiet widgets stand on the desktop. The two templates
+    // share the Oxid dock style and nothing structural beyond it.
     let mut t = tpl_base(t!("Стекло", "Glass", ja: "ガラス", pt: "Vidro", zh: "玻璃", cs: "Sklo", es: "Cristal", de: "Glas", fr: "Verre", tr: "Cam", tw: "玻璃", ko: "유리").into());
     t.theme = Some("builtin:glass-terang".into());
     t.style = Style::Mac;
-    t.radius = 16;
-    t.opacity = 80;
+    t.radius = 16; // the theme file's own radius, as corner_radius reads it
+    t.opacity = 75;
     t.icon_variant = 1;
     t.icon_size = 70;
-    t.indicator = 1;
+    t.indicator = 0;
+    t.autohide = st::AutoHide::Smart;
     t.island = [1, 0, 2, 0];
-    tpl_on(&mut t, &["macos-dock-magnification", "macos-menu-bar", "macos-frosted-glass", "macos-rounded-icons", "island-expression"]);
+    tpl_on(&mut t, &["macos-dock-magnification", "macos-frosted-glass", "macos-rounded-icons", "island-expression"]);
+    tpl_set(&mut t, "dock-magnification-mode", "inplace");
+    tpl_set(&mut t, "dock-max-scale", "140");
+    tpl_set(&mut t, "dock-radius", "50");
     tpl_set(&mut t, "bar-effect-desktop", "acrylic");
     tpl_set(&mut t, "bar-effect-window", "acrylic");
     tpl_set(&mut t, "bar-effect-start", "acrylic");
-    tpl_set(&mut t, "bar-effect-opacity", "45");
+    tpl_set(&mut t, "bar-effect-opacity", "30");
+    tpl_set(&mut t, "bar-tint", "15");
     tpl_set(&mut t, "island-material", "1");
     tpl_set(&mut t, "island-tabs", "1");
-    tpl_widgets(&mut t, &["clock", "calendar", "weather", "system", "music"]);
+    tpl_widgets(&mut t, &["clock", "weather", "music"]);
     out.push(t);
     // Minimal: small, quiet, almost nothing on screen
     let mut t = tpl_base(t!("Минимализм", "Minimal", ja: "ミニマル", pt: "Mínimo", zh: "极简", cs: "Minimalistický", es: "Mínimo", de: "Minimal", fr: "Minimal", tr: "Sade", tw: "極簡", ko: "미니멀").into());
@@ -3815,13 +3842,9 @@ fn current_values() -> Values {
     let cfg = cfg();
     let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
     let mut out: Values = Vec::new();
-    let mut keys: Vec<String> = tpl_pairs().into_iter().map(|(k, _)| k).collect();
-    for extra in ["scheduled-theme", "accent-from-wallpaper"] {
-        if !keys.iter().any(|k| k == extra) {
-            keys.push(extra.to_string());
-        }
-    }
-    for key in keys {
+    // exactly the controlled set: `tpl_pairs` keys, read back through
+    // `pair_value` — a key outside it is never a template's to move
+    for (key, _) in tpl_pairs() {
         if let Some(v) = pair_value(&cfg, &text, &key) {
             values_set(&mut out, &key, v);
         }
@@ -4091,6 +4114,19 @@ fn sync_cartoon_assets(tpl: &Tpl, ledger: &Ownership, desired: &Values) -> bool 
     }
 }
 
+/// Puts the pre-cartoon cursor scheme and wallpaper back after a
+/// failed theme-layer apply — only the parts no manual pin owns. A
+/// pinned cursor pack or wallpaper is the user's own choice; a
+/// rollback must not restore it away while undoing the theme's.
+fn restore_cartoon_assets_unpinned(ledger: &Ownership) {
+    if !ledger.is_user_owned("cursor-pack") {
+        let _ = winrust_common::cursor::restore();
+    }
+    if !ledger.is_user_owned("@wallpaper") && !ledger.is_user_owned("wallpaper-pack") {
+        let _ = winrust_common::cartoon_wallpaper::restore();
+    }
+}
+
 fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
     let snap = snapshot();
     let mut desired = tpl_values(tpl);
@@ -4139,12 +4175,20 @@ fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
     // the theme never restores them); manual pins win
     if layer == THEME_LAYER && !sync_cartoon_assets(tpl, &ledger, &desired) {
         look_rollback(&before);
-        let _ = winrust_common::cursor::restore();
-        let _ = winrust_common::cartoon_wallpaper::restore();
+        restore_cartoon_assets_unpinned(&ledger);
         look::write_denied_note();
         return false;
     }
     if !ledger_save(&ledger) {
+        // the look changed but its ownership record did not: leaving
+        // both standing would let the next apply read the template's
+        // own values as manual edits and pin them. Roll the desktop
+        // back to the look the saved ledger still describes.
+        let _ = live_before.save();
+        look_rollback(&before);
+        if layer == THEME_LAYER {
+            restore_cartoon_assets_unpinned(&ledger);
+        }
         look::write_denied_note();
         return false;
     }
@@ -4166,8 +4210,10 @@ fn note_manual_diff(before: &Values) {
             pinned = ledger.note_manual_edit(k, Some(v)) || pinned;
         }
     }
-    if pinned {
-        let _ = ledger_save(&ledger);
+    if pinned && !ledger_save(&ledger) {
+        // the edit stands but its pin did not persist: say so instead
+        // of letting a later template switch quietly overwrite it
+        look::write_denied_note();
     }
 }
 
@@ -4186,8 +4232,8 @@ pub(super) fn note_manual_keys(keys: &[&str]) {
             pinned = ledger.note_manual_edit(k, Some(v)) || pinned;
         }
     }
-    if pinned {
-        let _ = ledger_save(&ledger);
+    if pinned && !ledger_save(&ledger) {
+        look::write_denied_note();
     }
 }
 
@@ -4286,12 +4332,17 @@ pub(super) fn template_cards() -> Vec<TemplateCard> {
     let desk = desk_states();
     all_templates().iter().map(|tpl| {
         let base = st::PALS[st::ALL.iter().position(|s| *s == tpl.style).unwrap_or(0)];
+        // the card shows the look applying leaves behind: theme over
+        // style, then the template's own colours over both (the cartoon
+        // themes carry theirs there — without this their cards painted
+        // the Dock style's midnight instead of Senja/Gerimis cream)
         let pal = tpl.theme.as_deref().and_then(winrust_common::theme_file::by_id)
-            .map_or(base, |t| t.pal(&base));
+            .map_or(base, |t| t.pal(&base))
+            .with_colors(tpl.colors);
         TemplateCard {
             name: tpl.name.clone(),
             pal,
-            square: tpl.style.square(),
+            square: tpl.style.square_corners(),
             active: tpl_active(tpl, &cfg, &desk),
             dock: matches!(tpl.style, Style::Mac | Style::Dock) || tpl.floating,
             menu_bar: tpl.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"),
@@ -4905,6 +4956,10 @@ fn mood_template(mood: MoodProfile) -> Tpl {
             tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[2]);
             tpl_on(&mut t, &["pet-enabled", "pet-dock", "focus-mode", "pet-focus-enabled",
                 "dock-countdown", "dock-habit", "dock-morph"]);
+            // Kerja keeps its menu bar and dock wave of its own: its
+            // Glass base is a material look now and carries neither
+            tpl_set(&mut t, "macos-menu-bar", "1");
+            tpl_set(&mut t, "dock-magnification-mode", "wave");
             tpl_set(&mut t, "focus-minutes", "50");
             tpl_set(&mut t, "pet-focus-sound", "0");
         }
@@ -5003,11 +5058,25 @@ fn mood_off() -> bool {
         // only the profile-owned unchanged keys restore; manual edits
         // during the profile were pinned by observe() inside remove_layer.
         // The profile's own name key always clears: Off is the instruction.
+        // The ledger without the profile layer is saved *before* the
+        // desktop moves: a refused save then leaves both standing and
+        // Off can be clicked again, instead of a restored desktop under
+        // a stale record whose next observe pins the restored values
+        // as if they were manual edits. A refused desktop write puts
+        // the original record back.
+        let original = ledger.clone();
         let _ = ledger.release_user_owned("mood-profile", &snap);
         let changes = ledger.remove_layer(PROFILE_LAYER, &snap);
         let mut write_back = changes_values(&changes);
         values_set(&mut write_back, "mood-profile", String::new());
-        apply_values(&write_back)
+        if !ledger_save(&ledger) {
+            false
+        } else if apply_values(&write_back) {
+            true
+        } else {
+            let _ = ledger_save(&original);
+            false
+        }
     } else {
         // a mood applied before ownership records existed: clear the
         // keys a mood sets to their plain values, material included,
@@ -5025,9 +5094,9 @@ fn mood_off() -> bool {
         write_personal(&pairs) && live.save().is_ok()
     };
     if ok && cfg().mood_profile.is_none() {
-        // the profile layer is gone; user-owned pins and any theme layer
+        // the profile layer is gone (its record was saved before the
+        // desktop moved); user-owned pins and any theme layer
         // underneath stay in the ledger
-        let _ = ledger_save(&ledger);
         look::refresh_snapshot();
         st::broadcast();
         true
@@ -5310,7 +5379,7 @@ mod tests {
         assert_eq!(enabled(&all[1]), 5); // macOS package
         assert_eq!(enabled(&all[3]), 3); // Coffee
         assert_eq!(enabled(&all[5]), 2); // Game
-        assert_eq!(enabled(&all[6]), 5); // Glass
+        assert_eq!(enabled(&all[6]), 3); // Glass: three quiet widgets, not the macOS five
         // and the quiet ones enable none, on either switch
         for tpl in [&all[0], &all[2], &all[4], &all[7]] {
             assert_eq!(enabled(tpl), 0, "{}", tpl.name);
@@ -5360,11 +5429,14 @@ mod tests {
         assert!(back.pairs.iter().any(|(k, v)| k == "widget-vinyl" && v == "1"));
         // an unknown line in a saved file is ignored, never carried into
         // the desktop by applying the template: the key set stays exactly
-        // the controlled set (tpl_pairs, which pair_value reads back)
+        // the controlled set (tpl_pairs, which pair_value reads back).
+        // scheduled-theme is a controlled key now, so its saved value
+        // is carried like any other template value.
         let back = tpl_parse("tpl-name=X\nscheduled-theme=1\nfuture-key=keep\npet-name=Mochi\nmacos-menu-bar=1\n", "x");
         let keys: Vec<&str> = back.pairs.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, tpl_pairs().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>());
         assert!(back.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"));
+        assert!(back.pairs.iter().any(|(k, v)| k == "scheduled-theme" && v == "1"));
     }
 
     #[test]
@@ -5375,6 +5447,123 @@ mod tests {
         for (k, v) in tpl_pairs() {
             assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some(v.as_str()), "{k}");
         }
+    }
+
+    #[test]
+    fn macos_and_glass_differ_in_structure_not_only_colour() {
+        let all = builtin_templates();
+        let (mac, glass) = (&all[1], &all[6]);
+        fn pair<'a>(tpl: &'a Tpl, key: &str) -> Option<&'a str> {
+            tpl.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        }
+        // both ride the Oxid dock style; everything structural differs
+        assert_eq!((mac.style, glass.style), (Style::Mac, Style::Mac));
+        // macOS is the whole shell package, Glass carries none of it
+        for key in ["macos-dock-stacks", "macos-menu-bar", "macos-mission-control", "macos-launchpad",
+                    "macos-spotlight", "macos-stage-manager", "macos-genie", "macos-rounded-icons", "hot-corners"] {
+            assert_eq!(pair(mac, key), Some("1"), "macOS {key}");
+        }
+        for key in ["macos-dock-stacks", "macos-menu-bar", "macos-mission-control", "macos-launchpad",
+                    "macos-spotlight", "macos-stage-manager", "macos-genie", "hot-corners"] {
+            assert_eq!(pair(glass, key), Some("0"), "Glass {key}");
+        }
+        // dock behaviour, indicator, hiding, widgets, material, theme
+        assert_eq!(pair(mac, "dock-magnification-mode"), Some("wave"));
+        assert_eq!(pair(glass, "dock-magnification-mode"), Some("inplace"));
+        assert_ne!(pair(mac, "dock-max-scale"), pair(glass, "dock-max-scale"));
+        assert_ne!(pair(mac, "dock-radius"), pair(glass, "dock-radius"));
+        assert_eq!((mac.indicator, glass.indicator), (1, 0)); // dot vs pill
+        assert_eq!((mac.autohide, glass.autohide), (st::AutoHide::Off, st::AutoHide::Smart));
+        assert_ne!(mac.desk_on, glass.desk_on);
+        assert_eq!(pair(mac, "bar-effect-window"), Some("blur"));
+        assert_eq!(pair(glass, "bar-effect-window"), Some("acrylic"));
+        assert_ne!(pair(mac, "bar-effect-opacity"), pair(glass, "bar-effect-opacity"));
+        assert_eq!(mac.theme, None); // follows the Windows appearance
+        assert_eq!(glass.theme.as_deref(), Some("builtin:glass-terang")); // light frosted, always
+        assert_ne!(mac.opacity, glass.opacity);
+        // and their preview cards read as those two looks
+        let cards = template_cards();
+        assert!(cards[1].menu_bar && !cards[6].menu_bar);
+        assert_ne!(cards[1].pal.bg, cards[6].pal.bg);
+    }
+
+    #[test]
+    fn tpl_pairs_and_pair_value_are_the_same_key_set() {
+        // every controlled key reads back through pair_value at its
+        // plain value (asserted above), and the two switches that used
+        // to live outside tpl_pairs are inside it now
+        let keys: Vec<String> = tpl_pairs().into_iter().map(|(k, _)| k).collect();
+        for key in ["scheduled-theme", "accent-from-wallpaper"] {
+            assert!(keys.iter().any(|k| k == key), "{key}");
+        }
+        // no template — built-in, cartoon, retro or mood — sets a
+        // personal.txt key outside the controlled set, so applying one
+        // can never leave a key the next template does not settle
+        let mut templates = builtin_templates();
+        templates.extend(MoodProfile::ALL.iter().map(|m| mood_template(*m)));
+        for tpl in &templates {
+            for (k, _) in &tpl.pairs {
+                assert!(keys.iter().any(|key| key == k), "{} sets uncontrolled {k}", tpl.name);
+            }
+        }
+        // and every value a template writes is the value pair_value
+        // reads back from a desktop wearing exactly those pairs
+        for tpl in &templates {
+            let text = tpl.pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+            let cfg = PersonalConfig::from_text(&text);
+            for (k, v) in &tpl.pairs {
+                assert_eq!(pair_value(&cfg, &text, k).as_deref(), Some(v.as_str()), "{} {k}", tpl.name);
+            }
+        }
+        // an uncontrolled key is honestly not pair_value's to read
+        let cfg = PersonalConfig::default();
+        assert_eq!(pair_value(&cfg, "future-key=1\n", "future-key"), None);
+        assert_eq!(pair_value(&cfg, "", "pet-name"), None);
+    }
+
+    #[test]
+    fn manual_pins_survive_switching_the_whole_gallery() {
+        use winrust_common::ownership::{apply_changes, Owner};
+        // a manual material and island colour, pinned before any layer:
+        // macOS and Glass want acrylic, Terminal wants off, Senja and
+        // Gerimis set no material at all — none of them may move the pin
+        let mut desktop = current_seed();
+        desktop.insert("bar-effect-desktop".into(), "tinted".into());
+        desktop.insert("island-color".into(), "5".into());
+        let mut ledger = Ownership::new();
+        assert!(ledger.mark_user_owned("bar-effect-desktop", Some("tinted")));
+        assert!(ledger.mark_user_owned("island-color", Some("5")));
+        let all = builtin_templates();
+        for tpl in [&all[1], &all[6], &all[2], &all[8], &all[9], &all[0]] {
+            let desired = tpl_values(tpl);
+            let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
+            apply_changes(&mut desktop, &changes);
+            assert_eq!(desktop["bar-effect-desktop"], "tinted", "{}", tpl.name);
+            assert_eq!(desktop["island-color"], "5", "{}", tpl.name);
+            assert_eq!(ledger.owner("bar-effect-desktop"), Owner::User, "{}", tpl.name);
+        }
+        // layer off: the pins stay, theme-owned keys restore to the seed
+        let changes = ledger.remove_layer(THEME_LAYER, &desktop);
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["bar-effect-desktop"], "tinted");
+        assert_eq!(desktop["island-color"], "5");
+        assert_eq!(desktop["pet-enabled"], "0");
+        assert_eq!(desktop["scheduled-theme"], "0");
+    }
+
+    #[test]
+    fn template_cards_show_the_look_applying_leaves() {
+        let cards = template_cards();
+        // Senja/Gerimis cards are their cream, not the Dock midnight
+        assert_eq!(cards[8].pal, st::CARTOON_THEMES[0].pal);
+        assert_eq!(cards[9].pal, st::CARTOON_THEMES[1].pal);
+        assert!(cards[8].pet == Some(winrust_common::pet::Species::Cat));
+        assert!(cards[9].pet == Some(winrust_common::pet::Species::Dog));
+        // Terminal card is the amber token palette, square
+        assert_eq!(cards[2].pal, st::TERMINAL_TOKENS.pal);
+        assert!(cards[2].square);
+        assert!(!cards[8].square && !cards[9].square);
     }
 
     #[test]
@@ -5749,13 +5938,7 @@ mod tests {
     /// A snapshot-shaped seed: every controlled key at its plain value,
     /// without reading the real desktop (tests must not depend on it).
     fn current_seed() -> winrust_common::ownership::Values {
-        let cfg = PersonalConfig::default();
         let mut out: winrust_common::ownership::Values = tpl_pairs().into_iter().collect();
-        for extra in ["scheduled-theme", "accent-from-wallpaper"] {
-            if let Some(v) = pair_value(&cfg, "", extra) {
-                out.insert(extra.into(), v);
-            }
-        }
         for (k, v) in tpl_values(&tpl_base("seed".into())) {
             out.entry(k).or_insert(v);
         }

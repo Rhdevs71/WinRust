@@ -63,6 +63,7 @@ fn reload() -> bool {
         st.wallpaper_seen = None;
         st.corner = None;
         PANIC_ON.store(st.cfg.panic_button, Relaxed);
+        crate::perf::set_enabled(st.cfg.perf_log);
         MAC_KEYS.store(
             (st.cfg.macos_mission_control as u8) | (st.cfg.macos_launchpad as u8) << 1 | (st.cfg.macos_spotlight as u8) << 2,
             Relaxed,
@@ -313,6 +314,7 @@ pub(super) unsafe fn init(hwnd: HWND) {
 /// Every 5 s: reload the config if it changed, then put the switched-on choices on screen.
 /// Each feature writes only when its phase/profile/wallpaper actually changed.
 pub(super) unsafe fn tick(hwnd: HWND) {
+    crate::perf::tick(); // one atomic load while measurement logging is off
     // Settings presets write the island's option files and broadcast the style change,
     // which lands here: the island follows at once (and this 5 s tick is the safety net)
     if crate::reload_island_opts() {

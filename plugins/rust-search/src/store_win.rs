@@ -555,7 +555,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
         let script = e.file.ends_with(".rhai");
         // badge
         let (bt, bc, bb) = if *ok {
-            (t!("✓ Проверено", "✓ Checked", ja: "✓ 確認済み", pt: "✓ Verificado", zh: "✓ 已审核", es: "✓ Revisado", de: "✓ Geprüft", fr: "✓ Vérifié", tr: "✓ Kontrol edildi", tw: "✓ 已審核"), acc, mix(card_bg, acc, 0.2))
+            (t!("Проверено", "Checked", ja: "確認済み", pt: "Verificado", zh: "已审核", es: "Revisado", de: "Geprüft", fr: "Vérifié", tr: "Kontrol edildi", tw: "已審核"), acc, mix(card_bg, acc, 0.2))
         } else {
             (t!("Не проверено", "Not checked", ja: "未確認", pt: "Não verificado", zh: "未审核", es: "Sin revisar", de: "Nicht geprüft", fr: "Non vérifié", tr: "Kontrol edilmedi", tw: "未審核"), dim, mix(card_bg, txt, 0.08))
         };
@@ -629,7 +629,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
 
     // header
     text(dc, fonts[F_TITLE], txt, rect((SIDE, 50, SW - 340, 92)), t!("Магазин модов", "Mod store", ja: "MOD ストア", pt: "Loja de mods", zh: "模组商店", es: "Tienda de mods", de: "Mod-Store", fr: "Boutique de mods", tr: "Mod mağazası", tw: "模組商店"), DT_SINGLELINE | DT_VCENTER);
-    text(dc, fonts[F_BODY], dim, rect((SIDE, 92, SW - 340, 116)), t!("Фишки от сообщества WinRust. ✓ — проверено и подписано модератором", "Features made by the WinRust community. ✓ means checked and signed by a moderator", ja: "WinRust コミュニティ製の機能。✓ はモデレーターが確認・署名済み", pt: "Recursos feitos pela comunidade da WinRust. ✓ = verificado e assinado por um moderador", zh: "WinRust 社区制作的功能。✓ 表示已由审核员审核并签名", es: "Funciones creadas por la comunidad de WinRust. ✓ significa revisado y firmado por un moderador", de: "Funktionen aus der WinRust-Community. ✓ bedeutet: von einem Moderator geprüft und signiert", fr: "Fonctionnalités créées par la communauté WinRust. ✓ indique qu’elles ont été vérifiées et signées par un modérateur", tr: "WinRust topluluğunun yaptığı özellikler. ✓ işareti moderatörün kontrol edip imzaladığını gösterir", tw: "WinRust 社群製作的功能。✓ 代表已經過審核員審查並簽章"), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    text(dc, fonts[F_BODY], dim, rect((SIDE, 92, SW - 340, 116)), t!("Фишки от сообщества WinRust. Проверенные подписаны модератором", "Features made by the WinRust community. Checked ones are signed by a moderator", ja: "WinRust コミュニティ製の機能。確認済みのものはモデレーターが署名済み", pt: "Recursos feitos pela comunidade da WinRust. Os verificados são assinados por um moderador", zh: "WinRust 社区制作的功能。已审核的由审核员签名", es: "Funciones creadas por la comunidad de WinRust. Las revisadas están firmadas por un moderador", de: "Funktionen aus der WinRust-Community. Geprüfte sind von einem Moderator signiert", fr: "Fonctionnalités créées par la communauté WinRust. Les vérifiées sont signées par un modérateur", tr: "WinRust topluluğunun yaptığı özellikler. Kontrol edilenler moderatör tarafından imzalanır", tw: "WinRust 社群製作的功能。已審核的由審核員簽章"), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
     // search box: typing anywhere filters
     let sb = (SW - SIDE - 280, 62, SW - SIDE, 102);
@@ -639,7 +639,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
     text(dc, fonts[F_BODY], st_col, rect((sb.0 + 46, sb.1, sb.2 - 14, sb.3)), &st_text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
     // tabs with counts
-    let names = [t!("Все", "All", ja: "すべて", pt: "Todos", zh: "全部", es: "Todos", de: "Alle", fr: "Tout", tr: "Tümü", tw: "全部"), t!("✓ Проверенные", "✓ Checked", ja: "✓ 確認済み", pt: "✓ Verificados", zh: "✓ 已审核", es: "✓ Revisado", de: "✓ Geprüfte", fr: "✓ Vérifié", tr: "✓ Kontrol edildi", tw: "✓ 已審核"), t!("Установленные", "Installed", ja: "インストール済み", pt: "Instalados", zh: "已安装", es: "Instalado", de: "Installierte", fr: "Installé", tr: "Yüklü", tw: "已安裝")];
+    let names = [t!("Все", "All", ja: "すべて", pt: "Todos", zh: "全部", es: "Todos", de: "Alle", fr: "Tout", tr: "Tümü", tw: "全部"), t!("Проверенные", "Checked", ja: "確認済み", pt: "Verificados", zh: "已审核", es: "Revisado", de: "Geprüfte", fr: "Vérifié", tr: "Kontrol edildi", tw: "已審核"), t!("Установленные", "Installed", ja: "インストール済み", pt: "Instalados", zh: "已安装", es: "Instalado", de: "Installierte", fr: "Installé", tr: "Yüklü", tw: "已安裝")];
     for i in 0..3u8 {
         let l = SIDE + i as i32 * (TAB_W + 10);
         let r = (l, 130, l + TAB_W, 166);

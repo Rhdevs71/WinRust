@@ -66,6 +66,11 @@ pub(super) fn fly_size() -> (usize, i32, i32) {
 /// Screen position of the tray overflow for its current size.
 pub(super) unsafe fn fly_pos(fw: i32, fh: i32) -> (i32, i32) {
     let scr = GetSystemMetrics(SM_CXSCREEN);
+    if mac_dock() {
+        // the tray lives in the top menu bar in this style: the overflow
+        // drops from under it at the right end, not from the dock
+        return ((scr - fw - sc(8)).max(sc(8)), sc(36));
+    }
     let (bx, bw) = bar_x_w();
     let cx = bx + layout(if vert() { axis_len() } else { bw }).apps.0 + sc(12); // above the chevron
     if vert() {
@@ -176,7 +181,7 @@ pub(super) unsafe fn choose_shown() {
 /// How far the tray flyout still is from its place at opening progress `e` (0..1): it rises toward the bar's far side.
 pub(super) unsafe fn tf_slide(e: f32) -> i32 {
     let d = ((1.0 - e) * sc(14) as f32) as i32;
-    if at_top() { -d } else { d }
+    if at_top() || mac_dock() { -d } else { d } // mac_dock: the tray drops from the menu bar
 }
 
 /// Opening progress 0..1 of the tray flyout, eased, and of its icon `n` (each one starts 25 ms after the previous).

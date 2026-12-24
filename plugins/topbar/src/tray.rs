@@ -139,6 +139,16 @@ pub(crate) unsafe fn sync_host() {
             return;
         }
     }
+    if mac_dock() {
+        // the tray lives in the top menu bar in this style: TrayNotifyWnd
+        // answers with that strip's right end, so an app placing its tray
+        // menu by this rect opens it by the menu bar, not by the dock.
+        // (Child coordinates may leave the host; GetWindowRect still
+        // reports the screen rect the app asked for.)
+        let (sw, w, h) = (GetSystemMetrics(SM_CXSCREEN), sc(360), sc(28));
+        SetWindowPos(NOTIFY.get(), null_mut(), sw - w - r.left, -r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        return;
+    }
     let l = layout(if vert() { c.bottom } else { c.right });
     let n = notify_rect((l.apps.0, l.clock.1), c, vert());
     SetWindowPos(NOTIFY.get(), null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE);

@@ -344,7 +344,13 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
     }
     apply(kind, c.desk(kind));
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    send_behind(hwnd, c.desk(kind));
+    // a fresh unlocked card starts at the desktop's bottom (just above the
+    // shell desktop, below the apps), not wherever creation left it and
+    // never HWND_BOTTOM, which is behind Progman and invisible (run155)
+    let st = c.desk(kind);
+    if !st.locked && !st.click_through {
+        settle_above_desktop(hwnd);
+    }
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -356,16 +362,52 @@ unsafe fn apply(kind: DeskWidget, st: &DeskState) {
     let mons = crate::appmenu::monitors();
     let m = mons.get(st.monitor).or_else(|| mons.first()).copied().unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]);
     let (x, y) = rel_to_abs(m, (w, h), st.rx, st.ry);
+    // Parenting changes only on a real locked/unlocked transition, never
+    // on every sync: save_place after a drag re-enters here through
+    // save_cfg -> sync, and reparenting (or re-stacking to HWND_BOTTOM,
+    // behind Progman) there is what made a dropped card vanish (run155).
+    let want_parent = if st.locked || st.click_through { workerw() } else { null_mut() };
+    let reparented = GetParent(hwnd) != want_parent;
+    if reparented {
+        SetParent(hwnd, want_parent);
+    }
     // a card parented to the desktop takes coordinates in the desktop's own space
-    let (x, y) = match desktop_parent(hwnd) {
-        Some(parent) => {
-            let mut pr: RECT = zeroed();
-            GetWindowRect(parent, &mut pr);
-            (x - pr.left, y - pr.top)
-        }
-        None => (x, y),
+    let (x, y) = if want_parent.is_null() {
+        (x, y)
+    } else {
+        let mut pr: RECT = zeroed();
+        GetWindowRect(want_parent, &mut pr);
+        (x - pr.left, y - pr.top)
     };
-    SetWindowPos(hwnd, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    let mut cur: RECT = zeroed();
+    GetWindowRect(hwnd, &mut cur);
+    // The drop is the display: a card already within permille rounding
+    // (<=2 px) of its saved place is not moved at all, so the save after
+    // a drag cannot make it jump. A real move (settings, display change,
+    // snap grid, pulled fully inside a monitor) still lands on the saved
+    // place, with the z-order left exactly as it was.
+    let (sx, sy) = rel_to_abs(m, (w, h), st.rx, st.ry); // screen space, for the comparison below
+    let at_place = !reparented && (cur.left - sx).abs() <= 2 && (cur.top - sy).abs() <= 2;
+    if at_place && cur.right - cur.left == w && cur.bottom - cur.top == h {
+        // already shown where it is saved: touch neither place nor z-order
+    } else if at_place {
+        SetWindowPos(hwnd, null_mut(), 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+    } else {
+        SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    if reparented {
+        if want_parent.is_null() {
+            settle_above_desktop(hwnd); // unlocked: above the desktop, below the apps
+        } else {
+            // bottom child of the WorkerW layer: behind the icons, still
+            // above the wallpaper that layer paints
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        }
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        refresh_icons();
+    } else if want_parent.is_null() && behind_desktop(hwnd) {
+        settle_above_desktop(hwnd); // rescue a card an older build bottomed behind Progman
+    }
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let want = if st.click_through { ex | WS_EX_TRANSPARENT as isize } else { ex & !(WS_EX_TRANSPARENT as isize) };
     if want != ex {
@@ -392,7 +434,6 @@ unsafe fn apply(kind: DeskWidget, st: &DeskState) {
     if kind == DeskWidget::Photo || kind == DeskWidget::Polaroid {
         load_photos(hwnd, kind);
     }
-    send_behind(hwnd, st);
     // a card sync decided to show is shown: a window left hidden by an
     // earlier parenting/layout change does not stay switched on and unseen
     if IsWindowVisible(hwnd) == 0 {
@@ -497,35 +538,66 @@ unsafe fn workerw() -> HWND {
     null_mut()
 }
 
-unsafe fn desktop_parent(hwnd: HWND) -> Option<HWND> {
-    let p = GetParent(hwnd);
-    (!p.is_null()).then_some(p)
+/// The shell desktop window (Progman), or null with no Explorer desktop.
+/// An unlocked card's floor is just above this window: HWND_BOTTOM is
+/// below it, behind the wallpaper and icons, which is invisible — the
+/// run155 "dragged the widget and it vanished" bug.
+pub(crate) unsafe fn shell_desktop() -> HWND {
+    let shell = GetShellWindow();
+    if shell.is_null() { FindWindowW(wide("Progman").as_ptr(), null()) } else { shell }
 }
 
-/// Locked (or click-through) cards go behind the desktop icons; an unlocked
-/// card is a normal window at the very bottom so it can be dragged and
-/// typed in without covering other windows. Only a real transition touches
-/// parenting/z-order and refreshes the icons: re-asserting HWND_BOTTOM and
-/// re-asking for the WorkerW on every sync shuffled the desktop layer and
-/// the icons with it.
-unsafe fn send_behind(hwnd: HWND, st: &DeskState) {
-    let want = if st.locked || st.click_through { workerw() } else { null_mut() };
-    if GetParent(hwnd) == want {
-        return; // already in its layer: leave the desktop exactly as it is
+/// Is this top-level card stacked behind the shell desktop (unseen)?
+pub(crate) unsafe fn behind_desktop(hwnd: HWND) -> bool {
+    let shell = shell_desktop();
+    if shell.is_null() || shell == hwnd {
+        return false;
     }
-    let mut r: RECT = zeroed();
-    GetWindowRect(hwnd, &mut r);
-    SetParent(hwnd, want);
-    if want.is_null() {
-        SetWindowPos(hwnd, HWND_BOTTOM, r.left, r.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    } else {
-        let mut pr: RECT = zeroed();
-        GetWindowRect(want, &mut pr);
-        SetWindowPos(hwnd, HWND_BOTTOM, r.left - pr.left, r.top - pr.top, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    // GW_HWNDNEXT walks down the z-order: above the desktop, the walk
+    // reaches it; behind it, the walk ends without ever meeting it
+    let mut w = GetWindow(hwnd, GW_HWNDNEXT);
+    while !w.is_null() {
+        if w == shell {
+            return false;
+        }
+        w = GetWindow(w, GW_HWNDNEXT);
     }
-    refresh_icons();
+    true
+}
+
+/// Put an unlocked card just above the shell desktop and below the apps,
+/// without moving it. No-op when it already sits there, and with no
+/// Explorer desktop the z-order is left alone entirely.
+pub(crate) unsafe fn settle_above_desktop(hwnd: HWND) {
+    let shell = shell_desktop();
+    if shell.is_null() || shell == hwnd {
+        return;
+    }
+    // insert-after is the window that ends up in front of the card, so
+    // the window currently in front of the desktop is the anchor; the
+    // card already being that window means it is already settled
+    let front = GetWindow(shell, GW_HWNDPREV);
+    if front == hwnd {
+        return;
+    }
+    // a topmost anchor would pull the card into the topmost band; when
+    // the window in front of the desktop is topmost, no ordinary window
+    // sits above the desktop, so the top of the ordinary band is the
+    // same place without the promotion
+    let after = if front.is_null() || GetWindowLongPtrW(front, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 { HWND_TOP } else { front };
+    SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+}
+
+/// The monitor a dropped rect mostly lies on (largest overlap, not the
+/// centre point): a card dropped across a monitor seam is saved on the
+/// monitor showing most of it, so the saved place replays where it fell.
+pub(crate) fn drop_monitor(mons: &[[i32; 4]], r: RECT) -> usize {
+    let area = |m: &[i32; 4]| {
+        let w = (r.right.min(m[2]) - r.left.max(m[0])).max(0) as i64;
+        let h = (r.bottom.min(m[3]) - r.top.max(m[1])).max(0) as i64;
+        w * h
+    };
+    mons.iter().enumerate().max_by_key(|(_, m)| area(m)).map(|(i, _)| i).unwrap_or(0)
 }
 
 /// After a drag: the monitor the card ended on and its share of that monitor go back to the file.
@@ -533,8 +605,7 @@ unsafe fn save_place(kind: DeskWidget, hwnd: HWND) {
     let mut r: RECT = zeroed();
     GetWindowRect(hwnd, &mut r);
     let mons = crate::appmenu::monitors();
-    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-    let i = mons.iter().position(|m| cx >= m[0] && cx < m[2] && cy >= m[1] && cy < m[3]).unwrap_or(0);
+    let i = drop_monitor(&mons, r);
     let m = mons.get(i).copied().unwrap_or([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)]);
     let mut c = crate::widgets::cfg();
     // the shared snap choice (free-snap/free-grid, toggled in either card
@@ -838,12 +909,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             } else if st.locked {
                 HTCLIENT as LRESULT // locked: no drag
             } else if kind == DeskWidget::Pet {
-                // the scene and the buttons take clicks (petting, feeding);
-                // the rest of an unlocked card still drags it
+                // only the four care buttons take clicks on an unlocked
+                // card (feed/drink/play/bathe); everywhere else drags it.
+                // pet_hit used to cover the whole body, so the card could
+                // barely be moved at all. A locked card is HTCLIENT above,
+                // so petting the scene still works there.
                 let mut r: RECT = zeroed();
                 GetWindowRect(hwnd, &mut r);
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32 - r.left, (lp >> 16) as i16 as i32 - r.top);
-                if st.locked || pet_hit(hwnd, x, y) { HTCLIENT as LRESULT } else { HTCAPTION as LRESULT }
+                if pet_hit(hwnd, x, y) { HTCLIENT as LRESULT } else { HTCAPTION as LRESULT }
             } else if matches!(kind, DeskWidget::Note | DeskWidget::Music | DeskWidget::Vinyl) {
                 // the title strip drags; below it the EDIT (note) or the
                 // transport thirds (music/vinyl) keep their clicks. The
@@ -883,14 +957,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_EXITSIZEMOVE => {
+            // Save only: the card stays exactly where it was dropped, in
+            // the z-order the drag left it. Re-stacking to HWND_BOTTOM
+            // here put it behind Progman and it vanished (run155); the
+            // save's own sync likewise leaves an at-place card untouched
+            // (see apply), and no icon repaint is owed — an unlocked card
+            // was never in the icons' layer.
             save_place(kind, hwnd);
-            // a drag can raise the card over app windows; settle it back
-            // to the desktop bottom once, and repaint the icons it crossed
-            let st = *crate::widgets::cfg().desk(kind);
-            if !st.locked && !st.click_through {
-                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-            }
-            refresh_icons();
             0
         }
         WM_DISPLAYCHANGE => {
@@ -2251,17 +2324,22 @@ fn pet_buttons(body: RECT) -> [RECT; 4] {
     })
 }
 
-/// Is this client point on the scene or a button (a click), rather than
-/// the card's drag handle?
+/// Is this client point on one of the four care buttons (a click),
+/// rather than the card's drag handle? Exactly the rects paint draws —
+/// no wider, or the buttons' neighbours stop dragging the card, and no
+/// narrower, or a button press starts a drag instead of feeding.
 unsafe fn pet_hit(hwnd: HWND, x: i32, y: i32) -> bool {
-    let body = pet_body(hwnd);
-    x >= body.left && x < body.right && y >= body.top && y < body.bottom
+    pet_button_at(pet_body(hwnd), x, y).is_some()
+}
+
+/// Which care button a client point is on, if any: the one rule both
+/// the hit test (click vs drag) and the click itself use.
+fn pet_button_at(body: RECT, x: i32, y: i32) -> Option<usize> {
+    pet_buttons(body).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
 }
 
 unsafe fn pet_click(hwnd: HWND, x: i32, y: i32) {
-    let body = pet_body(hwnd);
-    let buttons = pet_buttons(body);
-    let at = buttons.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+    let at = pet_button_at(pet_body(hwnd), x, y);
     match at {
         Some(0) => pet_food_menu(hwnd, true),
         Some(1) => pet_food_menu(hwnd, false),
@@ -3242,4 +3320,37 @@ unsafe fn pet_heart(dc: HDC, x: i32, y: i32, r: i32, c: u32) {
     disc(dc, x - r / 2, y - r / 3, (r * 2 / 3).max(2), c);
     disc(dc, x + r / 2, y - r / 3, (r * 2 / 3).max(2), c);
     poly(dc, &[(x - r, y - r / 4), (x + r, y - r / 4), (x, y + r)], c);
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn pet_buttons_click_and_the_rest_drags() {
+        PAINT_PCT.with(|v| v.set(100));
+        let body = RECT { left: 14, right: 274, top: 42, bottom: 300 };
+        let buttons = pet_buttons(body);
+        // every button's centre is a click on that button (feed first)
+        for (i, r) in buttons.iter().enumerate() {
+            assert_eq!(pet_button_at(body, (r.left + r.right) / 2, (r.top + r.bottom) / 2), Some(i));
+        }
+        // the scene, the needs bars and the gaps between buttons drag
+        assert_eq!(pet_button_at(body, 144, 100), None);
+        assert_eq!(pet_button_at(body, 144, buttons[0].top - 1), None);
+        assert_eq!(pet_button_at(body, buttons[0].right, (buttons[0].top + buttons[0].bottom) / 2), None);
+        assert_eq!(pet_button_at(body, body.left - 1, buttons[0].top), None);
+    }
+
+    #[test]
+    fn drop_monitor_is_the_largest_overlap() {
+        let mons = [[0, 0, 1920, 1080], [1920, 0, 3840, 1080]];
+        // mostly on the right monitor, centre still on the left one
+        let r = RECT { left: 1700, right: 2100, top: 100, bottom: 400 };
+        assert_eq!(drop_monitor(&mons, r), 0); // 220 px left vs 180 px right
+        let r = RECT { left: 1800, right: 2200, top: 100, bottom: 400 };
+        assert_eq!(drop_monitor(&mons, r), 1); // 120 px left vs 280 px right
+        let r = RECT { left: -500, right: -100, top: 100, bottom: 400 };
+        assert_eq!(drop_monitor(&mons, r), 0); // off every monitor: first, never a panic
+    }
 }

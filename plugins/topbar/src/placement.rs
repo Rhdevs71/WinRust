@@ -47,7 +47,7 @@ pub(super) unsafe fn place(hwnd: HWND) {
     // No explorer (rs-shell / rust-explorer): nobody handles appbars, so set the work area ourselves. Without it maximized
     // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
-    let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
+    let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: if mac_dock() { sc(28) } else { 0 }, right: cx, bottom: ab.rc.top } }; // mac_dock: the always-on menu bar keeps its top strip too
     BAR_SCREEN.set((cx, cy));
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
@@ -65,7 +65,7 @@ pub(super) unsafe fn place(hwnd: HWND) {
     } else {
         // SWP_NOZORDER: the bar is topmost from its creation on. Raising it again here (this runs on every display change, which
         // a game switching into fullscreen causes) put it over the game and knocked that out of fullscreen, in a loop.
-        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h() + if wave_dock() { mac::grow_px() } else { 0 }, SWP_NOACTIVATE | SWP_NOZORDER);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h() + mag_grow_px(), SWP_NOACTIVATE | SWP_NOZORDER);
     }
     InvalidateRect(hwnd, null(), 0);
     second::sync();
@@ -76,7 +76,7 @@ pub(super) unsafe fn place(hwnd: HWND) {
 /// Re-applied on every wave resize: a region left at the resting size
 /// clips the grown pill and leaves a ghost edge where it used to end.
 pub(crate) unsafe fn pill_region(hwnd: HWND, w: i32, dwm: bool) {
-    pill_region_h(hwnd, w, bar_h() + if wave_dock() { mac::grow_px() } else { 0 }, dwm);
+    pill_region_h(hwnd, w, bar_h() + mag_grow_px(), dwm);
 }
 
 /// `pill_region` at an explicit height: a second monitor's pill is as

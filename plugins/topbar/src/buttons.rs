@@ -426,7 +426,7 @@ pub(super) unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButto
     let layout = layout(length);
     let count = primary_n() as i32;
     let lead = layout.lead - i32::from(i18n::style::start_left()); // the same slots as Layout::btn_pos
-    let limit = if mac_dock() && layout.stacks.1 > 0 { layout.stacks.0 - mac::divider_room() / 2 } else if mac_dock() { layout.apps.0 - mac::divider_room() } else { layout.apps.0 };
+    let limit = if mac_dock() && layout.stacks.1 > 0 { layout.stacks.0 - mac::divider_room() / 2 } else if mac_dock() && count > 1 { layout.btn_pos(count - 1) + layout.btn_width(count - 1) } else { layout.apps.0 };
     let slot = if layout.btn_x.is_empty() {
         drag_slot(axis, layout.x0, layout.bw, layout.gap, count, limit, lead)
     } else if count <= 1 || axis < layout.x0 || axis >= limit {
@@ -446,34 +446,33 @@ pub(super) fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_
 
 pub(super) fn layout(w: i32) -> Layout {
     if mac_dock() {
-        // the dock: apps from the left in even cells, the right group at the right end as in the other styles
+        // the dock is icons only, centred as one shelf: Start, the apps,
+        // the stacks and the opt-in extras. Search, tray, status and the
+        // clock are the top menu bar's, so the right-group spans are
+        // empty at the shelf's right edge and no hit lands on them.
         let pad = mac::pad();
-        let g = mac::group_gap(); // the pieces of the right group stand apart
-        let clock = (w - pad - clock_w(), w - pad);
-        let bell = if mac::bell_w() > 0 { mac::bell_w() + g } else { 0 }; // the bell stands between them and the clock
-        let power = (clock.0 - g - bell - sc(32) * power_keys().len() as i32, clock.0 - g - bell);
-        let sys = (power.0 - sys_w(), power.0);
-        let wid = (sys.0 - g - widgets::width(), sys.0 - g);
-        let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
+        let empty = (w, w);
         let start_w = mac::cell();
         let n = primary_n() as i32;
         let a0 = mac::apps_x0();
         let stacks_w = mac::stacks_w();
+        let extras = mac::extras_reserve();
         // room at rest: the grown window is wider by the magnification spread, and measuring the
         // cell from that width un-compresses it, which spreads further, which widens again
-        let room = (apps.0 - mac::divider_room() - stacks_w - a0 - mac::spread_px() - mac::extras_reserve()).max(0); // dock pills/pet sit left of the tray
+        let room = (w - pad - a0 - stacks_w - extras - if extras > 0 { mac::divider_room() } else { 0 } - mac::spread_px()).max(0);
         let bw = fit::dock_cell(n - 1, room, start_w, sc(16));
         let (btn_x, btn_w) = unsafe { mac::spread(a0, bw, n) };
         let apps_end = if n > 1 { btn_x[(n - 1) as usize] + btn_w[(n - 1) as usize] } else { a0 - mac::divider_room() };
         let stacks = if stacks_w > 0 { (apps_end + mac::divider_room(), stacks_w - mac::divider_room()) } else { (0, 0) };
-        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, stacks, edge: false };
+        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power: empty, apps: empty, sys: empty, wid: empty, clock: empty, btn_x, btn_w, stacks, edge: false };
     }
     let gap = sc(4);
     // the floating pill's wave is measured in resting coordinates; with the
     // wave off (or labels on, where cells do not wave) any old spread is
     // forgotten so the window takes its resting width back
     let wave = wave_dock() && !show_labels();
-    if !wave {
+    let inplace = !wave && inplace_bar();
+    if !wave && !inplace {
         mac::grow_reset();
     }
     let w = if wave { w - mac::spread_px() } else { w };
@@ -528,7 +527,24 @@ pub(super) fn layout(w: i32) -> Layout {
             btn_w.push(w_i);
             cur += w_i + gap;
         }
-        return Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge };
+        let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge };
+        if inplace {
+            // labelled cells: the icon slot (not the label) is the pitch,
+            // so the grown icon stays off the text beside it
+            let isz = icon_px().min(labeled_icon_cap()).min((bar_h() - sc(16)).max(sc(12)));
+            let compact = icon_px().min(layout.bw - sc(6)).min(bar_h() - sc(12));
+            let cells: Vec<(i32, i32, i32)> = (1..btns_len)
+                .map(|i| {
+                    if labeled.get(i as usize).copied().unwrap_or(false) {
+                        (layout.btn_pos(i) + sc(8) + isz / 2, isz + sc(16), isz)
+                    } else {
+                        (layout.btn_pos(i) + layout.btn_width(i) / 2, layout.btn_width(i), compact) // idle pin: painted compact
+                    }
+                })
+                .collect();
+            unsafe { mac::inplace_tick(&cells) };
+        }
+        return layout;
     }
     // A Win 11 taskbar button has one fixed width: the icon plus the same air on both sides. Deriving it from "whatever is
     // left" made the whole row breathe with the tray, the clock and the widgets, so one digit more in "CPU 100%" shrank
@@ -597,7 +613,13 @@ pub(super) fn layout(w: i32) -> Layout {
     } else {
         (Vec::new(), Vec::new())
     };
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge: x0 == left_min }
+    let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge: x0 == left_min };
+    if inplace {
+        let isz = icon_px().min(layout.bw - sc(6)).min(bar_h() - sc(12));
+        let cells: Vec<(i32, i32, i32)> = (1..btns_len).map(|i| (layout.btn_pos(i) + layout.btn_width(i) / 2, layout.btn_width(i), isz)).collect();
+        unsafe { mac::inplace_tick(&cells) };
+    }
+    layout
 }
 
 pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -608,26 +630,14 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
     if mac_dock() {
         let n = primary_n() as i32;
-        let (sx, sw, _) = mac::search();
-        let (tx, tw) = mac::taskview();
         if x < l.start_x + l.btn_width(0) {
-            return 0; // Start reaches to the bar's left end
-        }
-        if sw > 0 && x >= sx && x < sx + sw {
-            return SEARCH;
-        }
-        if tw > 0 && x >= tx && x < tx + tw {
-            return TASKVIEW;
-        }
-        let bx = mac::bell_x(&l);
-        if mac::bell_w() > 0 && x >= bx && x < bx + mac::bell_w() {
-            return BELL;
+            return 0; // Start reaches to the shelf's left end
         }
         let a0 = mac::apps_x0();
         if l.stacks.1 > 0 && x >= l.stacks.0 && x < l.stacks.0 + l.stacks.1 {
             return STACK - ((x - l.stacks.0) / mac::cell()).min(3);
         }
-        let apps_end = if n > 1 { (l.btn_pos(n - 1) + l.btn_width(n - 1)).min(l.apps.0 - mac::divider_room()) } else { a0 };
+        let apps_end = if n > 1 { l.btn_pos(n - 1) + l.btn_width(n - 1) } else { a0 };
         if n > 1 && x >= a0 && x < apps_end {
             // spread cells have their own widths: the button whose cell holds x
             for i in 1..n {

@@ -456,7 +456,7 @@ pub(super) fn pill_shape(cr: RECT) -> Option<(RECT, i32)> {
         return None;
     }
     let h = cr.bottom;
-    let oy = if mac_dock() { (h - mac::bar_height()).max(0) } else if wave_dock() { (h - bar_h()).max(0) } else { 0 };
+    let oy = if mac_dock() { (h - mac::bar_height()).max(0) } else if wave_dock() || inplace_bar() { (h - bar_h()).max(0) } else { 0 };
     let radius = if mac_dock() { mac::radius(mac::bar_height()) } else { (h - oy) / 2 };
     Some((RECT { left: 0, top: oy, right: cr.right, bottom: h }, radius))
 }
@@ -769,10 +769,11 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
                 surfaces.retain(|&k, _| unsafe { IsWindow(k as HWND) } != 0);
             }
             let surface = surfaces.entry(hwnd as isize).or_insert_with(crate::tepi_glass::BackdropSurface::new);
-            // an effect-glass dock goes plain while it grows; the macOS
-            // dock's magnification is its resting hover state, so its
-            // glass stays live and the accent follows the resize
-            if !tokens.enabled && crate::mac::grow_px() > 0 && hwnd as isize == BAR.load(Relaxed) {
+            // an effect-glass floating pill goes plain while it grows
+            // (its shape morphs); the macOS dock's magnification is its
+            // resting hover state and a full Windows strip only gets
+            // taller, so their glass stays live through the resize
+            if !tokens.enabled && crate::mac::grow_px() > 0 && hwnd as isize == BAR.load(Relaxed) && (dock() || floating_bar()) && !inplace_bar() {
                 surface.note_moving(now_ms());
             } else {
                 surface.settle();
@@ -870,12 +871,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             // the dock paint is a sub-span of this bar frame, logged as its own surface
             let _dock = crate::perf::span(winrust_common::perf::Surface::Dock);
             let _c = liquid::Span::new("  bar-content");
-            let tray_x = mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
-            // the extras sit in the zone layout reserved left of the tray,
-            // never over the clock at the shelf's right end
+            let content_r = mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+            // the extras sit in the zone layout reserved at the shelf's
+            // right end, after the apps/stacks divider
             let pw = crate::pet_roam::dock_pet_width();
             let dw = crate::dock_widgets::dock_widgets_width(true);
-            let zone_r = tray_x - sc(5);
+            let zone_r = content_r - sc(5);
             if dw == 0 {
                 crate::dock_widgets::clear_rects(hwnd);
             } else {
@@ -906,7 +907,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     // the floating pill's wave grows the window upward: the resting bar sits
     // at the bottom of the taller window and magnified icons rise into it
     let wave = wave_dock() && !mac_dock() && !show_labels();
-    if wave {
+    let inplace = !wave && inplace_bar();
+    if wave || inplace {
         mac::grow_step();
         if cr.right != bar_x_w().1 || cr.bottom != bar_h() + mac::grow_px() {
             SetTimer(hwnd, 41, 1, None); // the pill takes its new size after the frame
@@ -981,12 +983,27 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             if labeled {
-                let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32 * (1.0 - 0.10 * tp)) as i32;
-                let ix = x + sc(8);
-                task_icon(dc, ic, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, isz, att, &b.wins);
+                let rest = icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12)));
+                // in-place magnification on the labelled bar: the icon
+                // grows bottom-anchored from its slot centre, the label
+                // slides right by the growth so it is never covered
+                let grown = if inplace {
+                    let cap = crate::personal_ui::magnification().map_or(1.0, |(m, _)| m);
+                    (rest as f32 * crate::mac::mag_scale_at(x + sc(8) + rest / 2, cap, (rest + sc(16)) as f32, rest as f32)).min((bot - sc(6)).max(1) as f32)
+                } else {
+                    rest as f32
+                };
+                let isz = (grown * (1.0 - 0.10 * tp)) as i32;
+                let ix = x + sc(8) + rest / 2 - isz / 2;
+                let label_x = x + sc(8) + rest + sc(6) + ((isz - rest).max(0) / 2);
+                if inplace && isz > rest {
+                    task_icon(dc, ic, ix, bot - sc(6) - isz, isz, att, &b.wins);
+                } else {
+                    task_icon(dc, ic, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, isz, att, &b.wins);
+                }
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
-                text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
+                text(dc, &b.title, RECT { left: label_x, top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
                 let pw = (sc(8) + (sc(16) as f32 * ta) as i32).min((bw - sc(4)).max(sc(4))); // never wider than its cell
                 let py = bot - sc(4);
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
@@ -997,7 +1014,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 // anchored on the resting baseline so neighbours rise and
                 // fall around the pointer like a wave
                 let rest = icon_px().min(l.bw - sc(6)).min(bar_h() - sc(12));
-                let isz = if wave && crate::personal_ui::magnification_inplace() {
+                let isz = if (wave || inplace) && crate::personal_ui::magnification_inplace() {
                     // enlarge in place: cell stays, icon grows from centre
                     let cap = crate::personal_ui::magnification().map_or(1.0, |(m, _)| m);
                     ((rest as f32 * crate::mac::mag_scale_at(x + bw / 2, cap, l.bw as f32, rest as f32)).min((bot - sc(6)).max(1) as f32) * (1.0 - 0.10 * tp)) as i32 // capped at the baseline: iy never leaves the window
@@ -1006,7 +1023,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 } else {
                     (rest as f32 * (1.0 - 0.10 * tp)) as i32
                 };
-                let iy = if wave { bot - sc(6) - isz } else { mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32 };
+                let iy = if wave || inplace { bot - sc(6) - isz } else { mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32 };
                 task_icon(dc, ic, x + (bw - isz) / 2, iy, isz, att, &b.wins);
                 if !b.wins.is_empty() {
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);

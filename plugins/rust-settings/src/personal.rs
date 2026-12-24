@@ -5349,7 +5349,7 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), 14);
         // Senja Oren + Gerimis Cokelat carry their mascot and its colours
-        assert_eq!(all[10].pet, Some(winrust_common::pet::Species::Cat));
+        assert_eq!(all[9].pet, Some(winrust_common::pet::Species::Cat));
         assert_eq!(all[10].pet, Some(winrust_common::pet::Species::Dog));
         assert_eq!(all[9].colors, st::PET_GLASS_THEMES[0].colors());
         assert!(all[..9].iter().all(|t| t.pet.is_none()));
@@ -5585,9 +5585,9 @@ mod tests {
     fn template_cards_show_the_look_applying_leaves() {
         let cards = template_cards();
         // Senja/Gerimis cards are their cream, not the Dock midnight
-        assert_eq!(cards[10].pal, st::CARTOON_THEMES[0].pal);
+        assert_eq!(cards[9].pal, st::CARTOON_THEMES[0].pal);
         assert_eq!(cards[10].pal, st::CARTOON_THEMES[1].pal);
-        assert!(cards[10].pet == Some(winrust_common::pet::Species::Cat));
+        assert!(cards[9].pet == Some(winrust_common::pet::Species::Cat));
         assert!(cards[10].pet == Some(winrust_common::pet::Species::Dog));
         // Aurora Malam card is its real token palette, rounded
         assert_eq!(cards[2].pal, st::AURORA_MALAM_TOKENS.pal);

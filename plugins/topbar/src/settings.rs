@@ -165,7 +165,12 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
     if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
         return;
     }
-    layer(hwnd, i18n::style::bar_opacity() < 100 || crate::personal_ui::any_bar_effect());
+    // a floating pill is per-pixel in every material (paint::pill_shape):
+    // leaving it in SetLayeredWindowAttributes mode here made the first
+    // UpdateLayeredWindow present fail, so the bar stayed invisible after
+    // update/restart until a theme change repainted it (run177)
+    let pill = !vert() && !style().square() && (dock() || floating_bar());
+    layer(hwnd, pill || i18n::style::bar_opacity() < 100 || crate::personal_ui::any_bar_effect());
 }
 
 fn pct(v: impl std::fmt::Display) -> String {

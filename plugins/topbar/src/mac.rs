@@ -1428,13 +1428,19 @@ pub(crate) unsafe fn tooltip(i: i32) -> String {
     winrust_common::dock_groups::tooltip_text(&name, windows, pinned)
 }
 
-/// The time and the date on one line.
+/// The menu-bar clock as macOS writes it: weekday, day, month, then the
+/// time ("Fri 25 Dec  19:29"), never time-first with a bullet.
+fn menu_clock(date: &str, time: &str) -> String {
+    format!("{date}  {time}")
+}
+
+/// The date and the time on one line.
 pub(crate) unsafe fn clock_line() -> String {
     let mut t: SYSTEMTIME = zeroed();
     GetLocalTime(&mut t);
     let mut b = [0u16; 40];
-    let n = GetDateFormatW(0x0400, 0, &t, wide("ddd d").as_ptr(), b.as_mut_ptr(), 40).max(1) as usize - 1;
-    format!("{}  \u{2022}  {}", clock_texts().0, String::from_utf16_lossy(&b[..n]))
+    let n = GetDateFormatW(0x0400, 0, &t, wide("ddd d MMM").as_ptr(), b.as_mut_ptr(), 40).max(1) as usize - 1;
+    menu_clock(&String::from_utf16_lossy(&b[..n]), &clock_texts().0)
 }
 
 /// Paints the shelf over its glass. Returns the content's right edge,
@@ -1516,7 +1522,8 @@ pub(crate) unsafe fn paint(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> 
             let room = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - sc(1) as f32).max(app_rest);
             let s = (full.min(room) * (0.7 + 0.3 * appear(key)) * (bw_i as f32 / l.bw.max(1) as f32).clamp(0.0, 1.0)).round(); // reflow: icon grows with its cell
             let tile_top = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(3) as f32).max(0.0) as i32;
-            wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, if act { 0.13 } else { 0.0 } + lit(k, hot == k), tile_rad);
+            // no hover/active tile in a mac dock: the wave and the dot say it; only the press washes
+            wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, tp * 0.07, tile_rad);
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
             let ic = match b.pin {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
@@ -1728,11 +1735,16 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod dock_tests {
-    use super::{apps_x0, cell, divider_room, dock_cells, dock_hit, inplace_params, inplace_want, pad, reflow_factor, reveal_wanted, row_cells, search, stack_cell, taskview, wave_row, WaveCell};
+    use super::{apps_x0, cell, divider_room, dock_cells, dock_hit, inplace_params, inplace_want, menu_clock, pad, reflow_factor, reveal_wanted, row_cells, search, stack_cell, taskview, wave_row, WaveCell};
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
         dock_cells(100, 56, 0, 100, 6, 56, 12, 38.0, 18.0, px, strength, 1.6, 90.0)
+    }
+
+    #[test]
+    fn menu_clock_is_date_first() {
+        assert_eq!(menu_clock("Fri 25 Dec", "19:29"), "Fri 25 Dec  19:29");
     }
 
     #[test]

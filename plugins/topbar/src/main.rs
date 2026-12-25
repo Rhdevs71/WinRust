@@ -1518,6 +1518,7 @@ fn main() {
         // window events for the shell (minimize target, HSHELL_FLASH): also next to explorer, whose taskbar we hide
         RegisterShellHookWindow(hwnd);
         hide_taskbar();
+        BAR.store(hwnd as isize, Relaxed); // before place()/first paint: paint keys the pill region + per-pixel layer on it (run177 invisible bar)
         lang::init(hwnd);
         refresh_lang();
         place(hwnd);
@@ -1527,13 +1528,13 @@ fn main() {
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         SetTimer(hwnd, LANG_TIMER, 80, None); // Shift can change IME mode without changing the layout or focus
-        BAR.store(hwnd as isize, Relaxed);
         touchpad::listen(hwnd); // three-finger swipe down: Explorer's own does nothing while its taskbar is hidden
         i18n::shortcuts::allow_broadcast(hwnd as _); // the bar may run elevated, rust-shortcuts does not
         i18n::style::allow_broadcast(hwnd as _); // Settings does not run elevated either: its look broadcast must reach the bar
         shared::let_users_write();
         hist::init(hwnd);
         personal_ui::init(hwnd); // opt-in personalisation; no personal.txt = nothing written
+        relook(true); // first place() ran on default personal config: re-place with the real look before sliding in (run177)
         island::update(); // the Dynamic Island, when it is switched on
         desk::sync(); // desktop widget cards that are switched on
         widgetfree_ui::sync(); // free-form widgets that are switched on

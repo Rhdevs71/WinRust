@@ -366,8 +366,13 @@ pub(crate) unsafe fn sync() {
 pub(crate) unsafe fn restack() {
     WIN.with_borrow(|slot| {
         if let Some(w) = slot.as_ref() {
-            if !w.pet.is_null() && IsWindowVisible(w.pet) != 0 {
-                SetWindowPos(w.pet, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // home first, pet last: birth order put the house over the
+            // pet at its own door (pet tertutup rumah); the weather
+            // sheet is never raised here (full-screen, over the island)
+            for h in [w.home, w.pet] {
+                if !h.is_null() && IsWindowVisible(h) != 0 {
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
         }
     });
@@ -438,7 +443,10 @@ unsafe fn frame(force: bool) {
         let work = floor;
         let bounds = bounds_of(work);
         let home_r = home_rect(work);
-        let home = if c.home { Some(((home_r.left + home_r.right) / 2) as f32) } else { None };
+        // target the doorway centre (design x 64 of 176), not the house
+        // centre: the pet slept 24 units right of its own door, half
+        // behind the wall/window side
+        let home = if c.home { Some((home_r.left + sc(64)) as f32) } else { None };
         w.roam.set_context(c.species, st.needs);
         if c.roam {
             w.roam.step(now, dt, bounds, tired, home);
@@ -697,8 +705,10 @@ impl Ink {
             line: mix(fur, rgb(40, 24, 16), 0.45),
             ink: if r as u32 + g as u32 + b as u32 > 420 { rgb(43, 36, 32) } else { rgb(245, 240, 235) },
             pink: rgb(244, 150, 165),
-            acc: pal().accent,
-            bg: pal().bg,
+            // house palette is fixed (Riko default): theme accent/bg
+            // repainted the house a new colour on every theme switch
+            acc: rgb(196, 106, 72),
+            bg: rgb(250, 240, 224),
             dim: pal().dim,
             iris: if c.species == Species::Cat { rgb(214, 154, 44) } else { rgb(40, 28, 22) },
             nose: if c.species == Species::Cat { rgb(232, 110, 130) } else { rgb(52, 40, 36) },
@@ -708,11 +718,11 @@ impl Ink {
             white: rgb(255, 255, 255),
             glass: rgb(190, 220, 240),
             dirt: mix(fur, rgb(96, 78, 58), 0.55),
-            acc_dark: mix(pal().accent, rgb(0, 0, 0), 0.3),
-            acc_light: mix(pal().accent, rgb(255, 255, 255), 0.4),
-            door: mix(pal().bg, rgb(0, 0, 0), 0.55),
-            snow: mix(rgb(255, 255, 255), pal().accent, 0.12),
-            rain: mix(rgb(150, 190, 235), pal().accent, 0.2),
+            acc_dark: mix(rgb(196, 106, 72), rgb(0, 0, 0), 0.3),
+            acc_light: mix(rgb(196, 106, 72), rgb(255, 255, 255), 0.4),
+            door: rgb(74, 52, 40),
+            snow: rgb(250, 252, 255),
+            rain: rgb(150, 190, 235),
         }
     }
     fn mask() -> Ink {
@@ -969,10 +979,15 @@ unsafe fn shape_o(dc: HDC, pts: &[Pt], c: u32, line: u32, ow: f32) {
 /// cycle's stride and foot lift in design units; standing is 0/0.
 unsafe fn leg(dc: HDC, fr: &Frame, ink: Ink, hip: Pt, swing: f32, lift: f32, thick: f32, col: u32) {
     let paw = (hip.0 + swing, lift);
-    let knee = (hip.0 + swing * 0.45 + 3.0, hip.1 - 17.0 + lift * 0.4);
+    // front knee bends forward, hind hock bends back: one +3 for both
+    // read as knees on backwards legs in every walking frame
+    let bend = if hip.0 >= 0.0 { 3.0 } else { -4.5 };
+    let knee = (hip.0 + swing * 0.45 + bend, hip.1 - 17.0 + lift * 0.4);
     tube(dc, &[fr.p(hip.0, hip.1), fr.p(knee.0, knee.1)], col, fr.w(thick));
-    tube(dc, &[fr.p(knee.0, knee.1), fr.p(paw.0, paw.1 + 3.0)], col, fr.w(thick - 2.5));
-    ell_o(dc, fr.x(paw.0 + 3.0), fr.y(paw.1 + 2.0), 7.5 * fr.k, 4.0 * fr.k, ink.light, ink.line, fr.w(1.2));
+    tube(dc, &[fr.p(knee.0, knee.1), fr.p(paw.0, paw.1 + 4.0)], col, fr.w(thick - 2.5));
+    // paw sole exactly on the ground line (centre lift+4, radius 4):
+    // centre lift+2 sank every standing paw 2 units under the floor
+    ell_o(dc, fr.x(paw.0 + 3.0), fr.y(paw.1 + 4.0), 7.5 * fr.k, 4.0 * fr.k, ink.light, ink.line, fr.w(1.2));
 }
 
 /// The head in profile at design (hx, hy): ears, skull, muzzle or snout,
@@ -1256,10 +1271,18 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 ell(dc, fr.x(-22.0), fr.y(46.0), 13.0 * k, 11.0 * k, ink.dark);
             }
             rell(dc, fr.x(-2.0), fr.y(7.0), 17.0 * k, 7.0 * k, fr.f * 8.0, ink.light, ink.line, fr.w(1.6));
-            tube(dc, &[fr.p(24.0, 46.0), fr.p(24.0, 10.0)], ink.fur, fr.w(13.0));
-            tube(dc, &[fr.p(17.5, 40.0), fr.p(17.5, 12.0)], ink.line, fr.w(1.8));
-            tube(dc, &[fr.p(30.5, 40.0), fr.p(30.5, 12.0)], ink.line, fr.w(1.8));
-            ell_o(dc, fr.x(26.0), fr.y(6.0), 10.5 * k, 6.0 * k, ink.light, ink.line, fr.w(1.6));
+            // Groom/Beg raise the front paws themselves; drawing the
+            // sitting front leg under them gave Beg three front legs
+            if !matches!(mode, RoamMode::Groom | RoamMode::Beg) {
+                tube(dc, &[fr.p(24.0, 46.0), fr.p(24.0, 10.0)], ink.fur, fr.w(13.0));
+                tube(dc, &[fr.p(17.5, 40.0), fr.p(17.5, 12.0)], ink.line, fr.w(1.8));
+                tube(dc, &[fr.p(30.5, 40.0), fr.p(30.5, 12.0)], ink.line, fr.w(1.8));
+                ell_o(dc, fr.x(26.0), fr.y(6.0), 10.5 * k, 6.0 * k, ink.light, ink.line, fr.w(1.6));
+            } else if mode == RoamMode::Groom {
+                // the far front leg stays planted while the near paw licks
+                tube(dc, &[fr.p(17.0, 42.0), fr.p(17.0, 10.0)], ink.dark, fr.w(11.0));
+                ell_o(dc, fr.x(19.0), fr.y(6.0), 9.5 * k, 5.5 * k, ink.light, ink.line, fr.w(1.2));
+            }
             let groom_bob = if mode == RoamMode::Groom { (tsec * 5.2).sin() * 3.0 * a } else { 0.0 };
             let (hx, hy) = match mode {
                 RoamMode::Groom => (26.0 - 4.0 * a, 92.0 - 7.0 * a + groom_bob),
@@ -1365,7 +1388,9 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 ell(dc, fr.x(-8.0), fr.y(44.0), 6.0 * k, 5.0 * k, dirt);
                 ell(dc, fr.x(24.0), fr.y(60.0), 5.0 * k, 4.0 * k, dirt);
             }
-            leg(dc, &fr, ink, (32.0, 36.0), s2, l2, 12.0, ink.fur); // near front
+            if mode != RoamMode::Play {
+                leg(dc, &fr, ink, (32.0, 36.0), s2, l2, 12.0, ink.fur); // near front (Play reaches with it below)
+            }
             leg(dc, &fr, ink, (-36.0, 36.0), s1, l1, 13.0, ink.fur); // near hind
             // neck into the head; eating lowers it to the bowl
             let (hx, hy) = match mode {
@@ -1522,6 +1547,8 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
     if hwnd.is_null() || w <= 0 || h <= 0 {
         return;
     }
+    // CPU attribution per component (perf-log): pet vs weather vs home
+    let _perf = crate::perf::span(if which == 2 { winrust_common::perf::Surface::Weather } else { winrust_common::perf::Surface::Pet });
     let (mode, facing, turn, gait, amount, progress, petted, eating) = WIN.with_borrow(|slot| match slot.as_ref() {
         Some(win) => (
             win.roam.mode,
@@ -1587,9 +1614,31 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
             gfx_begin(s.dc);
             draw(s.dc, Ink::of(c));
             gfx_end();
-            for p in px.iter_mut() {
-                if *p & 0x00FF_FFFF != 0 {
-                    *p |= 0xFF00_0000;
+            // alpha only inside the particles' bounding box: scanning
+            // the whole 1920x1080 sheet per frame was ~2M pixels of
+            // pure CPU for a few hundred flakes (poin 10 attribution)
+            let dirty = WIN.with_borrow(|slot| {
+                slot.as_ref().and_then(|win| win.field.as_ref()).map(|f| {
+                    let scale = display_scale();
+                    let (mut l, mut t, mut r, mut b) = (w, h, 0i32, 0i32);
+                    for p in &f.parts {
+                        let rad = (p.size * scale).ceil() as i32 + 3;
+                        let len = if f.kind == ParticleKind::Rain { rad } else { 0 };
+                        l = l.min(p.x as i32 - rad);
+                        t = t.min(p.y as i32 - rad);
+                        r = r.max(p.x as i32 + rad);
+                        b = b.max(p.y as i32 + rad + len);
+                    }
+                    (l.clamp(0, w), t.clamp(0, h), r.clamp(0, w), b.clamp(0, h))
+                })
+            });
+            if let Some((l, t, r, b)) = dirty {
+                for yy in t..b {
+                    for p in &mut px[(yy * w + l) as usize..(yy * w + r) as usize] {
+                        if *p & 0x00FF_FFFF != 0 {
+                            *p |= 0xFF00_0000;
+                        }
+                    }
                 }
             }
         } else {
@@ -1627,7 +1676,10 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
 /// Width the bar should reserve for the dock pet, 0 while it is off.
 pub(crate) fn dock_pet_width() -> i32 {
     let c = cfg();
-    if c.enabled && c.dock {
+    // one pet (Riko default, ACC): while the roaming/home pet is up the
+    // dock slot stays empty — two copies of the same animal, one in the
+    // bar and one walking over it, read as a bug in every screenshot
+    if c.enabled && c.dock && !c.roam_window() {
         sc(64) // poin 11d4: the slot reserves the whole silhouette, never over the indicators
     } else {
         0
@@ -1638,7 +1690,7 @@ pub(crate) fn dock_pet_width() -> i32 {
 /// Returns true when the click was the pet's.
 pub(crate) fn dock_click() -> bool {
     let c = cfg();
-    if !c.enabled || !c.dock {
+    if !c.enabled || !c.dock || c.roam_window() {
         return false;
     }
     let now = crate::quick::wall_ms();
@@ -1677,7 +1729,7 @@ pub(crate) fn dock_click_at(x: i32, y: i32) -> bool {
 pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
     DOCK_RECT.set((r.left, r.top, r.right, r.bottom));
     let c = cfg();
-    if !c.enabled || !c.dock {
+    if !c.enabled || !c.dock || c.roam_window() {
         return;
     }
     let st = state();

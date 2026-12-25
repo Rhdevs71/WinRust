@@ -23,15 +23,21 @@ pub enum Surface {
     Island,
     /// The macOS dock paint, a sub-span of the bar frame that contains it.
     Dock,
+    /// Roaming/home pet paint (both passes + alpha conversion).
+    Pet,
+    /// Full-screen desktop weather sheet paint.
+    Weather,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 3] = [Surface::Bar, Surface::Island, Surface::Dock];
+    pub const ALL: [Surface; 5] = [Surface::Bar, Surface::Island, Surface::Dock, Surface::Pet, Surface::Weather];
     pub fn key(self) -> &'static str {
         match self {
             Surface::Bar => "bar",
             Surface::Island => "island",
             Surface::Dock => "dock",
+            Surface::Pet => "pet",
+            Surface::Weather => "weather",
         }
     }
 }
@@ -67,16 +73,20 @@ pub struct Summary {
     pub bar: FrameStats,
     pub island: FrameStats,
     pub dock: FrameStats,
+    pub pet: FrameStats,
+    pub weather: FrameStats,
     pub cpu_pct_x10: Option<u32>,
 }
 
 impl Summary {
-    pub const EMPTY: Summary = Summary { bar: FrameStats::EMPTY, island: FrameStats::EMPTY, dock: FrameStats::EMPTY, cpu_pct_x10: None };
+    pub const EMPTY: Summary = Summary { bar: FrameStats::EMPTY, island: FrameStats::EMPTY, dock: FrameStats::EMPTY, pet: FrameStats::EMPTY, weather: FrameStats::EMPTY, cpu_pct_x10: None };
     pub fn stats(&mut self, surface: Surface) -> &mut FrameStats {
         match surface {
             Surface::Bar => &mut self.bar,
             Surface::Island => &mut self.island,
             Surface::Dock => &mut self.dock,
+            Surface::Pet => &mut self.pet,
+            Surface::Weather => &mut self.weather,
         }
     }
     pub fn get(&self, surface: Surface) -> FrameStats {
@@ -84,10 +94,12 @@ impl Summary {
             Surface::Bar => self.bar,
             Surface::Island => self.island,
             Surface::Dock => self.dock,
+            Surface::Pet => self.pet,
+            Surface::Weather => self.weather,
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.bar.is_empty() && self.island.is_empty() && self.dock.is_empty() && self.cpu_pct_x10.is_none()
+        self.bar.is_empty() && self.island.is_empty() && self.dock.is_empty() && self.pet.is_empty() && self.weather.is_empty() && self.cpu_pct_x10.is_none()
     }
     /// `key=value` lines, the summary file Settings reads.
     pub fn to_text(&self, ts_unix: u64) -> String {
@@ -122,7 +134,7 @@ impl Summary {
     /// so `avg_us()` round-trips.
     pub fn from_text(text: &str) -> Summary {
         let mut out = Summary::default();
-        let (mut frames, mut avg, mut worst) = ([0u64; 3], [0u64; 3], [0u64; 3]);
+        let (mut frames, mut avg, mut worst) = ([0u64; 5], [0u64; 5], [0u64; 5]);
         for line in text.lines() {
             let Some((k, v)) = line.trim().split_once('=') else { continue };
             let Ok(n) = v.trim().parse::<u64>() else { continue };
@@ -258,12 +270,16 @@ mod tests {
         sum.stats(Surface::Bar).record(1500);
         sum.stats(Surface::Bar).record(2500);
         sum.stats(Surface::Island).record(800);
+        sum.stats(Surface::Pet).record(4200);
+        sum.stats(Surface::Weather).record(9000);
         sum.cpu_pct_x10 = Some(83);
         let back = Summary::from_text(&sum.to_text(123));
         assert_eq!(back.bar.avg_us(), 2000);
         assert_eq!(back.bar.worst_us, 2500);
         assert_eq!(back.island.frames, 1);
         assert_eq!(back.dock.frames, 0);
+        assert_eq!(back.pet.avg_us(), 4200);
+        assert_eq!(back.weather.worst_us, 9000);
         assert_eq!(back.cpu_pct_x10, Some(83));
         let line = sum.to_log_line(123);
         assert!(line.starts_with("ts=123 bar_frames=2 bar_avg_us=2000"), "{line}");

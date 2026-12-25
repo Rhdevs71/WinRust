@@ -473,6 +473,7 @@ const META_TTL: u64 = 4000;
 
 // ---------- Restart and Shut down on the bar (#173): one pill between the system group and the clock ----------
 
+#[derive(Clone)]
 struct Layout {
     gear_x: i32,  // Style/Bar settings gear: far left normally, or right of Start when start_left is on
     start_x: i32, // Start (Windows) button: far left corner when start_left is on, or in the main group
@@ -489,6 +490,8 @@ struct Layout {
     btn_x: Vec<i32>,
     btn_w: Vec<i32>,
     stacks: (i32, i32), // dock folder stacks: left edge and width (0 = none)
+    stack_x: Vec<i32>, // each stack cell as painted (wave cells, like btn_x)
+    stack_w: Vec<i32>,
     edge: bool, // the row starts at the bar's start end: the first button sits next to the screen edge
 }
 
@@ -604,7 +607,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             GetWindowRect(bar, &mut r);
             GetClientRect(bar, &mut c);
             if fly::is_open(fly::Kind::Start) {
-                if let Some(x) = layout(c.right).lead_pos(SEARCH) {
+                if let Some(x) = bar_layout(bar).lead_pos(SEARCH) {
                     fly::move_over_pill(r.left + x);
                 }
             }
@@ -701,7 +704,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             if let Some((folder, _)) = mac::stacks().into_iter().nth(i) {
                 if left {
                     let l = bar_layout(BAR.load(Relaxed) as HWND);
-                    macui::toggle_stack(i, folder, bar_x_w().0 + l.stacks.0 + i as i32 * mac::cell() + mac::cell() / 2);
+                    macui::toggle_stack(i, folder, bar_x_w().0 + l.stack_x.get(i).copied().unwrap_or(l.stacks.0) + l.stack_w.get(i).copied().unwrap_or(mac::stack_cell()) / 2);
                 } else if !mid {
                     open(&wide(&folder.to_string_lossy())); // right click: the folder itself
                 }
@@ -828,7 +831,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         TRASH => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
         BELL => (l.bell.0 + l.bell.1) / 2,
-        h if (STACK - 3..=STACK).contains(&h) => l.stacks.0 + (STACK - h) * mac::stack_cell() + mac::stack_cell() / 2,
+        h if (STACK - 3..=STACK).contains(&h) => { let i = (STACK - h) as usize; l.stack_x.get(i).copied().unwrap_or(l.stacks.0 + (STACK - h) * mac::stack_cell()) + l.stack_w.get(i).copied().unwrap_or(mac::stack_cell()) / 2 }
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
@@ -844,10 +847,13 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     }
 }
 
+/// The layout of the frame the user last saw (snapshot from paint):
+/// tooltip, menu and click anchors must land on the painted cells,
+/// never on a magnification state advanced between frames.
 unsafe fn bar_layout(hwnd: HWND) -> Layout {
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
-    layout(if vert() { r.bottom } else { r.right })
+    layout_snapshot(hwnd, if vert() { r.bottom } else { r.right })
 }
 
 /// Registers the bar as an appbar with explorer (again after explorer restarts: its list starts empty).

@@ -263,9 +263,18 @@ pub(crate) unsafe fn drifted(primary: Option<([i32; 4], [i32; 4])>) -> bool {
 }
 
 /// Creates, moves or removes the bars to match the monitors and settings. Called whenever the main bar is placed.
+/// One bar per monitor, in a stable order: a duplicated monitor rect
+/// (mirrored/cloned enumeration) made two bars on one screen — the
+/// double taskbar — and an enumeration order flip rebuilt every bar.
+fn one_per_monitor(mut want: Vec<[i32; 4]>) -> Vec<[i32; 4]> {
+    want.sort_unstable();
+    want.dedup();
+    want
+}
+
 pub(crate) unsafe fn sync() {
     APPLIED.set(Some(hidden()));
-    let want: Vec<[i32; 4]> = if enabled() { with_bar().into_iter().map(|(m, _)| m).collect() } else { Vec::new() };
+    let want: Vec<[i32; 4]> = if enabled() { one_per_monitor(with_bar().into_iter().map(|(m, _)| m).collect()) } else { Vec::new() };
     if bars().iter().map(|b| b.1).ne(want.iter().copied()) {
         release_except(&want); // monitors keeping a bar keep their reserved strip through the rebuild
         let hi = GetModuleHandleW(null());
@@ -297,7 +306,11 @@ pub(crate) unsafe fn sync() {
         set_work_area(rect(wanted_work(m)));
         InvalidateRect(w, null(), 0);
     }
+    // one bar per monitor: Explorer's secondary taskbar must not come
+    // back beside ours when a bar here is recreated
+    hide_taskbar_if_shown();
     update(BAR.load(Relaxed) as HWND);
+    crate::pet_roam::restack(); // bars (re)placed: the pet goes back above them
 }
 
 /// The work area a bar's monitor should have.
@@ -339,6 +352,7 @@ pub(crate) unsafe fn update(main: HWND) {
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                crate::pet_roam::restack(); // revealed over the pet: pet back on top
             } else {
                 ShowWindow(w, SW_HIDE);
             }
@@ -406,7 +420,9 @@ fn limits() -> (i32, i32, i32) {
 /// percent (or AC), the same cells the primary bar reserves — this
 /// bar carried none of them, so the indicators vanished on monitor 2.
 fn status_w() -> i32 {
-    sc(SYS_WIFI + SYS_VOL + SYS_BAT + SYS_END)
+    // the primary bar's whole right group, language included: ENG was
+    // missing here while AC/wifi/volume showed (poin 6)
+    sc(lang_slot() + SYS_WIFI + SYS_VOL + SYS_BAT + SYS_END)
 }
 
 /// The right group's width: the clock, the status group, the chevron
@@ -532,10 +548,13 @@ unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
     // the dock pills painted left of the tray are reserved here, or the
     // row runs under them and their click rects steal button clicks
     let dw = crate::dock_widgets::dock_widgets_width(false);
-    let side = side_w(kept) + if dw > 0 { dw + sc(12) } else { 0 };
+    // a labelled retro Start plate is wider here too, reserved in the
+    // row like the primary bar, or the word clipped on monitor 2
+    let extra = crate::retro::start_extra();
+    let side = side_w(kept) + extra + if dw > 0 { dw + sc(12) } else { 0 };
     if !crate::uncombine() {
         let (x0, bw) = row(width, list.len() as i32, gap, sc(16), sc(BTN_W + crate::spacing_delta()), side, i18n::style::align_left());
-        return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
+        return (0..list.len()).map(|slot| if slot == 0 && list.first() == Some(&0) { (x0, bw + extra) } else { (x0 + slot as i32 * (bw + gap) + extra, bw) }).collect();
     }
     let own = crate::opt(crate::Opt::OwnMonitor) != 0;
     let labeled: Vec<bool> = BTNS.with_borrow(|btns| {
@@ -553,8 +572,9 @@ unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
     let mut cur = if i18n::style::align_left() { gap } else { ((width - row_w) / 2).min(right_limit).max(gap) };
     labeled
         .into_iter()
-        .map(|on| {
-            let w_i = if on { lw } else { bw };
+        .enumerate()
+        .map(|(slot, on)| {
+            let w_i = if on { lw } else { bw } + if slot == 0 && list.first() == Some(&0) { extra } else { 0 };
             let out = (cur, w_i);
             cur += w_i + gap;
             out
@@ -572,7 +592,8 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
     let sx = r.right - clock_w() - status_w();
     if x >= sx {
         let d = x - sx;
-        return if d < sc(SYS_WIFI) { WIFI_I } else if d < sc(SYS_WIFI + SYS_VOL) { VOL_I } else { BAT_I };
+        let lw = sc(lang_slot());
+        return if d < lw { LANG } else if d < lw + sc(SYS_WIFI) { WIFI_I } else if d < lw + sc(SYS_WIFI + SYS_VOL) { VOL_I } else { BAT_I };
     }
     let n_icons = icons(w).len();
     if x >= tray_x(r.right, n_icons, 0) {
@@ -601,7 +622,12 @@ unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     let (alpha, tint_pct) = bar_material(hwnd);
     let dc = CreateCompatibleDC(wdc);
-    let (bmp, bits) = back_buffer(wdc, cr.right, cr.bottom, alpha < 255);
+    // a floating pill is per-pixel in every material, opaque cartoon
+    // included: alpha-only here BitBlt the square fill behind the pill
+    // as a second strip on this monitor (double taskbar, poin 6)
+    let pill = dock() && !style().square();
+    layer(hwnd, alpha < 255 || pill);
+    let (bmp, bits) = back_buffer(wdc, cr.right, cr.bottom, alpha < 255 || pill);
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
@@ -611,12 +637,22 @@ unsafe fn paint(hwnd: HWND) {
     // painted translucent layer; cartoon is solid cream with its outline
     let cartoon = i18n::style::cartoon_tokens();
     let base = bar_glass_fill().unwrap_or_else(|| if tint_pct > 0 { mix(pal().bg, pal().accent, tint_pct as f32 / 100.0) } else { pal().bg });
-    fill(dc, cr, base, 0);
+    // the same ground as the primary bar: a retro template's gradient
+    // and bevel, a cartoon theme's paw backdrop, the style backdrop.
+    // This bar painted flat pal().bg, so monitor 2 wore a different
+    // look from monitor 1 — two taskbars, two themes (poin 6).
+    if crate::retro::paint_ground(dc, cr) {
+        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    } else {
+        fill(dc, cr, base, 0);
+        if cartoon.is_some() || bar_glass_fill().is_none() {
+            winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+        }
+    }
     // a floating pill here too: no straight rim line across its rounded
     // corners (that line plus the square fill was this bar's ghost
     // rectangle); the one rim is stroked round after the content and
     // present cuts the translucent background to the pill
-    let pill = dock() && !style().square();
     if !pill {
         let edge = if at_top() { cr.bottom - 1 } else { 0 };
         let rim = cartoon.map_or_else(|| if bar_glass_fill().is_some() { i18n::style::glass_tokens().rim } else { pal().line }, |t| t.outline);
@@ -650,6 +686,9 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
             }
             if i == 0 {
+                if crate::retro::paint_start(dc, r, mid, if hot == 0 { 1.0 } else { 0.0 }, 0.0, f_bold) {
+                    continue;
+                }
                 if let Some(t) = cartoon {
                     paw_mark(dc, (r.left + r.right) / 2, mid, sc(26), t.paw, t.outline);
                     continue;
@@ -717,9 +756,18 @@ unsafe fn paint(hwnd: HWND) {
     } else {
         crate::dock_widgets::clear_rects(hwnd);
     }
-    // the status group, left of the clock: wifi, volume, battery
+    // the status group, left of the clock: language, wifi, volume,
+    // battery — drawn after the paw backdrop, so ENG/AC stay readable
+    // over the pattern (poin 6)
     {
         let sx = cr.right - clock_w() - status_w();
+        if lang_slot() > 0 {
+            if hot == LANG {
+                fill(dc, RECT { left: sx, top, right: sx + sc(lang_slot()), bottom: bot }, pal().hover, sc(8));
+            }
+            paint_language(dc, RECT { left: sx, top, right: sx + sc(lang_slot()), bottom: bot }, pal().text);
+        }
+        let sx = sx + sc(lang_slot());
         net_icon_fit(dc, sx + sc(SYS_WIFI) / 2, mid, icon_sc(17));
         let (vol, muted) = VOL.get();
         draw_vec_icon(dc, speaker_icon(vol, muted), sx + sc(SYS_WIFI + SYS_VOL / 2), mid, icon_sc(19), if muted { BAD } else { pal().text });
@@ -736,6 +784,7 @@ unsafe fn paint(hwnd: HWND) {
         text(dc, &bat_label(pct, ac), RECT { left: bx + bw + sc(8), top, right: bx + bw + sc(8 + SYS_BAT_PCT), bottom: bot }, pal().text, DT_LEFT);
     }
     let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
+    crate::retro::paint_clock_plate(dc, cb);
     if hot == CLOCK {
         fill(dc, cb, pal().hover, sc(8));
     }
@@ -757,7 +806,7 @@ unsafe fn paint(hwnd: HWND) {
             specular(dc, surf, cr.bottom - 2, tokens.specular_alpha);
             stroke_round(dc, surf, tokens.rim, cr.bottom - 2, 1.0, tokens.rim_alpha);
         }
-        set_pill_mask((alpha < 255).then_some((cr, cr.bottom / 2)));
+        set_pill_mask(Some((cr, cr.bottom / 2)));
     }
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     SelectObject(dc, of);
@@ -776,6 +825,7 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32, wp: WPARAM) {
     match i {
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
+        LANG if msg == WM_LBUTTONDOWN => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I | VOL_I | BAT_I if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Quick),
         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
@@ -960,6 +1010,14 @@ mod tests {
         assert!(!second_show(false, true, false, false, false)); // auto-hidden everywhere
         assert!(!second_show(true, false, true, true, true)); // fullscreen on this monitor wins
         assert!(second_show(false, false, false, false, false)); // not hiding at all
+    }
+
+    #[test]
+    fn one_bar_per_monitor_however_enumerated() {
+        let (a, b) = ([1920, 0, 3840, 1080], [-1280, 0, 0, 1024]);
+        assert_eq!(one_per_monitor(vec![a, b, a]), vec![b, a]);
+        assert_eq!(one_per_monitor(vec![b, a]), one_per_monitor(vec![a, b]));
+        assert!(one_per_monitor(Vec::new()).is_empty());
     }
 
     #[test]

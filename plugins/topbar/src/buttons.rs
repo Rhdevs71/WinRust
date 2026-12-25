@@ -424,7 +424,7 @@ pub(super) unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButto
     let mut rect: RECT = zeroed();
     GetClientRect(hwnd, &mut rect);
     let (axis, length) = if vert() { (y, rect.bottom) } else { (x, rect.right) };
-    let layout = layout(length);
+    let layout = layout_snapshot(hwnd, length);
     let count = primary_n() as i32;
     let lead = layout.lead - i32::from(i18n::style::start_left()); // the same slots as Layout::btn_pos
     let limit = if mac_dock() && layout.stacks.1 > 0 { layout.stacks.0 - mac::divider_room() / 2 } else if mac_dock() && count > 1 { layout.btn_pos(count - 1) + layout.btn_width(count - 1) } else { layout.apps.0 };
@@ -445,7 +445,85 @@ pub(super) fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_
     Some(((axis - x0 + gap / 2) / (bw + gap) - lead).clamp(1, count - 1))
 }
 
+// The last painted frame's layout, keyed by window, axis length and
+// the button/stack identities it was painted with. Hit, drag and
+// tooltip read this, so magnification (which only advances in
+// paint) can never move a target between the frame the user saw
+// and their click. A changed identity set falls back to a fresh
+// non-advancing layout: a stale index must never click a neighbour.
+thread_local! {
+    static FRAME: RefCell<Option<(isize, i32, bool, u64, Layout)>> = const { RefCell::new(None) };
+}
+
+/// Identity of the buttons/stacks a frame was painted with, hashed
+/// without allocating (hit runs per mouse-move).
+fn frame_fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    BTNS.with_borrow(|b| {
+        for btn in b.iter().take(primary_n()) {
+            btn.pin.hash(&mut h);
+            btn.wins.len().hash(&mut h);
+            btn.wins.first().map(|w| *w as isize).hash(&mut h);
+            btn.mon.hash(&mut h);
+        }
+    });
+    for (_, label) in mac::stacks() {
+        label.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Layout for a paint frame: the one place magnification advances.
+/// Stores the frame as the snapshot hit/drag/tooltip will read.
+pub(super) fn layout_paint(hwnd: HWND, w: i32) -> Layout {
+    let l = layout_at(w, true);
+    FRAME.with_borrow_mut(|f| *f = Some((hwnd as isize, w, vert(), frame_fingerprint(), l.clone())));
+    l
+}
+
+/// Layout for hit/drag/tooltip: the painted snapshot when it still
+/// describes this window and these buttons, else a fresh layout
+/// that does not advance magnification.
+pub(super) fn layout_snapshot(hwnd: HWND, w: i32) -> Layout {
+    let fp = frame_fingerprint();
+    if let Some(l) = FRAME.with_borrow(|f| {
+        f.as_ref()
+            .filter(|(h, axis, v, k, _)| *h == hwnd as isize && *axis == w && *v == vert() && *k == fp)
+            .map(|(_, _, _, _, l)| l.clone())
+    }) {
+        return l;
+    }
+    layout_at(w, false)
+}
+
+/// Layout for measuring (target width, tray bounds): current
+/// magnification state, never advancing it.
 pub(super) fn layout(w: i32) -> Layout {
+    layout_at(w, false)
+}
+
+/// The dock cell under `x` in a painted frame: Start, then the app
+/// cells, then the stack cells, each at its painted x/width. Pure,
+/// so hit-vs-paint is testable at every magnification strength.
+pub(super) fn dock_hit(x: i32, start_end: i32, btn_x: &[i32], btn_w: &[i32], stack_x: &[i32], stack_w: &[i32]) -> i32 {
+    if x < start_end {
+        return 0; // Start reaches to the shelf's left end
+    }
+    for (i, (&cx, &cw)) in stack_x.iter().zip(stack_w).enumerate() {
+        if cw > 0 && x >= cx && x < cx + cw {
+            return STACK - i as i32;
+        }
+    }
+    for i in 1..btn_x.len().min(btn_w.len()) {
+        if btn_w[i] > 0 && x >= btn_x[i] && x < btn_x[i] + btn_w[i] {
+            return i as i32;
+        }
+    }
+    NONE // a divider's air, or past the last cell
+}
+
+fn layout_at(w: i32, advance: bool) -> Layout {
     if mac_dock() {
         // the dock is icons only, centred as one shelf: Start, the apps,
         // the stacks and the opt-in extras. Search, tray, status and the
@@ -462,10 +540,13 @@ pub(super) fn layout(w: i32) -> Layout {
         // cell from that width un-compresses it, which spreads further, which widens again
         let room = (w - pad - a0 - stacks_w - extras - if extras > 0 { mac::divider_room() } else { 0 } - mac::spread_px()).max(0);
         let bw = fit::dock_cell(n - 1, room, start_w, sc(16));
-        let (btn_x, btn_w) = unsafe { mac::spread(a0, bw, n) };
-        let apps_end = if n > 1 { btn_x[(n - 1) as usize] + btn_w[(n - 1) as usize] } else { a0 - mac::divider_room() };
-        let stacks = if stacks_w > 0 { (apps_end + mac::divider_room(), stacks_w - mac::divider_room()) } else { (0, 0) };
-        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power: empty, apps: empty, sys: empty, wid: empty, bell: empty, clock: empty, btn_x, btn_w, stacks, edge: false };
+        let n_stacks = if stacks_w > 0 { mac::stacks().len() as i32 } else { 0 };
+        let sp = unsafe { mac::spread(a0, bw, n, n_stacks, advance) };
+        let stacks = match (sp.stack_x.first(), sp.stack_x.last().zip(sp.stack_w.last())) {
+            (Some(&x0), Some((&x1, &w1))) => (x0, x1 + w1 - x0),
+            _ => (0, 0),
+        };
+        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power: empty, apps: empty, sys: empty, wid: empty, bell: empty, clock: empty, btn_x: sp.btn_x, btn_w: sp.btn_w, stacks, stack_x: sp.stack_x, stack_w: sp.stack_w, edge: false };
     }
     let gap = sc(4);
     // the floating pill's wave is measured in resting coordinates; with the
@@ -473,7 +554,7 @@ pub(super) fn layout(w: i32) -> Layout {
     // forgotten so the window takes its resting width back
     let wave = wave_dock() && !show_labels();
     let inplace = !wave && inplace_bar();
-    if !wave && !inplace {
+    if advance && !wave && !inplace {
         mac::grow_reset();
     }
     let w = if wave { w - mac::spread_px() } else { w };
@@ -533,7 +614,7 @@ pub(super) fn layout(w: i32) -> Layout {
             btn_w.push(w_i);
             cur += w_i + gap;
         }
-        let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, bell, clock, btn_x, btn_w, stacks: (0, 0), edge };
+        let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, bell, clock, btn_x, btn_w, stacks: (0, 0), stack_x: Vec::new(), stack_w: Vec::new(), edge };
         if inplace {
             // labelled cells: the icon slot (not the label) is the pitch,
             // so the grown icon stays off the text beside it
@@ -548,7 +629,7 @@ pub(super) fn layout(w: i32) -> Layout {
                     }
                 })
                 .collect();
-            unsafe { mac::inplace_tick(&cells) };
+            if advance { unsafe { mac::inplace_tick(&cells) }; }
         }
         return layout;
     }
@@ -581,7 +662,8 @@ pub(super) fn layout(w: i32) -> Layout {
     if wave {
         // a widened (retro) Start shifts the apps in the wave too, as at rest
         let a0 = x0 + (lead + i32::from(!sl)) * (bw + gap) + if sl { 0 } else { extra };
-        let (btn_x, btn_w) = unsafe { mac::spread_floating(a0, bw, gap, btns_len, start_x, bw + extra, icon_px()) };
+        let sp = unsafe { mac::spread_floating(a0, bw, gap, btns_len, start_x, bw + extra, icon_px(), advance) };
+        let (btn_x, btn_w) = (sp.btn_x, sp.btn_w);
         let off = (mac::spread_px() / 2).max(0);
         let shift = |(a, b): (i32, i32)| (a + off, b + off);
         return Layout {
@@ -600,6 +682,8 @@ pub(super) fn layout(w: i32) -> Layout {
             btn_x,
             btn_w,
             stacks: (0, 0),
+            stack_x: Vec::new(),
+            stack_w: Vec::new(),
             edge: x0 == left_min,
         };
     }
@@ -620,11 +704,11 @@ pub(super) fn layout(w: i32) -> Layout {
     } else {
         (Vec::new(), Vec::new())
     };
-    let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, bell, clock, btn_x, btn_w, stacks: (0, 0), edge: x0 == left_min };
+    let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, bell, clock, btn_x, btn_w, stacks: (0, 0), stack_x: Vec::new(), stack_w: Vec::new(), edge: x0 == left_min };
     if inplace {
         let isz = icon_px().min(layout.bw - sc(6)).min(bar_h() - sc(12));
         let cells: Vec<(i32, i32, i32)> = (1..btns_len).map(|i| (layout.btn_pos(i) + layout.btn_width(i) / 2, layout.btn_width(i), isz)).collect();
-        unsafe { mac::inplace_tick(&cells) };
+        if advance { unsafe { mac::inplace_tick(&cells) }; }
     }
     layout
 }
@@ -633,30 +717,12 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
     // a side bar runs the same layout along its height
-    let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
+    let (x, l) = if vert() { (y, layout_snapshot(hwnd, r.bottom)) } else { (x, layout_snapshot(hwnd, r.right)) };
     let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
     if mac_dock() {
-        let n = primary_n() as i32;
-        if x < l.start_x + l.btn_width(0) {
-            return 0; // Start reaches to the shelf's left end
-        }
-        let a0 = mac::apps_x0();
-        if l.stacks.1 > 0 && x >= l.stacks.0 && x < l.stacks.0 + l.stacks.1 {
-            return STACK - ((x - l.stacks.0) / mac::stack_cell()).min(3);
-        }
-        let apps_end = if n > 1 { l.btn_pos(n - 1) + l.btn_width(n - 1) } else { a0 };
-        if n > 1 && x >= a0 && x < apps_end {
-            // spread cells have their own widths: the button whose cell holds x
-            for i in 1..n {
-                if x < l.btn_pos(i) + l.btn_width(i) {
-                    return i;
-                }
-            }
-            return n - 1;
-        }
-        if x < l.apps.0 {
-            return NONE; // a divider's air
-        }
+        // the painted snapshot's cells decide, stacks included: what
+        // the user sees under the pointer is what a click opens
+        return dock_hit(x, l.start_x + l.btn_width(0), &l.btn_x, &l.btn_w, &l.stack_x, &l.stack_w);
     } else if sl {
         if x < l.start_x + l.btn_width(0) {
             return 0; // Start reaches all the way to the screen corner

@@ -231,8 +231,10 @@ pub(super) fn in_the_way(class: &str, zoomed: bool, win: [i32; 4], bar: [i32; 4]
 /// Smart auto-hide: the foreground window on the bar's monitor is maximized or reaches under the bar (#458).
 pub(crate) unsafe fn front_covers(bar_wnd: HWND, bar: [i32; 4]) -> bool {
     let fg = GetForegroundWindow();
+    // the bar's own monitor, not always the primary: a second bar's
+    // smart auto-hide judged the primary's foreground window
     if fg.is_null() || fg == bar_wnd || IsIconic(fg) != 0 || IsWindowVisible(fg) == 0
-        || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST) {
+        || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(bar_wnd, MONITOR_DEFAULTTONEAREST) {
         return false;
     }
     let mut cls = [0u16; 64];

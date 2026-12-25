@@ -327,7 +327,15 @@ pub(crate) unsafe fn update(main: HWND) {
             i18n::style::AutoHide::Smart => front_covers(w, b),
             i18n::style::AutoHide::Off => false,
         };
-        let show = !covered.contains(&m) && (!hides || over || fly::any_open());
+        // one reveal for every monitor: the pointer at this edge
+        // wakes the primary bar too, and a primary bar that is up
+        // (revealed at its edge) brings this one with it — Game's
+        // auto-hide revealed only the primary live (run169)
+        if over && hides {
+            DESK_T.set(now_ms());
+        }
+        let primary_up = i18n::style::autohide_mode() == i18n::style::AutoHide::Always && !DESK_HIDE.load(Relaxed) && !FULLSCREEN.load(Relaxed);
+        let show = second_show(covered.contains(&m), hides, over, fly::any_open(), primary_up);
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -336,6 +344,13 @@ pub(crate) unsafe fn update(main: HWND) {
             }
         }
     }
+}
+
+/// Whether a second monitor's bar shows: never over its fullscreen
+/// app; otherwise up while it does not hide, the pointer asks at its
+/// edge, a flyout is open, or the primary bar is revealed.
+fn second_show(covered: bool, hides: bool, over: bool, fly_open: bool, primary_up: bool) -> bool {
+    !covered && (!hides || over || fly_open || primary_up)
 }
 
 pub(crate) unsafe fn invalidate() {
@@ -387,9 +402,17 @@ fn limits() -> (i32, i32, i32) {
     (sc(16), sc(44 + [-6, 0, 8][s] + crate::spacing_delta()), sc(160 + [-12, 0, 20][s]))
 }
 
-/// The right group's width: the clock, the chevron and the `kept` tray icons this monitor shows (what `tray_x` draws).
+/// The status group's width here: wifi + volume + battery with its
+/// percent (or AC), the same cells the primary bar reserves — this
+/// bar carried none of them, so the indicators vanished on monitor 2.
+fn status_w() -> i32 {
+    sc(SYS_WIFI + SYS_VOL + SYS_BAT + SYS_END)
+}
+
+/// The right group's width: the clock, the status group, the chevron
+/// and the `kept` tray icons this monitor shows (what `tray_x` draws).
 fn side_w(kept: usize) -> i32 {
-    clock_w() + (kept as i32 + 1) * sc(TRAY_W)
+    clock_w() + status_w() + (kept as i32 + 1) * sc(TRAY_W)
 }
 
 /// A button is about 1.5x the icon wide with a hair of air between buttons: tighter than Windows' 8 px padding so the row
@@ -399,8 +422,10 @@ const BTN_GAP: i32 = 2; // gap between buttons, logical px
 
 fn clock_w() -> i32 {
     // measured from the two lines actually painted (time over date),
-    // never a fixed width a long locale date gets ellipsised in
-    clock_w_lines().max(sc(96))
+    // never a fixed width a long locale date gets ellipsised in; a
+    // pill reserves the corner inset its text is kept inside, or the
+    // date spilled over the rounded end and ghosted (run169)
+    clock_w_lines().max(sc(96)) + if dock() && !style().square() { sc(16) } else { 0 }
 }
 
 const CHEV: i32 = -20; // chooses the tray icons of this monitor
@@ -445,7 +470,7 @@ fn icons(hwnd: HWND) -> Vec<usize> {
 
 /// Left edge of tray cell `k` (the chevron is the leftmost, k = 0) on a bar `width` wide with `n` icons.
 fn tray_x(width: i32, n: usize, k: usize) -> i32 {
-    width - clock_w() - (n as i32 + 1 - k as i32) * sc(TRAY_W)
+    width - clock_w() - status_w() - (n as i32 + 1 - k as i32) * sc(TRAY_W)
 }
 
 fn tray_icon_bounds(client: RECT, count: usize, slot: usize) -> RECT {
@@ -543,6 +568,11 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
     GetClientRect(w, &mut r);
     if x >= r.right - clock_w() {
         return CLOCK;
+    }
+    let sx = r.right - clock_w() - status_w();
+    if x >= sx {
+        let d = x - sx;
+        return if d < sc(SYS_WIFI) { WIFI_I } else if d < sc(SYS_WIFI + SYS_VOL) { VOL_I } else { BAT_I };
     }
     let n_icons = icons(w).len();
     if x >= tray_x(r.right, n_icons, 0) {
@@ -687,15 +717,36 @@ unsafe fn paint(hwnd: HWND) {
     } else {
         crate::dock_widgets::clear_rects(hwnd);
     }
+    // the status group, left of the clock: wifi, volume, battery
+    {
+        let sx = cr.right - clock_w() - status_w();
+        net_icon_fit(dc, sx + sc(SYS_WIFI) / 2, mid, icon_sc(17));
+        let (vol, muted) = VOL.get();
+        draw_vec_icon(dc, speaker_icon(vol, muted), sx + sc(SYS_WIFI + SYS_VOL / 2), mid, icon_sc(19), if muted { BAD } else { pal().text });
+        let (pct, ac) = BAT.get();
+        let bx = sx + sc(SYS_WIFI + SYS_VOL);
+        let col = if pct < 0 { pal().dim } else if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
+        let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
+        let by = mid - bh / 2;
+        fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
+        fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, base, sc(3));
+        battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct.max(0), ac, col);
+        fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
+        SelectObject(dc, f_txt);
+        text(dc, &bat_label(pct, ac), RECT { left: bx + bw + sc(8), top, right: bx + bw + sc(8 + SYS_BAT_PCT), bottom: bot }, pal().text, DT_LEFT);
+    }
     let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
     if hot == CLOCK {
         fill(dc, cb, pal().hover, sc(8));
     }
+    // both lines inside the pill's rounded end, never over its corner
+    let inset = if pill { sc(16) } else { 0 };
+    let tb = RECT { left: cb.left + sc(4), right: cb.right - inset, ..cb };
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
+    text(dc, &tm, RECT { top: tb.top + sc(1), bottom: mid + sc(1), ..tb }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(dc, &dt, RECT { top: mid - sc(1), bottom: tb.bottom - sc(1), ..tb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
     if pill {
         let surf = RECT { left: 1, top: 1, right: cr.right - 1, bottom: cr.bottom - 1 };
@@ -725,6 +776,7 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32, wp: WPARAM) {
     match i {
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
+        WIFI_I | VOL_I | BAT_I if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Quick),
         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
         1.. => {
@@ -899,6 +951,15 @@ mod tests {
         // not the dock: the full strip on its edge
         assert_eq!(bar_on(m, 48, false, false, 8, 720), [1920, 1032, 3840, 1080]);
         assert_eq!(bar_on(m, 48, true, false, 8, 720), [1920, 0, 3840, 48]);
+    }
+
+    #[test]
+    fn reveal_is_shared_across_monitors() {
+        assert!(second_show(false, true, false, false, true)); // primary revealed: this bar too (Game)
+        assert!(second_show(false, true, true, false, false)); // pointer at this edge
+        assert!(!second_show(false, true, false, false, false)); // auto-hidden everywhere
+        assert!(!second_show(true, false, true, true, true)); // fullscreen on this monitor wins
+        assert!(second_show(false, false, false, false, false)); // not hiding at all
     }
 
     #[test]

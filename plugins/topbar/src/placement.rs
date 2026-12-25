@@ -99,13 +99,15 @@ pub(crate) fn pill_corner() -> i32 {
 }
 
 /// The floating pill's window region at width `w`. A glass pill carries
-/// it even where DWM rounding works: the acrylic accent covers the
-/// whole window, so only the region stops it ghosting as a rectangle
-/// around the pill (the painted alpha mask cannot). A plain pill keeps
-/// DWM rounding and no region, except on Windows 10 (`dwm` false),
-/// where the region is the only rounding there is. Re-applied on every
-/// wave resize: a region left at the resting size clips the grown pill
-/// and leaves a ghost edge where it used to end.
+/// it even where DWM rounding works: it is the pill's hit/paint shape,
+/// the same shape `bar_material` clips the DWM blur-behind to (the
+/// accent itself has no region and ghosted square around the pill —
+/// the window region alone did not clip it on the layered bar, so the
+/// backdrop owner no longer uses the accent on a pill at all). A plain
+/// pill keeps DWM rounding and no region, except on Windows 10 (`dwm`
+/// false), where the region is the only rounding there is. Re-applied
+/// on every wave resize: a region left at the resting size clips the
+/// grown pill and leaves a ghost edge where it used to end.
 pub(crate) unsafe fn pill_region(hwnd: HWND, w: i32, dwm: bool) {
     let pill_h = bar_h();
     let radius = if mac_dock() { mac::radius(pill_h) } else { pill_h / 2 };

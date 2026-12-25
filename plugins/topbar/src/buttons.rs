@@ -641,7 +641,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         }
         let a0 = mac::apps_x0();
         if l.stacks.1 > 0 && x >= l.stacks.0 && x < l.stacks.0 + l.stacks.1 {
-            return STACK - ((x - l.stacks.0) / mac::cell()).min(3);
+            return STACK - ((x - l.stacks.0) / mac::stack_cell()).min(3);
         }
         let apps_end = if n > 1 { l.btn_pos(n - 1) + l.btn_width(n - 1) } else { a0 };
         if n > 1 && x >= a0 && x < apps_end {

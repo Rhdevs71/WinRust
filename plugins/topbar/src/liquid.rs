@@ -881,6 +881,18 @@ unsafe fn show_tilted(hwnd: HWND) {
 /// rounding each drew a second outline (and its shadow) around the shape — the ghost halo.
 /// Those three are switched off here, not left to whichever caller remembered to.
 pub(crate) unsafe fn adopt(hwnd: HWND) {
+    adopt_inner(hwnd, true);
+}
+
+/// `adopt` for the bar window itself: layered and tagged the same, but
+/// the accent and the DWM border are bar_material's alone (one owner) —
+/// the bar's glass is the compositor path, not the baked picture, so
+/// switching its accent off here only made paint re-assert it.
+pub(crate) unsafe fn adopt_bar(hwnd: HWND) {
+    adopt_inner(hwnd, false);
+}
+
+unsafe fn adopt_inner(hwnd: HWND, accent_off: bool) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let tagged = !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null();
@@ -894,12 +906,14 @@ pub(crate) unsafe fn adopt(hwnd: HWND) {
             }
         });
     }
-    winrust_common::style::set_glass(hwnd, 0, None); // accent off: no acrylic/blur rectangle behind the shape
-    crate::tepi_glass::forget(hwnd); // the compositor path must not trust its cache across this transition
+    if accent_off {
+        winrust_common::style::set_glass(hwnd, 0, None); // accent off: no acrylic/blur rectangle behind the shape
+        crate::tepi_glass::forget(hwnd); // the compositor path must not trust its cache across this transition
+        let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
+        DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
+    }
     let square: i32 = 1; // DWMWCP_DONOTROUND: the corners are in the picture, DWM adds no clip or shadow of its own
     DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
-    let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
-    DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
 }
 
 /// Undoes `adopt` for the other styles.
@@ -912,6 +926,9 @@ pub(crate) unsafe fn release(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
         let default = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT: the other styles get DWM's border back
         DwmSetWindowAttribute(hwnd, 34, &default as *const u32 as _, 4);
+        if hwnd as isize != crate::BAR.load(std::sync::atomic::Ordering::Relaxed) {
+            winrust_common::style::set_glass(hwnd, 0, None); // a panel keeps no accent into the other styles
+        }
         crate::tepi_glass::forget(hwnd); // accent state is the compositor path's to re-assert from here
         forget(hwnd);
     }

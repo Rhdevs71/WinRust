@@ -139,9 +139,17 @@ pub(crate) fn icon_load_px() -> i32 {
     icon_rest().round() as i32 // drawn at this size: no scaling
 }
 
-/// The air a divider stands in.
+/// The air a divider stands in: a hairline with a little air each side,
+/// like a real dock's separator. At 29 the pin-to-Downloads centre
+/// distance measured 80 against 51 app-to-app, a hole in the row.
 pub(crate) fn divider_room() -> i32 {
-    sc(29)
+    sc(13)
+}
+
+/// One folder stack's cell: wider than an app cell by the room its
+/// label needs ("Downloads" was ellipsised inside an app cell).
+pub(crate) fn stack_cell() -> i32 {
+    cell() + sc(20)
 }
 
 pub(crate) fn pad() -> i32 {
@@ -314,7 +322,7 @@ pub(crate) fn stacks_w() -> i32 {
             n
         }
     };
-    if n == 0 { 0 } else { n * cell() + divider_room() }
+    if n == 0 { 0 } else { n * stack_cell() + divider_room() }
 }
 
 /// Room the dock extras (countdown/habit pills + pet, painted left of
@@ -700,10 +708,9 @@ pub(crate) unsafe fn width_step(hwnd: HWND) {
     let (x, w) = bar_x_w();
     let h = bar_h() + grow_px();
     SetWindowPos(hwnd, null_mut(), x, bar_y(), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-    // the pill region follows the wave resize (no-op where DWM rounds:
-    // place() already cleared it there and this keeps it cleared only
-    // when the corner preference failed, matching place()'s verdict)
-    let corner: i32 = if mac() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 };
+    // the pill region follows the wave resize, pill and grow strip
+    // together (placement::pill_region decides glass vs DWM rounding)
+    let corner = pill_corner();
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
     pill_region(hwnd, w, dwm);
     // dirty only what the resize actually changed: the strip past the
@@ -1443,12 +1450,12 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
     if l.stacks.1 > 0 {
         let tints = [rgb(96, 165, 250), rgb(52, 199, 123), rgb(250, 176, 96), rgb(196, 141, 250)];
         for (i, (_, label)) in stacks().iter().enumerate() {
-            let x = l.stacks.0 + i as i32 * cell();
-            wash(dc, tile(x, cell()), lit(STACK - i as i32, hot == STACK - i as i32), tile_rad);
-            let f_s = rest * 0.72 * mag_scale_at(x + cell() / 2, 1.35, cell() as f32, rest * 0.72);
-            folder_mark(dc, x as f32 + cell() as f32 / 2.0, (mid - sc(7)) as f32 + (rest * 0.72 - f_s) / 2.0, f_s, tints[i % tints.len()]);
+            let x = l.stacks.0 + i as i32 * stack_cell();
+            wash(dc, tile(x, stack_cell()), lit(STACK - i as i32, hot == STACK - i as i32), tile_rad);
+            let f_s = rest * 0.80 * mag_scale_at(x + stack_cell() / 2, 1.35, stack_cell() as f32, rest * 0.80);
+            folder_mark(dc, x as f32 + stack_cell() as f32 / 2.0, (mid - sc(7)) as f32 + (rest * 0.80 - f_s) / 2.0, f_s, tints[i % tints.len()]);
             SelectObject(dc, f_small);
-            text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + cell() - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
+            text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + stack_cell() - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
         }
         if extras_reserve() > 0 {
             divider(dc, l.stacks.0 + l.stacks.1 + divider_room() / 2, oy, oy + h);
@@ -1618,7 +1625,7 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod dock_tests {
-    use super::{apps_x0, cell, divider_room, dock_cells, inplace_params, inplace_want, pad, reveal_wanted, search, taskview, wave_row, WaveCell};
+    use super::{apps_x0, cell, divider_room, dock_cells, inplace_params, inplace_want, pad, reveal_wanted, search, stack_cell, taskview, wave_row, WaveCell};
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
@@ -1745,6 +1752,10 @@ mod dock_tests {
         assert_eq!(search().1, 0);
         assert_eq!(taskview().1, 0);
         assert_eq!(apps_x0(), pad() + cell() + divider_room());
+        // the divider is a hairline's air, not a hole in the row, and a
+        // stack cell carries its label's room on top of an app cell
+        assert!(divider_room() * 3 < cell(), "divider {} against cell {}", divider_room(), cell());
+        assert!(stack_cell() > cell());
         // in-place magnification: up only over the bar near the row
         assert!(inplace_want(true, 200.0, (100.0, 400.0), 90.0));
         assert!(inplace_want(true, 490.0, (100.0, 400.0), 90.0));

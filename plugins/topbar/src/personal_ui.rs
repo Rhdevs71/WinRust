@@ -104,6 +104,13 @@ pub(super) fn any_bar_effect() -> bool {
     STATE.with_borrow(|st| st.cfg.bar_effect_desktop != BarEffect::Off || st.cfg.bar_effect_window != BarEffect::Off || st.cfg.bar_effect_start != BarEffect::Off)
 }
 
+/// Any state runs a live-glass effect (Blur/Acrylic): the pill then
+/// carries its window region against the accent ghost. Read on
+/// placement paths, so no whole-config clone.
+pub(super) fn any_glass_effect() -> bool {
+    STATE.with_borrow(|st| [st.cfg.bar_effect_desktop, st.cfg.bar_effect_window, st.cfg.bar_effect_start].iter().any(|e| matches!(e, BarEffect::Blur | BarEffect::Acrylic)))
+}
+
 pub(super) fn cfg() -> PersonalConfig {
     STATE.with_borrow(|st| st.cfg.clone())
 }
@@ -112,6 +119,12 @@ pub(super) fn cfg() -> PersonalConfig {
 /// so no whole-config clone for one Copy field.
 pub(super) fn taskbar_type() -> personal::TaskbarType {
     STATE.with_borrow(|st| st.cfg.taskbar_type)
+}
+
+/// The template's wide search field (`search-pill`, Glass carries it):
+/// read on layout paths, so no whole-config clone for one bool.
+pub(super) fn search_pill() -> bool {
+    STATE.with_borrow(|st| st.cfg.search_pill)
 }
 
 /// The menu bar switch alone: surfaces follow their own keys, never the

@@ -300,6 +300,21 @@ pub(super) fn clock_w() -> i32 {
     }
 }
 
+/// The two-line clock cell measured the same way, for a bar that always
+/// paints time over date (a second monitor's, even under the type-A
+/// shelf whose own clock is one line in the menu bar): a fixed width
+/// ellipsised a long locale date there.
+pub(super) fn clock_w_lines() -> i32 {
+    unsafe {
+        let [_, f_small, _, f_bold] = bar_fonts();
+        let dc = CreateCompatibleDC(null_mut());
+        let (tm, dt) = clock_texts();
+        let w = clock_cell_w(text_size(dc, f_bold, &tm).0, text_size(dc, f_small, &dt).0);
+        DeleteDC(dc);
+        w
+    }
+}
+
 /// The cell of the clock: the wider of its two lines plus the same air on both sides.
 pub(super) fn clock_cell_w(tw: i32, dw: i32) -> i32 {
     (tw.max(dw) + 2 * sc(CLOCK_PAD)).max(sc(CLOCK_MIN))

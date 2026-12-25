@@ -161,30 +161,82 @@ pub(crate) struct DeskState {
     pub accent: u8,  // 0..=6, accent colour choice
 }
 
+/// A card's untouched default place before arrange-v3. Kept only so parse
+/// can recognise a card nobody ever moved (its saved place is still exactly
+/// this, on monitor 0) and give it the de-overlapped v3 place below; a card
+/// the owner dragged anywhere else keeps that place.
+fn old_default_place(i: usize) -> (i32, i32) {
+    match i {
+        0 => (960, 30),
+        1 => (960, 170),
+        2 => (960, 500),
+        3 => (960, 650),
+        4 => (960, 850),
+        5 => (30, 30),
+        6 => (30, 300),
+        7 => (960, 500), // network shared weather's slot: both on = one hidden
+        8..=11 => (30, 40 + (i as i32 - 8) * 240),
+        12..=15 => (340, 40 + (i as i32 - 12) * 240),
+        20 => (960, 960),
+        _ => (650, 40 + (i as i32 - 16) * 240),
+    }
+}
+
+/// The same recognition for a file Settings wrote first: its own desk
+/// defaults (a second table, in rust-settings) stacked the first eight
+/// cards down the right edge and the rest in three columns, overlapping
+/// just the same. Exact place on monitor 0 = untouched, as above.
+fn settings_default_place(i: usize) -> Option<(i32, i32)> {
+    match i {
+        0..=7 => Some((1000, (40 + i as i32 * 150).min(900))),
+        8..=11 => Some((0, 40 + (i as i32 - 8) * 220)),
+        12..=15 => Some((333, 40 + (i as i32 - 12) * 220)),
+        16..=19 => Some((666, 40 + (i as i32 - 16) * 220)),
+        _ => None, // the pet is not in Settings' table
+    }
+}
+
 impl DeskState {
     fn default_for(i: usize) -> DeskState {
-        // A quiet column down the right side with a real margin (rx 960, not
-        // flush to the edge), UNLOCKED: a fresh card must be draggable the
-        // moment it is switched on. Locked-by-default put every card behind
-        // the desktop icons, where DefView swallows the pointer, so neither
-        // dragging nor the right-click menu to unlock it could ever reach it
-        // (owner, run144: Calendar/Weather/Network on, impossible to arrange).
-        // Locking stays one right-click away and is respected once chosen.
-        // Spacing follows each card's height so the first column does not
-        // overlap (Calendar is tall, Weather short) or pile at the bottom.
+        // UNLOCKED: a fresh card must be draggable the moment it is switched
+        // on. Locked-by-default put every card behind the desktop icons,
+        // where DefView swallows the pointer, so neither dragging nor the
+        // right-click menu to unlock it could ever reach it (owner, run144:
+        // Calendar/Weather/Network on, impossible to arrange). Locking stays
+        // one right-click away and is respected once chosen.
+        //
+        // Every card owns a slot no other default touches (arrange-v3): five
+        // columns on a 1920x1080 reference, prime cards (clock/calendar/
+        // weather/pet) down the right edge, the leftmost strip left to the
+        // desktop icons. The old table shared slots (network on weather,
+        // analog on photo, pet on system), so switching two cards on hid
+        // one under the other. Places are permille of the monitor span, so
+        // a bigger monitor only spreads the slots further apart; the test
+        // below proves pairwise disjoint at 1920x1080 and 2560x1440. All
+        // twenty-one cannot fit a small screen at once (their area alone
+        // beats 1366x768) — there the owner arranges, as before.
         let (rx, ry) = match i {
-            0 => (960, 30),   // clock
-            1 => (960, 170),  // calendar (tall)
-            2 => (960, 500),  // weather
-            3 => (960, 650),  // note
-            4 => (960, 850),  // system
-            5 => (30, 30),    // photo: second column starts top-left
-            6 => (30, 300),   // agenda
-            7 => (960, 500),  // network shares weather's slot: rarely both on
-            8..=11 => (30, 40 + (i as i32 - 8) * 240),
-            12..=15 => (340, 40 + (i as i32 - 12) * 240),
-            20 => (960, 960), // the pet sits in the bottom-right corner
-            _ => (650, 40 + (i as i32 - 16) * 240),
+            0 => (966, 17),   // clock, right column
+            1 => (966, 198),  // calendar under it
+            2 => (966, 456),  // weather
+            3 => (781, 18),   // note, next column in
+            4 => (781, 239),  // system
+            5 => (602, 19),   // photo
+            6 => (790, 622),  // agenda
+            7 => (781, 417),  // network: its own slot now, not weather's
+            8 => (386, 19),   // analog clock
+            9 => (781, 817),  // disk
+            10 => (602, 271), // music
+            11 => (588, 935), // countdown
+            12 => (395, 277), // sun/moon
+            13 => (395, 534), // vinyl
+            14 => (395, 871), // orbit
+            15 => (200, 21),  // polaroid
+            16 => (198, 415), // plant
+            17 => (602, 475), // aquarium
+            18 => (198, 805), // rocket
+            19 => (602, 737), // living weather
+            _ => (990, 971),  // pet, bottom-right corner
         };
         DeskState { on: false, locked: false, click_through: false, monitor: 0, rx, ry, opacity: 92, scale: 100, shape: 0, accent: 0 }
     }
@@ -240,7 +292,12 @@ impl Cfg {
         // a choice, and behind the icons it could never be undone by pointer.
         // Without the marker the cards start unlocked once; serialize()
         // writes the marker, so a lock chosen from then on is respected.
-        let mut arrange_v2 = false;
+        // Arrange-v3 is the de-overlapped default table: a pre-v3 card still
+        // sitting exactly on an old default place (either writer's) was
+        // never moved, so it takes its v3 slot; a dragged card keeps its
+        // place, and once serialize() writes =3 even a card put back on an
+        // old slot by hand stays there.
+        let mut arrange = 0;
         for line in s.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -260,7 +317,7 @@ impl Cfg {
                 "weather-auto" => c.weather_auto = v == "1",
                 "photos" => c.photo_dir = v.chars().take(260).collect(),
                 "thirdparty" => c.thirdparty = v == "1",
-                "desk-arrange" => arrange_v2 = v == "2",
+                "desk-arrange" => arrange = v.parse().unwrap_or(0),
                 "free" | "free-snap" | "free-grid" | "free-look" | "free-photo" | "free-arrange" => {
                     // one arrangement, bounded: a hand-edited flood is trimmed, not kept
                     if c.free_lines.len() < 256 {
@@ -280,16 +337,25 @@ impl Cfg {
                 }
             }
         }
-        if !arrange_v2 {
+        if arrange < 2 {
             for d in &mut c.desk {
                 d.locked = false;
+            }
+        }
+        if arrange < 3 {
+            for (i, d) in c.desk.iter_mut().enumerate() {
+                let untouched = d.monitor == 0 && ((d.rx, d.ry) == old_default_place(i) || settings_default_place(i) == Some((d.rx, d.ry)));
+                if untouched {
+                    let fresh = DeskState::default_for(i);
+                    (d.rx, d.ry) = (fresh.rx, fresh.ry);
+                }
             }
         }
         c
     }
 
     pub(crate) fn serialize(&self) -> String {
-        let mut s = String::from("desk-arrange=2\n");
+        let mut s = String::from("desk-arrange=3\n");
         if self.bar_chosen {
             s += &format!("bar={}\n", self.bar.iter().map(|w| w.name()).collect::<Vec<_>>().join(","));
         }
@@ -870,13 +936,14 @@ mod tests {
         for w in DESK_ALL {
             let d = *Cfg::default().desk(w);
             assert!(!d.locked, "{} default unlocked", w.name());
-            assert!(d.rx <= 960 && d.ry <= 960, "{} margin", w.name());
+            let (x, y) = rel_to_abs([0, 0, 1920, 1080], w.size(), d.rx, d.ry);
+            assert!(x >= 8 && y >= 8 && x + w.size().0 <= 1920 - 8 && y + w.size().1 <= 1080 - 8, "{} margin", w.name());
         }
         // a lock chosen after the marker round-trips untouched
         let mut c = old.clone();
         c.desk_mut(DeskWidget::Calendar).locked = true;
         let text = c.serialize();
-        assert!(text.starts_with("desk-arrange=2\n"));
+        assert!(text.starts_with("desk-arrange=3\n"));
         assert_eq!(Cfg::parse(&text), c);
         assert!(Cfg::parse(&text).desk(DeskWidget::Calendar).locked);
         // snap is optional and exact
@@ -889,6 +956,45 @@ mod tests {
             let (a, b) = winrust_common::widgetfree::desk_preview_sample(w.name());
             assert!(!a.is_empty() && !b.is_empty(), "{} preview", w.name());
         }
+    }
+
+    #[test]
+    fn default_slots_never_overlap_and_untouched_cards_migrate() {
+        // every default slot is its own: switching any two cards on shows
+        // both, at the reference size and on a bigger monitor alike
+        for m in [[0, 0, 1920, 1080], [0, 0, 2560, 1440]] {
+            let fresh = Cfg::default();
+            let rects: Vec<_> = DESK_ALL
+                .iter()
+                .map(|w| {
+                    let d = *fresh.desk(*w);
+                    let (x, y) = rel_to_abs(m, w.size(), d.rx, d.ry);
+                    (w.name(), x, y, x + w.size().0, y + w.size().1)
+                })
+                .collect();
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    assert!(a.3 <= b.1 || b.3 <= a.1 || a.4 <= b.2 || b.4 <= a.2, "{} overlaps {} on {m:?}", a.0, b.0);
+                }
+            }
+        }
+        // a pre-v3 file: cards still on an old default slot (the topbar's
+        // or Settings') take their v3 slot, a dragged card keeps its place,
+        // and on/locked survive the move
+        let old = Cfg::parse(
+            "desk-arrange=2\ndesk.weather=1,0,0,0,960,500,92\ndesk.network=1,1,0,0,960,500,92\ndesk.clock=1,0,0,0,1000,40,92\ndesk.note=1,0,0,0,123,456,92\ndesk.system=1,0,0,1,960,850,92\n",
+        );
+        let fresh = Cfg::default();
+        for w in [DeskWidget::Weather, DeskWidget::Network, DeskWidget::Clock] {
+            assert_eq!((old.desk(w).rx, old.desk(w).ry), (fresh.desk(w).rx, fresh.desk(w).ry), "{} migrated", w.name());
+            assert!(old.desk(w).on, "{} stays on", w.name());
+        }
+        assert!(old.desk(DeskWidget::Network).locked, "a chosen lock survives migration");
+        assert_eq!((old.desk(DeskWidget::Note).rx, old.desk(DeskWidget::Note).ry), (123, 456), "dragged card unmoved");
+        assert_eq!((old.desk(DeskWidget::System).monitor, old.desk(DeskWidget::System).rx), (1, 960), "another monitor is a choice");
+        // once =3 is written, even an old slot chosen by hand is respected
+        let v3 = Cfg::parse("desk-arrange=3\ndesk.weather=1,0,0,0,960,500,92\n");
+        assert_eq!((v3.desk(DeskWidget::Weather).rx, v3.desk(DeskWidget::Weather).ry), (960, 500));
     }
 
     #[test]

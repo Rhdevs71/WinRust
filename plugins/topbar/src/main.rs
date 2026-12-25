@@ -828,7 +828,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         TRASH => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
         BELL => (l.bell.0 + l.bell.1) / 2,
-        h if (STACK - 3..=STACK).contains(&h) => l.stacks.0 + (STACK - h) * mac::cell() + mac::cell() / 2,
+        h if (STACK - 3..=STACK).contains(&h) => l.stacks.0 + (STACK - h) * mac::stack_cell() + mac::stack_cell() / 2,
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),

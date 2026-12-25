@@ -52,11 +52,12 @@ pub(super) unsafe fn place(hwnd: HWND) {
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
     let (x, w) = bar_x_w();
-    // the dock has rounded corners, the other styles are a plain strip. DWM smooths them; a window region is a 1-bit mask
-    // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
-    // The glass style cuts its own corners into the picture (liquid.rs), so Windows must not round the window as well:
-    // its smaller rounding and the shadow that comes with it showed as a faint second outline around the dock's ends.
-    let corner: i32 = if mac() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: square / round / default
+    // the dock has rounded corners, the other styles are a plain strip. A plain pill keeps DWM rounding (a window
+    // region is a 1-bit mask and left a staircase, #349); a glass pill carries the region instead (pill_region),
+    // because the acrylic accent is drawn over the whole window and ghosted as a rectangle around the corners.
+    // Either way Windows must not round a glass window as well: its smaller rounding and the shadow that comes
+    // with it showed as a faint second outline around the dock's ends.
+    let corner = pill_corner(); // DWMWA_WINDOW_CORNER_PREFERENCE: square / round / default
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
     mac_glass(hwnd);
     pill_region(hwnd, w, dwm);
@@ -72,41 +73,96 @@ pub(super) unsafe fn place(hwnd: HWND) {
     morphbar::replace(); // the morph bar keeps clear of the bar's new place, not the old one
 }
 
-/// The Win10 pill's window region at width `w` (DWM rounding elsewhere).
-/// Re-applied on every wave resize: a region left at the resting size
-/// clips the grown pill and leaves a ghost edge where it used to end.
+/// The bar's material is live glass (the macOS style, or a Blur/Acrylic
+/// bar effect in any shell state): `bar_material` then keeps a DWM
+/// accent behind the painted fill. A cartoon or retro template paints
+/// opaque and releases the accent, so it is never glass here.
+pub(crate) fn glass_material() -> bool {
+    if i18n::style::active_cartoon().is_some() || crate::retro::active().is_some() {
+        return false;
+    }
+    i18n::style::glass_tokens().enabled || crate::personal_ui::any_glass_effect()
+}
+
+/// The DWM corner preference for a bar window: square where the painted
+/// picture or the window region owns the corners (macOS style, square
+/// styles, a glass pill), round for a plain pill (DWM rounding is its
+/// one shape and shadow source), default for a plain strip.
+pub(crate) fn pill_corner() -> i32 {
+    if mac() || (dock() && style().square()) || ((dock() || floating_bar()) && glass_material()) {
+        1
+    } else if dock() {
+        2
+    } else {
+        0
+    }
+}
+
+/// The floating pill's window region at width `w`. A glass pill carries
+/// it even where DWM rounding works: the acrylic accent covers the
+/// whole window, so only the region stops it ghosting as a rectangle
+/// around the pill (the painted alpha mask cannot). A plain pill keeps
+/// DWM rounding and no region, except on Windows 10 (`dwm` false),
+/// where the region is the only rounding there is. Re-applied on every
+/// wave resize: a region left at the resting size clips the grown pill
+/// and leaves a ghost edge where it used to end.
 pub(crate) unsafe fn pill_region(hwnd: HWND, w: i32, dwm: bool) {
-    pill_region_h(hwnd, w, bar_h() + mag_grow_px(), dwm);
+    let pill_h = bar_h();
+    let radius = if mac_dock() { mac::radius(pill_h) } else { pill_h / 2 };
+    pill_region_shape(hwnd, w, pill_h + mag_grow_px(), pill_h, radius, dwm);
 }
 
 /// `pill_region` at an explicit height: a second monitor's pill is as
-/// tall as that monitor's bar, not the primary one's.
+/// tall as that monitor's bar, not the primary one's, and never grows.
 pub(crate) unsafe fn pill_region_h(hwnd: HWND, w: i32, h: i32, dwm: bool) {
-    SetWindowRgn(hwnd, if dock() && !style().square() && !dwm { CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h) } else { null_mut() }, 1);
+    pill_region_shape(hwnd, w, h, h, h / 2, dwm);
+}
+
+unsafe fn pill_region_shape(hwnd: HWND, w: i32, h: i32, pill_h: i32, radius: i32, dwm: bool) {
+    let wanted = (dock() || floating_bar()) && !vert() && !style().square() && (!dwm || glass_material());
+    let shape = wanted.then(|| winrust_common::tepi_glass::pill_region(w, h, pill_h, radius)).flatten();
+    let Some(shape) = shape else {
+        SetWindowRgn(hwnd, null_mut(), 1);
+        return;
+    };
+    let [l, t, r, b] = shape.pill;
+    let rgn = CreateRoundRectRgn(l, t, r + 1, b + 1, shape.radius * 2, shape.radius * 2);
+    if let Some([gl, gt, gr, gb]) = shape.grow {
+        // the strip the magnified icons rise into, unioned with the pill
+        let d = (gb - gt).min(shape.radius * 2).max(1);
+        let strip = CreateRoundRectRgn(gl, gt, gr + 1, gb + 1, d, d);
+        CombineRgn(rgn, rgn, strip, RGN_OR);
+        DeleteObject(strip);
+    }
+    SetWindowRgn(hwnd, rgn, 1); // the system owns the region from here
 }
 
 /// The macOS style's frosted glass and hairline border on a bar or panel window, or neither in the other styles.
+/// One accent owner per window: a panel's accent is liquid::adopt/release's (off, the baked picture is the
+/// surface); the bar's accent and DWM frame are bar_material's alone, so place() no longer stomps the accent
+/// off on every placement for paint to re-assert a second later.
 pub(crate) unsafe fn mac_glass(hwnd: HWND) {
+    let is_bar = hwnd as isize == BAR.load(Relaxed);
     // the macOS style: a layered window with per-pixel alpha, its glass drawn by rust-glass (liquid.rs)
     if mac() {
         // square for Windows (DWMWCP_DONOTROUND): the corners are in the picture, and a window Windows rounds gets a
         // shadow and a clip of its own radius, which showed around the glass
         let square: i32 = 1;
         DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
-        liquid::adopt(hwnd);
+        if is_bar {
+            liquid::adopt_bar(hwnd);
+        } else {
+            liquid::adopt(hwnd);
+        }
         liquid::warm();
     } else if !GetPropW(hwnd, wide("liquid").as_ptr()).is_null() {
         liquid::release(hwnd);
         settings::apply_opacity(hwnd);
     }
-    if mac() {
-        i18n::style::set_glass(hwnd, 0, None);
-        let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
-        DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
-    } else {
-        i18n::style::set_glass(hwnd, 0, None);
-        let none = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT
-        DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
+    if !is_bar {
+        // a panel's border: none under mac glass (its rim is painted), DWM's default elsewhere
+        let border = if mac() { 0xFFFF_FFFEu32 } else { 0xFFFF_FFFFu32 }; // DWMWA_COLOR_NONE / DWMWA_COLOR_DEFAULT
+        DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
     }
 }
 

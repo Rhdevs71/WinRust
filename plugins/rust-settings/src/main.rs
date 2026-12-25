@@ -47,6 +47,7 @@ mod live;
 mod thumbs;
 mod look;
 mod personal;
+mod gallery; // the real-photo wallpaper gallery (24 Commons photos, optional package)
 mod guide_ui; // the guided demo: highlight ring over the real UI + explanation card
 mod rows;
 mod security;
@@ -116,6 +117,8 @@ enum Row {
     Themes(u16),
     /// One row of the Template Style gallery (cards like `Styles`); a click applies the whole template.
     Templates(u8),
+    /// One row of the real-photo gallery (cards like `Templates`); a click downloads (verified) and sets that photo.
+    Photos(u8),
     /// The live dock preview picture, over two rows like `Swatches`.
     DockPreview(u8),
     /// A short explanation under a setting, in small dim text; not clickable.
@@ -218,6 +221,7 @@ enum Op {
     Touchpad(u8),  // one precision-touchpad switch, see extra::TOUCHPAD_SWITCHES
     TouchpadSpeed, // touchpad cursor speed list (PrecisionTouchPad\CursorSpeed)
     FastStartup,   // fast startup on/off (HiberbootEnabled, administrator)
+    PhotoCat,      // the photo gallery filter chip, see gallery.rs
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -265,6 +269,10 @@ enum Cmd {
     SaveTemplate,
     SlideshowFolder,
     SlideshowOff,
+    /// Download the whole optional 24-photo package (verified per photo).
+    PhotoPack,
+    /// Open the photo credits/licences manifest.
+    PhotoCredits,
     WeatherPlace,
     PhotoFolder,
     CountdownDate,
@@ -488,6 +496,7 @@ enum Act {
     Gallery(i32, u8), // x and the gallery row
     ThemeGallery(i32, u16), // x and the theme gallery row
     TemplateGallery(i32, u8), // x and the template gallery row
+    PhotoGallery(i32, u8), // x and the photo gallery row
     Swatch(i32),
     Wifi(wifi::Net),
     Adapter(String),

@@ -2878,6 +2878,8 @@ fn tpl_pairs() -> Vec<(String, String)> {
         // the plain desktop is the full-width strip; only the macOS
         // template (and a hand-picked type A) carries the dock + menu
         ("taskbar-type", "c"),
+        // the wide search field: off on the plain desktop, Glass carries it
+        ("search-pill", "0"),
         ("island-position", "0"), ("island-size-pct", "100"), ("island-material", "0"),
         ("island-color", "0"), ("island-animation", "0"),
         ("island-show-transfer", "1"), ("island-show-music", "1"), ("island-show-timer", "1"),
@@ -3128,6 +3130,7 @@ fn builtin_templates() -> Vec<Tpl> {
     t.style = Style::Normal;
     t.floating = false;
     tpl_set(&mut t, "taskbar-type", "c");
+    tpl_set(&mut t, "search-pill", "1"); // the wide search field, as a glass strip carries it
     t.radius = 16; // the theme file's own radius, as corner_radius reads it
     t.opacity = 80; // and its opacity, so card and desktop agree
     t.icon_variant = 1;
@@ -3429,6 +3432,7 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
     Some(match key {
         "macos-dock-magnification" => flag(cfg.macos_dock_magnification),
         "taskbar-type" => cfg.taskbar_type.as_str().to_string(),
+        "search-pill" => flag(cfg.search_pill),
         "macos-dock-stacks" => flag(cfg.macos_dock_stacks),
         "macos-menu-bar" => flag(cfg.macos_menu_bar),
         "macos-frosted-glass" => flag(cfg.macos_frosted_glass),
@@ -5538,6 +5542,10 @@ mod tests {
         assert_eq!(pair(mac, "taskbar-type"), Some("a"));
         assert_eq!(pair(glass, "taskbar-type"), Some("c"));
         assert!(!glass.floating);
+        // Glass carries the wide search pill on its strip; the dock
+        // shape has no search cell to widen
+        assert_eq!(pair(glass, "search-pill"), Some("1"));
+        assert_eq!(pair(mac, "search-pill"), Some("0"));
         // macOS is the whole shell package, Glass carries none of it
         for key in ["macos-dock-stacks", "macos-menu-bar", "macos-mission-control", "macos-launchpad",
                     "macos-spotlight", "macos-genie", "macos-rounded-icons", "hot-corners"] {

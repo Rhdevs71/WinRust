@@ -55,6 +55,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Styles(k) => Some(Act::Gallery(x, *k)),
             Row::Themes(k) => Some(Act::ThemeGallery(x, *k)),
             Row::Templates(k) => Some(Act::TemplateGallery(x, *k)),
+            Row::Photos(k) => Some(Act::PhotoGallery(x, *k)),
             Row::Swatches(_) => Some(Act::Swatch(x)),
             Row::Preview(_) | Row::ThemePreview(_) | Row::DockPreview(_) | Row::Note(_) => None,
             Row::Toggle { key, name, on_when, on, .. } => Some(Act::Flip(key.clone(), name, if *on { 1 - on_when } else { *on_when })),
@@ -643,6 +644,8 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             }
                         }
                     }
+                    Cmd::PhotoPack => gallery::download_pack(),
+                    Cmd::PhotoCredits => gallery::open_credits(),
                     Cmd::LiveFavCurrent => live::fav_current(),
                     Cmd::LiveRemoveCurrent => { live::remove_current(); APP.with_borrow_mut(|a| a.pages = pages()); refresh_page(hwnd); }
                     Cmd::LiveQueueCurrent => live::queue_current(),

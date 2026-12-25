@@ -474,7 +474,7 @@ unsafe fn placeholder(dc: HDC, r: RECT, video: bool) {
 /// The picture `source` (path, time it was written) in `r`, corners of diameter
 /// `d`. A cache lookup only: a miss asks the background for it and draws the
 /// placeholder meanwhile.
-unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>, Option<std::time::SystemTime>)) {
+pub(super) unsafe fn picture(dc: HDC, r: RECT, d: i32, source: (Option<std::path::PathBuf>, Option<std::time::SystemTime>)) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w <= 0 || h <= 0 {
         return;
@@ -735,7 +735,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 // flat explorer rows: a hairline between them, a soft rounded
                 // highlight under the pointer, no card around the group
                 let first = i == 0 || is_head(i - 1);
-                if !first && !matches!(row, Row::Styles(_) | Row::Themes(_) | Row::Templates(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::DockPreview(_) | Row::Note(_) | Row::Preview(1..)) {
+                if !first && !matches!(row, Row::Styles(_) | Row::Themes(_) | Row::Templates(_) | Row::Photos(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::DockPreview(_) | Row::Note(_) | Row::Preview(1..)) {
                     shape(mem, RECT { left: r.left + p(12), top: r.top, right: r.right - p(12), bottom: r.top + 1 }, t.sep, 0);
                 }
                 if hover == Some(i) {
@@ -874,11 +874,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     Row::Note(s) => {
                         text(mem, small, s, RECT { left: inner.left, right: inner.right, top: r.top - p(14), bottom: r.bottom - p(14) }, t.dim, DT_LEFT);
                     }
-                    Row::Styles(_) | Row::Themes(_) | Row::Templates(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::DockPreview(_) => {
+                    Row::Styles(_) | Row::Themes(_) | Row::Templates(_) | Row::Photos(_) | Row::Swatches(_) | Row::ThemePreview(_) | Row::DockPreview(_) => {
                         // drawn whole in each of its two rows, clipped to it
                         let k = match row {
                             Row::Themes(k) => *k,
-                            Row::Styles(k) | Row::Templates(k) | Row::Swatches(k) | Row::ThemePreview(k) | Row::DockPreview(k) => *k as u16,
+                            Row::Styles(k) | Row::Templates(k) | Row::Photos(k) | Row::Swatches(k) | Row::ThemePreview(k) | Row::DockPreview(k) => *k as u16,
                             _ => 0,
                         };
                         let top = r.top - p(ROW_H * (k % 2) as i32);
@@ -900,6 +900,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                                     look::theme_card(mem, card_r, idx, small, &t, a.dpi);
                                 } else if matches!(row, Row::Templates(_)) {
                                     look::template_card(mem, card_r, idx, small, &t, a.dpi);
+                                } else if matches!(row, Row::Photos(_)) {
+                                    gallery::card(mem, card_r, idx, small, &t, a.dpi);
                                 } else {
                                     look::card(mem, card_r, idx, small, &t, a.dpi);
                                 }

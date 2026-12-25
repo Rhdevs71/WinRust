@@ -124,10 +124,11 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
     GetCursorPos(&mut pt);
     let (sw, sh, now) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), now_ms());
     let on_primary = pt.x >= 0 && pt.x < sw && pt.y >= 0 && pt.y < sh;
-    // hidden: the last rows of the screen; shown: anywhere over the dock's strip
-    // the shown strip is the grown window's: a pointer on a magnified
-    // icon's tip (above the resting top) still holds the dock up
-    let over = (on_primary && (pt.y >= sh - sc(2).max(1) || (pt.y >= sh - bar_h() - dock_gap() - if wave_dock() { mac::grow_px() } else { 0 } && BAR_P.get() > 0.0))) || shelf::under(pt);
+    // hidden: the last few rows of the screen (one row was too easy to
+    // stop short of); shown: anywhere over the dock's strip — the shown
+    // strip is the grown window's: a pointer on a magnified icon's tip
+    // (above the resting top) still holds the dock up
+    let over = (on_primary && (pt.y >= sh - sc(4).max(2) || (pt.y >= sh - bar_h() - dock_gap() - if wave_dock() { mac::grow_px() } else { 0 } && BAR_P.get() > 0.0))) || shelf::under(pt);
     if over || fly::any_open() || tray_in_use() || thumbs::preview_of() != NONE {
         DESK_T.set(now); // (previews close by themselves once the pointer has left them)
     }

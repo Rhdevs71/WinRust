@@ -289,8 +289,9 @@ pub(crate) unsafe fn sync() {
         let ctx = SetThreadDpiAwarenessContext(PER_MONITOR_V2 as _);
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
         SetThreadDpiAwarenessContext(ctx);
-        // the pill's corners, as on the primary bar: DWM rounds, the region is the Windows 10 fallback
-        let corner: i32 = if mac() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 };
+        // the pill's corners, as on the primary bar: a glass pill carries
+        // the region (the accent would ghost), a plain one DWM rounding
+        let corner = pill_corner();
         let dwm = DwmSetWindowAttribute(w, 33, &corner as *const i32 as _, 4) == 0;
         pill_region_h(w, b[2] - b[0], b[3] - b[1], dwm);
         set_work_area(rect(wanted_work(m)));
@@ -316,8 +317,11 @@ pub(crate) unsafe fn update(main: HWND) {
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
         let b = bar_on(m, height(), at_top(), dock(), dock_gap(), sc(720));
-        let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
-        let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
+        // the reveal strip is a few rows anywhere along this monitor's
+        // edge (not the last pixel row, and not only under the pill:
+        // a pointer at the edge beside the pill still asks for the bar)
+        let edge = if at_top() { pt.y < m[1] + sc(4).max(2) } else { pt.y >= m[3] - sc(4).max(2) };
+        let over = (pt.x >= m[0] && pt.x < m[2] && edge) || (shown && pt.x >= b[0] && pt.x < b[2] && pt.y >= b[1] && pt.y < b[3]);
         let hides = match i18n::style::autohide_mode() {
             i18n::style::AutoHide::Always => true,
             i18n::style::AutoHide::Smart => front_covers(w, b),
@@ -394,7 +398,9 @@ const BTN_W: i32 = 36; // button width, logical px
 const BTN_GAP: i32 = 2; // gap between buttons, logical px
 
 fn clock_w() -> i32 {
-    sc(96)
+    // measured from the two lines actually painted (time over date),
+    // never a fixed width a long locale date gets ellipsised in
+    clock_w_lines().max(sc(96))
 }
 
 const CHEV: i32 = -20; // chooses the tray icons of this monitor
@@ -576,9 +582,16 @@ unsafe fn paint(hwnd: HWND) {
     let cartoon = i18n::style::cartoon_tokens();
     let base = bar_glass_fill().unwrap_or_else(|| if tint_pct > 0 { mix(pal().bg, pal().accent, tint_pct as f32 / 100.0) } else { pal().bg });
     fill(dc, cr, base, 0);
-    let edge = if at_top() { cr.bottom - 1 } else { 0 };
-    let rim = cartoon.map_or_else(|| if bar_glass_fill().is_some() { i18n::style::glass_tokens().rim } else { pal().line }, |t| t.outline);
-    fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, rim, 0);
+    // a floating pill here too: no straight rim line across its rounded
+    // corners (that line plus the square fill was this bar's ghost
+    // rectangle); the one rim is stroked round after the content and
+    // present cuts the translucent background to the pill
+    let pill = dock() && !style().square();
+    if !pill {
+        let edge = if at_top() { cr.bottom - 1 } else { 0 };
+        let rim = cartoon.map_or_else(|| if bar_glass_fill().is_some() { i18n::style::glass_tokens().rim } else { pal().line }, |t| t.outline);
+        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, rim, 0);
+    }
     let bg = background(bits, cr.right, cr.bottom);
 
     let (top, bot) = (sc(4), cr.bottom - sc(4));
@@ -684,6 +697,17 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
+    if pill {
+        let surf = RECT { left: 1, top: 1, right: cr.right - 1, bottom: cr.bottom - 1 };
+        if let Some(t) = cartoon {
+            stroke_round(dc, surf, t.outline, cr.bottom - 2, sc(t.outline_width).max(2) as f32, 255);
+        } else if bar_glass_fill().is_some() {
+            let tokens = i18n::style::glass_tokens();
+            specular(dc, surf, cr.bottom - 2, tokens.specular_alpha);
+            stroke_round(dc, surf, tokens.rim, cr.bottom - 2, 1.0, tokens.rim_alpha);
+        }
+        set_pill_mask((alpha < 255).then_some((cr, cr.bottom / 2)));
+    }
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     SelectObject(dc, of);
     SelectObject(dc, old);

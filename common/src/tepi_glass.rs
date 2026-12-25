@@ -220,6 +220,40 @@ pub fn pill_coverage(x: f32, y: f32, rect: [f32; 4], radius: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0)
 }
 
+/// The window region of a floating glass pill: the rounded pill itself,
+/// plus — while magnification has grown the window above the resting
+/// pill — the strip the risen icons occupy. The DWM acrylic accent is
+/// drawn over the whole window, not over the painted alpha mask, so
+/// without this region the accent shows as a ghost rectangle around
+/// the pill's corners (and over the whole grow strip at rest). The
+/// grow strip is inset by half the corner radius and overlaps the
+/// pill, so the union is one shape with no seam and the accent never
+/// reaches the window's square corners. Rects are
+/// `(left, top, right, bottom)` in client pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PillRegion {
+    pub pill: [i32; 4],
+    pub radius: i32,
+    pub grow: Option<[i32; 4]>,
+}
+
+/// The region for a `win_w` x `win_h` window whose resting pill is
+/// `pill_h` tall at its bottom, with corner `radius`. `None` for a
+/// degenerate window (the caller clears the region instead).
+pub fn pill_region(win_w: i32, win_h: i32, pill_h: i32, radius: i32) -> Option<PillRegion> {
+    if win_w <= 0 || win_h <= 0 || pill_h <= 0 {
+        return None;
+    }
+    let pill_h = pill_h.min(win_h);
+    let top = win_h - pill_h;
+    let radius = radius.clamp(0, (win_w / 2).min(pill_h / 2));
+    let grow = (top > 0).then(|| {
+        let inset = (radius / 2).min(win_w / 4);
+        [inset, 0, win_w - inset, top + radius]
+    });
+    Some(PillRegion { pill: [0, top, win_w, win_h], radius, grow })
+}
+
 /// Plain-while-moving, with settle hysteresis. Feed it movement events
 /// (`note_move`) and ask each frame whether the backdrop may be live.
 /// Without hysteresis the surface flickers glass/plain/glass during a slow
@@ -1395,6 +1429,27 @@ mod tests {
         assert!((0.0..1.0).contains(&edge), "arc pixels are anti-aliased: {edge}");
         assert_eq!(pill_coverage(0.5, 0.5, rect, 0.0), 1.0, "radius 0 is the plain rect");
         assert_eq!(pill_coverage(50.5, 20.5, [0.0, 0.0, 0.0, 40.0], 20.0), 0.0, "empty rect covers nothing");
+    }
+
+    #[test]
+    fn pill_region_is_the_pill_plus_the_grow_strip() {
+        // at rest the region is exactly the pill: no square corner for
+        // the acrylic accent to ghost into
+        let rest = pill_region(600, 56, 56, 25).unwrap();
+        assert_eq!(rest.pill, [0, 0, 600, 56]);
+        assert_eq!(rest.grow, None);
+        // grown by magnification: the pill sits at the bottom and the
+        // strip above it is inset, overlapping the pill so the union
+        // has no seam and risen icons are not clipped
+        let grown = pill_region(600, 96, 56, 25).unwrap();
+        assert_eq!(grown.pill, [0, 40, 600, 96]);
+        assert_eq!(grown.grow, Some([12, 0, 588, 65]));
+        // radius clamps to the pill, a pill taller than the window is
+        // the window, degenerate sizes have no region
+        assert_eq!(pill_region(40, 56, 56, 99).unwrap().radius, 20);
+        assert_eq!(pill_region(600, 40, 56, 10).unwrap().pill, [0, 0, 600, 40]);
+        assert_eq!(pill_region(0, 56, 56, 10), None);
+        assert_eq!(pill_region(600, 56, 0, 10), None);
     }
 
     #[test]

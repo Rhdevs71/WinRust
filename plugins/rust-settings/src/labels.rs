@@ -139,7 +139,7 @@ pub(super) fn listed(op: Op) -> bool {
 /// `listed` without asking the system: paint uses this (the topology row only opens its list
 /// with a second display, but paint must not run QueryDisplayConfig to draw a chevron).
 pub(super) fn listed_static(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::AppMic(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Personal(_) | Op::Topology | Op::Dns(_))
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::AppOut(_) | Op::AppMic(_) | Op::Night | Op::UiLang | Op::Look(_) | Op::Personal(_) | Op::Topology | Op::Dns(_) | Op::PhotoCat)
         || extra::listed(op)
 }
 
@@ -149,6 +149,7 @@ pub(super) fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
         return (!list.0.is_empty()).then_some(list);
     }
     let list = match op {
+        Op::PhotoCat => gallery::choices(),
         Op::UiLang => (LANGS.iter().map(|l| l.name().to_string()).collect(), LANGS.iter().position(|l| *l == lang!())),
         Op::Look(id) => look::choices(id),
         Op::Personal(id) => personal::choices(id)?,
@@ -263,6 +264,7 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         }
         (Op::Look(id), _) => look::choose(id, i),
         (Op::Personal(id), _) => personal::choose(id, i),
+        (Op::PhotoCat, _) => gallery::choose(i),
         (Op::UiLang, _) => {
             if let Some(&l) = LANGS.get(i) {
                 if l != lang!() {

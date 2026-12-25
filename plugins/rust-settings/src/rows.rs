@@ -785,6 +785,7 @@ fn look_pages() -> (Vec<Row>, Vec<Row>, Vec<Row>, Vec<Row>) {
     let mut wallpaper = vec![head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", cs: "Pozadí plochy", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경"))];
     wallpaper.extend((0..4).map(Row::Preview));
     wallpaper.push(Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", cs: "Vybrat obrázek…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), String::new(), Cmd::Wallpaper));
+    wallpaper.extend(gallery::rows());
     wallpaper.extend(personal::pet_wallpaper_rows());
     wallpaper.extend(look::wallpaper_rows());
     let taskbar = personal_taskbar;

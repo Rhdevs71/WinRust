@@ -644,10 +644,16 @@ pub(super) fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
 
 thread_local! {
     /// The pill shape the next `present` cuts its background to (rect +
-    /// radius), set by the main bar's paint when it floats translucent.
-    /// Consumed by that present, so a second bar's present (full strip,
-    /// no shape set) is never cut by the main bar's pill.
+    /// radius), set by the painting bar when it floats translucent.
+    /// Consumed by that present, so another bar's present is never cut
+    /// by a shape it did not set.
     static PILL_MASK: Cell<Option<(RECT, i32)>> = const { Cell::new(None) };
+}
+
+/// Arms the pill mask for the next `present` (a second monitor's pill
+/// paint; the main bar sets its own from `pill_shape`).
+pub(crate) fn set_pill_mask(shape: Option<(RECT, i32)>) {
+    PILL_MASK.set(shape);
 }
 
 /// Puts the back buffer on screen: a plain copy, or with per-pixel alpha `alpha` of 255 for the background.

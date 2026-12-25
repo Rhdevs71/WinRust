@@ -271,9 +271,13 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     let sh = GetSystemMetrics(SM_CYSCREEN);
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let on_primary = pt.x >= 0 && pt.x < sw && pt.y >= 0 && pt.y < sh;
+    // the reveal strip is a few rows, not the last pixel row alone: a
+    // pointer thrown at the edge and stopped a row short (or sampled
+    // between polls) never revealed an auto-hidden bar (Game template)
+    let edge = sc(4).max(2);
     let over = (on_primary && if vert() {
-        if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) }) || shelf::under(pt);
+        if i18n::style::side() == i18n::style::Side::Left { pt.x < edge || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - edge || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
+    } else if at_top() { pt.y < edge || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - edge || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) }) || shelf::under(pt);
     if mac_dock() {
         mac::fit_app(GetForegroundWindow()); // a window just maximized gets its app's height without waiting for the 1 s tick
     }
@@ -288,7 +292,11 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     }
     // out of a full-screen app's way at once; auto-hide waits for the pointer to be gone a while
     let delay = if mac_cov { 250 } else { match opt(Opt::HideDelay) { 0 if mac_dock() => 500, 0 => 2000, ms => ms as u64 } }; // #321
-    if mac_dock() && !vert() && !at_top() {
+    // the fast edge watch serves every bottom bar that can hide — the
+    // mac dock, an auto-hide strip/pill (Game), a covered dock — not
+    // the mac dock alone: the rest waited on this 250 ms poll and a
+    // 1 px strip, and the bar simply never came back at the edge
+    if !vert() && !at_top() && (mac_dock() || i18n::style::autohide() || dock()) {
         let watch = !fs && hides;
         if watch && !EDGE.get().0 {
             SetTimer(hwnd, 44, 20, None);

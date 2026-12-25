@@ -315,9 +315,10 @@ pub(super) fn lead_keys() -> &'static [i32] {
     if mac_dock() {
         return &[]; // shortcut: no Recycle Bin button in the Oxid dock either, it needs a tile of its own there
     }
-    // the wide search field takes four slots (#228)
+    // the wide search field takes four slots (#228): the bar's own
+    // toggle, or the template's key (Glass carries the pill)
     let search = match opt(Opt::NoSearch) {
-        0 if opt(Opt::SearchPill) != 0 && !vert() => 4,
+        0 if (opt(Opt::SearchPill) != 0 || crate::personal_ui::search_pill()) && !vert() => 4,
         0 => 1,
         _ => 0,
     };
@@ -348,7 +349,10 @@ pub(super) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
         let slots = lead_keys().iter().filter(|&&x| x == k).count() as i32;
         if slots > 1 {
             let rc = cell(at, slots * (l.bw + l.gap) - l.gap);
-            glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
+            // the field's own surface, always there like a search box:
+            // an ink wash (alpha, so it sits in glass instead of an
+            // opaque patch over it), deepening under the pointer
+            crate::mac::wash(dc, rc, 0.08 + hv(k, hot == k) * 0.10 + press_t(k) * 0.07, sc(16));
             text(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, pal().dim, DT_CENTER);
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };

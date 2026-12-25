@@ -1,8 +1,10 @@
 //! Desktop widget cards: clock, month calendar, weather, sticky note, system monitor, a photo
 //! slideshow and the drawn scene cards (sun/moon, vinyl, orbit, polaroid, plant, aquarium,
 //! rocket, living weather), one small window each, only while switched on (a card that is off has no window and
-//! no timer). A card starts unlocked and drags by its whole body (music/vinyl
-//! keep their transport thirds below the title strip, the note its EDIT).
+//! no timer). A card starts unlocked and drags by its whole body: pet,
+//! music and vinyl tell a click from a drag by distance (a still press
+//! feeds / skips, a moved press drags), and the note drags by its title
+//! strip and frame so its EDIT keeps typing and text selection.
 //! Locking it (right-click menu) parents it to the desktop's WorkerW layer
 //! behind the icons, where it cannot be dragged; unlocking brings it back to
 //! the bottom of the normal z-order. The WorkerW is found once and cached:
@@ -257,6 +259,14 @@ pub(crate) unsafe fn sync() {
         let st = *c.desk(kind);
         let at = CARDS.with_borrow(|v| v.iter().position(|k| k.kind == kind));
         match (st.on || personal_on(kind), at) {
+            (true, Some(i)) if IsWindow(CARDS.with_borrow(|v| v[i].hwnd)) == 0 => {
+                // the window died under us (Explorer restart takes the
+                // WorkerW layer and every locked card parented into it):
+                // rescue is a fresh card at the saved place, not a dead
+                // handle apply() would keep failing to show
+                CARDS.with_borrow_mut(|v| v.remove(i));
+                create(kind, &c);
+            }
             (true, None) => create(kind, &c),
             (false, Some(i)) => {
                 let card = CARDS.with_borrow_mut(|v| v.remove(i));
@@ -278,6 +288,65 @@ pub(crate) unsafe fn sync_if_changed() {
     let c = crate::widgets::cfg();
     if SEEN.with_borrow(|s| *s != seen_key(&c)) {
         sync();
+        return;
+    }
+    rescue_sweep(&c);
+}
+
+/// Does this rect show on any monitor at all (even partly)? A card fully
+/// off every monitor is unseen wherever it was saved.
+pub(crate) fn rect_on_any_monitor(mons: &[[i32; 4]], r: RECT) -> bool {
+    mons.iter().any(|m| r.left < m[2] && r.right > m[0] && r.top < m[3] && r.bottom > m[1])
+}
+
+/// Rescue, checked at most every five seconds on the bar tick: a card the
+/// shell left unseen comes back without the owner toggling it off and on.
+/// apply() already fixes each of these; the sweep only finds the card that
+/// needs it, because apply otherwise runs only when the choices change —
+/// an Explorer restart, a monitor unplug or an older build's HWND_BOTTOM
+/// changes no choice, so nothing ever re-applied the card (run155's
+/// vanished widget, and locked cards whose WorkerW died with Explorer).
+/// A healthy card is left exactly as it is: no reparent, no re-stack, no
+/// move, so the sweep cannot shuffle the desktop it watches.
+unsafe fn rescue_sweep(c: &Cfg) {
+    thread_local! {
+        static LAST: Cell<u64> = const { Cell::new(0) };
+    }
+    let now = GetTickCount64();
+    if now.saturating_sub(LAST.with(|v| v.get())) < 5000 {
+        return;
+    }
+    LAST.with(|v| v.set(now));
+    let cards: Vec<(DeskWidget, HWND)> = CARDS.with_borrow(|v| v.iter().map(|k| (k.kind, k.hwnd)).collect());
+    if cards.is_empty() {
+        return;
+    }
+    let mons = crate::appmenu::monitors();
+    for (kind, hwnd) in cards {
+        let st = *c.desk(kind);
+        if IsWindow(hwnd) == 0 {
+            sync(); // dead window: sync recreates it at the saved place
+            return;
+        }
+        let mut r: RECT = zeroed();
+        GetWindowRect(hwnd, &mut r);
+        let parent = GetParent(hwnd);
+        let unseen = IsWindowVisible(hwnd) == 0 || (!mons.is_empty() && !rect_on_any_monitor(&mons, r));
+        // parented while unlocked (or top-level while locked, once a layer
+        // exists again) is a layer the card no longer belongs in. The
+        // locked side reads only the cached layer: asking workerw() here
+        // would re-send the Progman spawn request every sweep on a desktop
+        // with no layer, and that request is what re-lays the icons. A
+        // locked card waiting top-level is visible and right-clickable
+        // meanwhile; the next choice change does the full search in apply.
+        let cached = WORKERW.load(Relaxed) as HWND;
+        let layer_ready = !cached.is_null() && IsWindow(cached) != 0 && IsWindowVisible(cached) != 0;
+        let wrong_layer = if st.locked || st.click_through { parent.is_null() && layer_ready } else { !parent.is_null() };
+        if unseen || wrong_layer {
+            apply(kind, &st);
+        } else if !st.locked && !st.click_through && parent.is_null() && behind_desktop(hwnd) {
+            settle_above_desktop(hwnd);
+        }
     }
 }
 
@@ -881,6 +950,26 @@ fn countdown_text() -> String {
     format!("{}|{}|{}", cfg.countdown_label, cfg.countdown_date, days.map_or_else(|| "?".into(), |d| d.to_string()))
 }
 
+thread_local! {
+    /// A press on a click-or-drag card (pet/music/vinyl), waiting to learn
+    /// whether it is a click or a drag: (hwnd, client x, client y).
+    static PRESS: Cell<Option<(isize, i32, i32)>> = const { Cell::new(None) };
+}
+
+/// Has a press moved far enough to be a drag, not a click? The same
+/// threshold on both axes, so a shaky click still feeds/skips and a real
+/// pull always takes the card with it.
+fn drag_started(dx: i32, dy: i32, thr: i32) -> bool {
+    dx.abs() > thr || dy.abs() > thr
+}
+
+/// Does this point on the note card drag it? The title strip and the frame
+/// around the EDIT do; inside the EDIT the press belongs to typing and
+/// text selection, which a body drag would steal.
+fn note_drag_at(title_h: i32, edit: RECT, x: i32, y: i32) -> bool {
+    y < title_h || x < edit.left || x >= edit.right || y >= edit.bottom
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(kind) = kind_of(hwnd) else {
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -915,41 +1004,94 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 HTTRANSPARENT as LRESULT
             } else if st.locked {
                 HTCLIENT as LRESULT // locked: no drag
-            } else if kind == DeskWidget::Pet {
-                // only the four care buttons take clicks on an unlocked
-                // card (feed/drink/play/bathe); everywhere else drags it.
-                // pet_hit used to cover the whole body, so the card could
-                // barely be moved at all. A locked card is HTCLIENT above,
-                // so petting the scene still works there.
+            } else if matches!(kind, DeskWidget::Pet | DeskWidget::Music | DeskWidget::Vinyl) {
+                // the whole body is click-or-drag: HTCLIENT so the press
+                // reaches WM_LBUTTONDOWN, where distance decides — a still
+                // press clicks (care buttons / transport thirds), a moved
+                // press hands the card to the system move loop. HTCAPTION
+                // here ate every click; a title-strip-only handle left the
+                // body feeling stuck (owner: drag the body, card follows).
+                HTCLIENT as LRESULT
+            } else if kind == DeskWidget::Note {
+                // title strip and frame drag; the EDIT keeps its presses
+                // for typing and selection (see note_drag_at)
                 let mut r: RECT = zeroed();
                 GetWindowRect(hwnd, &mut r);
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32 - r.left, (lp >> 16) as i16 as i32 - r.top);
-                if pet_hit(hwnd, x, y) { HTCLIENT as LRESULT } else { HTCAPTION as LRESULT }
-            } else if matches!(kind, DeskWidget::Note | DeskWidget::Music | DeskWidget::Vinyl) {
-                // the title strip drags; below it the EDIT (note) or the
-                // transport thirds (music/vinyl) keep their clicks. The
-                // whole card used to be HTCAPTION, so those clicks were
-                // eaten by the drag and never reached WM_LBUTTONUP.
-                let mut r: RECT = zeroed();
-                GetWindowRect(hwnd, &mut r);
-                let y = (lp >> 16) as i16 as i32;
-                if y - r.top < sc(48 * card_pct(&st) / 100) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT }
+                let pct = card_pct(&st);
+                let edit = RECT {
+                    left: sc(20 * pct / 100),
+                    top: sc(50 * pct / 100),
+                    right: sc(20 * pct / 100) + (r.right - r.left - sc(28 * pct / 100)).max(1),
+                    bottom: sc(50 * pct / 100) + (r.bottom - r.top - sc(58 * pct / 100)).max(1),
+                };
+                if note_drag_at(sc(48 * pct / 100), edit, x, y) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT }
             } else {
                 HTCAPTION as LRESULT // the whole card is its own handle
             }
         }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if matches!(kind, DeskWidget::Pet | DeskWidget::Music | DeskWidget::Vinyl) => {
+            // an unlocked click-or-drag card records the press and captures
+            // it; WM_MOUSEMOVE promotes it to a drag past the threshold,
+            // WM_LBUTTONUP before that is the click. A locked card records
+            // nothing: it cannot drag, its click lands on the up as before.
+            let st = *crate::widgets::cfg().desk(kind);
+            if !st.locked && !st.click_through {
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                PRESS.with(|p| p.set(Some((hwnd as isize, x, y))));
+                SetCapture(hwnd);
+            }
+            0
+        }
+        WM_MOUSEMOVE if matches!(kind, DeskWidget::Pet | DeskWidget::Music | DeskWidget::Vinyl) => {
+            if let Some((h, x0, y0)) = PRESS.with(|p| p.get()) {
+                if h == hwnd as isize {
+                    let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                    if drag_started(x - x0, y - y0, sc(6)) {
+                        // the body drags: hand the card to the system move
+                        // loop at the pointer's screen point, so the drop
+                        // is WM_EXITSIZEMOVE/save_place like every other
+                        // card — free slot, no snap unless the owner chose it
+                        PRESS.with(|p| p.set(None));
+                        ReleaseCapture();
+                        let mut r: RECT = zeroed();
+                        GetWindowRect(hwnd, &mut r);
+                        let at = (((r.top + y) & 0xFFFF) << 16) | ((r.left + x) & 0xFFFF);
+                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, at as LPARAM);
+                    }
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            // capture lost without an up (another window took it): the
+            // press is neither click nor drag any more
+            PRESS.with(|p| {
+                if p.get().is_some_and(|(h, _, _)| h == hwnd as isize) {
+                    p.set(None);
+                }
+            });
+            0
+        }
         WM_LBUTTONUP if kind == DeskWidget::Pet => {
             let st = *crate::widgets::cfg().desk(kind);
-            if !st.click_through {
+            // unlocked: only a press that stayed a click (recorded, never
+            // promoted to a drag); locked: the click as before
+            let pressed = PRESS.with(|p| p.take().is_some_and(|(h, _, _)| h == hwnd as isize));
+            let click = st.locked || pressed;
+            if click && !st.click_through {
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
                 pet_click(hwnd, x, y);
             }
             0
         }
         WM_LBUTTONUP if kind == DeskWidget::Music || kind == DeskWidget::Vinyl => {
-            // unlocked card: left third previous, middle play/pause, right third next
+            // unlocked card, still press: left third previous, middle
+            // play/pause, right third next; a promoted drag never reaches
+            // here as a click
             let st = *crate::widgets::cfg().desk(kind);
-            if !st.locked && !st.click_through {
+            let click = PRESS.with(|p| p.take().is_some_and(|(h, _, _)| h == hwnd as isize));
+            if click && !st.locked && !st.click_through {
                 let mut r: RECT = zeroed();
                 GetClientRect(hwnd, &mut r);
                 let x = (lp & 0xFFFF) as i16 as i32;
@@ -2331,16 +2473,8 @@ fn pet_buttons(body: RECT) -> [RECT; 4] {
     })
 }
 
-/// Is this client point on one of the four care buttons (a click),
-/// rather than the card's drag handle? Exactly the rects paint draws —
-/// no wider, or the buttons' neighbours stop dragging the card, and no
-/// narrower, or a button press starts a drag instead of feeding.
-unsafe fn pet_hit(hwnd: HWND, x: i32, y: i32) -> bool {
-    pet_button_at(pet_body(hwnd), x, y).is_some()
-}
-
-/// Which care button a client point is on, if any: the one rule both
-/// the hit test (click vs drag) and the click itself use.
+/// Which care button a client point is on, if any: exactly the rects
+/// paint draws, so a still press feeds and only a moved press drags.
 fn pet_button_at(body: RECT, x: i32, y: i32) -> Option<usize> {
     pet_buttons(body).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
 }
@@ -3347,6 +3481,35 @@ mod drag_tests {
         assert_eq!(pet_button_at(body, 144, buttons[0].top - 1), None);
         assert_eq!(pet_button_at(body, buttons[0].right, (buttons[0].top + buttons[0].bottom) / 2), None);
         assert_eq!(pet_button_at(body, body.left - 1, buttons[0].top), None);
+    }
+
+    #[test]
+    fn body_press_clicks_until_it_moves() {
+        // a still or shaky press is the click (feed/skip); past the
+        // threshold on either axis the body drags the card
+        assert!(!drag_started(0, 0, 6));
+        assert!(!drag_started(6, -6, 6));
+        assert!(drag_started(7, 0, 6));
+        assert!(drag_started(0, -7, 6));
+        // the note: title and frame drag, the EDIT itself never does
+        let edit = RECT { left: 20, top: 50, right: 252, bottom: 182 };
+        assert!(note_drag_at(48, edit, 130, 24)); // title strip
+        assert!(note_drag_at(48, edit, 10, 100)); // left frame
+        assert!(note_drag_at(48, edit, 256, 100)); // right frame
+        assert!(note_drag_at(48, edit, 130, 186)); // bottom frame
+        assert!(!note_drag_at(48, edit, 130, 100)); // typing/selection
+        assert!(!note_drag_at(48, edit, 20, 50)); // EDIT corner is EDIT
+    }
+
+    #[test]
+    fn rescue_knows_a_card_off_every_monitor() {
+        let mons = [[0, 0, 1920, 1080], [-1920, 0, 0, 1080]];
+        assert!(rect_on_any_monitor(&mons, RECT { left: 100, right: 360, top: 100, bottom: 300 }));
+        assert!(rect_on_any_monitor(&mons, RECT { left: -200, right: 60, top: 100, bottom: 300 })); // straddling the seam
+        assert!(rect_on_any_monitor(&mons, RECT { left: 1900, right: 2160, top: 100, bottom: 300 })); // partly off still shows
+        assert!(!rect_on_any_monitor(&mons, RECT { left: 2000, right: 2260, top: 100, bottom: 300 }));
+        assert!(!rect_on_any_monitor(&mons, RECT { left: 100, right: 360, top: 1200, bottom: 1400 }));
+        assert!(!rect_on_any_monitor(&[], RECT { left: 0, right: 10, top: 0, bottom: 10 }));
     }
 
     #[test]

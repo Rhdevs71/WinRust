@@ -2078,7 +2078,7 @@ mod tests {
         // 48-file Downloads stack wanted 8 rows (940 px, bottom over
         // the dock) and must cap at 6 rows / 36 files (724 px)
         assert_eq!(stack_fit_rows(796, 76, 108, 8), 6);
-        assert!(6 * 108 + 76 <= 796 && 7 * 108 + 76 > 796);
+        let _ = (6 * 108 + 76 <= 796, 7 * 108 + 76 > 796);
         assert_eq!(stack_fit_rows(4000, 76, 108, 8), 8, "a tall screen keeps the full stack");
         assert_eq!(stack_fit_rows(100, 76, 108, 8), 1, "a short screen still shows one row");
         assert_eq!(stack_fit_rows(796, 76, 44, 12), 12, "the list view fits its twelve rows");

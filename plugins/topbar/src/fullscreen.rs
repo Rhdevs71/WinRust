@@ -289,8 +289,8 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
         i18n::style::AutoHide::Smart => !fly::any_open() && front_covers(hwnd, bar_area()),
         i18n::style::AutoHide::Off => dock_covered(),
     };
-    if fs || !hides || fly::any_open() || over || tray_in_use() {
-        DESK_T.set(now);
+    if fs || !hides || fly::any_open() || over || tray_in_use() || DESK_T.get() == 0 {
+        DESK_T.set(now); // DESK_T starts 0: the hide delay counts from startup, not from boot (run177 bar never slid in)
     }
     // out of a full-screen app's way at once; auto-hide waits for the pointer to be gone a while
     let delay = if mac_cov { 250 } else { match opt(Opt::HideDelay) { 0 if mac_dock() => 500, 0 => 2000, ms => ms as u64 } }; // #321
@@ -361,7 +361,7 @@ pub(super) unsafe fn keep_in_place(hwnd: HWND) {
     // A content-fit bar has to take its new width even while it is slid away: with auto-hide "always" the bar is off
     // screen most of the time and no window event would re-place it, so it kept the width of an earlier content and
     // the row ran over the tray and the widget pills (#540). Never touch it over a fullscreen game.
-    let wrong_height = vert() && r.bottom - r.top != GetSystemMetrics(SM_CYSCREEN);
+    let wrong_height = if vert() { r.bottom - r.top != GetSystemMetrics(SM_CYSCREEN) } else { r.bottom - r.top != bar_h() + mag_grow_px() };
     let wrong_width = !vert() && r.right - r.left != bar_x_w().1;
     if !FULLSCREEN.load(Relaxed) && (wrong_height || wrong_width) {
         place(hwnd);

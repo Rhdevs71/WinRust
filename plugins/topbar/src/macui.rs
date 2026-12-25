@@ -131,6 +131,10 @@ struct Ui {
     // still shrug off (see killfocus_closes)
     opened_at: u64,
     refocus_left: u8,
+    // the click that opened this overlay is still held (a dock stack
+    // opens on button-down): its release is not a pick, and a focus
+    // steal while it is held is not a click away
+    opening_down: bool,
     // icon timer state: which cells still show a placeholder, and for how
     // many ticks that set has not changed (the timer then stops itself)
     icon_missing: Vec<usize>,
@@ -320,6 +324,7 @@ unsafe fn close_overlay(cancel: bool) {
         ui.icon_missing.clear();
         ui.icon_stale = 0;
         ui.refocus_left = 0;
+        ui.opening_down = false;
         free_bufs(ui);
         out
     });
@@ -356,6 +361,7 @@ unsafe fn open_overlay(kind: Kind, rect: [i32; 4]) -> HWND {
         ui.scene_dirty = true;
         ui.opened_at = now_ms();
         ui.refocus_left = 3;
+        ui.opening_down = GetAsyncKeyState(VK_LBUTTON as i32) < 0;
         ui.icon_missing.clear();
         ui.icon_stale = 0;
     });
@@ -377,11 +383,27 @@ unsafe fn show_overlay(hwnd: HWND) {
 /// reasserting itself before our first frame settled — Spotlight and
 /// Launchpad used to vanish that way — so shrug off a few of those and
 /// take focus back. After that, losing focus closes like Esc.
-fn killfocus_closes(age_ms: u64, button_down: bool, refocus_left: u8) -> bool {
+fn killfocus_closes(age_ms: u64, button_down: bool, refocus_left: u8, opening_held: bool) -> bool {
+    if opening_held {
+        return false; // the opening click itself, not a click away
+    }
     if button_down {
         return true;
     }
     !(age_ms < 1500 && refocus_left > 0)
+}
+
+/// Rows of a dock stack that fit in `room` px above the dock, chrome
+/// (header + padding) included. A full Downloads stack is 8 rows =
+/// 940 px at scale 1, taller than an 864 px screen: uncapped, its top
+/// clamped to the screen edge and its bottom covered the dock, so the
+/// release of the very click that opened it landed on a stack cell,
+/// picked that file and closed the stack at once ("force close").
+fn stack_fit_rows(room: i32, chrome: i32, row_h: i32, max_rows: i32) -> i32 {
+    if row_h <= 0 {
+        return 1;
+    }
+    ((room - chrome) / row_h).clamp(1, max_rows.max(1))
 }
 
 // ---------- paint helpers ----------
@@ -573,9 +595,6 @@ unsafe fn menu_items() -> Vec<(String, MenuAct)> {
     if surface_on(&cfg, Kind::Launchpad) {
         items.push(("Launchpad".into(), MenuAct::Launchpad));
     }
-    if surface_on(&cfg, Kind::Spotlight) {
-        items.push(("Spotlight".into(), MenuAct::Spotlight));
-    }
     if surface_on(&cfg, Kind::Stage) {
         items.push(("Stage Manager".into(), MenuAct::Stage));
     }
@@ -589,19 +608,24 @@ unsafe fn menu_items() -> Vec<(String, MenuAct)> {
 /// wifi and battery are always reserved. `unit` is one scaled px, the
 /// text widths are measured by the caller. Pure, so the complete
 /// indicator set of type A is testable without a screen.
-fn menu_status_widths(lang_w: i32, vol_text_w: Option<i32>, bat_text_w: i32, unit: i32) -> Vec<(MenuAct, i32)> {
+fn menu_status_widths(lang_w: i32, vol_text_w: Option<i32>, bat_text_w: i32, spotlight: bool, unit: i32) -> Vec<(MenuAct, i32)> {
     let mut cells = Vec::new();
     if lang_w > 0 {
         cells.push((MenuAct::Lang, lang_w));
     }
+    // macOS order toward the clock: battery, wifi, volume, then the
+    // Spotlight magnifier last before the date/time
+    // the battery cell is always there: percent, or AC on a desktop
+    cells.push((MenuAct::Bat, 30 * unit + bat_text_w + 10 * unit));
     cells.push((MenuAct::Wifi, 28 * unit));
     // measured text plus real slack: a cell exactly the measured width
     // ellipsised the volume percent live ("3..." for 30%, run169)
     if let Some(w) = vol_text_w {
         cells.push((MenuAct::Vol, 24 * unit + w + 10 * unit));
     }
-    // the battery cell is always there: percent, or AC on a desktop
-    cells.push((MenuAct::Bat, 30 * unit + bat_text_w + 10 * unit));
+    if spotlight {
+        cells.push((MenuAct::Spotlight, 28 * unit));
+    }
     cells
 }
 
@@ -633,6 +657,7 @@ unsafe fn menu_layout(dc: HDC, cr: RECT) -> Vec<(RECT, MenuAct, String)> {
         sc(lang_slot()),
         (!vol_label.is_empty()).then(|| measure(&vol_label, 12, 400)),
         measure(&bat_text, 12, 400),
+        surface_on(&cfg(), Kind::Spotlight),
         sc(1).max(1),
     );
     let status_w: i32 = status.iter().map(|(_, w)| w).sum();
@@ -754,6 +779,7 @@ unsafe fn paint_menu(hwnd: HWND) {
                 draw_battery(dc, r.left + sc(15), mid, sc(24), sc(12), pct.max(0), ac, col, mix(p.bg, p.hover, 0.45));
                 line(dc, &label, RECT { left: r.left + sc(30), right: r.right, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
             }
+            MenuAct::Spotlight => mac::magnifier_pub(dc, (r.left + r.right) / 2, mid, sc(15), p.text),
             MenuAct::Clock => line(dc, &label, RECT { left: r.left + sc(6), right: r.right, top: 0, bottom: cr.bottom }, p.text, 13, 500, DT_LEFT),
             _ => {
                 let bold = act == MenuAct::App;
@@ -1456,19 +1482,26 @@ pub(super) unsafe fn toggle_stack(_index: usize, folder: PathBuf, cx: i32) {
         .unwrap_or_default();
     files.sort_by(|a, b| b.2.cmp(&a.2)); // newest first, like a Mac stack
     files.truncate(48);
-    let files: Vec<(String, PathBuf)> = files.into_iter().map(|(n, p, _)| (n, p)).collect();
+    let mut files: Vec<(String, PathBuf)> = files.into_iter().map(|(n, p, _)| (n, p)).collect();
     // Tepi dock groups: the Settings view choice drives the shared
     // group_layout model; grid keeps the classic 6-column stack.
     let list = i18n::style::data_file("personal.txt")
         .and_then(|p| std::fs::read_to_string(p).ok())
         .is_some_and(|t| t.lines().any(|l| l.trim().eq_ignore_ascii_case("dock-group-view=list")));
+    // the stack lives in the room above the dock (sc(14) gap, sc(8) at
+    // the screen edge): cap its rows to that room and show only the
+    // newest files that fit, never a card taller than the screen
+    let room = bar_top() - mac::grow_px() - sc(14) - sc(8);
     let (w, h) = if list {
+        let rows = stack_fit_rows(room, sc(76), sc(44), 12);
+        files.truncate(rows as usize);
         let lay = winrust_common::dock_groups::group_layout(
             winrust_common::dock_groups::GroupView::List, files.len().min(12), sc(360), sc(44), 0, sc(12), 1, 12);
         (lay.w, lay.h + sc(52))
     } else {
         let cols = 6i32;
-        let rows = ((files.len() as i32 + cols - 1) / cols).clamp(1, 8);
+        let rows = ((files.len() as i32 + cols - 1) / cols).clamp(1, stack_fit_rows(room, sc(76), sc(108), 8));
+        files.truncate((rows * cols) as usize);
         (cols * sc(104) + sc(24), rows * sc(108) + sc(76))
     };
     let sw = GetSystemMetrics(SM_CXSCREEN);
@@ -1858,7 +1891,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             0
         }
+        WM_LBUTTONDOWN => {
+            // a fresh press supersedes the opening click: if its release
+            // landed on the dock, the flag is stale and must not swallow
+            // this press's release (the first real pick)
+            UI.with_borrow_mut(|ui| ui.opening_down = false);
+            0
+        }
         WM_LBUTTONUP => {
+            // the release of the click that opened this overlay (a dock
+            // stack opens on button-down, under the pointer): not a pick
+            if UI.with_borrow_mut(|ui| std::mem::take(&mut ui.opening_down)) {
+                return 0;
+            }
             match kind {
                 Kind::Menu => menu_click(hwnd, x, y, true),
                 Kind::Stage => stage_click(x, y),
@@ -1954,7 +1999,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if UI.with_borrow(|ui| ui.overlay == hwnd) {
                 let button_down = GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0;
                 let closes = UI.with_borrow_mut(|ui| {
-                    let closes = killfocus_closes(now_ms().saturating_sub(ui.opened_at), button_down, ui.refocus_left);
+                    // the opening click still held is not a click away;
+                    // once released elsewhere the flag is spent
+                    let opening_held = ui.opening_down && button_down;
+                    if ui.opening_down && !button_down {
+                        ui.opening_down = false;
+                    }
+                    let closes = killfocus_closes(now_ms().saturating_sub(ui.opened_at), button_down, ui.refocus_left, opening_held);
                     if !closes {
                         ui.refocus_left -= 1;
                     }
@@ -2012,12 +2063,25 @@ mod tests {
         // Spotlight/Launchpad vanishing right after opening: a steal in
         // the first moments with no button down is shrugged off a few
         // times; clicking away always closes, and so does a settled loss
-        assert!(!killfocus_closes(200, false, 3));
-        assert!(!killfocus_closes(1499, false, 1));
-        assert!(killfocus_closes(200, true, 3), "click away closes at once");
-        assert!(killfocus_closes(200, false, 0), "refocus budget spent");
-        assert!(killfocus_closes(1500, false, 3), "settled overlay yields focus");
-        assert!(killfocus_closes(60_000, false, 3));
+        assert!(!killfocus_closes(200, false, 3, false));
+        assert!(!killfocus_closes(1499, false, 1, false));
+        assert!(killfocus_closes(200, true, 3, false), "click away closes at once");
+        assert!(!killfocus_closes(200, true, 3, true), "the opening click still held is not a click away");
+        assert!(killfocus_closes(200, false, 0, false), "refocus budget spent");
+        assert!(killfocus_closes(1500, false, 3, false), "settled overlay yields focus");
+        assert!(killfocus_closes(60_000, false, 3, false));
+    }
+
+    #[test]
+    fn stack_rows_fit_above_the_dock() {
+        // the live PC: 1536x864, dock top 818, so 796 px of room; a
+        // 48-file Downloads stack wanted 8 rows (940 px, bottom over
+        // the dock) and must cap at 6 rows / 36 files (724 px)
+        assert_eq!(stack_fit_rows(796, 76, 108, 8), 6);
+        assert!(6 * 108 + 76 <= 796 && 7 * 108 + 76 > 796);
+        assert_eq!(stack_fit_rows(4000, 76, 108, 8), 8, "a tall screen keeps the full stack");
+        assert_eq!(stack_fit_rows(100, 76, 108, 8), 1, "a short screen still shows one row");
+        assert_eq!(stack_fit_rows(796, 76, 44, 12), 12, "the list view fits its twelve rows");
     }
 
     #[test]
@@ -2062,17 +2126,18 @@ mod tests {
 
     #[test]
     fn menu_status_cells_are_complete() {
-        // language + wifi + volume icon/percent + battery icon/percent
-        let cells = menu_status_widths(36, Some(30), 30, 1);
+        // language, then macOS order battery + wifi + volume + Spotlight
+        let cells = menu_status_widths(36, Some(30), 30, true, 1);
         let acts: Vec<MenuAct> = cells.iter().map(|(a, _)| *a).collect();
-        assert_eq!(acts, [MenuAct::Lang, MenuAct::Wifi, MenuAct::Vol, MenuAct::Bat]);
+        assert_eq!(acts, [MenuAct::Lang, MenuAct::Bat, MenuAct::Wifi, MenuAct::Vol, MenuAct::Spotlight]);
         assert!(cells.iter().all(|(_, w)| *w > 0));
         // percent cells carry slack past the measured text, so the
         // label is never ellipsised at its exact measured width
-        assert!(cells[2].1 > 24 + 30 && cells[3].1 > 30 + 30);
+        assert!(cells[3].1 > 24 + 30 && cells[1].1 > 30 + 30);
         // the battery cell is always reserved (AC on a desktop); a
-        // missing volume reading and language-off drop only their own
-        let acts: Vec<MenuAct> = menu_status_widths(0, None, 18, 1).iter().map(|(a, _)| *a).collect();
-        assert_eq!(acts, [MenuAct::Wifi, MenuAct::Bat]);
+        // missing volume reading, language-off and Spotlight-off drop
+        // only their own
+        let acts: Vec<MenuAct> = menu_status_widths(0, None, 18, false, 1).iter().map(|(a, _)| *a).collect();
+        assert_eq!(acts, [MenuAct::Bat, MenuAct::Wifi]);
     }
 }

@@ -551,14 +551,21 @@ fn restore_personal(text: &str) -> bool {
 pub(super) fn toggle(id: u8) {
     if matches!(id, 124..=127) {
         // a ready-made dock is the user's own choice, not a layer: pin
-        // every key it sets, so a theme/profile switch or profile-off
-        // does not overwrite or restore it away
+        // every key it sets (menu bar and taskbar type included, or a
+        // later theme's observe would pin them as a stray edit), so a
+        // strip theme/profile switch or profile-off does not overwrite
+        // or restore it away. A dock-carrying template still wins its
+        // dock identity over these pins. Clicking the active preset
+        // rolls back to the manual dock from before it, and that
+        // restored dock is pinned the same way. The marker itself is
+        // derived state: a stale pin on it is released, never kept.
         toggle_inner(id);
-        note_manual_keys(&[
+        release_derived_pins();
+        pin_keys(&[
             "@style", "@side", "@bar-size", "@icon-size", "@align-left",
             "@start-left", "@autohide", "@floating", "@indicator",
-            "macos-dock-magnification", "macos-dock-stacks",
-            "dock-max-scale", "dock-radius",
+            "macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar",
+            "taskbar-type", "dock-max-scale", "dock-radius",
         ]);
         return;
     }
@@ -632,9 +639,10 @@ fn toggle_inner(id: u8) {
             toggle_target_flag(id == 94);
             return;
         }
-        // the ready-made docks; clicking the active one re-applies it
+        // the ready-made docks; clicking the active one turns it off
+        // and rolls back to the manual dock from before it
         124..=127 => {
-            apply_dock_preset(&dock_presets()[(id - 124) as usize]);
+            toggle_dock_preset(&dock_presets()[(id - 124) as usize]);
             return;
         }
         128 => {
@@ -2880,6 +2888,11 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("taskbar-type", "c"),
         // the wide search field: off on the plain desktop, Glass carries it
         ("search-pill", "0"),
+        // the ready-made dock in force (empty = manual) and the one
+        // active look: plain, retro:<variant> or cartoon:<theme>. Both
+        // are derived state a template/preset writes, never a manual
+        // pin, so a stale value cannot keep a hybrid look standing
+        ("dock-preset", ""), ("look", "plain"),
         ("island-position", "0"), ("island-size-pct", "100"), ("island-material", "0"),
         ("island-color", "0"), ("island-animation", "0"),
         ("island-show-transfer", "1"), ("island-show-music", "1"), ("island-show-timer", "1"),
@@ -2964,6 +2977,234 @@ const MATERIAL_KEYS: [&str; 7] = [
 
 fn drop_material_pairs(tpl: &mut Tpl) {
     tpl.pairs.retain(|(k, _)| !MATERIAL_KEYS.contains(&k.as_str()));
+}
+
+// ---------------------------------------------------------------- look + dock preset state
+//
+// One active look, by construction: `look` is plain, retro:<variant> or
+// cartoon:<theme>, derived from the template being applied and written
+// with it. A template never carries both sides: normalising clears the
+// retro numbers on a cartoon/plain look and the cartoon packs on a
+// retro look, and every gallery click releases stale pins on the look
+// keys (see `tpl_identity_keys`), so a blue retro bar under a paw
+// pattern cannot be assembled from leftovers. The paw pattern itself is
+// painted from the cartoon palette (common::style::active_cartoon) and
+// the retro bar from the retro keys; both follow the same single
+// template, whose palette is one or the other, never both.
+//
+// The ready-made dock in force is named by `dock-preset`
+// (classic|macos|minimal|floating, empty = manual). The row is on only
+// when the marker names it (or no marker names another) AND the dock
+// fields still match the preset exactly, so a hand edit — which clears
+// the marker — or an outside edit that moved a field reads honestly
+// off instead of every row off under a dock shaped like a preset.
+// `dock-preset-before` holds the manual dock fields from before the
+// preset, so clicking the active preset again rolls back to them.
+
+/// The retro look's keys, as one family.
+const RETRO_KEYS: [&str; 16] = [
+    "retro", "retro-sky-top", "retro-sky-bottom", "retro-hill",
+    "retro-bar-top", "retro-bar-bottom", "retro-bar-height",
+    "retro-bar-radius", "retro-bevel", "retro-start-top",
+    "retro-start-bottom", "retro-start-radius", "retro-start-label",
+    "retro-accent", "retro-text", "retro-clock-plate",
+];
+
+/// Every field a ready-made dock sets, in ledger key form. A manual
+/// edit to any of them ends the preset; a dock-carrying template
+/// releases stale pins on all of them.
+const DOCK_FIELD_KEYS: [&str; 16] = [
+    "@style", "@side", "@bar-size", "@icon-size", "@align-left",
+    "@start-left", "@autohide", "@floating", "@indicator",
+    "macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar",
+    "taskbar-type", "dock-max-scale", "dock-radius",
+    "dock-magnification-mode",
+];
+
+/// Derived state, never a manual pin: the look and the preset marker
+/// describe what is applied, they are not a choice to preserve.
+const DERIVED_KEYS: [&str; 2] = ["look", "dock-preset"];
+
+/// The fifteen dock fields a preset controls, as one comparable value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DockFields {
+    style: Style,
+    side: Side,
+    bar_size: u8,
+    icon_size: u8,
+    align_left: bool,
+    start_left: bool,
+    autohide: st::AutoHide,
+    floating: bool,
+    magnification: bool,
+    stacks: bool,
+    scale: u32,
+    radius: i32,
+    indicator: u32,
+    taskbar_type: TaskbarType,
+    menu_bar: bool,
+}
+
+impl DockFields {
+    /// The plain strip a preset rolls back to when no manual snapshot
+    /// was recorded (a legacy config, a migrated marker): turning a
+    /// preset off always has a visible effect.
+    fn plain() -> DockFields {
+        DockFields {
+            style: Style::Normal, side: Side::Bottom, bar_size: 1,
+            icon_size: 60, align_left: false, start_left: false,
+            autohide: st::AutoHide::Off, floating: false,
+            magnification: false, stacks: false, scale: 160, radius: 90,
+            indicator: 0, taskbar_type: TaskbarType::Strip, menu_bar: false,
+        }
+    }
+
+    fn encode(&self) -> String {
+        let b = |v: bool| if v { "1" } else { "0" };
+        [
+            self.style.name().to_string(), self.side.name().to_string(),
+            self.bar_size.to_string(), self.icon_size.to_string(),
+            b(self.align_left).into(), b(self.start_left).into(),
+            (self.autohide as u8).to_string(), b(self.floating).into(),
+            b(self.magnification).into(), b(self.stacks).into(),
+            self.scale.to_string(), self.radius.to_string(),
+            self.indicator.to_string(), self.taskbar_type.as_str().into(),
+            b(self.menu_bar).into(),
+        ].join(",")
+    }
+
+    fn parse(text: &str) -> Option<DockFields> {
+        let f: Vec<&str> = text.trim().split(',').collect();
+        if f.len() != 15 {
+            return None;
+        }
+        let flag = |v: &str| match v { "1" => Some(true), "0" => Some(false), _ => None };
+        Some(DockFields {
+            style: Style::parse(f[0]),
+            side: Side::parse(f[1]),
+            bar_size: f[2].parse().ok()?,
+            icon_size: f[3].parse().ok()?,
+            align_left: flag(f[4])?,
+            start_left: flag(f[5])?,
+            autohide: match f[6] { "1" => st::AutoHide::Always, "2" => st::AutoHide::Smart, "0" => st::AutoHide::Off, _ => return None },
+            floating: flag(f[7])?,
+            magnification: flag(f[8])?,
+            stacks: flag(f[9])?,
+            scale: f[10].parse().ok()?,
+            radius: f[11].parse().ok()?,
+            indicator: f[12].parse().ok()?,
+            taskbar_type: TaskbarType::parse(f[13])?,
+            menu_bar: flag(f[14])?,
+        })
+    }
+}
+
+fn tpl_pair<'a>(tpl: &'a Tpl, key: &str) -> Option<&'a str> {
+    tpl.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn tpl_dock_fields(tpl: &Tpl) -> DockFields {
+    let flag = |key: &str| tpl_pair(tpl, key) == Some("1");
+    DockFields {
+        style: tpl.style,
+        side: tpl.side,
+        bar_size: tpl.bar_size,
+        icon_size: tpl.icon_size,
+        align_left: tpl.align_left,
+        start_left: tpl.start_left,
+        autohide: tpl.autohide,
+        floating: tpl.floating,
+        magnification: flag("macos-dock-magnification"),
+        stacks: flag("macos-dock-stacks"),
+        scale: tpl_pair(tpl, "dock-max-scale").and_then(|v| v.parse().ok()).unwrap_or(160),
+        radius: tpl_pair(tpl, "dock-radius").and_then(|v| v.parse().ok()).unwrap_or(90),
+        indicator: tpl.indicator,
+        taskbar_type: tpl_pair(tpl, "taskbar-type").and_then(TaskbarType::parse).unwrap_or(TaskbarType::Strip),
+        menu_bar: flag("macos-menu-bar"),
+    }
+}
+
+fn current_dock_fields(cfg: &PersonalConfig) -> DockFields {
+    DockFields {
+        style: st::style(),
+        side: st::side(),
+        bar_size: st::bar_size(),
+        icon_size: st::icon_size(),
+        align_left: st::align_left(),
+        start_left: st::start_left(),
+        autohide: st::autohide_mode(),
+        floating: st::floating(),
+        magnification: cfg.macos_dock_magnification,
+        stacks: cfg.macos_dock_stacks,
+        scale: cfg.dock_max_scale_pct,
+        radius: cfg.dock_radius_px,
+        indicator: indicator_value(),
+        taskbar_type: cfg.taskbar_type,
+        menu_bar: cfg.macos_menu_bar,
+    }
+}
+
+/// The one look a template is: a valid retro variant wins over cartoon
+/// packs a hand-edited saved template also carries (normalising then
+/// clears the packs), a cartoon mascot/pack next, plain otherwise.
+fn tpl_look(tpl: &Tpl) -> String {
+    if let Some(key) = tpl_pair(tpl, "retro").filter(|v| !v.is_empty()) {
+        if let Some(retro) = winrust_common::widgetfree::retro_of(key) {
+            return format!("retro:{}", retro.key);
+        }
+    }
+    if let Some(species) = tpl.pet {
+        if let Some(theme) = st::CARTOON_THEMES.iter().find(|t| t.species == species) {
+            return format!("cartoon:{}", theme.id);
+        }
+    }
+    for key in ["cursor-pack", "wallpaper-pack"] {
+        if let Some(theme) = tpl_pair(tpl, key).and_then(st::cartoon_theme) {
+            return format!("cartoon:{}", theme.id);
+        }
+    }
+    "plain".into()
+}
+
+/// Whether a template brings its own dock shape (a dock style, a dock
+/// taskbar type, or a cartoon mascot pill): its dock fields are its
+/// identity, so an explicit click releases stale dock pins. A strip
+/// template (Glass, Meadow, Kopi) does not: a magnification or menu
+/// bar the user set by hand after the previous theme stays theirs.
+fn tpl_carries_dock(tpl: &Tpl) -> bool {
+    tpl.pet.is_some()
+        || matches!(tpl.style, Style::Mac | Style::Dock)
+        || matches!(tpl_pair(tpl, "taskbar-type"), Some("a" | "b"))
+}
+
+fn tpl_set_if_present(tpl: &mut Tpl, key: &str, value: &str) {
+    if let Some(pair) = tpl.pairs.iter_mut().find(|(k, _)| k == key) {
+        pair.1 = value.to_string();
+    }
+}
+
+/// Settles a template's derived state: the single look (clearing the
+/// other side's keys, so retro and cartoon can never both stand) and
+/// the ready-made dock it exactly matches, if any. Keys a mood
+/// deliberately does not carry stay absent.
+fn tpl_normalize(tpl: &mut Tpl) {
+    let look = tpl_look(tpl);
+    if look.starts_with("retro:") {
+        for key in ["cursor-pack", "sound-pack", "wallpaper-pack", "wallpaper-variant"] {
+            tpl_set_if_present(tpl, key, "");
+        }
+        tpl_set_if_present(tpl, "sound-cursor-per-theme", "0");
+    } else {
+        for key in RETRO_KEYS {
+            tpl_set_if_present(tpl, key, "");
+        }
+    }
+    tpl_set_if_present(tpl, "look", &look);
+    let fields = tpl_dock_fields(tpl);
+    let marker = dock_presets().iter()
+        .find(|p| p.fields() == fields)
+        .map_or("", |p| p.name);
+    tpl_set_if_present(tpl, "dock-preset", marker);
 }
 
 /// The plain desktop every template starts from before its own choices.
@@ -3083,48 +3324,6 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[1]);
     tpl_widgets(&mut t, &["clock", "calendar", "weather"]);
     out.push(t);
-    // Focus on Grafit Biru: the bar steps aside, the island stays
-    // quiet, no widgets; radius/opacity/icons are the theme file's own
-    let mut t = tpl_base(t!("Фокус", "Focus", ja: "集中", pt: "Foco", zh: "专注", cs: "Soustředění", es: "Concentración", de: "Fokus", fr: "Concentration", tr: "Odak", tw: "專注", ko: "집중").into());
-    t.theme = Some("builtin:grafit-biru".into());
-    t.radius = 8;
-    t.opacity = 94;
-    t.icon_variant = 0;
-    t.autohide = st::AutoHide::Smart;
-    t.indicator = 1;
-    t.island = [1, 0, 1, 1];
-    tpl_set(&mut t, "bar-effect-desktop", "blur");
-    tpl_set(&mut t, "bar-effect-window", "blur");
-    tpl_set(&mut t, "bar-effect-start", "blur");
-    // the graphite must survive the blur: at the plain 55/35 the bar
-    // was brown-grey over a brown wallpaper, nothing like Grafit Biru
-    // or its gallery card (run169)
-    tpl_set(&mut t, "bar-effect-opacity", "90");
-    tpl_set(&mut t, "bar-tint", "85");
-    tpl_set(&mut t, "island-show-notes", "0");
-    tpl_set(&mut t, "island-tabs", "1");
-    tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[2]);
-    tpl_set(&mut t, "island-fullscreen", "0");
-    out.push(t);
-    // Game: a floating dock that hides, system and music at hand
-    let mut t = tpl_base(t!("Игра", "Game", ja: "ゲーム", pt: "Jogo", zh: "游戏", cs: "Hra", es: "Juego", de: "Spiel", fr: "Jeu", tr: "Oyun", tw: "遊戲", ko: "게임").into());
-    t.theme = Some("builtin:cyberpunk-neon".into());
-    t.style = Style::Dock;
-    t.radius = 6;
-    t.opacity = 88;
-    t.icon_variant = 1;
-    t.autohide = st::AutoHide::Always;
-    t.island = [1, 0, 0, 0];
-    tpl_on(&mut t, &["macos-dock-magnification", "island-expression"]);
-    tpl_set(&mut t, "dock-max-scale", "140");
-    tpl_set(&mut t, "bar-effect-desktop", "acrylic");
-    tpl_set(&mut t, "bar-effect-window", "acrylic");
-    tpl_set(&mut t, "bar-effect-start", "acrylic");
-    tpl_set(&mut t, "island-color", "2");
-    tpl_set(&mut t, "island-tabs", "1");
-    tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[4]);
-    tpl_widgets(&mut t, &["system", "music"]);
-    out.push(t);
     // Glass: a material, not a shell. Where macOS above is the whole
     // package (menu bar, stacks, Mission Control, Launchpad, Spotlight,
     // genie, hot corners, wave magnification, dot
@@ -3183,7 +3382,7 @@ fn builtin_templates() -> Vec<Tpl> {
     out.push(t);
     // Sakura: soft pink and calm, the island and the everyday widgets;
     // radius/opacity/icons are the builtin:sakura theme file's own, like
-    // Kopi Susu and Grafit Biru above, so card and desktop agree
+    // Kopi Susu above, so card and desktop agree
     let mut t = tpl_base("Sakura".into());
     t.theme = Some("builtin:sakura".into());
     t.radius = 14;
@@ -3196,7 +3395,7 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_widgets(&mut t, &["clock", "calendar", "weather"]);
     out.push(t);
     // Senja Oren / Gerimis Cokelat (additional opt-in templates after the
-    // eight existing looks): the pet is the mascot, Style::Dock cream pill
+    // existing looks): the pet is the mascot, Style::Dock cream pill
     // per mockup, full CartoonTheme::pairs() as the theme layer
     for (theme, name) in [
         (st::CARTOON_THEMES[0], t!("Senja Oren", "Senja Oren", ja: "Senja Oren", pt: "Senja Oren", zh: "Senja Oren", cs: "Senja Oren", es: "Senja Oren", de: "Senja Oren", fr: "Senja Oren", tr: "Senja Oren", tw: "Senja Oren", ko: "Senja Oren", id: "Senja Oren")),
@@ -3245,6 +3444,9 @@ fn builtin_templates() -> Vec<Tpl> {
             tpl_set(&mut t, k, &v);
         }
         out.push(t);
+    }
+    for tpl in &mut out {
+        tpl_normalize(tpl);
     }
     out
 }
@@ -3343,6 +3545,9 @@ fn tpl_parse(text: &str, stem: &str) -> Tpl {
         let on = tpl.desk_on[i];
         tpl_set(&mut tpl, &key, if on { "1" } else { "0" });
     }
+    // a saved file cannot smuggle a hybrid look or a preset marker its
+    // own fields do not match: both are re-derived, never trusted
+    tpl_normalize(&mut tpl);
     tpl
 }
 
@@ -3534,7 +3739,7 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
         "sound-cursor-per-theme" => flag(cfg.sound_cursor_per_theme),
         "cursor-pack" => cfg.assets.cursor_pack.clone(),
         "sound-pack" => cfg.assets.sound_pack.clone(),
-        "wallpaper-pack" | "wallpaper-variant" => text
+        "wallpaper-pack" | "wallpaper-variant" | "dock-preset" | "look" => text
             .lines()
             .filter_map(|l| l.split_once('='))
             .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
@@ -3905,30 +4110,35 @@ fn tpl_values(tpl: &Tpl) -> Values {
 }
 
 /// The keys that ARE the clicked template: its palette, style and
-/// shape, a retro look's own numbers, a cartoon theme's mascot. An
-/// explicit gallery click releases stale pins on exactly these (see
-/// `Ownership::apply_releasing`), so the bar that appears is the card
-/// that was clicked — Meadow blue, Gerimis dog — while manual pins on
-/// everything else (material, island colour, the wallpaper itself)
-/// keep winning.
+/// shape, the one active look with the retro numbers and cartoon packs
+/// that paint it, and — for a template that brings its own dock — the
+/// dock fields. An explicit gallery click releases stale pins on
+/// exactly these (see `Ownership::apply_releasing`), so the bar that
+/// appears is the card that was clicked — Meadow blue with no paw
+/// pattern left standing, Gerimis dog, the macOS dock magnifying —
+/// while manual pins on everything else (material, island colour, the
+/// wallpaper itself, and the dock fields of a strip template) keep
+/// winning. The menu bar a macOS theme brought is theme-owned, so a
+/// non-mac template settles it off; a menu bar pinned by hand after
+/// that theme is the user's and a strip template respects it.
 fn tpl_identity_keys(tpl: &Tpl) -> Vec<&'static str> {
-    let mut keys = vec!["@style", "@theme", "@colors", "@radius", "@opacity", "@icons"];
-    if tpl.pairs.iter().any(|(k, v)| k == "retro" && !v.is_empty()) {
-        keys.extend([
-            "retro", "retro-sky-top", "retro-sky-bottom", "retro-hill",
-            "retro-bar-top", "retro-bar-bottom", "retro-bar-height",
-            "retro-bar-radius", "retro-bevel", "retro-start-top",
-            "retro-start-bottom", "retro-start-radius", "retro-start-label",
-            "retro-accent", "retro-text", "retro-clock-plate",
-        ]);
+    let mut keys = vec![
+        "@style", "@theme", "@colors", "@radius", "@opacity", "@icons",
+        "look", "dock-preset",
+        "cursor-pack", "sound-pack", "sound-cursor-per-theme",
+    ];
+    keys.extend(RETRO_KEYS);
+    if tpl_carries_dock(tpl) {
+        keys.extend(DOCK_FIELD_KEYS);
     }
     if tpl.pet.is_some() {
         keys.extend([
             "pet-enabled", "pet-species", "pet-fur", "pet-dock", "pet-roam",
             "pet-home", "wallpaper-pack", "wallpaper-variant",
-            "cursor-pack", "sound-pack", "sound-cursor-per-theme",
         ]);
     }
+    keys.sort_unstable();
+    keys.dedup();
     keys
 }
 
@@ -4237,8 +4447,20 @@ fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
     let desired_refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     // an explicit template click wins its own identity keys over stale
     // pins (the clicked card is the look that appears); a mood profile
-    // over the theme, and every non-identity pin, keep the usual rule
-    let identity = if layer == THEME_LAYER { tpl_identity_keys(tpl) } else { Vec::new() };
+    // over the theme, and every non-identity pin, keep the usual rule.
+    // The derived look/marker are never a manual choice, so even a
+    // profile click releases a stale pin on exactly those two.
+    let identity = if layer == THEME_LAYER {
+        tpl_identity_keys(tpl)
+    } else {
+        DERIVED_KEYS.to_vec()
+    };
+    // a theme that brings a ready-made dock records the manual dock it
+    // replaced, so the preset row can roll back to it; a theme whose
+    // dock is no preset clears the snapshot instead of leaving a stale
+    // one behind. A mood leaves the snapshot alone: profile-off
+    // restores the marker, and the rollback target must survive it.
+    let preset_snapshot = (layer == THEME_LAYER).then(|| dock_snapshot_for_template(tpl));
     let changes = ledger.apply_releasing(layer, &snap, &desired_refs, &identity);
     let before = look_before();
     let live_before = winrust_common::live_wallpaper::Live::load();
@@ -4283,6 +4505,14 @@ fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
         look::write_denied_note();
         return false;
     }
+    if let Some(snapshot_text) = &preset_snapshot {
+        if !write_personal(&[("dock-preset-before", snapshot_text.clone())]) {
+            let _ = live_before.save();
+            look_rollback(&before);
+            restore_cartoon_assets_unpinned(&ledger);
+            return false;
+        }
+    }
     if !ledger_save(&ledger) {
         // the look changed but its ownership record did not: leaving
         // both standing would let the next apply read the template's
@@ -4301,15 +4531,46 @@ fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
     true
 }
 
+/// Whether a manual edit touched a dock field: the ready-made dock
+/// it belonged to is then no longer in force, honestly.
+fn manual_change_clears_marker<'a>(changed: impl Iterator<Item = &'a str>) -> bool {
+    changed.into_iter().any(|k| DOCK_FIELD_KEYS.contains(&k))
+}
+
+/// A dock field moved by hand: the preset marker and its rollback
+/// snapshot go, so no row claims a preset the dock no longer is and
+/// no stale snapshot waits behind a manual dock.
+fn clear_dock_preset_marker() {
+    if dock_preset_marker().is_some_and(|m| !m.is_empty()) {
+        write_personal(&[
+            ("dock-preset", String::new()),
+            ("dock-preset-before", String::new()),
+        ]);
+    }
+}
+
 /// Reports a manual Settings edit to the ledger: every controlled key
 /// whose live value moved during `before`..now is noted, so an edit that
 /// lands exactly on the applied value pins too (detection from the
 /// snapshot at the next apply/off covers edits made anywhere else).
+/// The derived look/marker are never pinned, and a dock field edit
+/// clears the preset marker first.
 fn note_manual_diff(before: &Values) {
-    let after = current_values();
+    let mut after = current_values();
+    let changed: Vec<&str> = after.iter()
+        .filter(|(k, v)| values_get(before, k) != Some(v.as_str()))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if manual_change_clears_marker(changed.into_iter()) {
+        clear_dock_preset_marker();
+        after = current_values();
+    }
     let mut ledger = ledger_load();
     let mut pinned = false;
     for (k, v) in &after {
+        if DERIVED_KEYS.contains(&k.as_str()) {
+            continue;
+        }
         if values_get(before, k) != Some(v.as_str()) {
             pinned = ledger.note_manual_edit(k, Some(v)) || pinned;
         }
@@ -4321,17 +4582,17 @@ fn note_manual_diff(before: &Values) {
     }
 }
 
-/// Reports a manual edit of exactly these controlled keys (the Look
-/// page's style/theme/colour controls and the dock presets, which write
-/// outside `toggle`/`choose`): each key is pinned at its live value even
-/// when the edit landed on the value a layer had applied, which snapshot
-/// detection alone cannot see. With no layer on a key this is a no-op,
-/// so the edit stays the baseline the next layer records and restores.
-pub(super) fn note_manual_keys(keys: &[&str]) {
+/// Pins exactly these controlled keys at their live values. With no
+/// layer on a key this is a no-op, so the edit stays the baseline the
+/// next layer records and restores.
+fn pin_keys(keys: &[&str]) {
     let after = current_values();
     let mut ledger = ledger_load();
     let mut pinned = false;
     for k in keys {
+        if DERIVED_KEYS.contains(k) {
+            continue;
+        }
         if let Some(v) = values_get(&after, k) {
             pinned = ledger.note_manual_edit(k, Some(v)) || pinned;
         }
@@ -4339,6 +4600,37 @@ pub(super) fn note_manual_keys(keys: &[&str]) {
     if pinned && !ledger_save(&ledger) {
         look::write_denied_note();
     }
+}
+
+/// Drops any stale pin on the derived look/marker (an older build, or
+/// an observe that read a cleared marker as a manual edit): they
+/// describe what is applied, so no pin may hold them against the next
+/// explicit preset/template/mood click.
+fn release_derived_pins() {
+    let mut ledger = ledger_load();
+    let snap = snapshot();
+    let mut released = false;
+    for key in DERIVED_KEYS {
+        if ledger.is_user_owned(key) {
+            let _ = ledger.release_user_owned(key, &snap);
+            released = true;
+        }
+    }
+    if released && !ledger_save(&ledger) {
+        look::write_denied_note();
+    }
+}
+
+/// Reports a manual edit of exactly these controlled keys (the Look
+/// page's style/theme/colour controls): each key is pinned at its live
+/// value even when the edit landed on the value a layer had applied,
+/// which snapshot detection alone cannot see. A dock field among them
+/// clears the preset marker: the dock is manual now.
+pub(super) fn note_manual_keys(keys: &[&str]) {
+    if manual_change_clears_marker(keys.iter().copied()) {
+        clear_dock_preset_marker();
+    }
+    pin_keys(keys);
 }
 
 /// A click on the Template Style gallery's row `slot`.
@@ -5011,13 +5303,19 @@ fn mood_playlist(mood: MoodProfile) -> (bool, u32, bool, bool) {
 fn mood_template(mood: MoodProfile) -> Tpl {
     let preset = winrust_common::personal::profile_preset(mood);
     // start from the built-in look each mood is a mood of
+    // indices into builtin_templates(); there is no Focus/Game card
+    // any more (deleted as themes), so the Game mood starts from the
+    // plain desktop and settles its own keys in its arm below — the
+    // mood and focus mode themselves are untouched
     let base = match mood {
-        MoodProfile::Kerja => 6,  // Glass
-        MoodProfile::Game => 5,   // Game
-        MoodProfile::Santai => 3, // Coffee
-        MoodProfile::Malam => 7,  // Minimal
+        MoodProfile::Kerja => Some(4),  // Glass
+        MoodProfile::Game => None,
+        MoodProfile::Santai => Some(3), // Coffee
+        MoodProfile::Malam => Some(5),  // Minimal
     };
-    let mut t = builtin_templates().into_iter().nth(base).unwrap_or_else(|| tpl_base(mood_name(mood).into()));
+    let mut t = base
+        .and_then(|i| builtin_templates().into_iter().nth(i))
+        .unwrap_or_else(|| tpl_base(mood_name(mood).into()));
     t.name = mood_name(mood).into();
     if preset.dark {
         t.theme = Some("builtin:hutan-lumut".into());
@@ -5047,7 +5345,7 @@ fn mood_template(mood: MoodProfile) -> Tpl {
     let (rotate, minutes, _, _) = mood_playlist(mood);
     tpl_set(&mut t, "playlist", if rotate { "1" } else { "0" });
     tpl_set(&mut t, "playlist-rotation", &minutes.to_string());
-    // whatever material the base look carried (Glass/Game acrylic, Coffee
+    // whatever material the base look carried (Glass acrylic, Coffee
     // tint, Minimal tint) is not the mood's to force: the material
     // keys leave the template, so the user's own material is preserved
     // before, during and after the profile
@@ -5084,7 +5382,10 @@ fn mood_template(mood: MoodProfile) -> Tpl {
             tpl_set(&mut t, "island-show-transfer", "0");
             tpl_set(&mut t, "island-tabs", "1");
             tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[4]);
-            tpl_on(&mut t, &["game-mode", "dock-glow"]);
+            tpl_on(&mut t, &["game-mode", "dock-glow",
+                "macos-dock-magnification", "island-expression"]);
+            tpl_set(&mut t, "dock-max-scale", "140");
+            tpl_set(&mut t, "island-color", "2");
             tpl_set(&mut t, "dock-glow-style", "edge");
             tpl_set(&mut t, "dock-glow-intensity", "75");
         }
@@ -5121,6 +5422,7 @@ fn mood_template(mood: MoodProfile) -> Tpl {
             tpl_set(&mut t, "night-warm-kelvin", "2700");
         }
     }
+    tpl_normalize(&mut t);
     t
 }
 
@@ -5288,6 +5590,7 @@ pub(super) fn dock_preview() -> DockPreview {
 
 /// A ready-made dock: every field the dock surface controls, in one click.
 struct DockPreset {
+    name: &'static str,
     style: Style,
     side: Side,
     bar_size: u8,
@@ -5304,66 +5607,173 @@ struct DockPreset {
     taskbar_type: TaskbarType,
 }
 
+impl DockPreset {
+    fn fields(&self) -> DockFields {
+        DockFields {
+            style: self.style,
+            side: self.side,
+            bar_size: self.bar_size,
+            icon_size: self.icon_size,
+            align_left: self.align_left,
+            start_left: self.start_left,
+            autohide: self.autohide,
+            floating: self.floating,
+            magnification: self.magnification,
+            stacks: self.stacks,
+            scale: self.scale,
+            radius: self.radius,
+            indicator: self.indicator,
+            taskbar_type: self.taskbar_type,
+            menu_bar: self.taskbar_type == TaskbarType::DockMenu,
+        }
+    }
+}
+
 fn dock_presets() -> [DockPreset; 4] {
     [
         // Classic: the plain taskbar, buttons at the left
-        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 1, icon_size: 60, align_left: true, start_left: true, autohide: st::AutoHide::Off, floating: false, magnification: false, stacks: false, scale: 160, radius: 90, indicator: 0, taskbar_type: TaskbarType::Strip },
+        DockPreset { name: "classic", style: Style::Normal, side: Side::Bottom, bar_size: 1, icon_size: 60, align_left: true, start_left: true, autohide: st::AutoHide::Off, floating: false, magnification: false, stacks: false, scale: 160, radius: 90, indicator: 0, taskbar_type: TaskbarType::Strip },
         // macOS: the glass dock, magnifying, with folder stacks and dots,
         // type A with its menu bar (the other surfaces stay the user's)
-        DockPreset { style: Style::Mac, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Off, floating: false, magnification: true, stacks: true, scale: 160, radius: 90, indicator: 1, taskbar_type: TaskbarType::DockMenu },
+        DockPreset { name: "macos", style: Style::Mac, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Off, floating: false, magnification: true, stacks: true, scale: 160, radius: 90, indicator: 1, taskbar_type: TaskbarType::DockMenu },
         // Minimal: small and quiet, hides until needed
-        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 0, icon_size: 50, align_left: false, start_left: false, autohide: st::AutoHide::Smart, floating: false, magnification: false, stacks: false, scale: 140, radius: 70, indicator: 3, taskbar_type: TaskbarType::Strip },
+        DockPreset { name: "minimal", style: Style::Normal, side: Side::Bottom, bar_size: 0, icon_size: 50, align_left: false, start_left: false, autohide: st::AutoHide::Smart, floating: false, magnification: false, stacks: false, scale: 140, radius: 70, indicator: 3, taskbar_type: TaskbarType::Strip },
         // Floating: a wide pill above the bottom edge that hides away,
         // type B, its indicators in the dock and no menu bar
-        DockPreset { style: Style::Dock, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Always, floating: true, magnification: true, stacks: false, scale: 140, radius: 90, indicator: 1, taskbar_type: TaskbarType::WideDock },
+        DockPreset { name: "floating", style: Style::Dock, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Always, floating: true, magnification: true, stacks: false, scale: 140, radius: 90, indicator: 1, taskbar_type: TaskbarType::WideDock },
     ]
 }
 
-fn dock_preset_active(p: &DockPreset, cfg: &PersonalConfig) -> bool {
-    st::style() == p.style
-        && st::side() == p.side
-        && st::bar_size() == p.bar_size
-        && st::icon_size() == p.icon_size
-        && st::align_left() == p.align_left
-        && st::start_left() == p.start_left
-        && st::autohide_mode() == p.autohide
-        && st::floating() == p.floating
-        && cfg.macos_dock_magnification == p.magnification
-        && cfg.macos_dock_stacks == p.stacks
-        && cfg.dock_max_scale_pct == p.scale
-        && cfg.dock_radius_px == p.radius
-        && indicator_value() == p.indicator
-        && cfg.taskbar_type == p.taskbar_type
-        && cfg.macos_menu_bar == (p.taskbar_type == TaskbarType::DockMenu)
+/// A personal.txt value the personalisation model does not carry:
+/// None when the key is absent (a legacy config), Some("") when it is
+/// present and empty.
+fn personal_value(key: &str) -> Option<String> {
+    let text = personal_path().map(|p| read_bounded(&p)).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim().to_string())
 }
 
-fn apply_dock_preset(p: &DockPreset) {
+fn dock_preset_marker() -> Option<String> {
+    personal_value("dock-preset")
+}
+
+fn dock_preset_snapshot() -> Option<String> {
+    personal_value("dock-preset-before")
+}
+
+/// The row state, pure: on only when the fields still match the
+/// preset exactly and no marker names a different preset. A marker
+/// naming this preset under diverged fields (an outside edit) reads
+/// off; an empty/absent marker over an exact dock (legacy config, a
+/// hand-built dock) reads on, because that is the dock on screen.
+fn dock_preset_active_state(p: &DockPreset, marker: Option<&str>, fields: &DockFields) -> bool {
+    *fields == p.fields()
+        && marker.is_none_or(|m| m.is_empty() || m == p.name)
+}
+
+fn dock_preset_active(p: &DockPreset, cfg: &PersonalConfig) -> bool {
+    dock_preset_active_state(p, dock_preset_marker().as_deref(), &current_dock_fields(cfg))
+}
+
+/// One-time migration for a config from before the marker: a dock
+/// that exactly matches a preset gets its marker written, so the row
+/// state stops depending on the exact-match fallback.
+fn migrate_dock_preset_marker(cfg: &PersonalConfig) {
+    if dock_preset_marker().is_none() {
+        let fields = current_dock_fields(cfg);
+        if let Some(p) = dock_presets().iter().find(|p| p.fields() == fields) {
+            write_personal(&[("dock-preset", p.name.into())]);
+        }
+    }
+}
+
+/// The snapshot a preset apply records: switching preset to preset
+/// keeps the original manual dock; from a manual (or diverged) dock
+/// the current fields are the manual state to roll back to.
+fn dock_snapshot_for_preset(current: &DockFields, marker: Option<&str>, snapshot: Option<&str>) -> String {
+    let in_preset = marker.is_some_and(|m| {
+        dock_presets().iter().any(|p| p.name == m && p.fields() == *current)
+    });
+    match (in_preset, snapshot.and_then(DockFields::parse)) {
+        (true, Some(before)) => before.encode(),
+        _ => current.encode(),
+    }
+}
+
+/// The snapshot a template apply records (see `apply_owned`).
+fn dock_snapshot_for_template(tpl: &Tpl) -> String {
+    if tpl_pair(tpl, "dock-preset").is_none_or(|m| m.is_empty()) {
+        return String::new();
+    }
+    dock_snapshot_for_preset(
+        &current_dock_fields(&cfg()),
+        dock_preset_marker().as_deref(),
+        dock_preset_snapshot().as_deref(),
+    )
+}
+
+/// What turning a preset off restores: the recorded manual dock, or
+/// the plain strip when none was recorded.
+fn dock_preset_off_fields(snapshot: Option<&str>) -> DockFields {
+    snapshot.and_then(DockFields::parse).unwrap_or_else(DockFields::plain)
+}
+
+/// Writes one whole dock (preset, or the manual dock a preset rolls
+/// back to) with its marker and snapshot, read back field by field;
+/// any refusal rolls the whole look back instead of leaving half a
+/// dock behind a note.
+fn apply_dock_fields(fields: &DockFields, marker: &str, snapshot: &str) {
     let before = look_before();
-    let mut ok = st::try_set_style(p.style).is_ok() && st::style() == p.style;
-    ok = ok && st::try_set_side(p.side).is_ok() && st::side() == p.side;
-    ok = ok && st::try_set_bar_size(p.bar_size).is_ok() && st::bar_size() == p.bar_size;
-    ok = ok && st::try_set_icon_size(p.icon_size).is_ok() && st::icon_size() == p.icon_size;
-    ok = ok && st::try_set_align_left(p.align_left).is_ok() && st::align_left() == p.align_left;
-    ok = ok && st::try_set_start_left(p.start_left).is_ok() && st::start_left() == p.start_left;
-    ok = ok && st::try_set_autohide_mode(p.autohide).is_ok() && st::autohide_mode() == p.autohide;
-    ok = ok && st::try_set_floating(p.floating).is_ok() && st::floating() == p.floating;
+    let mut ok = st::try_set_style(fields.style).is_ok() && st::style() == fields.style;
+    ok = ok && st::try_set_side(fields.side).is_ok() && st::side() == fields.side;
+    ok = ok && st::try_set_bar_size(fields.bar_size).is_ok() && st::bar_size() == fields.bar_size;
+    ok = ok && st::try_set_icon_size(fields.icon_size).is_ok() && st::icon_size() == fields.icon_size;
+    ok = ok && st::try_set_align_left(fields.align_left).is_ok() && st::align_left() == fields.align_left;
+    ok = ok && st::try_set_start_left(fields.start_left).is_ok() && st::start_left() == fields.start_left;
+    ok = ok && st::try_set_autohide_mode(fields.autohide).is_ok() && st::autohide_mode() == fields.autohide;
+    ok = ok && st::try_set_floating(fields.floating).is_ok() && st::floating() == fields.floating;
     if ok {
         ok = write_personal(&[
-            ("macos-dock-magnification", if p.magnification { "1".into() } else { "0".into() }),
-            ("macos-dock-stacks", if p.stacks { "1".into() } else { "0".into() }),
-            ("dock-max-scale", p.scale.to_string()),
-            ("dock-radius", p.radius.to_string()),
-            ("taskbar-type", p.taskbar_type.as_str().into()),
-            ("macos-menu-bar", if p.taskbar_type == TaskbarType::DockMenu { "1".into() } else { "0".into() }),
+            ("macos-dock-magnification", if fields.magnification { "1".into() } else { "0".into() }),
+            ("macos-dock-stacks", if fields.stacks { "1".into() } else { "0".into() }),
+            ("dock-max-scale", fields.scale.to_string()),
+            ("dock-radius", fields.radius.to_string()),
+            ("taskbar-type", fields.taskbar_type.as_str().into()),
+            ("macos-menu-bar", if fields.menu_bar { "1".into() } else { "0".into() }),
+            ("dock-preset", marker.into()),
+            ("dock-preset-before", snapshot.into()),
         ]);
     }
-    ok = ok && write_indicator(p.indicator);
-    if ok && dock_preset_active(p, &cfg()) {
+    ok = ok && write_indicator(fields.indicator);
+    if ok && current_dock_fields(&cfg()) == *fields && dock_preset_marker().as_deref() == Some(marker) {
         look::refresh_snapshot();
         st::broadcast();
     } else {
         look_rollback(&before);
         look::write_denied_note();
+    }
+}
+
+fn apply_dock_preset(p: &DockPreset) {
+    let snapshot = dock_snapshot_for_preset(
+        &current_dock_fields(&cfg()),
+        dock_preset_marker().as_deref(),
+        dock_preset_snapshot().as_deref(),
+    );
+    apply_dock_fields(&p.fields(), p.name, &snapshot);
+}
+
+/// Clicking the active preset turns it off: the manual dock from
+/// before it comes back whole — magnification, stacks and menu bar
+/// included — and the marker clears. Clicking another preset moves.
+fn toggle_dock_preset(p: &DockPreset) {
+    if dock_preset_active(p, &cfg()) {
+        let fields = dock_preset_off_fields(dock_preset_snapshot().as_deref());
+        apply_dock_fields(&fields, "", "");
+    } else {
+        apply_dock_preset(p);
     }
 }
 
@@ -5407,6 +5817,7 @@ fn look_cycle(label: &str, id: u8) -> Row {
 /// ready-made docks, then every dock setting with a short explanation.
 /// Each row writes the file the topbar reads for it.
 fn dock_rows(cfg: &PersonalConfig) -> Vec<Row> {
+    migrate_dock_preset_marker(cfg);
     let head = |s: &str| Row::Header(s.into());
     let note = |s: &str| Row::Note(s.into());
     let presets = dock_presets();
@@ -5455,18 +5866,22 @@ mod tests {
 
 
     #[test]
-    fn builtin_templates_are_eight_whole_looks() {
+    fn builtin_templates_are_twelve_whole_looks() {
         let all = builtin_templates();
-        assert_eq!(all.len(), 14); // nine looks incl. Sakura, Senja Oren + Gerimis Cokelat, three retro
+        assert_eq!(all.len(), 12); // seven looks incl. Sakura, Senja Oren + Gerimis Cokelat, three retro; no Focus/Game card
         let mut names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 12);
+        // Focus/Game are not themes any more: no card carries their
+        // colour themes (the mood/focus modes live on, tested below)
+        assert!(all.iter().all(|t| !matches!(t.theme.as_deref(),
+            Some("builtin:grafit-biru" | "builtin:cyberpunk-neon"))));
         // Senja Oren + Gerimis Cokelat carry their mascot and its colours
-        assert_eq!(all[9].pet, Some(winrust_common::pet::Species::Cat));
-        assert_eq!(all[10].pet, Some(winrust_common::pet::Species::Dog));
-        assert_eq!(all[9].colors, st::PET_GLASS_THEMES[0].colors());
-        assert!(all[..9].iter().all(|t| t.pet.is_none()));
+        assert_eq!(all[7].pet, Some(winrust_common::pet::Species::Cat));
+        assert_eq!(all[8].pet, Some(winrust_common::pet::Species::Dog));
+        assert_eq!(all[7].colors, st::PET_GLASS_THEMES[0].colors());
+        assert!(all[..7].iter().all(|t| t.pet.is_none()));
         // macOS is the whole package, not a lone switch
         let mac = &all[1];
         assert_eq!(mac.style, Style::Mac);
@@ -5481,17 +5896,17 @@ mod tests {
         // after them; every other key is settled and restored on leave
         let keys: Vec<&str> = all[0].pairs.iter().map(|(k, _)| k.as_str()).collect();
         for (i, tpl) in all.iter().enumerate() {
-            let want: Vec<&str> = if (9..11).contains(&i) {
+            let want: Vec<&str> = if (7..9).contains(&i) {
                 keys.iter().copied().filter(|k| !MATERIAL_KEYS.contains(k)).collect()
             } else {
                 keys.clone()
             };
             assert_eq!(tpl.pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), want, "{}", tpl.name);
         }
-        for tpl in &all[9..11] {
+        for tpl in &all[7..9] {
             assert!(tpl.pairs.iter().all(|(k, _)| !MATERIAL_KEYS.contains(&k.as_str())), "{}", tpl.name);
         }
-        for (tpl, theme) in [(&all[9], &st::CARTOON_THEMES[0]), (&all[10], &st::CARTOON_THEMES[1])] {
+        for (tpl, theme) in [(&all[7], &st::CARTOON_THEMES[0]), (&all[8], &st::CARTOON_THEMES[1])] {
             assert_eq!(tpl.style, Style::Dock, "{}", tpl.name);
             assert_eq!(tpl.opacity, theme.opacity, "{}", tpl.name);
             for (k, v) in theme.pairs() {
@@ -5517,12 +5932,11 @@ mod tests {
         let enabled = |tpl: &Tpl| tpl.desk_on.iter().filter(|on| **on).count();
         assert_eq!(enabled(&all[1]), 5); // macOS package
         assert_eq!(enabled(&all[3]), 3); // Coffee
-        assert_eq!(enabled(&all[5]), 2); // Game
-        assert_eq!(enabled(&all[6]), 3); // Glass: three quiet widgets, not the macOS five
+        assert_eq!(enabled(&all[4]), 3); // Glass: three quiet widgets, not the macOS five
         assert_eq!(enabled(&all[2]), 3); // Aurora Malam: clock, sun-moon, music
-        assert_eq!(enabled(&all[8]), 3); // Sakura: clock, calendar, weather
+        assert_eq!(enabled(&all[6]), 3); // Sakura: clock, calendar, weather
         // and the quiet ones enable none, on either switch
-        for tpl in [&all[0], &all[4], &all[7]] {
+        for tpl in [&all[0], &all[5]] {
             assert_eq!(enabled(tpl), 0, "{}", tpl.name);
         }
     }
@@ -5601,7 +6015,7 @@ mod tests {
     #[test]
     fn macos_and_glass_differ_in_structure_not_only_colour() {
         let all = builtin_templates();
-        let (mac, glass) = (&all[1], &all[6]);
+        let (mac, glass) = (&all[1], &all[4]);
         fn pair<'a>(tpl: &'a Tpl, key: &str) -> Option<&'a str> {
             tpl.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
         }
@@ -5647,8 +6061,8 @@ mod tests {
         assert_ne!(mac.opacity, glass.opacity);
         // and their preview cards read as those two looks
         let cards = template_cards();
-        assert!(cards[1].menu_bar && !cards[6].menu_bar);
-        assert_ne!(cards[1].pal.bg, cards[6].pal.bg);
+        assert!(cards[1].menu_bar && !cards[4].menu_bar);
+        assert_ne!(cards[1].pal.bg, cards[4].pal.bg);
     }
 
     #[test]
@@ -5698,7 +6112,7 @@ mod tests {
         assert!(ledger.mark_user_owned("bar-effect-desktop", Some("tinted")));
         assert!(ledger.mark_user_owned("island-color", Some("5")));
         let all = builtin_templates();
-        for tpl in [&all[1], &all[6], &all[2], &all[9], &all[10], &all[0]] {
+        for tpl in [&all[1], &all[4], &all[2], &all[7], &all[8], &all[0]] {
             let desired = tpl_values(tpl);
             let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
@@ -5720,52 +6134,50 @@ mod tests {
     fn template_cards_show_the_look_applying_leaves() {
         let cards = template_cards();
         // Senja/Gerimis cards are their cream, not the Dock midnight
-        assert_eq!(cards[9].pal, st::CARTOON_THEMES[0].pal);
-        assert_eq!(cards[10].pal, st::CARTOON_THEMES[1].pal);
-        assert!(cards[9].pet == Some(winrust_common::pet::Species::Cat));
-        assert!(cards[10].pet == Some(winrust_common::pet::Species::Dog));
+        assert_eq!(cards[7].pal, st::CARTOON_THEMES[0].pal);
+        assert_eq!(cards[8].pal, st::CARTOON_THEMES[1].pal);
+        assert!(cards[7].pet == Some(winrust_common::pet::Species::Cat));
+        assert!(cards[8].pet == Some(winrust_common::pet::Species::Dog));
         // Aurora Malam card is its real token palette, rounded
         assert_eq!(cards[2].pal, st::AURORA_MALAM_TOKENS.pal);
         assert!(!cards[2].square);
         assert_eq!(cards[2].name, "Aurora Malam");
-        assert!(!cards[9].square && !cards[10].square);
+        assert!(!cards[7].square && !cards[8].square);
         // Minimal's card is its token palette too — not the black the
         // transparent bar never left behind (run169)
-        assert_eq!(cards[7].pal, st::MINIMAL_TOKENS.pal);
+        assert_eq!(cards[5].pal, st::MINIMAL_TOKENS.pal);
         // the mascots carry their coats, and only the retro cards are retro
-        assert_eq!(cards[9].pet_fur, Some(winrust_common::pet::Fur::Ginger));
-        assert_eq!(cards[10].pet_fur, Some(winrust_common::pet::Fur::Brown));
-        assert!(cards[11].retro && cards[12].retro && cards[13].retro);
-        assert!(cards[..11].iter().all(|c| !c.retro));
+        assert_eq!(cards[7].pet_fur, Some(winrust_common::pet::Fur::Ginger));
+        assert_eq!(cards[8].pet_fur, Some(winrust_common::pet::Fur::Brown));
+        assert!(cards[9].retro && cards[10].retro && cards[11].retro);
+        assert!(cards[..9].iter().all(|c| !c.retro));
         // Teal's card is teal, Meadow's is the XP blue with a green Start
         let meadow = winrust_common::widgetfree::retro_of("meadow").unwrap();
-        assert_eq!(cards[11].pal.bg, meadow.colors()[0]);
-        assert_eq!(cards[11].pal.active, meadow.colors()[3]);
+        assert_eq!(cards[9].pal.bg, meadow.colors()[0]);
+        assert_eq!(cards[9].pal.active, meadow.colors()[3]);
         let teal = winrust_common::widgetfree::retro_of("teal").unwrap();
-        assert_eq!(cards[12].pal.bg, teal.colors()[0]);
-        assert_ne!(cards[12].pal.bg, cards[11].pal.bg);
+        assert_eq!(cards[10].pal.bg, teal.colors()[0]);
+        assert_ne!(cards[10].pal.bg, cards[9].pal.bg);
     }
 
     #[test]
     fn readable_templates_carry_their_contrast() {
-        // run169 on a brown wallpaper: Fokus graphite, Kopi cream and
-        // Minimal all washed out because the material diluted the
+        // run169 on a brown wallpaper: Kopi cream and Minimal washed
+        // out because the material diluted the
         // palette (or there was no palette). The template values now
         // carry the contrast, and the keys stay in the controlled set.
         let all = builtin_templates();
         fn pair<'a>(tpl: &'a Tpl, key: &str) -> Option<&'a str> {
             tpl.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
         }
-        // Kopi (3) and Fokus (4): strong tint/opacity over their themes
-        for (i, opacity, tint) in [(3, "88", "80"), (4, "90", "85")] {
-            assert_eq!(pair(&all[i], "bar-effect-opacity"), Some(opacity), "{}", all[i].name);
-            assert_eq!(pair(&all[i], "bar-tint"), Some(tint), "{}", all[i].name);
-        }
-        // Minimal (7): its own colours, a dot indicator, tinted not transparent
-        assert_eq!(all[7].colors, st::MINIMAL_TOKENS.pal.colors());
-        assert_eq!(all[7].indicator, 1);
-        assert_eq!(pair(&all[7], "bar-effect-desktop"), Some("tinted"));
-        assert_eq!(pair(&all[7], "bar-effect-opacity"), Some("82"));
+        // Kopi (3): strong tint/opacity over its theme
+        assert_eq!(pair(&all[3], "bar-effect-opacity"), Some("88"), "{}", all[3].name);
+        assert_eq!(pair(&all[3], "bar-tint"), Some("80"), "{}", all[3].name);
+        // Minimal (5): its own colours, a dot indicator, tinted not transparent
+        assert_eq!(all[5].colors, st::MINIMAL_TOKENS.pal.colors());
+        assert_eq!(all[5].indicator, 1);
+        assert_eq!(pair(&all[5], "bar-effect-desktop"), Some("tinted"));
+        assert_eq!(pair(&all[5], "bar-effect-opacity"), Some("82"));
         // Kopi's quiet text is a named token that reads on the cream
         let kopi = winrust_common::theme_file::builtin("kopi-susu").unwrap();
         assert!(kopi.dim.is_some() && kopi.hover.is_some() && kopi.active.is_some());
@@ -5776,7 +6188,7 @@ mod tests {
         let all = builtin_templates();
         // Meadow: identity is its palette and retro numbers; the manual
         // wallpaper and material are never identity, so their pins win
-        let meadow = &all[11];
+        let meadow = &all[9];
         let identity = tpl_identity_keys(meadow);
         for key in ["@colors", "@style", "retro", "retro-bar-top", "retro-start-bottom"] {
             assert!(identity.contains(&key), "{key}");
@@ -5791,22 +6203,30 @@ mod tests {
         assert!(wallpaper.ends_with("retro-meadow.bmp"), "{wallpaper}");
         // Gerimis: the mascot is identity, so a stale cat pin cannot
         // keep the dog off the desktop when its card is clicked
-        let gerimis = tpl_identity_keys(&all[10]);
+        let gerimis = tpl_identity_keys(&all[8]);
         for key in ["pet-enabled", "pet-species", "pet-fur", "pet-dock", "pet-roam", "pet-home"] {
             assert!(gerimis.contains(&key), "{key}");
         }
         assert!(!gerimis.contains(&"@wallpaper"));
-        // a plain template releases only the look scalars
-        assert_eq!(tpl_identity_keys(&all[0]), ["@style", "@theme", "@colors", "@radius", "@opacity", "@icons"]);
+        // a plain strip template releases the look scalars and the
+        // look family (so no retro/cartoon residue stands), never the
+        // dock fields a hand edit may own
+        let plain = tpl_identity_keys(&all[0]);
+        for key in ["@style", "@theme", "@colors", "look", "dock-preset", "retro", "cursor-pack"] {
+            assert!(plain.contains(&key), "{key}");
+        }
+        for key in ["macos-dock-magnification", "macos-menu-bar", "taskbar-type", "@icon-size"] {
+            assert!(!plain.contains(&key), "{key} must stay pinnable");
+        }
     }
 
     #[test]
-    fn sakura_kopi_grafit_match_their_theme_files() {
-        // each of the three carries its theme file's own radius, opacity
+    fn sakura_kopi_match_their_theme_files() {
+        // each carries its theme file's own radius, opacity
         // and icons, and its card previews that theme's palette exactly
         let all = builtin_templates();
         let cards = template_cards();
-        for (i, id) in [(3, "kopi-susu"), (4, "grafit-biru"), (8, "sakura")] {
+        for (i, id) in [(3, "kopi-susu"), (6, "sakura")] {
             let theme = winrust_common::theme_file::builtin(id).unwrap();
             assert_eq!(all[i].theme.as_deref(), Some(format!("builtin:{id}").as_str()), "{id}");
             assert_eq!((all[i].radius, all[i].opacity, all[i].icon_variant),
@@ -5814,7 +6234,7 @@ mod tests {
             let base = st::PALS[st::ALL.iter().position(|s| *s == all[i].style).unwrap()];
             assert_eq!(cards[i].pal, theme.pal(&base), "{id}");
         }
-        assert_eq!(all[8].name, "Sakura");
+        assert_eq!(all[6].name, "Sakura");
         // Aurora Malam applies exactly the colours its card previews
         assert_eq!(all[2].colors, st::AURORA_MALAM_TOKENS.pal.colors());
         assert_eq!((all[2].radius as i32, all[2].opacity, all[2].icon_variant, all[2].indicator),
@@ -5835,6 +6255,201 @@ mod tests {
         // macOS preset is type A, the floating pill is B, strips are C
         let types: Vec<TaskbarType> = presets.iter().map(|p| p.taskbar_type).collect();
         assert_eq!(types, [TaskbarType::Strip, TaskbarType::DockMenu, TaskbarType::Strip, TaskbarType::WideDock]);
+    }
+
+    #[test]
+    fn dock_preset_marker_snapshot_and_manual_clear() {
+        let presets = dock_presets();
+        let macos = &presets[1];
+        let fields = macos.fields();
+        // the marker names it and the fields match: on
+        assert!(dock_preset_active_state(macos, Some("macos"), &fields));
+        // one field moved by hand (the marker is cleared with it): off
+        let mut moved = fields;
+        moved.magnification = false;
+        assert!(!dock_preset_active_state(macos, Some(""), &moved));
+        assert!(!dock_preset_active_state(macos, Some("macos"), &moved), "diverged fields read off even under the marker");
+        // legacy config without a marker, or a hand-built exact dock: on
+        assert!(dock_preset_active_state(macos, None, &fields));
+        assert!(dock_preset_active_state(macos, Some(""), &fields));
+        // a marker naming another preset never lights this row
+        assert!(!dock_preset_active_state(macos, Some("classic"), &fields));
+        assert!(!dock_preset_active_state(&presets[0], Some("macos"), &fields));
+        // snapshot round-trips every preset and the plain fallback
+        for p in &presets {
+            assert_eq!(DockFields::parse(&p.fields().encode()), Some(p.fields()), "{}", p.name);
+        }
+        assert_eq!(DockFields::parse(&DockFields::plain().encode()), Some(DockFields::plain()));
+        assert_eq!(DockFields::parse("junk"), None);
+        assert_eq!(DockFields::parse(""), None);
+        // toggle off restores the recorded manual dock, else plain
+        let manual = DockFields::plain();
+        assert_eq!(dock_preset_off_fields(Some(&manual.encode())), manual);
+        assert_eq!(dock_preset_off_fields(None), DockFields::plain());
+        assert_eq!(dock_preset_off_fields(Some("")), DockFields::plain());
+        assert!(!dock_preset_off_fields(None).magnification);
+        assert!(!dock_preset_off_fields(None).menu_bar);
+        // preset to preset keeps the original manual snapshot; from a
+        // manual or diverged dock the current fields become it
+        let classic = presets[0].fields();
+        assert_eq!(
+            dock_snapshot_for_preset(&classic, Some("classic"), Some(&manual.encode())),
+            manual.encode(),
+        );
+        assert_eq!(
+            dock_snapshot_for_preset(&manual, Some(""), Some(&classic.encode())),
+            manual.encode(),
+        );
+        assert_eq!(
+            dock_snapshot_for_preset(&moved, Some("macos"), Some(&manual.encode())),
+            moved.encode(),
+            "a diverged dock is manual state, not the old snapshot",
+        );
+        // every dock field edit clears the marker; other edits do not
+        for key in DOCK_FIELD_KEYS {
+            assert!(manual_change_clears_marker([key].into_iter()), "{key}");
+        }
+        for key in ["island-color", "@colors", "@theme", "widget-clock", "look", "dock-preset"] {
+            assert!(!manual_change_clears_marker([key].into_iter()), "{key}");
+        }
+    }
+
+    #[test]
+    fn one_look_per_template_and_no_hybrid_pairs() {
+        let all = builtin_templates();
+        let expect = [
+            "plain", "plain", "plain", "plain", "plain", "plain", "plain",
+            "cartoon:senja-oren", "cartoon:gerimis-cokelat",
+            "retro:meadow", "retro:teal", "retro:sunset",
+        ];
+        for (tpl, look) in all.iter().zip(expect) {
+            assert_eq!(tpl_pair(tpl, "look"), Some(look), "{}", tpl.name);
+            let retro_on = tpl_pair(tpl, "retro").is_some_and(|v| !v.is_empty());
+            let pack_on = ["cursor-pack", "wallpaper-pack"].iter()
+                .any(|k| tpl_pair(tpl, k).and_then(st::cartoon_theme).is_some());
+            assert!(!(retro_on && pack_on), "{} carries retro and cartoon together", tpl.name);
+            assert_eq!(retro_on, look.starts_with("retro:"), "{}", tpl.name);
+            assert_eq!(pack_on, look.starts_with("cartoon:"), "{}", tpl.name);
+            // every gallery click releases the look family, so no pair
+            // of templates in sequence can leave a hybrid standing
+            let identity = tpl_identity_keys(tpl);
+            for key in ["look", "dock-preset", "retro", "retro-bar-top", "cursor-pack", "sound-pack"] {
+                assert!(identity.contains(&key), "{} {key}", tpl.name);
+            }
+        }
+        // only the macOS template is exactly a ready-made dock
+        for (i, tpl) in all.iter().enumerate() {
+            assert_eq!(tpl_pair(tpl, "dock-preset"), Some(if i == 1 { "macos" } else { "" }), "{}", tpl.name);
+        }
+        // moods are a plain look over whatever theme, no preset dock,
+        // and still carry no cartoon pack keys of their own
+        for mood in MoodProfile::ALL {
+            let tpl = mood_template(mood);
+            assert_eq!(tpl_pair(&tpl, "look"), Some("plain"), "{mood:?}");
+            assert_eq!(tpl_pair(&tpl, "dock-preset"), Some(""), "{mood:?}");
+            assert!(tpl_pair(&tpl, "cursor-pack").is_none(), "{mood:?}");
+        }
+        // a hand-edited saved template cannot smuggle both sides in
+        let hybrid = tpl_parse(
+            "tpl-name=Hybrid\nretro=meadow\nretro-bar-top=4A7FD4\ncursor-pack=senja-oren\nwallpaper-pack=senja-oren\nlook=cartoon:senja-oren\ndock-preset=macos\n",
+            "hybrid",
+        );
+        assert_eq!(tpl_pair(&hybrid, "look"), Some("retro:meadow"));
+        assert_eq!(tpl_pair(&hybrid, "cursor-pack"), Some(""));
+        assert_eq!(tpl_pair(&hybrid, "wallpaper-pack"), Some(""));
+        assert_eq!(tpl_pair(&hybrid, "dock-preset"), Some(""), "marker re-derived from fields");
+        let paw = tpl_parse(
+            "tpl-name=Paw\ncursor-pack=gerimis-cokelat\nretro-bar-top=4A7FD4\nretro-start-bottom=3E8A34\n",
+            "paw",
+        );
+        assert_eq!(tpl_pair(&paw, "look"), Some("cartoon:gerimis-cokelat"));
+        assert_eq!(tpl_pair(&paw, "retro-bar-top"), Some(""));
+        assert_eq!(tpl_pair(&paw, "retro"), Some(""));
+    }
+
+    #[test]
+    fn dock_identity_releases_stale_pins_only_for_dock_templates() {
+        use winrust_common::ownership::apply_changes;
+        let all = builtin_templates();
+        // dock-carrying templates own their dock fields; strip
+        // templates (Glass, Meadow, Windows) leave hand edits alone
+        for i in [1, 2, 7, 8] {
+            let identity = tpl_identity_keys(&all[i]);
+            for key in DOCK_FIELD_KEYS {
+                assert!(identity.contains(&key), "{} {key}", all[i].name);
+            }
+        }
+        for i in [0, 3, 4, 9] {
+            let identity = tpl_identity_keys(&all[i]);
+            for key in ["macos-dock-magnification", "macos-dock-stacks", "macos-menu-bar", "taskbar-type", "dock-max-scale", "dock-radius"] {
+                assert!(!identity.contains(&key), "{} {key}", all[i].name);
+            }
+        }
+        let apply = |ledger: &mut Ownership, desktop: &mut winrust_common::ownership::Values, tpl: &Tpl| {
+            let desired = tpl_values(tpl);
+            let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let identity = tpl_identity_keys(tpl);
+            let changes = ledger.apply_releasing(THEME_LAYER, desktop, &refs, &identity);
+            apply_changes(desktop, &changes);
+            // the write-back apply_owned performs: pins stand
+            for (k, _) in &desired {
+                if let Some(pinned) = ledger.user_owned_value(k) {
+                    desktop.insert(k.clone(), pinned.unwrap_or_default().to_string());
+                }
+            }
+        };
+        // Senja, then magnification off by hand, then Glass: the hand
+        // edit stays; Senja again brings its dock back whole
+        let mut desktop = current_seed();
+        let mut ledger = Ownership::new();
+        apply(&mut ledger, &mut desktop, &all[7]);
+        assert_eq!(desktop["look"], "cartoon:senja-oren");
+        assert_eq!(desktop["macos-dock-magnification"], "1");
+        desktop.insert("macos-dock-magnification".into(), "0".into());
+        assert!(ledger.note_manual_edit("macos-dock-magnification", Some("0")));
+        apply(&mut ledger, &mut desktop, &all[4]); // Glass
+        assert_eq!(desktop["macos-dock-magnification"], "0", "manual magnification survives Glass");
+        assert_eq!(desktop["look"], "plain");
+        apply(&mut ledger, &mut desktop, &all[7]); // Senja again
+        assert_eq!(desktop["macos-dock-magnification"], "1", "dock template wins its dock");
+        // Senja to Meadow: no paw pack or cartoon look under the blue bar
+        apply(&mut ledger, &mut desktop, &all[9]);
+        assert_eq!(desktop["look"], "retro:meadow");
+        assert_eq!(desktop["retro"], "meadow");
+        assert_eq!(desktop["cursor-pack"], "");
+        assert_eq!(desktop["dock-preset"], "");
+        // and back: no retro numbers under the cartoon dock
+        apply(&mut ledger, &mut desktop, &all[8]);
+        assert_eq!(desktop["look"], "cartoon:gerimis-cokelat");
+        assert_eq!(desktop["retro"], "");
+        assert_eq!(desktop["retro-bar-top"], "");
+        // macOS menu bar is the theme's: a non-mac theme drops it,
+        // unless the user pinned it by hand after the macOS theme
+        let mut desktop = current_seed();
+        let mut ledger = Ownership::new();
+        apply(&mut ledger, &mut desktop, &all[1]); // macOS
+        assert_eq!(desktop["macos-menu-bar"], "1");
+        assert_eq!(desktop["dock-preset"], "macos");
+        apply(&mut ledger, &mut desktop, &all[4]); // Glass
+        assert_eq!(desktop["macos-menu-bar"], "0", "inherited menu bar drops with the non-mac theme");
+        assert_eq!(desktop["taskbar-type"], "c");
+        assert_eq!(desktop["dock-preset"], "");
+        let mut desktop = current_seed();
+        let mut ledger = Ownership::new();
+        apply(&mut ledger, &mut desktop, &all[1]);
+        desktop.insert("macos-menu-bar".into(), "1".into());
+        assert!(ledger.note_manual_edit("macos-menu-bar", Some("1")));
+        apply(&mut ledger, &mut desktop, &all[4]);
+        assert_eq!(desktop["macos-menu-bar"], "1", "manual menu pin after the theme is respected");
+        // a stale magnification pin from before the macOS theme does
+        // not keep its dock from magnifying
+        let mut desktop = current_seed();
+        let mut ledger = Ownership::new();
+        assert!(ledger.mark_user_owned("macos-dock-magnification", Some("0")));
+        desktop.insert("macos-dock-magnification".into(), "0".into());
+        apply(&mut ledger, &mut desktop, &all[1]);
+        assert_eq!(desktop["macos-dock-magnification"], "1");
+        assert_eq!(desktop["macos-dock-stacks"], "1");
     }
 
     #[test]
@@ -5943,14 +6558,14 @@ mod tests {
             assert!(!tpl.maker.on, "{}", tpl.name);
         }
         // pet glass keeps the pet present; every other template settles it off
-        for tpl in &all[9..11] {
+        for tpl in &all[7..9] {
             for (k, v) in [("pet-enabled", "1"), ("pet-dock", "1"), ("pet-roam", "1"), ("pet-home", "1")] {
                 assert!(tpl.pairs.iter().any(|(pk, pv)| pk == k && pv == v), "{} {k}", tpl.name);
             }
         }
-        assert!(all[9].pairs.iter().any(|(k, v)| k == "pet-species" && v == "cat"));
-        assert!(all[10].pairs.iter().any(|(k, v)| k == "pet-species" && v == "dog"));
-        for tpl in all[..9].iter().chain(&all[11..]) {
+        assert!(all[7].pairs.iter().any(|(k, v)| k == "pet-species" && v == "cat"));
+        assert!(all[8].pairs.iter().any(|(k, v)| k == "pet-species" && v == "dog"));
+        for tpl in all[..7].iter().chain(&all[9..]) {
             assert!(tpl.pairs.iter().any(|(k, v)| k == "pet-enabled" && v == "0"), "{}", tpl.name);
         }
         // a saved template round-trips the free-widget and maker switches
@@ -6151,7 +6766,7 @@ mod tests {
         // theme on (Senja Oren): no material key is the theme's, so the
         // pre-theme manual tint stands during the theme (the painters
         // draw the solid cartoon surface over it) and after it
-        let senja = builtin_templates().into_iter().nth(9).unwrap();
+        let senja = builtin_templates().into_iter().nth(7).unwrap();
         let desired = tpl_values(&senja);
         for k in MATERIAL_KEYS {
             assert_eq!(values_get(&desired, k), None, "{k}");
@@ -6232,7 +6847,7 @@ mod tests {
         assert_eq!(titles, ["Senja di Bukit", "Sakura Sore", "Pagi Cerah", "Ungu Senja", "Gerimis di Teras", "Sore Cokelat", "Taman Basah", "Senja Kelabu"]);
         assert!(PET_WALLPAPER_IDS.iter().all(|id| !(210..=216).contains(id) && !(230..=234).contains(id) && !(240..=249).contains(id)));
         let all = builtin_templates();
-        for (tpl, first) in [(&all[9], "senja-bukit"), (&all[10], "gerimis-teras")] {
+        for (tpl, first) in [(&all[7], "senja-bukit"), (&all[8], "gerimis-teras")] {
             let values = tpl_values(tpl);
             let path = values_get(&values, "@wallpaper").expect("pet theme carries a wallpaper");
             assert!(path.contains(first), "{path}");
@@ -6248,7 +6863,7 @@ mod tests {
         desktop.insert("@wallpaper".into(), "C:\\mine\\photo.jpg".into());
         let mut ledger = Ownership::new();
         assert!(ledger.mark_user_owned("@wallpaper", Some("C:\\mine\\photo.jpg")));
-        for tpl in [&all[9], &all[10], &all[0]] {
+        for tpl in [&all[7], &all[8], &all[0]] {
             let desired = tpl_values(tpl);
             let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
@@ -6262,7 +6877,7 @@ mod tests {
         let mut desktop = current_seed();
         desktop.insert("@wallpaper".into(), "C:\\mine\\photo.jpg".into());
         let mut ledger = Ownership::new();
-        let desired = tpl_values(&all[9]);
+        let desired = tpl_values(&all[7]);
         let refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let changes = ledger.apply(THEME_LAYER, &desktop, &refs);
         apply_changes(&mut desktop, &changes);

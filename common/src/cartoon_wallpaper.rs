@@ -891,6 +891,17 @@ pub fn note_manual_pick(path: Option<&str>) -> io::Result<()> {
     save_ledger(&ledger)
 }
 
+/// The wallpaper the user picked by hand, when one is pinned: every
+/// theme that brings its own wallpaper (cartoon, retro) must leave this
+/// exact picture standing. `None` when no manual pick is pinned.
+pub fn manual_pin() -> Option<String> {
+    let ledger = load_ledger();
+    match ledger.user_owned_value("wallpaper") {
+        Some(Some(path)) if !path.is_empty() => Some(path.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

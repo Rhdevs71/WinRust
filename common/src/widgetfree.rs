@@ -505,11 +505,14 @@ pub const RETRO_TEMPLATES: [Retro; 3] = [
         bevel: true, start_top: 0x6DBE5A, start_bottom: 0x3E8A34, start_radius: 6,
         start_label: true, accent: 0x3E8A34, text: 0xFFFFFF, clock_plate: true,
     },
+    // the bar itself is teal, not classic grey: with a manual wallpaper
+    // pinned (which a retro template must respect) the grey bar carried
+    // no teal at all and the template read as plain Win98 (run169)
     Retro {
         key: "teal", sky_top: 0x0E6E6E, sky_bottom: 0x0A4F4F, hill: 0x0A4F4F,
-        bar_top: 0xC8C4B8, bar_bottom: 0xA8A498, bar_height: 36, bar_radius: 0,
-        bevel: true, start_top: 0xC8C4B8, start_bottom: 0xA8A498, start_radius: 2,
-        start_label: true, accent: 0x0A246A, text: 0x1A1A1A, clock_plate: true,
+        bar_top: 0x1E8A84, bar_bottom: 0x0B5F5F, bar_height: 36, bar_radius: 0,
+        bevel: true, start_top: 0x2FA8A0, start_bottom: 0x127A74, start_radius: 2,
+        start_label: true, accent: 0x0A4F4F, text: 0xFFFFFF, clock_plate: true,
     },
     Retro {
         key: "sunset", sky_top: 0x2E2A6E, sky_bottom: 0xE8793E, hill: 0x3A2E5E,
@@ -548,10 +551,12 @@ impl Retro {
         ]
     }
 
-    /// The bar style this template rides on: the teal one is the classic
-    /// grey style's own ground, the others the plain style recoloured.
+    /// The bar style this template rides on: the plain style recoloured
+    /// by the template's own numbers, teal included — the Win98 style
+    /// paints its own grey pattern over the colours, so a teal template
+    /// on it showed no teal at all (run169).
     pub fn style(&self) -> crate::style::Style {
-        if self.key == "teal" { crate::style::Style::Win98 } else { crate::style::Style::Normal }
+        crate::style::Style::Normal
     }
 
     /// The seven user colours (`style::COLOR_NAMES` order: bg, line, hover,
@@ -604,8 +609,12 @@ pub fn apply_retro(key: &str) -> std::io::Result<bool> {
     }
     let text: String = r.pairs().iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     std::fs::write(&path, text)?;
-    // the look is not applied until the desktop wears it too: sky and hill
-    apply_retro_wallpaper(r.key)?;
+    // the look is not applied until the desktop wears it too: sky and
+    // hill — unless the user pinned a wallpaper by hand, which no retro
+    // template overwrites (run169: Meadow stomped the manual pin)
+    if crate::cartoon_wallpaper::manual_pin().is_none() {
+        apply_retro_wallpaper(r.key)?;
+    }
     crate::style::broadcast();
     Ok(true)
 }
@@ -901,10 +910,19 @@ mod tests {
             assert_eq!(colors[0], crate::style::rgb((r.bar_bottom >> 16) as u8, (r.bar_bottom >> 8) as u8, r.bar_bottom as u8));
             assert_eq!(colors[4], crate::style::rgb((r.accent >> 16) as u8, (r.accent >> 8) as u8, r.accent as u8));
         }
-        // the teal template is the classic grey style; the others recolour the plain one
-        assert_eq!(retro_of("teal").unwrap().style(), crate::style::Style::Win98);
-        assert_eq!(retro_of("meadow").unwrap().style(), crate::style::Style::Normal);
-        assert_eq!(retro_of("sunset").unwrap().style(), crate::style::Style::Normal);
+        // every retro template recolours the plain style with its own
+        // numbers — teal included, or its bar paints Win98 grey (run169)
+        for key in ["meadow", "teal", "sunset"] {
+            assert_eq!(retro_of(key).unwrap().style(), crate::style::Style::Normal, "{key}");
+        }
+        // and the teal bar is actually teal: green/blue channels over red
+        // at both ends of the gradient, white text on it
+        let teal = retro_of("teal").unwrap();
+        for c in [teal.bar_top, teal.bar_bottom, teal.start_top, teal.start_bottom] {
+            let (r, g, b) = ((c >> 16) & 255, (c >> 8) & 255, c & 255);
+            assert!(g > r + 40 && b > r + 40, "{c:06X} is not teal");
+        }
+        assert_eq!(teal.text, 0xFFFFFF);
     }
 
     #[test]

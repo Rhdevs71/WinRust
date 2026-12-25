@@ -162,7 +162,11 @@ impl ThemeFile {
 pub const BUILTINS: [(&str, &str); 18] = [
     ("sakura", "name=Sakura\nauthor=WinRust\nbg=#FFF5F7\ntext=#4A2432\naccent=#E75480\nline=#F3D3DD\nradius=14\nopacity=92\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
     ("cyberpunk-neon", "name=Cyberpunk Neon\nauthor=WinRust\nbg=#0B0B1A\ntext=#E8F6FF\naccent=#FF2E88\nline=#2A2A4A\nradius=6\nopacity=88\nfont=Segoe UI\nfont-size=13\nbar-style=dock\nicons=glass\n"),
-    ("kopi-susu", "name=Kopi Susu\nauthor=WinRust\nbg=#F3E9DC\ntext=#3E2A1E\naccent=#A9713F\nline=#DECFBB\nradius=12\nopacity=95\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
+    // dim/hover/active are named, not derived: the derived dim washed
+    // the date and Start mark out on the cream (run169), so the quiet
+    // text is a real coffee brown that reads on bg, and the accent is
+    // one step darker for the same reason
+    ("kopi-susu", "name=Kopi Susu\nauthor=WinRust\nbg=#F3E9DC\ntext=#3E2A1E\naccent=#8F5A2B\nline=#D8C3A5\nhover=#EBDCC4\nactive=#E2CDA9\ndim=#6E5138\nradius=12\nopacity=95\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=flat\n"),
     ("hutan-lumut", "name=Hutan Lumut\nauthor=WinRust\nbg=#14231A\ntext=#E4F0E4\naccent=#7FB069\nline=#2C4634\nradius=10\nopacity=94\nfont=Segoe UI\nfont-size=13\nbar-style=normal\nicons=glass\n"),
     ("amber-terminal", "name=Amber Terminal\nauthor=WinRust\nbg=#120C02\ntext=#FFCC66\naccent=#FFA500\nline=#4A3405\nradius=0\nopacity=100\nfont=Consolas\nfont-size=13\nbar-style=terminal\nicons=bevel\n"),
     ("glass-terang", "name=Glass Terang\nauthor=WinRust\nbg=#EAF2F8\ntext=#1B2A3A\naccent=#2E9CCA\nline=#C9DCEA\nradius=16\nopacity=80\nfont=Segoe UI\nfont-size=13\nbar-style=oxid\nicons=glass\n"),

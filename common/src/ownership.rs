@@ -352,10 +352,31 @@ impl Ownership {
     /// An empty desired set removes the layer's keys; a new layer past [`MAX_LAYERS`] or an
     /// invalid id changes nothing. Returns the writes to make.
     pub fn apply(&mut self, layer: &str, current: &Values, desired: &[(&str, &str)]) -> Vec<Change> {
+        self.apply_inner(layer, current, desired, &[])
+    }
+
+    /// [`Ownership::apply`], except the named keys are handed back to the
+    /// layer first: their pins (including one `observe` would create from
+    /// this very snapshot) are released, so the layer's value lands. This
+    /// is for a look's identity keys when the user explicitly picks that
+    /// look — a stale pin on the palette or the mascot must not leave the
+    /// clicked template wearing the previous one's colours — while every
+    /// other pin (material, wallpaper, …) still wins exactly as in
+    /// `apply`. Only keys the layer actually sets are released.
+    pub fn apply_releasing(&mut self, layer: &str, current: &Values, desired: &[(&str, &str)], release: &[&str]) -> Vec<Change> {
+        self.apply_inner(layer, current, desired, release)
+    }
+
+    fn apply_inner(&mut self, layer: &str, current: &Values, desired: &[(&str, &str)], release: &[&str]) -> Vec<Change> {
         if !valid_layer_id(layer) {
             return Vec::new();
         }
         self.observe(current);
+        for key in release {
+            if desired.iter().any(|(k, _)| k == key) {
+                self.user.remove(*key);
+            }
+        }
         let desired = clean_desired(desired);
         if let Some(index) = self.layers.iter().position(|l| l.id == layer) {
             return self.update_layer(index, current, desired);
@@ -758,6 +779,37 @@ mod tests {
         desktop.insert("accent".into(), "hand-blue".into());
         assert_eq!(ledger.observe(&desktop), vec!["accent".to_string()]);
         assert_eq!(ledger.user_owned_value("accent"), Some(Some("hand-blue")));
+    }
+
+    #[test]
+    fn apply_releasing_lets_the_clicked_look_win_its_identity_only() {
+        let mut desktop = vals(&[("colors", "base"), ("material", "off"), ("wallpaper", "mine.jpg")]);
+        let mut ledger = Ownership::new();
+        set(&mut ledger, &mut desktop, THEME_LAYER, &[("colors", "sunset"), ("material", "blur"), ("wallpaper", "sunset.bmp")]);
+        // the desktop was moved outside the ledger (hand edit, another
+        // program): observe would pin all three at the next apply
+        desktop.insert("colors".into(), "sunset-hand".into());
+        desktop.insert("material".into(), "tinted".into());
+        desktop.insert("wallpaper".into(), "mine.jpg".into());
+        // clicking Meadow releases its identity (colors) but not the
+        // manual material or wallpaper pins
+        let changes = ledger.apply_releasing(
+            THEME_LAYER,
+            &desktop,
+            &[("colors", "meadow-blue"), ("material", "off"), ("wallpaper", "meadow.bmp")],
+            &["colors"],
+        );
+        apply_changes(&mut desktop, &changes);
+        assert_eq!(desktop["colors"], "meadow-blue");
+        assert_eq!(desktop["material"], "tinted");
+        assert_eq!(desktop["wallpaper"], "mine.jpg");
+        assert!(!ledger.is_user_owned("colors"));
+        assert!(ledger.is_user_owned("material") && ledger.is_user_owned("wallpaper"));
+        // layer off: the released key returns to its pre-theme value,
+        // the pins stay exactly where the user put them
+        unset(&mut ledger, &mut desktop, THEME_LAYER);
+        assert_eq!(desktop["colors"], "base");
+        assert_eq!(desktop["wallpaper"], "mine.jpg");
     }
 
     #[test]

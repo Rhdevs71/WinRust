@@ -3074,7 +3074,11 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-desktop", "tinted");
     tpl_set(&mut t, "bar-effect-window", "tinted");
     tpl_set(&mut t, "bar-effect-start", "tinted");
-    tpl_set(&mut t, "bar-tint", "55");
+    // strong enough that the cream is the bar's colour, not the
+    // wallpaper's: at the plain 55/35 the bar went tan over brown and
+    // the Start mark and date washed out (run169)
+    tpl_set(&mut t, "bar-effect-opacity", "88");
+    tpl_set(&mut t, "bar-tint", "80");
     tpl_set(&mut t, "island-tabs", "1");
     tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[1]);
     tpl_widgets(&mut t, &["clock", "calendar", "weather"]);
@@ -3092,6 +3096,11 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "bar-effect-desktop", "blur");
     tpl_set(&mut t, "bar-effect-window", "blur");
     tpl_set(&mut t, "bar-effect-start", "blur");
+    // the graphite must survive the blur: at the plain 55/35 the bar
+    // was brown-grey over a brown wallpaper, nothing like Grafit Biru
+    // or its gallery card (run169)
+    tpl_set(&mut t, "bar-effect-opacity", "90");
+    tpl_set(&mut t, "bar-tint", "85");
     tpl_set(&mut t, "island-show-notes", "0");
     tpl_set(&mut t, "island-tabs", "1");
     tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[2]);
@@ -3151,19 +3160,26 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "island-tabs", "1");
     tpl_widgets(&mut t, &["clock", "weather", "music"]);
     out.push(t);
-    // Minimal: small, quiet, almost nothing on screen
+    // Minimal: small, quiet, almost nothing on screen — but a real
+    // palette of its own (MINIMAL_TOKENS, carried as its colours like
+    // Aurora Malam), tinted strongly enough to read on any wallpaper.
+    // It used to carry no colours and a transparent bar at 15%: over a
+    // brown wallpaper there was effectively no bar, and the black
+    // gallery card promised a look applying never left (run169).
     let mut t = tpl_base(t!("Минимализм", "Minimal", ja: "ミニマル", pt: "Mínimo", zh: "极简", cs: "Minimalistický", es: "Mínimo", de: "Minimal", fr: "Minimal", tr: "Sade", tw: "極簡", ko: "미니멀").into());
     t.bar_size = 0;
     t.icon_size = 50;
     t.autohide = st::AutoHide::Smart;
-    t.radius = 20;
-    t.opacity = 70;
-    t.icon_variant = 0;
-    t.indicator = 3;
-    tpl_set(&mut t, "bar-effect-desktop", "transparent");
-    tpl_set(&mut t, "bar-effect-window", "transparent");
-    tpl_set(&mut t, "bar-effect-start", "transparent");
-    tpl_set(&mut t, "bar-effect-opacity", "15");
+    t.radius = st::MINIMAL_TOKENS.radius as u8;
+    t.opacity = st::MINIMAL_TOKENS.opacity;
+    t.icon_variant = st::MINIMAL_TOKENS.icon_variant;
+    t.indicator = st::MINIMAL_TOKENS.indicator;
+    t.colors = st::MINIMAL_TOKENS.pal.colors();
+    tpl_set(&mut t, "bar-effect-desktop", "tinted");
+    tpl_set(&mut t, "bar-effect-window", "tinted");
+    tpl_set(&mut t, "bar-effect-start", "tinted");
+    tpl_set(&mut t, "bar-effect-opacity", "82");
+    tpl_set(&mut t, "bar-tint", "80");
     out.push(t);
     // Sakura: soft pink and calm, the island and the everyday widgets;
     // radius/opacity/icons are the builtin:sakura theme file's own, like
@@ -3726,7 +3742,7 @@ fn look_rollback(before: &LookBefore) {
 /// unelevated Settings may be refused), every step is read back, and any
 /// refusal rolls the whole desktop back instead of leaving it half in the
 /// new template behind a note.
-fn apply_template(tpl: &Tpl) -> bool {
+fn apply_template(tpl: &Tpl, wallpaper_pinned: bool) -> bool {
     let before = look_before();
     let theme_ok = match &tpl.theme {
         Some(id) => winrust_common::theme_file::by_id(id)
@@ -3763,8 +3779,10 @@ fn apply_template(tpl: &Tpl) -> bool {
         ok = write_personal(&pairs);
         // a retro template is not applied until the desktop wears it: its
         // sky/hill wallpaper is generated and set with the bar's bevel and
-        // Start word; a refusal rolls the whole look back, wallpaper too
-        if ok {
+        // Start word; a refusal rolls the whole look back, wallpaper too.
+        // A wallpaper the user pinned by hand is never overwritten — not
+        // by Meadow, Teal or Sunset (run169) — the bar still changes.
+        if ok && !wallpaper_pinned && winrust_common::cartoon_wallpaper::manual_pin().is_none() {
             if let Some((_, key)) = tpl.pairs.iter().find(|(k, v)| k == "retro" && !v.is_empty()) {
                 ok = winrust_common::widgetfree::apply_retro_wallpaper(key).unwrap_or(false);
             }
@@ -3874,7 +3892,44 @@ fn tpl_values(tpl: &Tpl) -> Values {
             }
         }
     }
+    // a retro template brings its sky/hill wallpaper the same way, so
+    // the ledger records it, a manual pin wins over it, and leaving the
+    // template restores the picture that was there before (run169:
+    // Meadow overwrote the pin because retro lived outside the ledger)
+    if let Some((_, key)) = tpl.pairs.iter().find(|(k, v)| k == "retro" && !v.is_empty()) {
+        if let Some(path) = winrust_common::widgetfree::retro_wallpaper_file(key) {
+            put("@wallpaper", path.to_string_lossy().into_owned());
+        }
+    }
     out
+}
+
+/// The keys that ARE the clicked template: its palette, style and
+/// shape, a retro look's own numbers, a cartoon theme's mascot. An
+/// explicit gallery click releases stale pins on exactly these (see
+/// `Ownership::apply_releasing`), so the bar that appears is the card
+/// that was clicked — Meadow blue, Gerimis dog — while manual pins on
+/// everything else (material, island colour, the wallpaper itself)
+/// keep winning.
+fn tpl_identity_keys(tpl: &Tpl) -> Vec<&'static str> {
+    let mut keys = vec!["@style", "@theme", "@colors", "@radius", "@opacity", "@icons"];
+    if tpl.pairs.iter().any(|(k, v)| k == "retro" && !v.is_empty()) {
+        keys.extend([
+            "retro", "retro-sky-top", "retro-sky-bottom", "retro-hill",
+            "retro-bar-top", "retro-bar-bottom", "retro-bar-height",
+            "retro-bar-radius", "retro-bevel", "retro-start-top",
+            "retro-start-bottom", "retro-start-radius", "retro-start-label",
+            "retro-accent", "retro-text", "retro-clock-plate",
+        ]);
+    }
+    if tpl.pet.is_some() {
+        keys.extend([
+            "pet-enabled", "pet-species", "pet-fur", "pet-dock", "pet-roam",
+            "pet-home", "wallpaper-pack", "wallpaper-variant",
+            "cursor-pack", "sound-pack", "sound-cursor-per-theme",
+        ]);
+    }
+    keys
 }
 
 /// The same list read from the desktop as it is right now, plus the
@@ -4147,7 +4202,11 @@ fn sync_cartoon_assets(tpl: &Tpl, ledger: &Ownership, desired: &Values) -> bool 
             if !pinned("cursor-pack") {
                 ok &= winrust_common::cursor::restore().is_ok();
             }
-            if !pinned("@wallpaper") && !pinned("wallpaper-pack") {
+            // a retro template brings its own wallpaper (or respects the
+            // manual pin): restoring the pre-cartoon picture here would
+            // stomp the sky/hill apply_template just set
+            let retro = tpl.pairs.iter().any(|(k, v)| k == "retro" && !v.is_empty());
+            if !retro && !pinned("@wallpaper") && !pinned("wallpaper-pack") {
                 ok &= winrust_common::cartoon_wallpaper::restore().is_ok();
             }
             ok
@@ -4176,10 +4235,14 @@ fn apply_owned(tpl: &Tpl, layer: &str, extra_applied: &Values) -> bool {
     }
     let mut ledger = ledger_load();
     let desired_refs: Vec<(&str, &str)> = desired.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let changes = ledger.apply(layer, &snap, &desired_refs);
+    // an explicit template click wins its own identity keys over stale
+    // pins (the clicked card is the look that appears); a mood profile
+    // over the theme, and every non-identity pin, keep the usual rule
+    let identity = if layer == THEME_LAYER { tpl_identity_keys(tpl) } else { Vec::new() };
+    let changes = ledger.apply_releasing(layer, &snap, &desired_refs, &identity);
     let before = look_before();
     let live_before = winrust_common::live_wallpaper::Live::load();
-    if !apply_template(tpl) {
+    if !apply_template(tpl, ledger.is_user_owned("@wallpaper")) {
         return false; // already rolled back; the ledger is not persisted
     }
     let live_applied: Values = extra_applied.iter().filter(|(k, _)| k.starts_with("@live-")).cloned().collect();
@@ -4364,8 +4427,12 @@ pub(super) struct TemplateCard {
     pub island: bool,
     /// The pet glass themes: paint draws this species as the card's
     /// mascot. None for every other template.
-    #[allow(dead_code)] // read by the gallery paint hook in look.rs
     pub pet: Option<winrust_common::pet::Species>,
+    /// The mascot's coat, so the card's pet is the theme's own animal.
+    pub pet_fur: Option<winrust_common::pet::Fur>,
+    /// A retro template: paint its bar in the bar colour with the Start
+    /// block in the Start colour, as applying leaves it.
+    pub retro: bool,
 }
 
 pub(super) fn template_cards() -> Vec<TemplateCard> {
@@ -4389,6 +4456,8 @@ pub(super) fn template_cards() -> Vec<TemplateCard> {
             menu_bar: tpl.pairs.iter().any(|(k, v)| k == "macos-menu-bar" && v == "1"),
             island: tpl.island[0] != 0,
             pet: tpl.pet,
+            pet_fur: tpl.pet.and_then(|sp| st::CARTOON_THEMES.iter().find(|t| t.species == sp)).map(|t| t.fur),
+            retro: tpl.pairs.iter().any(|(k, v)| k == "retro" && !v.is_empty()),
         }
     }).collect()
 }
@@ -4979,7 +5048,7 @@ fn mood_template(mood: MoodProfile) -> Tpl {
     tpl_set(&mut t, "playlist", if rotate { "1" } else { "0" });
     tpl_set(&mut t, "playlist-rotation", &minutes.to_string());
     // whatever material the base look carried (Glass/Game acrylic, Coffee
-    // tint, Minimal transparent) is not the mood's to force: the material
+    // tint, Minimal tint) is not the mood's to force: the material
     // keys leave the template, so the user's own material is preserved
     // before, during and after the profile
     drop_material_pairs(&mut t);
@@ -5660,6 +5729,75 @@ mod tests {
         assert!(!cards[2].square);
         assert_eq!(cards[2].name, "Aurora Malam");
         assert!(!cards[9].square && !cards[10].square);
+        // Minimal's card is its token palette too — not the black the
+        // transparent bar never left behind (run169)
+        assert_eq!(cards[7].pal, st::MINIMAL_TOKENS.pal);
+        // the mascots carry their coats, and only the retro cards are retro
+        assert_eq!(cards[9].pet_fur, Some(winrust_common::pet::Fur::Ginger));
+        assert_eq!(cards[10].pet_fur, Some(winrust_common::pet::Fur::Brown));
+        assert!(cards[11].retro && cards[12].retro && cards[13].retro);
+        assert!(cards[..11].iter().all(|c| !c.retro));
+        // Teal's card is teal, Meadow's is the XP blue with a green Start
+        let meadow = winrust_common::widgetfree::retro_of("meadow").unwrap();
+        assert_eq!(cards[11].pal.bg, meadow.colors()[0]);
+        assert_eq!(cards[11].pal.active, meadow.colors()[3]);
+        let teal = winrust_common::widgetfree::retro_of("teal").unwrap();
+        assert_eq!(cards[12].pal.bg, teal.colors()[0]);
+        assert_ne!(cards[12].pal.bg, cards[11].pal.bg);
+    }
+
+    #[test]
+    fn readable_templates_carry_their_contrast() {
+        // run169 on a brown wallpaper: Fokus graphite, Kopi cream and
+        // Minimal all washed out because the material diluted the
+        // palette (or there was no palette). The template values now
+        // carry the contrast, and the keys stay in the controlled set.
+        let all = builtin_templates();
+        fn pair<'a>(tpl: &'a Tpl, key: &str) -> Option<&'a str> {
+            tpl.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        }
+        // Kopi (3) and Fokus (4): strong tint/opacity over their themes
+        for (i, opacity, tint) in [(3, "88", "80"), (4, "90", "85")] {
+            assert_eq!(pair(&all[i], "bar-effect-opacity"), Some(opacity), "{}", all[i].name);
+            assert_eq!(pair(&all[i], "bar-tint"), Some(tint), "{}", all[i].name);
+        }
+        // Minimal (7): its own colours, a dot indicator, tinted not transparent
+        assert_eq!(all[7].colors, st::MINIMAL_TOKENS.pal.colors());
+        assert_eq!(all[7].indicator, 1);
+        assert_eq!(pair(&all[7], "bar-effect-desktop"), Some("tinted"));
+        assert_eq!(pair(&all[7], "bar-effect-opacity"), Some("82"));
+        // Kopi's quiet text is a named token that reads on the cream
+        let kopi = winrust_common::theme_file::builtin("kopi-susu").unwrap();
+        assert!(kopi.dim.is_some() && kopi.hover.is_some() && kopi.active.is_some());
+    }
+
+    #[test]
+    fn clicked_template_identity_and_retro_wallpaper_are_ledger_keys() {
+        let all = builtin_templates();
+        // Meadow: identity is its palette and retro numbers; the manual
+        // wallpaper and material are never identity, so their pins win
+        let meadow = &all[11];
+        let identity = tpl_identity_keys(meadow);
+        for key in ["@colors", "@style", "retro", "retro-bar-top", "retro-start-bottom"] {
+            assert!(identity.contains(&key), "{key}");
+        }
+        for key in ["@wallpaper", "bar-effect-desktop", "bar-tint", "island-color"] {
+            assert!(!identity.contains(&key), "{key} must stay pinnable");
+        }
+        // and its wallpaper is a ledger value, like a cartoon theme's,
+        // so a pin is respected and leaving restores the old picture
+        let values = tpl_values(meadow);
+        let wallpaper = values_get(&values, "@wallpaper").expect("retro wallpaper is controlled");
+        assert!(wallpaper.ends_with("retro-meadow.bmp"), "{wallpaper}");
+        // Gerimis: the mascot is identity, so a stale cat pin cannot
+        // keep the dog off the desktop when its card is clicked
+        let gerimis = tpl_identity_keys(&all[10]);
+        for key in ["pet-enabled", "pet-species", "pet-fur", "pet-dock", "pet-roam", "pet-home"] {
+            assert!(gerimis.contains(&key), "{key}");
+        }
+        assert!(!gerimis.contains(&"@wallpaper"));
+        // a plain template releases only the look scalars
+        assert_eq!(tpl_identity_keys(&all[0]), ["@style", "@theme", "@colors", "@radius", "@opacity", "@icons"]);
     }
 
     #[test]

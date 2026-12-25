@@ -139,8 +139,8 @@ pub(crate) unsafe fn sync_host() {
             return;
         }
     }
-    if mac_dock() {
-        // the tray lives in the top menu bar in this style: TrayNotifyWnd
+    if menu_bar_shown() {
+        // the tray lives in the top menu bar while it is up: TrayNotifyWnd
         // answers with that strip's right end, so an app placing its tray
         // menu by this rect opens it by the menu bar, not by the dock.
         // (Child coordinates may leave the host; GetWindowRect still
@@ -150,7 +150,11 @@ pub(crate) unsafe fn sync_host() {
         return;
     }
     let l = layout(if vert() { c.bottom } else { c.right });
-    let n = notify_rect((l.apps.0, l.clock.1), c, vert());
+    // the type-A shelf with the menu bar switched off has no tray span of
+    // its own: answer with the whole shelf, never a 0-wide rect apps
+    // would place their menu in a corner by
+    let span = if l.clock.1 > l.apps.0 { (l.apps.0, l.clock.1) } else if vert() { (0, c.bottom) } else { (0, c.right) };
+    let n = notify_rect(span, c, vert());
     SetWindowPos(NOTIFY.get(), null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 

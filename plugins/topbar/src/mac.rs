@@ -144,11 +144,6 @@ pub(crate) fn divider_room() -> i32 {
     sc(29)
 }
 
-/// The air between the pieces of the right group (tray, status, clock).
-pub(crate) fn group_gap() -> i32 {
-    sc(10)
-}
-
 pub(crate) fn pad() -> i32 {
     sc(12)
 }
@@ -186,9 +181,29 @@ pub(crate) fn bell_w() -> i32 {
     if !i18n::style::glass_cfg().bell { 0 } else if NOTES.get() > 0 { sc(50) } else { sc(34) }
 }
 
-/// The bell's left edge: it stands left of the clock.
-pub(crate) fn bell_x(l: &Layout) -> i32 {
-    l.clock.0 - group_gap() - bell_w()
+/// Notifications waiting, as last counted by `bell_tick`.
+pub(crate) fn bell_notes() -> usize {
+    NOTES.get()
+}
+
+/// The bell's number: Windows is asked every few seconds (in a thread),
+/// the answer is counted here. Runs wherever the bell is painted — the
+/// menu bar (type A), the wide pill, the strip and the Glass bar — not
+/// only on the shelf, or the badge would freeze outside type A.
+pub(crate) unsafe fn bell_tick(hwnd: HWND) {
+    if !i18n::style::glass_cfg().bell {
+        return;
+    }
+    thread_local! { static N: Cell<u32> = const { Cell::new(0) }; }
+    let n = N.get();
+    N.set(n + 1);
+    if n % 5 == 1 {
+        notif::refresh();
+    }
+    let count = notif::LIST.lock().map(|l| l.as_ref().map_or(0, |v| v.len())).unwrap_or(0);
+    if NOTES.replace(count) != count {
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 /// Where the apps end (`n`: buttons on the bar, Start included).
@@ -931,19 +946,7 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
         InvalidateRect(hwnd, null(), 0);
     }
     corner_place(hwnd);
-    // the bell's number: Windows is asked every few seconds (in a thread), the answer is counted here
-    if i18n::style::glass_cfg().bell {
-        thread_local! { static N: Cell<u32> = const { Cell::new(0) }; }
-        let n = N.get();
-        N.set(n + 1);
-        if n % 5 == 1 {
-            notif::refresh();
-        }
-        let count = notif::LIST.lock().map(|l| l.as_ref().map_or(0, |v| v.len())).unwrap_or(0);
-        if NOTES.replace(count) != count {
-            InvalidateRect(hwnd, null(), 0);
-        }
-    }
+    bell_tick(hwnd);
     let (was, was_at) = UNDER.replace((over, at));
     if over != was || (over && at != was_at) {
         liquid::refresh(hwnd);

@@ -2584,6 +2584,37 @@ pub fn parse_countdown_date(v: &str) -> Option<(i32, u32, u32)> {
     Some((y, m, d))
 }
 
+/// The taskbar's structure, apart from its material/style: `a` is the
+/// centred icon dock with the menu bar above it (the macOS shape), `b`
+/// the wide floating dock that carries its indicators itself, `c` the
+/// full-width strip. The menu bar belongs to `a` alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TaskbarType {
+    #[default]
+    DockMenu,
+    WideDock,
+    Strip,
+}
+
+impl TaskbarType {
+    pub const ALL: [TaskbarType; 3] = [TaskbarType::DockMenu, TaskbarType::WideDock, TaskbarType::Strip];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskbarType::DockMenu => "a",
+            TaskbarType::WideDock => "b",
+            TaskbarType::Strip => "c",
+        }
+    }
+    pub fn parse(v: &str) -> Option<TaskbarType> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "a" => Some(TaskbarType::DockMenu),
+            "b" => Some(TaskbarType::WideDock),
+            "c" => Some(TaskbarType::Strip),
+            _ => None,
+        }
+    }
+}
+
 /// Every personalisation switch in one place. All features default to off / unset; the
 /// numeric defaults are only the values a feature uses once it is switched on.
 #[derive(Clone, PartialEq, Debug)]
@@ -2650,6 +2681,9 @@ pub struct PersonalConfig {
     pub dock_magnification_inplace: bool,
     pub dock_max_scale_pct: u32,
     pub dock_radius_px: i32,
+    /// Defaults to `DockMenu`: a file from before this key existed keeps
+    /// the dock-plus-menu shape it was already wearing.
+    pub taskbar_type: TaskbarType,
     pub macos_menu_bar: bool,
     pub macos_mission_control: bool,
     pub macos_launchpad: bool,
@@ -2783,6 +2817,7 @@ impl Default for PersonalConfig {
             dock_magnification_inplace: false,
             dock_max_scale_pct: 160,
             dock_radius_px: 90,
+            taskbar_type: TaskbarType::DockMenu,
             macos_menu_bar: false,
             macos_mission_control: false,
             macos_launchpad: false,
@@ -3034,6 +3069,7 @@ impl PersonalConfig {
         kv("dock-magnification-mode", if self.dock_magnification_inplace { "inplace".into() } else { "wave".into() });
         kv("dock-max-scale", self.dock_max_scale_pct.to_string());
         kv("dock-radius", self.dock_radius_px.to_string());
+        kv("taskbar-type", self.taskbar_type.as_str().into());
         kv("macos-menu-bar", b(self.macos_menu_bar).into());
         kv("macos-mission-control", b(self.macos_mission_control).into());
         kv("macos-launchpad", b(self.macos_launchpad).into());
@@ -3314,6 +3350,11 @@ impl PersonalConfig {
                         cfg.dock_radius_px = v.clamp(10, 400);
                     }
                 }
+                "taskbar-type" => {
+                    if let Some(t) = TaskbarType::parse(value) {
+                        cfg.taskbar_type = t;
+                    }
+                }
                 "macos-menu-bar" => flag(&mut cfg.macos_menu_bar),
                 "macos-mission-control" => flag(&mut cfg.macos_mission_control),
                 "macos-launchpad" => flag(&mut cfg.macos_launchpad),
@@ -3563,6 +3604,7 @@ const GLASS_WIDGET_KEYS: [&str; 5] = ["widget-clock", "widget-calendar", "widget
 /// style, the bar at the bottom, the Dynamic Island, the desk cards).
 pub fn macos_preset_pairs() -> Vec<(&'static str, String)> {
     let mut pairs: Vec<(&'static str, String)> = MACOS_KEYS.iter().map(|k| (*k, "1".to_string())).collect();
+    pairs.push(("taskbar-type", TaskbarType::DockMenu.as_str().to_string()));
     pairs.push(("hot-corners", "1".to_string()));
     pairs.push(("hot-corner-top-left", HotCornerAction::MissionControl.as_str().to_string()));
     pairs.push(("hot-corner-top-right", HotCornerAction::Spotlight.as_str().to_string()));
@@ -3584,6 +3626,7 @@ pub fn macos_preset_pairs() -> Vec<(&'static str, String)> {
 /// them makes switching back lossless.
 pub fn windows_preset_pairs() -> Vec<(&'static str, String)> {
     let mut pairs: Vec<(&'static str, String)> = MACOS_KEYS.iter().map(|k| (*k, "0".to_string())).collect();
+    pairs.push(("taskbar-type", TaskbarType::Strip.as_str().to_string()));
     pairs.push(("hot-corners", "0".to_string()));
     pairs.push(("bar-effect-desktop", BarEffect::Off.as_str().to_string()));
     pairs.push(("bar-effect-window", BarEffect::Off.as_str().to_string()));
@@ -3618,6 +3661,7 @@ fn glass_widgets(cfg: &PersonalConfig) -> [bool; 5] {
 /// user's own choice there). Anything else is `Mixed`.
 pub fn classify_preset(cfg: &PersonalConfig, style_is_mac: bool, side_bottom: bool, island_on: bool) -> ShellPreset {
     let mac_package = macos_surfaces(cfg).iter().all(|v| *v)
+        && cfg.taskbar_type == TaskbarType::DockMenu
         && cfg.hot_corners
         && cfg.hot_corner_top_left == HotCornerAction::MissionControl
         && cfg.hot_corner_top_right == HotCornerAction::Spotlight
@@ -3633,6 +3677,7 @@ pub fn classify_preset(cfg: &PersonalConfig, style_is_mac: bool, side_bottom: bo
         return ShellPreset::MacOs;
     }
     let windows_package = macos_surfaces(cfg).iter().all(|v| !*v)
+        && cfg.taskbar_type == TaskbarType::Strip
         && !cfg.hot_corners
         && cfg.bar_effect_desktop == BarEffect::Off
         && cfg.bar_effect_window == BarEffect::Off
@@ -4453,7 +4498,7 @@ mod tests {
     #[test]
     fn macos_preset_is_the_whole_package() {
         let pairs = macos_preset_pairs();
-        assert_eq!(pairs.len(), 25);
+        assert_eq!(pairs.len(), 26);
         let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -4462,6 +4507,7 @@ mod tests {
         for k in MACOS_KEYS {
             assert_eq!(get(k), Some("1"), "{k}");
         }
+        assert_eq!(get("taskbar-type"), Some("a"));
         assert_eq!(get("hot-corners"), Some("1"));
         assert_eq!(get("hot-corner-top-left"), Some("mission-control"));
         assert_eq!(get("hot-corner-top-right"), Some("spotlight"));
@@ -4491,19 +4537,41 @@ mod tests {
         let mut material = cfg.clone();
         material.bar_effect_opacity_pct = 70;
         assert_eq!(classify_preset(&material, true, true, true), ShellPreset::Mixed);
-        let mut widget = cfg;
+        let mut widget = cfg.clone();
         widget.widget_music = false;
         assert_eq!(classify_preset(&widget, true, true, true), ShellPreset::Mixed);
+        // the package shape is type A; B/C under the macOS style is mixed
+        let mut wide = cfg;
+        wide.taskbar_type = TaskbarType::WideDock;
+        assert_eq!(classify_preset(&wide, true, true, true), ShellPreset::Mixed);
+    }
+
+    #[test]
+    fn taskbar_type_legacy_default_and_round_trip() {
+        // no key at all: the pre-key Mac desktop keeps type A
+        assert_eq!(PersonalConfig::default().taskbar_type, TaskbarType::DockMenu);
+        assert_eq!(PersonalConfig::from_text("macos-menu-bar=1\n").taskbar_type, TaskbarType::DockMenu);
+        for t in TaskbarType::ALL {
+            assert_eq!(TaskbarType::parse(t.as_str()), Some(t));
+            let cfg = PersonalConfig::from_text(&format!("taskbar-type={}\n", t.as_str()));
+            assert_eq!(cfg.taskbar_type, t);
+            assert!(cfg.to_text().contains(&format!("taskbar-type={}\n", t.as_str())));
+            assert_eq!(PersonalConfig::from_text(&cfg.to_text()).taskbar_type, t);
+        }
+        // a broken value keeps the type already there, like every key here
+        assert_eq!(PersonalConfig::from_text("taskbar-type=z\n").taskbar_type, TaskbarType::DockMenu);
+        assert_eq!(TaskbarType::parse(" B "), Some(TaskbarType::WideDock));
     }
 
     #[test]
     fn windows_preset_turns_the_package_off() {
         let pairs = windows_preset_pairs();
-        assert_eq!(pairs.len(), 19);
+        assert_eq!(pairs.len(), 20);
         let get = |k: &str| pairs.iter().find(|(pk, _)| *pk == k).map(|(_, v)| v.as_str());
         for k in MACOS_KEYS {
             assert_eq!(get(k), Some("0"), "{k}");
         }
+        assert_eq!(get("taskbar-type"), Some("c"));
         assert_eq!(get("hot-corners"), Some("0"));
         assert_eq!(get("bar-effect-desktop"), Some("off"));
         assert_eq!(get("bar-effect-window"), Some("off"));
@@ -4523,11 +4591,16 @@ mod tests {
         let mut one_on = cfg.clone();
         one_on.widget_clock = true;
         assert_eq!(classify_preset(&one_on, false, true, false), ShellPreset::Mixed);
-        let mut material = cfg;
+        let mut material = cfg.clone();
         material.bar_effect_start = BarEffect::Acrylic;
         assert_eq!(classify_preset(&material, false, true, false), ShellPreset::Mixed);
-        // a fresh install is honestly the Windows preset, half a package is not
-        assert_eq!(classify_preset(&PersonalConfig::default(), false, true, false), ShellPreset::Windows);
+        // the strip is part of the package: type A/B is not Windows
+        let mut dock = cfg;
+        dock.taskbar_type = TaskbarType::DockMenu;
+        assert_eq!(classify_preset(&dock, false, true, false), ShellPreset::Mixed);
+        // a file with no taskbar-type key reads as type A (the legacy Mac
+        // shape), so it is honestly mixed until a preset settles it to c
+        assert_eq!(classify_preset(&PersonalConfig::default(), false, true, false), ShellPreset::Mixed);
         let half = PersonalConfig::from_text("macos-menu-bar=1\n");
         assert_eq!(classify_preset(&half, false, true, false), ShellPreset::Mixed);
     }

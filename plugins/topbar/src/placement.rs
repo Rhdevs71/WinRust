@@ -47,7 +47,7 @@ pub(super) unsafe fn place(hwnd: HWND) {
     // No explorer (rs-shell / rust-explorer): nobody handles appbars, so set the work area ourselves. Without it maximized
     // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
-    let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: if mac_dock() { sc(28) } else { 0 }, right: cx, bottom: ab.rc.top } }; // mac_dock: the always-on menu bar keeps its top strip too
+    let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: if menu_bar_shown() { sc(28) } else { 0 }, right: cx, bottom: ab.rc.top } }; // the top strip is reserved only while the menu bar itself is up
     BAR_SCREEN.set((cx, cy));
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);

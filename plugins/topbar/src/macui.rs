@@ -1,5 +1,6 @@
-//! macOS surfaces: the thin menu bar (always up in the macOS style — the dock is
-//! icons only, so tray/status/clock live here; elsewhere opt-in via personal.txt),
+//! macOS surfaces: the thin menu bar (up only while its own switch is on —
+//! taskbar type A sets it, Glass and types B/C do not, and no style forces
+//! it; tray/language/status/clock live here while it is up),
 //! Mission Control's window grid, Launchpad's app pages, Spotlight search, the
 //! Stage Manager strip (opt-in only, even in the macOS style), dock folder stacks
 //! and the genie minimise. A surface builds its window only
@@ -36,21 +37,34 @@ enum MenuAct {
     Stage,
     Tray(i32), // tray hit id: 0 = chevron, k + 1 = kept icon k (tray::tray_id)
     Bell,
-    Quick,
+    Lang,
+    Wifi,
+    Vol,
+    Bat,
     Clock,
 }
 
-/// Whether a surface may open: Mission/Launchpad/Spotlight come with the
-/// macOS style itself; Stage Manager is opt-in only, in every style.
+/// Whether a surface may open: its own switch alone, in every style and
+/// taskbar type. The macOS style used to force Mission/Launchpad/
+/// Spotlight on, which is how Glass (then Style::Mac, every macOS key 0)
+/// grew a menu bar it never asked for. Stacks are the one structural
+/// exception: only the type-A shelf has stack cells, so the switch is
+/// honestly inert in types B and C.
 fn surface_on(cfg: &PersonalConfig, kind: Kind) -> bool {
     match kind {
-        Kind::Mission => cfg.macos_mission_control || mac_dock(),
-        Kind::Launchpad => cfg.macos_launchpad || mac_dock(),
-        Kind::Spotlight => cfg.macos_spotlight || mac_dock(),
+        Kind::Mission => cfg.macos_mission_control,
+        Kind::Launchpad => cfg.macos_launchpad,
+        Kind::Spotlight => cfg.macos_spotlight,
         Kind::Stage => cfg.macos_stage_manager,
-        Kind::Stack => cfg.macos_dock_stacks,
+        Kind::Stack => cfg.macos_dock_stacks && cfg.taskbar_type == winrust_common::personal::TaskbarType::DockMenu,
         _ => true,
     }
+}
+
+/// Whether the menu bar stands: its switch alone (plus no fullscreen app
+/// and no bar of ours at the top or on a side to collide with).
+fn want_menu(cfg: &PersonalConfig, fs: bool, at_top: bool, vert: bool) -> bool {
+    cfg.macos_menu_bar && !fs && !at_top && !vert
 }
 
 enum Spot {
@@ -161,9 +175,9 @@ fn kind_of(hwnd: HWND) -> Option<Kind> {
 /// switch went off. Called from the personalisation tick; a no-op while all is off.
 pub(super) unsafe fn sync(cfg: &PersonalConfig) {
     let fs = FULLSCREEN.load(Relaxed);
-    // menu bar: primary monitor, thin strip at the top; never over a top bar of our own
-    // the macOS style's dock has no tray/clock, so its menu bar is not optional there
-    let want_menu = (cfg.macos_menu_bar || mac_dock()) && !fs && !at_top() && !vert();
+    // menu bar: primary monitor, thin strip at the top; never over a top
+    // bar of our own, and only while its own switch is on
+    let want_menu = want_menu(cfg, fs, at_top(), vert());
     UI.with_borrow_mut(|ui| {
         if want_menu && !ui.menu.is_null() {
             SetWindowPos(ui.menu, HWND_TOPMOST, 0, 0, GetSystemMetrics(SM_CXSCREEN), sc(MENU_H), SWP_NOACTIVATE);
@@ -386,8 +400,32 @@ unsafe fn menu_items() -> Vec<(String, MenuAct)> {
     items
 }
 
+/// The status cells of the menu bar's right end, left to right, with
+/// their widths: language, network, volume (drawn speaker + percent),
+/// battery (drawn battery + percent). A reading that does not exist
+/// (no volume endpoint, no battery, language switched off) gets no
+/// cell at all instead of a dead one. `unit` is one scaled px, the
+/// text widths are measured by the caller. Pure, so the complete
+/// indicator set of type A is testable without a screen.
+fn menu_status_widths(lang_w: i32, vol_text_w: Option<i32>, bat_text_w: Option<i32>, unit: i32) -> Vec<(MenuAct, i32)> {
+    let mut cells = Vec::new();
+    if lang_w > 0 {
+        cells.push((MenuAct::Lang, lang_w));
+    }
+    cells.push((MenuAct::Wifi, 24 * unit));
+    if let Some(w) = vol_text_w {
+        cells.push((MenuAct::Vol, 24 * unit + w + 4 * unit));
+    }
+    if let Some(w) = bat_text_w {
+        cells.push((MenuAct::Bat, 30 * unit + w + 4 * unit));
+    }
+    cells
+}
+
 /// The menu bar's cells as they stand right now: left items, then the
-/// tray, the bell, the status group and the clock at the right end.
+/// tray, the bell, the language, the status group and the clock at the
+/// right end — the same complete indicator set the pill and the strip
+/// carry in their own right group, so type A loses nothing.
 /// Paint and click both lay out fresh from this one function — the old
 /// click path trusted rects cached at the last paint, so a longer app
 /// name, a toggled surface or a wider clock silently moved every hit
@@ -406,19 +444,17 @@ unsafe fn menu_layout(dc: HDC, cr: RECT) -> Vec<(RECT, MenuAct, String)> {
     let clock_r = cell(cr.right - sc(8) - clock_w, cr.right - sc(8));
     let (pct, _ac) = BAT.get();
     let (vol, muted) = VOL.get();
-    let mut status = String::new();
-    if vol >= 0 {
-        status.push_str(&format!("{}%", if muted { 0 } else { vol }));
-    }
-    if pct >= 0 {
-        if !status.is_empty() {
-            status.push_str("  ");
-        }
-        status.push_str(&format!("{pct}%"));
-    }
-    let status_w = sc(24) + if status.is_empty() { 0 } else { measure(&status, 12, 400) + sc(8) };
+    let vol_label = if vol >= 0 { format!("{}%", if muted { 0 } else { vol }) } else { String::new() };
+    let bat_label = if pct >= 0 { format!("{pct}%") } else { String::new() };
+    let status = menu_status_widths(
+        sc(lang_slot()),
+        (!vol_label.is_empty()).then(|| measure(&vol_label, 12, 400)),
+        (!bat_label.is_empty()).then(|| measure(&bat_label, 12, 400)),
+        sc(1).max(1),
+    );
+    let status_w: i32 = status.iter().map(|(_, w)| w).sum();
     let status_r = cell(clock_r.left - sc(6) - status_w, clock_r.left - sc(6));
-    let bell_w = if mac::bell_w() > 0 { sc(30) } else { 0 };
+    let bell_w = if mac::bell_w() <= 0 { 0 } else if mac::bell_notes() > 0 { sc(44) } else { sc(30) };
     let bell_r = cell(status_r.left - bell_w, status_r.left);
     let tray_n = tray::tray_count() as i32;
     let tray_r = cell(bell_r.left - tray_n * sc(24), bell_r.left);
@@ -442,7 +478,16 @@ unsafe fn menu_layout(dc: HDC, cr: RECT) -> Vec<(RECT, MenuAct, String)> {
     if bell_w > 0 {
         cells.push((bell_r, MenuAct::Bell, String::new()));
     }
-    cells.push((status_r, MenuAct::Quick, status));
+    let mut sx = status_r.left;
+    for (act, w) in status {
+        let label = match act {
+            MenuAct::Vol => vol_label.clone(),
+            MenuAct::Bat => bat_label.clone(),
+            _ => String::new(),
+        };
+        cells.push((cell(sx, sx + w), act, label));
+        sx += w;
+    }
     cells.push((clock_r, MenuAct::Clock, clock));
     cells
 }
@@ -467,13 +512,28 @@ unsafe fn paint_menu(hwnd: HWND) {
                     DrawIconEx(dc, (r.left + r.right - size) / 2, mid - size / 2, icon, size, size, 0, null_mut(), DI_NORMAL);
                 }
             }
-            MenuAct::Bell => draw_vec_icon(dc, VecIcon::Bell, (r.left + r.right) / 2, mid, sc(16), p.text),
-            MenuAct::Quick => {
-                let [_, _, f_glyph, _] = bar_fonts();
-                net_icon(dc, r.left + sc(12), mid, sc(14), f_glyph);
-                if !label.is_empty() {
-                    line(dc, &label, RECT { left: r.left + sc(24), right: r.right, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
+            MenuAct::Bell => {
+                draw_vec_icon(dc, VecIcon::Bell, (r.left + r.right) / 2, mid, sc(16), p.text);
+                let notes = mac::bell_notes();
+                if notes > 0 {
+                    line(dc, &notes.to_string(), RECT { left: (r.left + r.right) / 2 + sc(7), right: r.right + sc(6), top: 0, bottom: cr.bottom }, p.dim, 11, 600, DT_LEFT);
                 }
+            }
+            MenuAct::Lang => paint_language(dc, RECT { left: r.left, top: 0, right: r.right, bottom: cr.bottom }, p.text),
+            MenuAct::Wifi => {
+                let [_, _, f_glyph, _] = bar_fonts();
+                net_icon(dc, (r.left + r.right) / 2, mid, sc(15), f_glyph);
+            }
+            MenuAct::Vol => {
+                let (vol, muted) = VOL.get();
+                draw_vec_icon(dc, speaker_icon(vol, muted), r.left + sc(12), mid, sc(17), if muted { BAD } else { p.text });
+                line(dc, &label, RECT { left: r.left + sc(24), right: r.right, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
+            }
+            MenuAct::Bat => {
+                let (pct, ac) = BAT.get();
+                let col = if ac { GOOD } else if pct <= 15 { BAD } else { p.text };
+                draw_battery(dc, r.left + sc(15), mid, sc(24), sc(12), pct, ac, col, mix(p.bg, p.hover, 0.45));
+                line(dc, &label, RECT { left: r.left + sc(30), right: r.right, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
             }
             MenuAct::Clock => line(dc, &label, RECT { left: r.left + sc(6), right: r.right, top: 0, bottom: cr.bottom }, p.text, 13, 500, DT_LEFT),
             _ => {
@@ -517,13 +577,27 @@ unsafe fn menu_click(hwnd: HWND, x: i32, y: i32, left: bool) {
             let ti = tray::bar_idx().get((id - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver))));
             ti.into_iter().for_each(|ti| tray_click(ti, left));
         }
-        Some((_, MenuAct::Bell)) if left => fly::toggle(fly::Kind::Cal),
-        Some((_, MenuAct::Quick)) if left => fly::toggle(fly::Kind::Quick),
+        // panels opened from the menu bar drop from under it, not from
+        // the dock at the bottom of the screen
+        Some((_, MenuAct::Bell)) if left => {
+            fly::toggle(fly::Kind::Cal);
+            fly::move_to_bar(fly::Kind::Cal, hwnd, true);
+        }
+        // the language cell switches the layout itself (right click goes
+        // back); the picker menu anchors at the bar's language cell,
+        // which the shelf does not have, so it cannot open from here
+        Some((_, MenuAct::Lang)) => next_lang(BAR.load(Relaxed) as HWND, !left),
+        Some((_, MenuAct::Wifi | MenuAct::Vol | MenuAct::Bat)) if left => {
+            fly::toggle(fly::Kind::Quick);
+            fly::move_to_bar(fly::Kind::Quick, hwnd, true);
+        }
         Some((r, MenuAct::Clock)) => {
             if left {
                 fly::toggle(fly::Kind::Cal);
+                fly::move_to_bar(fly::Kind::Cal, hwnd, true);
             } else {
                 clock_menu((r.left + r.right) / 2);
+                fly::move_menu((r.left + r.right) / 2, hwnd, true);
             }
         }
         _ => {}
@@ -1455,14 +1529,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stage_manager_is_opt_in_only() {
+    fn surfaces_follow_their_own_switches_only() {
+        // cfg all zero: no surface, no menu — in any style or type. This
+        // is the Glass leak reversed: Style::Mac used to force them on.
         let off = PersonalConfig::from_text("");
-        assert!(!surface_on(&off, Kind::Stage), "stage never comes with a style alone");
+        for kind in [Kind::Mission, Kind::Launchpad, Kind::Spotlight, Kind::Stage, Kind::Stack] {
+            assert!(!surface_on(&off, kind), "cfg 0 opens nothing");
+        }
+        assert!(!want_menu(&off, false, false, false), "cfg 0 has no menu bar");
         let on = PersonalConfig::from_text("macos-stage-manager=1\n");
         assert!(surface_on(&on, Kind::Stage));
-        // the other surfaces follow their own switches outside the mac style
-        assert_eq!(surface_on(&off, Kind::Mission), mac_dock());
-        let on = PersonalConfig::from_text("macos-mission-control=1\nmacos-launchpad=1\nmacos-spotlight=1\n");
+        let on = PersonalConfig::from_text("macos-mission-control=1\nmacos-launchpad=1\nmacos-spotlight=1\nmacos-menu-bar=1\n");
         assert!(surface_on(&on, Kind::Mission) && surface_on(&on, Kind::Launchpad) && surface_on(&on, Kind::Spotlight));
+        assert!(want_menu(&on, false, false, false));
+        // the menu still yields to a fullscreen app and to our own top/side bar
+        assert!(!want_menu(&on, true, false, false));
+        assert!(!want_menu(&on, false, true, false));
+        assert!(!want_menu(&on, false, false, true));
+        // each surface is its own switch: one on does not light the rest
+        let one = PersonalConfig::from_text("macos-mission-control=1\n");
+        assert!(surface_on(&one, Kind::Mission));
+        assert!(!surface_on(&one, Kind::Launchpad) && !surface_on(&one, Kind::Spotlight) && !want_menu(&one, false, false, false));
+    }
+
+    #[test]
+    fn stacks_live_on_type_a_only() {
+        for (ty, want) in [("a", true), ("b", false), ("c", false)] {
+            let cfg = PersonalConfig::from_text(&format!("macos-dock-stacks=1\ntaskbar-type={ty}\n"));
+            assert_eq!(surface_on(&cfg, Kind::Stack), want, "stacks in type {ty}");
+        }
+    }
+
+    #[test]
+    fn menu_status_cells_are_complete() {
+        // language + wifi + volume icon/percent + battery icon/percent
+        let cells = menu_status_widths(36, Some(30), Some(30), 1);
+        let acts: Vec<MenuAct> = cells.iter().map(|(a, _)| *a).collect();
+        assert_eq!(acts, [MenuAct::Lang, MenuAct::Wifi, MenuAct::Vol, MenuAct::Bat]);
+        assert!(cells.iter().all(|(_, w)| *w > 0));
+        // missing readings drop their cell, never leave a dead one;
+        // language off drops only the language
+        let acts: Vec<MenuAct> = menu_status_widths(0, None, None, 1).iter().map(|(a, _)| *a).collect();
+        assert_eq!(acts, [MenuAct::Wifi]);
+        let acts: Vec<MenuAct> = menu_status_widths(36, Some(30), None, 1).iter().map(|(a, _)| *a).collect();
+        assert_eq!(acts, [MenuAct::Lang, MenuAct::Wifi, MenuAct::Vol]);
     }
 }

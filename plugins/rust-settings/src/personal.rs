@@ -11,7 +11,7 @@
 //! broadcast (and by mtime every 5 s) and the widget file once a second,
 //! so a change lands without a restart.
 use super::*;
-use winrust_common::personal::{BarEffect, HotCornerAction, PersonalConfig};
+use winrust_common::personal::{BarEffect, HotCornerAction, PersonalConfig, TaskbarType};
 use winrust_common::style::{self as st, Side, Style};
 
 /// The twenty desktop cards, in the topbar's own order: the twelve glass
@@ -1099,6 +1099,7 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
             t!("Волна — соседи сдвигаются", "Wave — neighbours move", ja: "波 — 隣が動く", pt: "Onda — vizinhos se movem", zh: "波浪 — 邻居移动", cs: "Vlna — sousedé se posouvají", es: "Onda — los vecinos se mueven", de: "Welle — Nachbarn bewegen sich", fr: "Vague — les voisins bougent", tr: "Dalga — komşular kayar", tw: "波浪 — 鄰居移動", ko: "파도 — 이웃이 움직임", id: "Gelombang — tetangga bergeser").into(),
             t!("На месте — соседи стоят", "In place — neighbours stay", ja: "その場 — 隣は止まる", pt: "No lugar — vizinhos ficam", zh: "原地 — 邻居不动", cs: "Na místě — sousedé stojí", es: "En el sitio — los vecinos quedan", de: "An Ort — Nachbarn bleiben", fr: "Sur place — les voisins restent", tr: "Yerinde — komşular durur", tw: "原地 — 鄰居不動", ko: "제자리 — 이웃은 그대로", id: "Di tempat — tetangga diam").into(),
         ], Some(usize::from(cfg.dock_magnification_inplace))),
+        129 => (taskbar_type_names().iter().map(|s| s.to_string()).collect(), TaskbarType::ALL.iter().position(|t| *t == cfg.taskbar_type)),
         _ => return None,
     })
 }
@@ -1264,6 +1265,11 @@ fn choose_inner(id: u8, i: usize) {
         }
         123 => {
             write_personal(&[("dock-magnification-mode", if i == 1 { "inplace".into() } else { "wave".into() })]);
+        }
+        129 => {
+            if let Some(pairs) = taskbar_type_pairs(i) {
+                write_personal(&pairs);
+            }
         }
         122 => {
             if i <= 3 && write_indicator(i as u32) {
@@ -2869,6 +2875,9 @@ fn tpl_pairs() -> Vec<(String, String)> {
         ("bar-effect-desktop", "off"), ("bar-effect-window", "off"), ("bar-effect-start", "off"),
         ("bar-effect-opacity", "55"), ("bar-tint", "35"),
         ("dock-max-scale", "160"), ("dock-radius", "90"), ("dock-magnification-mode", "wave"),
+        // the plain desktop is the full-width strip; only the macOS
+        // template (and a hand-picked type A) carries the dock + menu
+        ("taskbar-type", "c"),
         ("island-position", "0"), ("island-size-pct", "100"), ("island-material", "0"),
         ("island-color", "0"), ("island-animation", "0"),
         ("island-show-transfer", "1"), ("island-show-music", "1"), ("island-show-timer", "1"),
@@ -3018,6 +3027,7 @@ fn builtin_templates() -> Vec<Tpl> {
     tpl_set(&mut t, "hot-corner-top-left", "mission-control");
     tpl_set(&mut t, "hot-corner-top-right", "spotlight");
     tpl_set(&mut t, "hot-corner-bottom-left", "launchpad");
+    tpl_set(&mut t, "taskbar-type", "a");
     // the dock wave: neighbours move aside, capsule radius, dot mark
     tpl_set(&mut t, "dock-magnification-mode", "wave");
     tpl_set(&mut t, "dock-max-scale", "160");
@@ -3108,14 +3118,16 @@ fn builtin_templates() -> Vec<Tpl> {
     // package (menu bar, stacks, Mission Control, Launchpad, Spotlight,
     // genie, hot corners, wave magnification, dot
     // indicator, five widgets, appearance following Windows), Glass is
-    // only light frosted surfaces: no menu bar and none of the macOS
-    // surfaces, the dock magnifies in place under a pill indicator and
-    // stays put (autohide off), the island and bar states are acrylic,
-    // and three quiet widgets stand on the desktop. The two templates
-    // share the Oxid dock style and nothing structural beyond it.
+    // only light frosted surfaces on the plain full-width strip
+    // (Style::Normal, taskbar type C, not floating): no menu bar and
+    // none of the macOS surfaces, magnification in place under a pill
+    // indicator, the bar stays put (autohide off), the island and bar
+    // states are acrylic, and three quiet widgets stand on the desktop.
     let mut t = tpl_base(t!("Стекло", "Glass", ja: "ガラス", pt: "Vidro", zh: "玻璃", cs: "Sklo", es: "Cristal", de: "Glas", fr: "Verre", tr: "Cam", tw: "玻璃", ko: "유리").into());
     t.theme = Some("builtin:glass-terang".into());
-    t.style = Style::Mac;
+    t.style = Style::Normal;
+    t.floating = false;
+    tpl_set(&mut t, "taskbar-type", "c");
     t.radius = 16; // the theme file's own radius, as corner_radius reads it
     t.opacity = 80; // and its opacity, so card and desktop agree
     t.icon_variant = 1;
@@ -3416,6 +3428,7 @@ fn pair_value(cfg: &PersonalConfig, text: &str, key: &str) -> Option<String> {
     let flag = |on: bool| if on { "1".to_string() } else { "0".to_string() };
     Some(match key {
         "macos-dock-magnification" => flag(cfg.macos_dock_magnification),
+        "taskbar-type" => cfg.taskbar_type.as_str().to_string(),
         "macos-dock-stacks" => flag(cfg.macos_dock_stacks),
         "macos-menu-bar" => flag(cfg.macos_menu_bar),
         "macos-frosted-glass" => flag(cfg.macos_frosted_glass),
@@ -4980,11 +4993,11 @@ fn mood_template(mood: MoodProfile) -> Tpl {
             tpl_set(&mut t, "island-tab-order", TAB_ORDER_PRESETS[2]);
             tpl_on(&mut t, &["pet-enabled", "pet-dock", "focus-mode", "pet-focus-enabled",
                 "dock-countdown", "dock-habit", "dock-morph"]);
-            // Kerja keeps its menu bar of its own: its Glass base is a
-            // material look now and carries none. The dock magnification
-            // mode stays the theme layer's (retained out above), so a
-            // mood never clears e.g. Senja Oren's in-place mode.
-            tpl_set(&mut t, "macos-menu-bar", "1");
+            // Kerja rides its Glass base as it is: the full-width strip
+            // (taskbar type C) with no menu bar forced on. The dock
+            // magnification mode stays the theme layer's (retained out
+            // above), so a mood never clears e.g. Senja Oren's
+            // in-place mode.
             tpl_set(&mut t, "focus-minutes", "50");
             tpl_set(&mut t, "pet-focus-sound", "0");
         }
@@ -5215,18 +5228,21 @@ struct DockPreset {
     scale: u32,
     radius: i32,
     indicator: u32,
+    taskbar_type: TaskbarType,
 }
 
 fn dock_presets() -> [DockPreset; 4] {
     [
         // Classic: the plain taskbar, buttons at the left
-        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 1, icon_size: 60, align_left: true, start_left: true, autohide: st::AutoHide::Off, floating: false, magnification: false, stacks: false, scale: 160, radius: 90, indicator: 0 },
-        // macOS: the glass dock, magnifying, with folder stacks and dots
-        DockPreset { style: Style::Mac, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Off, floating: false, magnification: true, stacks: true, scale: 160, radius: 90, indicator: 1 },
+        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 1, icon_size: 60, align_left: true, start_left: true, autohide: st::AutoHide::Off, floating: false, magnification: false, stacks: false, scale: 160, radius: 90, indicator: 0, taskbar_type: TaskbarType::Strip },
+        // macOS: the glass dock, magnifying, with folder stacks and dots,
+        // type A with its menu bar (the other surfaces stay the user's)
+        DockPreset { style: Style::Mac, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Off, floating: false, magnification: true, stacks: true, scale: 160, radius: 90, indicator: 1, taskbar_type: TaskbarType::DockMenu },
         // Minimal: small and quiet, hides until needed
-        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 0, icon_size: 50, align_left: false, start_left: false, autohide: st::AutoHide::Smart, floating: false, magnification: false, stacks: false, scale: 140, radius: 70, indicator: 3 },
-        // Floating: a pill above the bottom edge that hides away
-        DockPreset { style: Style::Dock, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Always, floating: true, magnification: true, stacks: false, scale: 140, radius: 90, indicator: 1 },
+        DockPreset { style: Style::Normal, side: Side::Bottom, bar_size: 0, icon_size: 50, align_left: false, start_left: false, autohide: st::AutoHide::Smart, floating: false, magnification: false, stacks: false, scale: 140, radius: 70, indicator: 3, taskbar_type: TaskbarType::Strip },
+        // Floating: a wide pill above the bottom edge that hides away,
+        // type B, its indicators in the dock and no menu bar
+        DockPreset { style: Style::Dock, side: Side::Bottom, bar_size: 1, icon_size: 70, align_left: false, start_left: false, autohide: st::AutoHide::Always, floating: true, magnification: true, stacks: false, scale: 140, radius: 90, indicator: 1, taskbar_type: TaskbarType::WideDock },
     ]
 }
 
@@ -5244,6 +5260,8 @@ fn dock_preset_active(p: &DockPreset, cfg: &PersonalConfig) -> bool {
         && cfg.dock_max_scale_pct == p.scale
         && cfg.dock_radius_px == p.radius
         && indicator_value() == p.indicator
+        && cfg.taskbar_type == p.taskbar_type
+        && cfg.macos_menu_bar == (p.taskbar_type == TaskbarType::DockMenu)
 }
 
 fn apply_dock_preset(p: &DockPreset) {
@@ -5262,6 +5280,8 @@ fn apply_dock_preset(p: &DockPreset) {
             ("macos-dock-stacks", if p.stacks { "1".into() } else { "0".into() }),
             ("dock-max-scale", p.scale.to_string()),
             ("dock-radius", p.radius.to_string()),
+            ("taskbar-type", p.taskbar_type.as_str().into()),
+            ("macos-menu-bar", if p.taskbar_type == TaskbarType::DockMenu { "1".into() } else { "0".into() }),
         ]);
     }
     ok = ok && write_indicator(p.indicator);
@@ -5276,6 +5296,25 @@ fn apply_dock_preset(p: &DockPreset) {
 
 const DOCK_SCALES: [u32; 5] = [120, 140, 160, 185, 210];
 const DOCK_RADII: [i32; 5] = [50, 70, 90, 120, 160];
+
+fn taskbar_type_names() -> [&'static str; 3] {
+    [
+        t!("A — Док значков по центру + меню сверху", "A — Centred icon dock + menu bar", ja: "A — 中央のアイコン Dock + メニューバー", pt: "A — Dock de ícones centrado + barra de menus", zh: "A — 居中图标 Dock + 菜单栏", cs: "A — Dock ikon uprostřed + nabídka nahoře", es: "A — Dock de iconos centrado + barra de menús", de: "A — Zentriertes Symbol-Dock + Menüleiste", fr: "A — Dock d’icônes centré + barre de menus", tr: "A — Ortada simge dock'u + menü çubuğu", tw: "A — 置中圖示 Dock + 選單列", ko: "A — 가운데 아이콘 Dock + 메뉴 막대", id: "A — Dock ikon tengah + menu atas"),
+        t!("B — Широкий парящий док, индикаторы в доке", "B — Wide floating dock, indicators in the dock", ja: "B — 幅広フローティング Dock、表示は Dock 内", pt: "B — Dock largo flutuante, indicadores no dock", zh: "B — 宽幅悬浮 Dock，指示器在 Dock 内", cs: "B — Široký plovoucí dock, indikátory v docku", es: "B — Dock ancho flotante, indicadores en el dock", de: "B — Breites schwebendes Dock, Anzeigen im Dock", fr: "B — Dock large flottant, indicateurs dans le dock", tr: "B — Geniş yüzen dock, göstergeler dock'ta", tw: "B — 寬幅懸浮 Dock，指示器在 Dock 內", ko: "B — 넓은 플로팅 Dock, 표시는 Dock 안에", id: "B — Dock lebar melayang, indikator di dock"),
+        t!("C — Полоса во всю ширину в стиле Windows", "C — Full-width Windows-style strip", ja: "C — Windows 式の全幅バー", pt: "C — Barra de largura total estilo Windows", zh: "C — Windows 风格全宽任务栏", cs: "C — Pruh přes celou šířku ve stylu Windows", es: "C — Barra completa estilo Windows", de: "C — Leiste in voller Breite im Windows-Stil", fr: "C — Barre pleine largeur style Windows", tr: "C — Windows tarzı tam genişlikte çubuk", tw: "C — Windows 風格全寬工作列", ko: "C — Windows 스타일 전체 너비 바", id: "C — Strip penuh gaya Windows"),
+    ]
+}
+
+/// Picking a taskbar type writes exactly these two keys: the shape and
+/// the menu bar that belongs to type A alone. Theme, pins and style are
+/// not the type row's to move.
+fn taskbar_type_pairs(i: usize) -> Option<[(&'static str, String); 2]> {
+    let t = *TaskbarType::ALL.get(i)?;
+    Some([
+        ("taskbar-type", t.as_str().to_string()),
+        ("macos-menu-bar", if t == TaskbarType::DockMenu { "1".into() } else { "0".into() }),
+    ])
+}
 
 fn indicator_names() -> [&'static str; 4] {
     [
@@ -5307,6 +5346,8 @@ fn dock_rows(cfg: &PersonalConfig) -> Vec<Row> {
         Row::Switch("macOS".into(), Some(dock_preset_active(&presets[1], cfg)), Op::Personal(125)),
         Row::Switch(t!("Минимальный", "Minimal", ja: "ミニマル", pt: "Mínimo", zh: "极简", cs: "Minimalistický", es: "Mínimo", de: "Minimal", fr: "Minimal", tr: "Sade", tw: "極簡", ko: "미니멀").into(), Some(dock_preset_active(&presets[2], cfg)), Op::Personal(126)),
         Row::Switch(t!("Парящий", "Floating", ja: "フローティング", pt: "Flutuante", zh: "悬浮", cs: "Plovoucí", es: "Flotante", de: "Schwebend", fr: "Flottant", tr: "Yüzen", tw: "懸浮", ko: "떠 있음").into(), Some(dock_preset_active(&presets[3], cfg)), Op::Personal(127)),
+        Row::Cycle(t!("Тип панели задач", "Taskbar type", ja: "タスクバーの種類", pt: "Tipo de barra de tarefas", zh: "任务栏类型", cs: "Typ hlavního panelu", es: "Tipo de barra de tareas", de: "Taskleisten-Typ", fr: "Type de barre des tâches", tr: "Görev çubuğu türü", tw: "工作列類型", ko: "작업 표시줄 종류", id: "Tipe taskbar").into(), value(129), Op::Personal(129)),
+        note(t!("Меняется только форма панели и меню сверху; тема и закрепления остаются.", "Only the taskbar shape and menu bar change; theme and pins stay.", ja: "変わるのはタスクバーの形とメニューバーだけです。テーマとピンはそのままです。", pt: "Só mudam o formato da barra e a barra de menus; tema e fixados ficam.", zh: "只改变任务栏形状和菜单栏；主题和固定项保持不变。", cs: "Mění se jen tvar panelu a nabídka nahoře; motiv a připnutí zůstávají.", es: "Solo cambian la forma de la barra y la barra de menús; el tema y los anclados quedan.", de: "Nur Form der Leiste und Menüleiste ändern sich; Design und Anheftungen bleiben.", fr: "Seules la forme de la barre et la barre de menus changent ; thème et épinglés restent.", tr: "Yalnızca çubuğun biçimi ve menü çubuğu değişir; tema ve sabitlenenler kalır.", tw: "只改變工作列形狀和選單列；主題和釘選保持不變。", ko: "작업 표시줄 모양과 메뉴 막대만 바뀌고 테마와 고정은 그대로입니다.", id: "Hanya bentuk taskbar dan menu atas yang berubah; tema dan pin tetap.")),
         head(t!("Настройки дока", "Dock settings", ja: "Dock の設定", pt: "Configurações do dock", zh: "Dock 设置", cs: "Nastavení docku", es: "Ajustes del dock", de: "Dock-Einstellungen", fr: "Réglages du dock", tr: "Dock ayarları", tw: "Dock 設定", ko: "Dock 설정")),
         look_cycle(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置", cs: "Poloha", es: "Posición", de: "Position", fr: "Position", tr: "Konum", tw: "位置", ko: "위치"), 0),
         note(t!("К какому краю экрана прижата панель или док.", "Which screen edge the bar or dock sits on.", ja: "バーや Dock が付く画面の端です。", pt: "Em qual borda da tela a barra ou o dock fica.", zh: "任务栏或 Dock 所在的屏幕边缘。", cs: "U které hrany obrazovky panel nebo dock je.", es: "En qué borde de la pantalla está la barra o el dock.", de: "An welcher Bildschirmkante Leiste oder Dock sitzt.", fr: "Sur quel bord de l’écran se trouve la barre ou le dock.", tr: "Çubuğun veya dock'un durduğu ekran kenarı.", tw: "工作列或 Dock 所在的螢幕邊緣。", ko: "작업 표시줄이나 Dock이 있는 화면 가장자리입니다.")),
@@ -5469,10 +5510,18 @@ mod tests {
     #[test]
     fn template_pair_values_match_the_plain_desktop() {
         // the base template's pairs are the config defaults, so a desktop
-        // that never touched them still counts as exactly Windows
+        // that never touched them still counts as exactly Windows — with
+        // one deliberate exception: a file from before `taskbar-type`
+        // existed reads as type A (the legacy Mac shape), while every
+        // plain template settles it to the strip, C
         let cfg = PersonalConfig::default();
         for (k, v) in tpl_pairs() {
-            assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some(v.as_str()), "{k}");
+            if k == "taskbar-type" {
+                assert_eq!(v, "c");
+                assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some("a"));
+            } else {
+                assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some(v.as_str()), "{k}");
+            }
         }
     }
 
@@ -5483,8 +5532,12 @@ mod tests {
         fn pair<'a>(tpl: &'a Tpl, key: &str) -> Option<&'a str> {
             tpl.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
         }
-        // both ride the Oxid dock style; everything structural differs
-        assert_eq!((mac.style, glass.style), (Style::Mac, Style::Mac));
+        // macOS is the dock-plus-menu shape, Glass the plain strip:
+        // different style, different taskbar type, Glass not floating
+        assert_eq!((mac.style, glass.style), (Style::Mac, Style::Normal));
+        assert_eq!(pair(mac, "taskbar-type"), Some("a"));
+        assert_eq!(pair(glass, "taskbar-type"), Some("c"));
+        assert!(!glass.floating);
         // macOS is the whole shell package, Glass carries none of it
         for key in ["macos-dock-stacks", "macos-menu-bar", "macos-mission-control", "macos-launchpad",
                     "macos-spotlight", "macos-genie", "macos-rounded-icons", "hot-corners"] {
@@ -5502,7 +5555,12 @@ mod tests {
         assert_ne!(pair(mac, "dock-max-scale"), pair(glass, "dock-max-scale"));
         assert_ne!(pair(mac, "dock-radius"), pair(glass, "dock-radius"));
         assert_eq!((mac.indicator, glass.indicator), (1, 0)); // dot vs pill
-        assert_eq!((mac.autohide, glass.autohide), (st::AutoHide::Off, st::AutoHide::Off)); // neither hides its dock
+        assert_eq!((mac.autohide, glass.autohide), (st::AutoHide::Off, st::AutoHide::Off)); // neither hides its bar
+        // Glass keeps its material: acrylic bar states, frosted surface
+        for key in ["bar-effect-desktop", "bar-effect-window", "bar-effect-start"] {
+            assert_eq!(pair(glass, key), Some("acrylic"), "Glass {key}");
+        }
+        assert_eq!(pair(glass, "macos-frosted-glass"), Some("1"));
         assert_ne!(mac.desk_on, glass.desk_on);
         assert_eq!(pair(mac, "bar-effect-window"), Some("blur"));
         assert_eq!(pair(glass, "bar-effect-window"), Some("acrylic"));
@@ -5627,6 +5685,25 @@ mod tests {
         assert_eq!(presets[3].style, Style::Dock);
         assert!(presets[3].floating);
         assert!(presets.iter().all(|p| p.side == Side::Bottom));
+        // the presets and the type row agree on the shape: only the
+        // macOS preset is type A, the floating pill is B, strips are C
+        let types: Vec<TaskbarType> = presets.iter().map(|p| p.taskbar_type).collect();
+        assert_eq!(types, [TaskbarType::Strip, TaskbarType::DockMenu, TaskbarType::Strip, TaskbarType::WideDock]);
+    }
+
+    #[test]
+    fn taskbar_type_cycle_writes_shape_and_menu_only() {
+        // A/B/C map to exactly two keys; the menu bar is A's alone, and
+        // no theme/pin/style key rides along
+        let expect = [("a", "1"), ("b", "0"), ("c", "0")];
+        for (i, (ty, menu)) in expect.iter().enumerate() {
+            let pairs = taskbar_type_pairs(i).unwrap();
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(pairs[0], ("taskbar-type", ty.to_string()));
+            assert_eq!(pairs[1], ("macos-menu-bar", menu.to_string()));
+        }
+        assert!(taskbar_type_pairs(3).is_none());
+        assert!(taskbar_type_names().iter().all(|n| !n.is_empty()));
     }
 
     #[test]
@@ -5883,6 +5960,9 @@ mod tests {
         let malam = mood_template(MoodProfile::Malam);
         assert_eq!(pair(&kerja, "focus-mode").as_deref(), Some("1"));
         assert_eq!(pair(&kerja, "pet-focus-enabled").as_deref(), Some("1"));
+        // Kerja rides the Glass strip: type C, no menu bar forced on
+        assert_eq!(pair(&kerja, "taskbar-type").as_deref(), Some("c"));
+        assert_eq!(pair(&kerja, "macos-menu-bar").as_deref(), Some("0"));
         assert_eq!(pair(&game, "game-mode").as_deref(), Some("1"));
         assert_eq!(pair(&game, "pet-enabled").as_deref(), Some("0"));
         assert_eq!(pair(&game, "playlist").as_deref(), Some("0"));

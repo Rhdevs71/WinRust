@@ -108,16 +108,30 @@ pub(super) fn cfg() -> PersonalConfig {
     STATE.with_borrow(|st| st.cfg.clone())
 }
 
+/// The chosen taskbar structure (Fokus 1C): read on layout/paint paths,
+/// so no whole-config clone for one Copy field.
+pub(super) fn taskbar_type() -> personal::TaskbarType {
+    STATE.with_borrow(|st| st.cfg.taskbar_type)
+}
+
+/// The menu bar switch alone: surfaces follow their own keys, never the
+/// style or the taskbar type (the Glass leak Fokus 1C removes).
+pub(super) fn menu_bar_on() -> bool {
+    STATE.with_borrow(|st| st.cfg.macos_menu_bar)
+}
+
 /// The panic shortcut is live only while the user switched it on (hook thread: atomic only).
 pub(super) fn panic_on() -> bool {
     PANIC_ON.load(Relaxed)
 }
 
 /// Folder stacks for mac.rs: the configured folders that exist (first four), or
-/// Downloads when none are configured. Empty while stacks are switched off.
+/// Downloads when none are configured. Empty while stacks are switched off,
+/// and outside taskbar type A: the wide dock and the strip have no stack
+/// cells, so the switch honestly does nothing there (Settings says so).
 pub(super) fn stack_folders() -> Vec<PathBuf> {
     let cfg = cfg();
-    if !cfg.macos_dock_stacks {
+    if !cfg.macos_dock_stacks || cfg.taskbar_type != personal::TaskbarType::DockMenu {
         return Vec::new();
     }
     let mut folders: Vec<PathBuf> = cfg.stack_folders.iter().map(PathBuf::from).filter(|f| f.is_dir()).take(4).collect();
@@ -389,11 +403,17 @@ pub(super) unsafe fn tick(hwnd: HWND) {
         crate::island::update();
         InvalidateRect(hwnd, null(), 0); // the indicator / fit choice may have moved with it
     }
+    let shape_before = (taskbar_type(), menu_bar_on());
     if reload() {
         // a Settings toggle lands now, not at the next repaint: the bar
         // material and the desk cards follow the file that just changed
         crate::settings::apply_opacity(hwnd);
         InvalidateRect(hwnd, null(), 0);
+        if shape_before != (taskbar_type(), menu_bar_on()) {
+            // the bar's shape or the reserved top strip moved: re-place
+            // now (size, work area, second bars), not at some later tick
+            place(hwnd);
+        }
     }
     let cfg = cfg();
     if cfg.scheduled_theme {

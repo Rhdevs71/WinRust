@@ -464,7 +464,7 @@ pub(super) fn layout(w: i32) -> Layout {
         let (btn_x, btn_w) = unsafe { mac::spread(a0, bw, n) };
         let apps_end = if n > 1 { btn_x[(n - 1) as usize] + btn_w[(n - 1) as usize] } else { a0 - mac::divider_room() };
         let stacks = if stacks_w > 0 { (apps_end + mac::divider_room(), stacks_w - mac::divider_room()) } else { (0, 0) };
-        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power: empty, apps: empty, sys: empty, wid: empty, clock: empty, btn_x, btn_w, stacks, edge: false };
+        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power: empty, apps: empty, sys: empty, wid: empty, bell: empty, clock: empty, btn_x, btn_w, stacks, edge: false };
     }
     let gap = sc(4);
     // the floating pill's wave is measured in resting coordinates; with the
@@ -477,10 +477,15 @@ pub(super) fn layout(w: i32) -> Layout {
     }
     let w = if wave { w - mac::spread_px() } else { w };
     let clock = (w - sc(6) - clock_w(), w - sc(6));
+    // the bell stands left of the clock on every horizontal bar that
+    // carries its own right group (Glass strip, types B and C); a side
+    // bar keeps its old group, the calendar owns notifications there
+    let bell_w = if vert() { 0 } else { mac::bell_w() };
+    let bell = if bell_w > 0 { (clock.0 - sc(4) - bell_w, clock.0 - sc(4)) } else { (clock.0, clock.0) };
     let power = if power_keys().is_empty() {
-        (clock.0, clock.0)
+        (bell.0, bell.0)
     } else {
-        (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4))
+        (bell.0 - sc(4) - sc(32) * power_keys().len() as i32, bell.0 - sc(4))
     };
     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
     let wid = (sys.0 - widgets::width(), sys.0);
@@ -527,7 +532,7 @@ pub(super) fn layout(w: i32) -> Layout {
             btn_w.push(w_i);
             cur += w_i + gap;
         }
-        let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge };
+        let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, bell, clock, btn_x, btn_w, stacks: (0, 0), edge };
         if inplace {
             // labelled cells: the icon slot (not the label) is the pitch,
             // so the grown icon stays off the text beside it
@@ -589,6 +594,7 @@ pub(super) fn layout(w: i32) -> Layout {
             apps: shift(apps),
             sys: shift(sys),
             wid: shift(wid),
+            bell: shift(bell),
             clock: shift(clock),
             btn_x,
             btn_w,
@@ -613,7 +619,7 @@ pub(super) fn layout(w: i32) -> Layout {
     } else {
         (Vec::new(), Vec::new())
     };
-    let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w, stacks: (0, 0), edge: x0 == left_min };
+    let layout = Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, bell, clock, btn_x, btn_w, stacks: (0, 0), edge: x0 == left_min };
     if inplace {
         let isz = icon_px().min(layout.bw - sc(6)).min(bar_h() - sc(12));
         let cells: Vec<(i32, i32, i32)> = (1..btns_len).map(|i| (layout.btn_pos(i) + layout.btn_width(i) / 2, layout.btn_width(i), isz)).collect();
@@ -672,6 +678,9 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     if x >= l.clock.0 {
         return CLOCK;
+    }
+    if l.bell.1 > l.bell.0 && x >= l.bell.0 {
+        return BELL;
     }
     if x >= l.power.0 {
         return power_keys().get(((x - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE);

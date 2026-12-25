@@ -27,6 +27,7 @@ pub(super) unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
         mac::tick(hwnd);
     } else if tick {
         mac::corner_hide();
+        mac::bell_tick(hwnd); // the bell lives on the pill/strip/Glass bar too, its badge must not freeze
     }
     let (last, quiet) = SIG.get();
     let s = view_sig();

@@ -1118,6 +1118,21 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
     }
 
+    // the notification bell left of the clock (its layout span is empty
+    // while switched off): a drawn vector bell, the waiting count beside
+    // it when there is one; clicking it opens the calendar like the clock
+    if l.bell.1 > l.bell.0 {
+        let bc = cell(l.bell.0, l.bell.1 - l.bell.0);
+        glow(dc, BELL, hot == BELL, bc, pal().bg, pal().hover, sc(8));
+        let notes = mac::bell_notes();
+        let bx = if notes > 0 { bc.left + sc(14) } else { (bc.left + bc.right) / 2 };
+        draw_vec_icon(dc, VecIcon::Bell, bx, mid, icon_sc(17), pal().text);
+        if notes > 0 {
+            SelectObject(dc, f_small);
+            text(dc, &notes.to_string(), RECT { left: bx + sc(9), top, right: bc.right, bottom: bot }, pal().dim, DT_LEFT);
+        }
+    }
+
     // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     crate::retro::paint_clock_plate(dc, cb);

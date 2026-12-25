@@ -30,12 +30,171 @@ struct Card {
     photo: usize,
     photos: Vec<String>,
     photo_dir: String,
-    slow: bool, // the pet's animation timer stretched while hidden/fullscreen
+    desk: DeskState, // the state apply() last placed it with: the pet timer reads this, not the config file
+    pet_ms: u32, // the pet timer's current interval (50 moving / 250 idle / 1000 hidden)
+    pet_skip: Option<(i32, i32, i32, i32)>, // rect the pet timer invalidated: an identical frame may skip its blit
 }
 
 thread_local! {
     static CARDS: RefCell<Vec<Card>> = const { RefCell::new(Vec::new()) };
     static SEEN: RefCell<String> = const { RefCell::new(String::new()) }; // the cfg the cards were built from
+}
+
+/// One card's back buffer: a memory DC over a 32-bit DIB the size of the
+/// card. Every card paints into this and blits the finished rect once, so
+/// the magenta colour-key fill and every half-drawn shape stay off screen
+/// (painting straight to the window at the pet's 20 fps was the flicker:
+/// head, body, text and buttons vanished in turn). The buffer is cached
+/// per card and remade only when the card's pixel size or DPI changes.
+/// `hash` is the last frame actually blitted, over `hash_rect`: a pet
+/// timer frame identical to it skips the blit entirely.
+struct BackBuffer {
+    hwnd: isize,
+    dc: HDC,
+    bmp: HBITMAP,
+    stock: HGDIOBJ, // the DC's first bitmap, restored before the DIB is deleted
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+    dpi: u32,
+    hash: u64,
+    hash_rect: (i32, i32, i32, i32),
+    hash_valid: bool,
+}
+
+thread_local! {
+    static BUFFERS: RefCell<Vec<BackBuffer>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Does the cached buffer still fit the card? Size or DPI moving is the
+/// only reason to remake it; a repaint at the same size reuses it.
+fn buffer_rebuild(cur: Option<(i32, i32, u32)>, w: i32, h: i32, dpi: u32) -> bool {
+    cur != Some((w, h, dpi))
+}
+
+fn rect_tuple(r: RECT) -> (i32, i32, i32, i32) {
+    (r.left, r.top, r.right, r.bottom)
+}
+
+/// FNV-1a over the RGB of one rect of the DIB (the alpha byte is GDI's,
+/// not the picture's, so it never decides identity).
+fn frame_hash(px: &[u32], stride: i32, r: RECT) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ ((r.right - r.left) as u64) << 32 ^ (r.bottom - r.top) as u64;
+    for y in r.top.max(0)..r.bottom {
+        for x in r.left.max(0)..r.right {
+            let v = px.get((y * stride + x) as usize).copied().unwrap_or(0) & 0x00FF_FFFF;
+            hash ^= v as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// May this paint skip its blit? Only a pet-timer paint (which armed the
+/// exact rect it invalidated, with no erase) whose finished frame is
+/// pixel-identical to the last frame blitted over that same rect. Any
+/// other paint — a full invalidate, an exposure, a merged rect — blits,
+/// because the screen may no longer hold what the buffer last showed.
+fn skip_blit(armed: Option<(i32, i32, i32, i32)>, dirty: RECT, hash_valid: bool, hash_rect: (i32, i32, i32, i32), was: u64, now: u64) -> bool {
+    armed == Some(rect_tuple(dirty)) && hash_valid && hash_rect == rect_tuple(dirty) && was == now
+}
+
+fn take_buffer(hwnd: HWND) -> Option<BackBuffer> {
+    BUFFERS.with_borrow_mut(|v| v.iter().position(|b| b.hwnd == hwnd as isize).map(|i| v.remove(i)))
+}
+
+unsafe fn free_buffer(b: BackBuffer) {
+    if !b.dc.is_null() {
+        if !b.stock.is_null() {
+            SelectObject(b.dc, b.stock);
+        }
+        if !b.bmp.is_null() {
+            DeleteObject(b.bmp);
+        }
+        DeleteDC(b.dc);
+    }
+}
+
+/// The card is gone (or its window died): its buffer goes with it.
+unsafe fn forget_buffer(hwnd: HWND) {
+    if let Some(b) = take_buffer(hwnd) {
+        free_buffer(b);
+    }
+}
+
+unsafe fn put_buffer(b: BackBuffer) {
+    // a nested paint of the same card may have left its own buffer behind;
+    // the newest finished frame is the one worth keeping
+    if let Some(old) = take_buffer(b.hwnd as HWND) {
+        free_buffer(old);
+    }
+    BUFFERS.with_borrow_mut(|v| v.push(b));
+}
+
+/// A top-down 32-bit DIB of exactly the card, bits readable for the hash.
+unsafe fn dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight) = (w.max(1), -h.max(1));
+    (bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount) = (1, 32);
+    let mut bits = null_mut();
+    let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    (bmp, bits as *mut u32)
+}
+
+/// The card's buffer at its current size and DPI, taken out of the cache
+/// for the paint (so the painter may borrow the card list freely) and put
+/// back by the caller. The bool says the DIB was remade, which owes a
+/// full repaint and blit whatever rect was invalidated. None only when
+/// GDI itself refuses, and the caller paints direct rather than blank.
+unsafe fn ensure_buffer(screen: HDC, hwnd: HWND, w: i32, h: i32, dpi: u32) -> Option<(BackBuffer, bool)> {
+    let b = take_buffer(hwnd);
+    if let Some(cur) = &b {
+        if !buffer_rebuild(Some((cur.w, cur.h, cur.dpi)), w, h, dpi) {
+            return b.map(|b| (b, false));
+        }
+    }
+    let (dc, stock) = match &b {
+        Some(cur) => {
+            // same DC, new DIB: hand the stock bitmap back first, or the
+            // old DIB is still selected and DeleteObject refuses it
+            SelectObject(cur.dc, cur.stock);
+            DeleteObject(cur.bmp);
+            (cur.dc, cur.stock)
+        }
+        None => {
+            let dc = CreateCompatibleDC(screen);
+            if dc.is_null() {
+                return None;
+            }
+            (dc, null_mut())
+        }
+    };
+    let (bmp, bits) = dib(dc, w, h);
+    if bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+        return None;
+    }
+    let first = SelectObject(dc, bmp);
+    Some((
+        BackBuffer {
+            hwnd: hwnd as isize,
+            dc,
+            bmp,
+            stock: if stock.is_null() { first } else { stock },
+            bits,
+            w,
+            h,
+            dpi,
+            hash: 0,
+            hash_rect: (0, 0, 0, 0),
+            hash_valid: false,
+        },
+        true,
+    ))
 }
 
 /// The personalisation switch for a card (personal.txt, written by Settings).
@@ -290,13 +449,15 @@ pub(crate) unsafe fn sync() {
                 // WorkerW layer and every locked card parented into it):
                 // rescue is a fresh card at the saved place, not a dead
                 // handle apply() would keep failing to show
-                CARDS.with_borrow_mut(|v| v.remove(i));
+                let dead = CARDS.with_borrow_mut(|v| v.remove(i));
+                forget_buffer(dead.hwnd); // no WM_DESTROY is coming for a dead window
                 create(kind, &c);
             }
             (true, None) => create(kind, &c),
             (false, Some(i)) => {
                 let card = CARDS.with_borrow_mut(|v| v.remove(i));
                 let was_parented = !GetParent(card.hwnd).is_null();
+                forget_buffer(card.hwnd); // already out of CARDS, so WM_DESTROY cannot find it
                 DestroyWindow(card.hwnd);
                 if was_parented {
                     refresh_icons(); // the icons repaint now, not on the next click
@@ -419,7 +580,7 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
     } else {
         null_mut()
     };
-    CARDS.with_borrow_mut(|v| v.push(Card { kind, hwnd, edit, last: String::new(), photo: 0, photos: Vec::new(), photo_dir: String::new(), slow: false }));
+    CARDS.with_borrow_mut(|v| v.push(Card { kind, hwnd, edit, last: String::new(), photo: 0, photos: Vec::new(), photo_dir: String::new(), desk: *c.desk(kind), pet_ms: 50, pet_skip: None }));
     // each card wakes only as often as its content can change; the note never (typing drives it)
     // animated scenes wake every second or two (and still repaint only when
     // their content string moved); the still ones once a minute
@@ -428,9 +589,9 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
         DeskWidget::System | DeskWidget::Network | DeskWidget::Music | DeskWidget::Orbit | DeskWidget::LivingWeather => 2000,
         DeskWidget::Calendar | DeskWidget::Weather | DeskWidget::Agenda | DeskWidget::Disk | DeskWidget::Countdown | DeskWidget::SunMoon | DeskWidget::Plant | DeskWidget::Rocket => 60_000,
         DeskWidget::Photo | DeskWidget::Polaroid => 30_000,
-        // the pet breathes, blinks and wags: 20 fps while it is on screen,
-        // stretched to 1 s by its timer while hidden or fullscreen, and no
-        // window (so no timer at all) while it is switched off
+        // the pet starts at 20 fps and its own timer stretches from there:
+        // 50 ms while it moves, 250 ms idle or asleep, 1 s hidden or
+        // fullscreen, and no window (so no timer at all) while switched off
         DeskWidget::Pet => 50,
         DeskWidget::Note => 0,
     };
@@ -452,6 +613,11 @@ unsafe fn create(kind: DeskWidget, c: &Cfg) {
 /// Size, place, opacity and click-through from the saved state.
 unsafe fn apply(kind: DeskWidget, st: &DeskState) {
     let Some(hwnd) = card_hwnd(kind) else { return };
+    CARDS.with_borrow_mut(|v| {
+        if let Some(k) = v.iter_mut().find(|k| k.kind == kind) {
+            k.desk = *st;
+        }
+    });
     let (w, h) = card_size(kind, st);
     let (w, h) = (sc(w), sc(h));
     let mons = crate::appmenu::monitors();
@@ -1030,6 +1196,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
+        // the back buffer owns every pixel, colour-key corners included:
+        // a system erase first would flash the card empty under the blit
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             paint(hwnd, kind);
             0
@@ -1204,6 +1373,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if kind == DeskWidget::Pet {
                 pet_save();
             }
+            forget_buffer(hwnd);
             KillTimer(hwnd, 1);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -1341,13 +1511,78 @@ unsafe fn line(dc: HDC, s: &str, r: RECT, c: u32, px: i32, weight: i32, flags: u
     DeleteObject(f);
 }
 
+/// Paints one card through its back buffer: the whole drawing (magenta
+/// colour-key fill included) lands in the memory DC, clipped to the
+/// invalid rect, and one BitBlt puts the finished rect on screen. The
+/// window never shows a half-drawn card. A remade buffer (first paint,
+/// new size, new DPI) repaints and blits the whole card whatever rect
+/// was invalidated; a pet-timer frame identical to the last blitted one
+/// skips the blit (see `skip_blit`).
 unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     let mut ps: PAINTSTRUCT = zeroed();
-    let dc = BeginPaint(hwnd, &mut ps);
+    let screen = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
+    let dirty = RECT {
+        left: ps.rcPaint.left.max(cr.left),
+        top: ps.rcPaint.top.max(cr.top),
+        right: ps.rcPaint.right.min(cr.right),
+        bottom: ps.rcPaint.bottom.min(cr.bottom),
+    };
+    if dirty.right <= dirty.left || dirty.bottom <= dirty.top || cr.right <= cr.left || cr.bottom <= cr.top {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+    let Some((mut buf, rebuilt)) = ensure_buffer(screen, hwnd, cr.right - cr.left, cr.bottom - cr.top, dpi) else {
+        // GDI refused a buffer: a direct paint can flicker, a blank card
+        // is worse, and this path is never the steady state
+        paint_card(screen, hwnd, kind, cr);
+        EndPaint(hwnd, &ps);
+        return;
+    };
+    let dirty = if rebuilt { cr } else { dirty };
+    // clip the drawing to what will be blitted: the rest of the buffer
+    // still holds the last frame, and rasterising it again is the CPU
+    // the pet card used to burn at 20 fps
+    let rgn = CreateRectRgn(dirty.left, dirty.top, dirty.right, dirty.bottom);
+    if !rgn.is_null() {
+        SelectClipRgn(buf.dc, rgn);
+        DeleteObject(rgn);
+    }
+    paint_card(buf.dc, hwnd, kind, cr);
+    SelectClipRgn(buf.dc, null_mut());
+    GdiFlush();
+    let px = std::slice::from_raw_parts(buf.bits, (buf.w.max(0) * buf.h.max(0)) as usize);
+    let hash = frame_hash(px, buf.w, dirty);
+    // only the pet timer arms a skip, and only for the rect it invalidated
+    let armed = if kind == DeskWidget::Pet {
+        CARDS.with_borrow_mut(|v| v.iter_mut().find(|k| k.kind == kind).and_then(|k| k.pet_skip.take()))
+    } else {
+        None
+    };
+    if !skip_blit(armed, dirty, buf.hash_valid, buf.hash_rect, buf.hash, hash) {
+        BitBlt(screen, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, buf.dc, dirty.left, dirty.top, SRCCOPY);
+    }
+    // the stored hash always describes the last frame the screen was
+    // given (a skipped blit means it already held this one), so the next
+    // comparison is against what is actually showing
+    buf.hash = hash;
+    buf.hash_rect = rect_tuple(dirty);
+    buf.hash_valid = true;
+    put_buffer(buf);
+    EndPaint(hwnd, &ps);
+}
+
+/// The card drawing itself, into whatever DC it is handed (the back
+/// buffer, or the window only when no buffer could be made). Config is
+/// read once here and shared by the arms below; the pet arm takes the
+/// timer's snapshot the same way (see `pet_snapshot`).
+unsafe fn paint_card(dc: HDC, hwnd: HWND, kind: DeskWidget, cr: RECT) {
     let p = pal();
-    let st = *crate::widgets::cfg().desk(kind);
+    let c = crate::widgets::cfg();
+    let st = *c.desk(kind);
+    let pcfg = crate::personal_ui::cfg();
     PAINT_PCT.with(|v| v.set(card_pct(&st)));
     let acc = accent_of(&st);
     // the card follows the theme: its surface is the palette's, lifted a little toward hover.
@@ -1357,12 +1592,12 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     let cartoon = i18n::style::cartoon_tokens();
     // cartoon widget cards are solid cream (mockup); frosted glass only
     // when the user manually turned it on (template default is off)
-    let glass = glass_on(); // already cartoon-free
+    let glass = pcfg.macos_frosted_glass && cartoon.is_none(); // glass_on(), from this paint's one snapshot
     let acc = if st.accent == 0 { cartoon.map_or(acc, |t| t.paw) } else { acc };
     let base = if let Some(t) = cartoon {
         t.surface
     } else if glass {
-        let frost = winrust_common::personal::frosted_glass(crate::personal_ui::cfg().frost_intensity_pct, !style().light(), Some(winrust_common::personal::Rgb::from_colorref(acc)));
+        let frost = winrust_common::personal::frosted_glass(pcfg.frost_intensity_pct, !style().light(), Some(winrust_common::personal::Rgb::from_colorref(acc)));
         mix(frost.tint.to_colorref(), p.hover, 0.25)
     } else {
         // solid by default: a lifted theme surface, not pale forced glass
@@ -1372,7 +1607,8 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     let tint = i18n::style::glass_surface(i18n::style::GlassMaterial::Solid, true, p.line, p.text, acc).tint_mix;
     let surface = if st.accent == 0 { base } else { mix(base, acc, tint) };
     // transparent margin for a soft shadow; the card itself is inset, so
-    // corners outside the rounded shape show wallpaper, not a square edge
+    // corners outside the rounded shape show wallpaper, not a square edge.
+    // This fill only ever lands in the back buffer, never on screen.
     let key_brush = CreateSolidBrush(KEY);
     FillRect(dc, &cr, key_brush);
     DeleteObject(key_brush);
@@ -1455,7 +1691,6 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
             }
         }
         DeskWidget::Weather => {
-            let c = crate::widgets::cfg();
             match crate::weather::current() {
                 Some((w, stale)) => {
                     // vector sun + cloud mark at the right, drawn, no emoji
@@ -1485,7 +1720,6 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
         }
         DeskWidget::Note => {
             // the EDIT child covers the body while unlocked; locked, the text is painted here
-            let st = *crate::widgets::cfg().desk(kind);
             if st.locked || st.click_through {
                 let f = font(14, 400);
                 let old = SelectObject(dc, f);
@@ -1551,9 +1785,8 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
         }
         DeskWidget::Music => paint_music(dc, body, acc),
         DeskWidget::Countdown => {
-            let cfg = crate::personal_ui::cfg();
-            let label = if cfg.countdown_label.trim().is_empty() { t!("Событие", "Event", ja: "イベント", pt: "Evento", zh: "事件", cs: "Událost", es: "Evento", de: "Ereignis", fr: "Événement", tr: "Etkinlik", tw: "事件", ko: "이벤트").to_string() } else { cfg.countdown_label.clone() };
-            match winrust_common::personal::parse_countdown_date(&cfg.countdown_date) {
+            let label = if pcfg.countdown_label.trim().is_empty() { t!("Событие", "Event", ja: "イベント", pt: "Evento", zh: "事件", cs: "Událost", es: "Evento", de: "Ereignis", fr: "Événement", tr: "Etkinlik", tw: "事件", ko: "이벤트").to_string() } else { pcfg.countdown_label.clone() };
+            match winrust_common::personal::parse_countdown_date(&pcfg.countdown_date) {
                 Some((y, m, d)) => {
                     let days = winrust_common::personal::days_from_civil(y, m, d) - winrust_common::personal::days_from_civil(t.wYear as i32, t.wMonth as u32, t.wDay as u32);
                     let big = if days > 0 {
@@ -1583,7 +1816,6 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
         DeskWidget::LivingWeather => paint_living_weather(dc, body, acc),
         DeskWidget::Pet => paint_pet(dc, hwnd, body, acc),
     }
-    EndPaint(hwnd, &ps);
 }
 
 fn argb(c: u32) -> u32 {
@@ -2343,9 +2575,9 @@ unsafe fn paint_living_weather(dc: HDC, body: RECT, acc: u32) {
 //
 // One cat or dog on a desktop card: who it is comes from the pet-* keys in
 // personal.txt (Settings writes them), how it feels from its own state
-// file beside the other widget files. The animation timer runs at 10 fps
-// only while the card exists and is on screen; hidden or fullscreen it
-// stretches to a second, and switched off there is no window and no timer.
+// file beside the other widget files. The animation timer runs at 20 fps
+// only while the pet moves on screen, 4 fps idle or asleep, and a second
+// while hidden or fullscreen; switched off there is no window and no timer.
 // Focus mode polls the foreground program once a second, only while a
 // focus session is actually running.
 
@@ -2360,6 +2592,66 @@ thread_local! {
     static PET_ALERT_UNTIL: Cell<u64> = const { Cell::new(0) };
     static PET_LAST_DISTRACTION: RefCell<String> = const { RefCell::new(String::new()) }; // exe to allow from the menu
     static PET_VOICE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) }; // WAVs being played, kept alive
+    /// The timer tick's one read of config + state, handed to the paint it
+    /// invalidates so the frame does not re-read (and re-stat) them. Taken
+    /// once by that paint; a care action or a config write clears it, and
+    /// a paint with no fresh snapshot reads for itself.
+    static PET_SNAP: RefCell<Option<(u64, PetConfig, PetState)>> = const { RefCell::new(None) };
+}
+
+/// The reaction windows as the painter and the timer both see them.
+fn pet_reactions(now: u64) -> winrust_common::pet::Reactions {
+    let (eat_until, petted_until, play_until) = PET_REACT.with(|v| v.get());
+    let scolding = PET_WATCH.with_borrow(|w| w.scolding());
+    winrust_common::pet::Reactions {
+        eat_until_ms: eat_until,
+        petted_until_ms: petted_until,
+        play_until_ms: play_until,
+        angry_until_ms: if scolding { now + 1 } else { 0 },
+    }
+}
+
+/// Is the pet actually moving this frame? A repertoire act or a reaction
+/// is motion; idle breathing/blinking and sleep are not, and neither is
+/// a still pet under a still pointer. Hovering counts: the pupils follow
+/// the pointer, and that should not lag at the idle rate.
+fn pet_moving(act: winrust_common::pet::Act, hover: bool) -> bool {
+    use winrust_common::pet::Act;
+    hover || !matches!(act, Act::Idle | Act::Sleep)
+}
+
+/// The honest timer: 50 ms while the pet moves on screen, 250 ms idle or
+/// asleep (breath and blink still read, at a fifth of the paints), 1 s
+/// while hidden or behind a fullscreen window.
+fn pet_interval(hidden: bool, moving: bool) -> u32 {
+    if hidden {
+        1000
+    } else if moving {
+        50
+    } else {
+        250
+    }
+}
+
+/// What a pet timer tick repaints: the scene, name and need bars, with
+/// headroom above the body (ears, hearts and the thought bubble rise
+/// into the title strip) and a few pixels into the buttons (the last
+/// need bar ends a hair below their top edge). The rest of the title
+/// and buttons only changes with the theme, language or a click, which
+/// invalidate the whole card anyway.
+fn pet_dirty_rect(body: RECT, top: i32, bottom: i32) -> RECT {
+    RECT { top, bottom, ..body }
+}
+
+/// The config + state for this paint: the timer's snapshot when it is
+/// fresh, a direct read otherwise (first paint, click, menu, apply).
+fn pet_snapshot() -> (PetConfig, PetState) {
+    let now = crate::quick::wall_ms();
+    let snap = PET_SNAP.with_borrow_mut(|s| s.take());
+    match snap {
+        Some((at, cfg, st)) if now.saturating_sub(at) < 1000 => (cfg, st),
+        _ => (pet_cfg(), pet_state()),
+    }
 }
 
 /// The pet-* keys, re-read only when personal.txt itself changed (the
@@ -2424,6 +2716,7 @@ fn pet_write_personal(pairs: &[(&str, String)]) -> bool {
     }).is_ok();
     if ok {
         PET_CFG.with_borrow_mut(|slot| *slot = None);
+        PET_SNAP.with_borrow_mut(|slot| *slot = None);
         winrust_common::style::broadcast();
     }
     ok
@@ -2457,7 +2750,10 @@ fn pet_state() -> PetState {
 }
 
 fn pet_save() {
-    let st = pet_state();
+    pet_save_state(&pet_state());
+}
+
+fn pet_save_state(st: &PetState) {
     let path = pet_state_file();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -2471,6 +2767,7 @@ fn pet_save() {
 /// One care action: decay to now, apply, save at once (a crash or a
 /// restart right after feeding must not un-feed the pet).
 fn pet_care(f: impl FnOnce(&mut PetState)) {
+    PET_SNAP.with_borrow_mut(|slot| *slot = None); // the next paint must see the care, not the tick before it
     PET_STATE.with_borrow_mut(|slot| {
         if slot.is_none() {
             *slot = Some(pet_state());
@@ -2493,6 +2790,11 @@ fn pet_react(eat: bool, petted: bool, play: bool) {
             if play { now + 3_200 } else { pl },
         ));
     });
+    // a reaction is motion: wake the timer to the moving rate now, not
+    // at the next idle tick up to 250 ms later (that tick re-judges)
+    if let Some(hwnd) = card_hwnd(DeskWidget::Pet) {
+        unsafe { pet_set_interval(hwnd, 50) };
+    }
 }
 
 fn pet_bubble(text: String, ms: u64) {
@@ -2517,10 +2819,15 @@ unsafe fn pet_voice(wav: Vec<u8>) {
 /// The card body the paint uses, recomputed for hit testing: the same pad
 /// and title strip, so a button is exactly where it is drawn.
 unsafe fn pet_body(hwnd: HWND) -> RECT {
+    let st = *crate::widgets::cfg().desk(DeskWidget::Pet);
+    pet_body_of(hwnd, &st)
+}
+
+/// `pet_body` from a state the caller already read (the timer's tick).
+unsafe fn pet_body_of(hwnd: HWND, st: &DeskState) -> RECT {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    let st = *crate::widgets::cfg().desk(DeskWidget::Pet);
-    PAINT_PCT.with(|v| v.set(card_pct(&st)));
+    PAINT_PCT.with(|v| v.set(card_pct(st)));
     let pad = if matches!(st.shape, 1 | 3) { s(26) } else { s(14) };
     RECT {
         left: cr.left + pad,
@@ -2643,47 +2950,72 @@ fn pet_menu_action(id: usize) -> bool {
     true
 }
 
-/// The pet's 50 ms timer: animation while on screen, a one-second idle
-/// while hidden or fullscreen, focus watching only inside a session, and
-/// the state saved once a minute (actions save at once on their own).
+/// Arms the pet timer at `ms`, only when that changes: re-arming every
+/// tick would restart the countdown it is supposed to measure.
+unsafe fn pet_set_interval(hwnd: HWND, ms: u32) {
+    let changed = CARDS.with_borrow_mut(|v| {
+        v.iter_mut().find(|k| k.kind == DeskWidget::Pet).is_some_and(|k| std::mem::replace(&mut k.pet_ms, ms) != ms)
+    });
+    if changed {
+        SetTimer(hwnd, 1, ms, None);
+    }
+}
+
+/// The pet's timer, at the honest rate for what the pet is doing (see
+/// `pet_interval`): focus watching only inside a session, the state
+/// saved once a minute (actions save at once on their own), and only
+/// the scene rect invalidated. Config and state are read once per tick
+/// and handed to the paint as its snapshot, never re-read per shape.
 unsafe fn pet_timer(hwnd: HWND) {
     let now = crate::quick::wall_ms();
     let hidden = IsWindowVisible(hwnd) == 0 || crate::fullscreen::quns_fullscreen();
-    let slow = CARDS.with_borrow(|v| v.iter().find(|k| k.kind == DeskWidget::Pet).map(|k| k.slow).unwrap_or(false));
-    if hidden != slow {
-        CARDS.with_borrow_mut(|v| {
-            if let Some(k) = v.iter_mut().find(|k| k.kind == DeskWidget::Pet) {
-                k.slow = hidden;
-            }
-        });
-        SetTimer(hwnd, 1, if hidden { 1000 } else { 50 }, None);
-    }
+    // the placed state apply() cached: this tick reads no config file for
+    // the card's shape, and the paint it invalidates reads it once itself
+    let Some(desk_st) = CARDS.with_borrow(|v| v.iter().find(|k| k.kind == DeskWidget::Pet).map(|k| k.desk)) else { return };
     // a scolding brings the card in front for a few seconds; afterwards
     // it goes back behind the icons exactly as its saved state says
     let alert = PET_ALERT_UNTIL.with(|v| v.get());
     if alert != 0 && now >= alert {
         PET_ALERT_UNTIL.with(|v| v.set(0));
-        let st = *crate::widgets::cfg().desk(DeskWidget::Pet);
-        apply(DeskWidget::Pet, &st);
+        apply(DeskWidget::Pet, &desk_st);
     }
     if hidden {
+        pet_set_interval(hwnd, pet_interval(true, false));
         // no scolding over a fullscreen game or a hidden card; the watch
-        // keeps its memory and resumes when the pet can be seen again
+        // keeps its memory and resumes when the pet can be seen again,
+        // and no config or state is read for a pet nobody can see
         return;
     }
-    pet_focus_poll(hwnd, now);
-    let _ = pet_state(); // decay to now, so the bars move honestly
+    let (cfg, focus) = pet_cfgs();
+    pet_focus_poll(hwnd, now, &focus, cfg.species);
+    let st = pet_state(); // decayed to now, so the bars move honestly
     if now.saturating_sub(PET_SAVED_MS.with(|v| v.get())) >= 60_000 {
-        pet_save();
+        pet_save_state(&st);
     }
-    InvalidateRect(hwnd, null(), 0);
+    let (act, _) = winrust_common::pet::front_act(now, cfg.species, st.asleep, st.needs.energy < 35.0, pet_reactions(now));
+    let hover = cfg.eyes_follow && !st.asleep && {
+        let mut pt: POINT = zeroed();
+        let mut wr: RECT = zeroed();
+        GetCursorPos(&mut pt);
+        GetWindowRect(hwnd, &mut wr);
+        pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom
+    };
+    pet_set_interval(hwnd, pet_interval(false, pet_moving(act, hover)));
+    PET_SNAP.with_borrow_mut(|s| *s = Some((now, cfg, st)));
+    let body = pet_body_of(hwnd, &desk_st); // also sets the paint scale s() reads
+    let dirty = pet_dirty_rect(body, (body.top - s(52)).max(0), pet_buttons(body)[0].top + s(4));
+    CARDS.with_borrow_mut(|v| {
+        if let Some(k) = v.iter_mut().find(|k| k.kind == DeskWidget::Pet) {
+            k.pet_skip = Some(rect_tuple(dirty));
+        }
+    });
+    InvalidateRect(hwnd, &dirty, 0);
 }
 
 /// Once a second, and only while a focus session runs: who is in front,
 /// and what the pet does about it. Outside a session this returns before
 /// looking at any window at all.
-unsafe fn pet_focus_poll(hwnd: HWND, now_ms: u64) {
-    let focus = pet_focus_cfg();
+unsafe fn pet_focus_poll(hwnd: HWND, now_ms: u64, focus: &winrust_common::pet::FocusConfig, species: Species) {
     let mut t: SYSTEMTIME = zeroed();
     GetLocalTime(&mut t);
     let minute = t.wHour * 60 + t.wMinute;
@@ -2721,7 +3053,7 @@ unsafe fn pet_focus_poll(hwnd: HWND, now_ms: u64) {
         let n = GetWindowTextW(fg, b.as_mut_ptr(), b.len() as i32).max(0) as usize;
         (exe, String::from_utf16_lossy(&b[..n]))
     };
-    let verdict = winrust_common::pet::classify(&focus, &exe, &title);
+    let verdict = winrust_common::pet::classify(focus, &exe, &title);
     if let winrust_common::pet::FocusVerdict::Distraction(_) = verdict {
         PET_LAST_DISTRACTION.with_borrow_mut(|v| *v = exe.clone());
     }
@@ -2734,7 +3066,7 @@ unsafe fn pet_focus_poll(hwnd: HWND, now_ms: u64) {
             };
             pet_bubble(scold_label(variant, &what), 8_000);
             if focus.sound {
-                pet_voice(winrust_common::pet::scold_wav(pet_cfg().species));
+                pet_voice(winrust_common::pet::scold_wav(species));
             }
             // in front, where it can be seen, until it calms or the alert ends
             PET_ALERT_UNTIL.with(|v| v.set(now_ms + 8_000));
@@ -2864,14 +3196,10 @@ fn pet_fur_readable(fur: u32, backdrop: u32) -> u32 {
 /// every shape is an oval, arc, segment or polygon in the fur's colours.
 unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     let p = pal();
-    let cfg = pet_cfg();
-    let st = pet_state();
+    let (cfg, st) = pet_snapshot(); // the tick's one read, not a fresh stat per frame
     let now = crate::quick::wall_ms();
-    let (eat_until, petted_until, play_until) = PET_REACT.with(|v| v.get());
-    let scolding = PET_WATCH.with_borrow(|w| w.scolding());
-    crate::pet_roam::note_scolding(scolding);
-    let angry_until = if scolding { now + 1 } else { 0 };
-    let reactions = winrust_common::pet::Reactions { eat_until_ms: eat_until, petted_until_ms: petted_until, play_until_ms: play_until, angry_until_ms: angry_until };
+    crate::pet_roam::note_scolding(PET_WATCH.with_borrow(|w| w.scolding()));
+    let reactions = pet_reactions(now);
     let sleepy = st.needs.energy < 35.0;
     // the front repertoire: reactions win inside front_act, cycle acts
     // (groom/look/roll/sniff/beg/shake) ease in/out with the envelope so
@@ -2923,7 +3251,7 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     let (mut hop, mut shift) = (0i32, 0i32);
     if pose == Pose::Play {
         // reaction play counts down its window; cycle play uses progress
-        let t = if now < play_until { 1.0 - (play_until.saturating_sub(now) as f32 / 3_200.0).clamp(0.0, 1.0) } else { act_progress };
+        let t = if now < reactions.play_until_ms { 1.0 - (reactions.play_until_ms.saturating_sub(now) as f32 / 3_200.0).clamp(0.0, 1.0) } else { act_progress };
         shift = ((t * std::f32::consts::TAU).sin() * s(34) as f32) as i32;
         hop = -((t * std::f32::consts::TAU * 2.0).sin().abs() * s(20) as f32) as i32;
         let bx = cx + ((t * std::f32::consts::TAU).cos() * s(78) as f32) as i32;
@@ -3648,5 +3976,69 @@ mod drag_tests {
         assert_eq!(drop_monitor(&mons, r), 1); // 120 px left vs 280 px right
         let r = RECT { left: -500, right: -100, top: 100, bottom: 400 };
         assert_eq!(drop_monitor(&mons, r), 0); // off every monitor: first, never a panic
+    }
+
+    #[test]
+    fn back_buffer_remade_only_on_size_or_dpi_change() {
+        assert!(buffer_rebuild(None, 300, 310, 96)); // first paint has no buffer yet
+        assert!(!buffer_rebuild(Some((300, 310, 96)), 300, 310, 96)); // repaint reuses it
+        assert!(buffer_rebuild(Some((300, 310, 96)), 375, 310, 96)); // card scaled
+        assert!(buffer_rebuild(Some((300, 310, 96)), 300, 388, 96));
+        assert!(buffer_rebuild(Some((300, 310, 96)), 300, 310, 120)); // moved to a denser monitor
+    }
+
+    #[test]
+    fn identical_pet_frame_skips_its_blit_and_nothing_else_does() {
+        let dirty = RECT { left: 14, top: 42, right: 286, bottom: 262 };
+        let armed = Some(rect_tuple(dirty));
+        let px = [0xFF11_2233u32; 300 * 310];
+        let hash = frame_hash(&px, 300, dirty);
+        // the alpha byte is not the picture: GDI leaving it 0 or 255 is one frame
+        let px0 = [0x0011_2233u32; 300 * 310];
+        assert_eq!(frame_hash(&px0, 300, dirty), hash);
+        let mut moved = px;
+        moved[100 * 300 + 100] = 0xFF44_5566;
+        assert_ne!(frame_hash(&moved, 300, dirty), hash);
+        // armed, same rect, same frame: skip
+        assert!(skip_blit(armed, dirty, true, rect_tuple(dirty), hash, hash));
+        // a frame that moved blits
+        assert!(!skip_blit(armed, dirty, true, rect_tuple(dirty), hash, hash ^ 1));
+        // an unarmed paint (apply, click, exposure) always blits
+        assert!(!skip_blit(None, dirty, true, rect_tuple(dirty), hash, hash));
+        // a merged or full rect is not the rect the timer armed
+        let full = RECT { left: 0, top: 0, right: 300, bottom: 310 };
+        assert!(!skip_blit(armed, full, true, rect_tuple(dirty), hash, hash));
+        // no frame blitted yet, or the stored hash is another rect's
+        assert!(!skip_blit(armed, dirty, false, rect_tuple(dirty), hash, hash));
+        assert!(!skip_blit(armed, dirty, true, rect_tuple(full), hash, hash));
+    }
+
+    #[test]
+    fn pet_timer_rate_follows_the_pet() {
+        use winrust_common::pet::Act;
+        assert_eq!(pet_interval(true, true), 1000); // hidden or fullscreen, whatever it does
+        assert_eq!(pet_interval(true, false), 1000);
+        assert_eq!(pet_interval(false, true), 50); // moving on screen
+        assert_eq!(pet_interval(false, false), 250); // idle or asleep
+        assert!(pet_moving(Act::Play, false));
+        assert!(pet_moving(Act::Groom, false));
+        assert!(pet_moving(Act::Angry, false));
+        assert!(!pet_moving(Act::Idle, false)); // breath and blink at the idle rate
+        assert!(!pet_moving(Act::Sleep, false));
+        assert!(pet_moving(Act::Idle, true)); // pupils follow the hovering pointer
+    }
+
+    #[test]
+    fn pet_tick_repaints_inside_the_card_only() {
+        PAINT_PCT.with(|v| v.set(100));
+        let body = RECT { left: 14, right: 286, top: 42, bottom: 300 };
+        let dirty = pet_dirty_rect(body, (body.top - s(52)).max(0), pet_buttons(body)[0].top + s(4));
+        // scene, name and bars repaint, ears and hearts above the body
+        // included; the buttons below stay out of the tick's rect
+        assert_eq!((dirty.left, dirty.right), (body.left, body.right));
+        assert!(dirty.top < body.top);
+        assert!(dirty.bottom < body.bottom);
+        assert!(dirty.bottom > pet_buttons(body)[0].top);
+        assert!(dirty.left >= 0 && dirty.top >= 0 && dirty.right <= 300 && dirty.bottom <= 310);
     }
 }

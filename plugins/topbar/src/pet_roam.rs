@@ -23,8 +23,12 @@ const CLASS: &str = "WinRustPetRoam";
 const TIMER: usize = 1;
 /// The roaming window's logical size; the pet walks inside it and the
 /// window follows, so the drawing never stretches.
-const PET_W: i32 = 190;
-const PET_H: i32 = 150;
+// Sized to the bar it walks on, not a second monument: at 190x150 with a
+// 0.8 design scale the pet stood ~98 logical px tall behind a ~48 px bar
+// and read as a giant in screenshots. 132x104 at 0.55 stands ~67 px,
+// tail-to-whiskers ~97 px, clear of the indicators it passes.
+const PET_W: i32 = 132;
+const PET_H: i32 = 104;
 const HOME_W: i32 = 176;
 const HOME_H: i32 = 132;
 
@@ -41,11 +45,13 @@ struct RoamWin {
     drag: Option<(i32, i32, bool)>, // grab offset in the window, moved enough to be a drag
     eat_until_ms: u64,
     saved_ms: u64,
-    home_painted_ms: u64,
+    home_sig: u64,
+    restack_ms: u64,
     adaptive: AdaptiveTimer,
     last_cost_ms: u32,
     work: RECT,
     work_ms: u64,
+    has_bar: bool,
 }
 
 thread_local! {
@@ -175,6 +181,32 @@ fn bounds_of(work: RECT) -> RoamBounds {
     RoamBounds { min_x: (work.left + half) as f32, max_x: (work.right - half).max(work.left + half) as f32, ground_y: work.bottom as f32 }
 }
 
+/// The pet's floor on a monitor: the top surface of that monitor's bar,
+/// never the work-area bottom alone. A pill/autohide bar reserves
+/// nothing, so the work area runs to the screen edge and feet planted
+/// there stood behind the pill, body cut by it (screenshot, poin 11c).
+/// `reserved` is what the bar already took from the work area, so the
+/// floor is the work bottom less the unreserved part of the bar; a
+/// monitor without a bar, a top bar and a side bar keep the edge.
+fn floor_y(work_bottom: i32, bar_px: i32, gap: i32, reserved: i32, has_bar: bool, bottom_bar: bool) -> i32 {
+    if !has_bar || !bottom_bar {
+        return work_bottom;
+    }
+    work_bottom - (bar_px + gap - reserved).max(0)
+}
+
+/// Whether the monitor holding `pt` carries one of our bars (the primary
+/// always does; another monitor only while its second bar exists).
+unsafe fn monitor_has_bar(pt: POINT) -> bool {
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return true;
+    }
+    mi.dwFlags & 1 != 0 || crate::second::has_bar(crate::mon_id(mon)) // MONITORINFOF_PRIMARY
+}
+
 /// The home corner: bottom-left of the work area, clear of the edge.
 fn home_rect(work: RECT) -> RECT {
     let (w, h) = (sc(HOME_W), sc(HOME_H));
@@ -182,22 +214,24 @@ fn home_rect(work: RECT) -> RECT {
 }
 
 /// Base frame interval by what the pet is doing, before the adaptive
-/// budget stretches it: locomotion and acts at vsync-ish 16 ms so gait,
-/// leap and envelope travel instead of stepping (the old 50/100/250 ms
-/// cadence was the framey look), sitting at 33 for blink/breath, sleep
-/// lazy. The painter is cheap enough now (cached DIB, one GDI+ graphics
-/// per pass); if a frame still overruns, AdaptiveTimer steps this up.
+/// budget stretches it. Measured run173: 16/33 ms with two GDI+ passes
+/// (mask + colour) held topbar at 36% of one core with the pet on, and
+/// the adaptive budget never stretched it because one frame still fit
+/// its 12 ms budget. 50 ms locomotion (20 fps, gait is distance-driven
+/// so feet do not skate) and 100 ms sitting/weather cut that by about
+/// two thirds; sleep is lazy. Smoothness past 20 fps is not worth a
+/// third of a core for a desktop pet.
 fn frame_interval(mode: RoamMode, weather: bool, hidden_fs: bool) -> u32 {
     if hidden_fs {
         1000
     } else if mode.locomoting() || mode == RoamMode::Dragged || mode.acting() {
-        16
+        50
     } else if weather {
-        33
+        100
     } else if mode == RoamMode::Sleep {
-        120
+        250
     } else {
-        33 // sitting: blink, breath, ear and tail stay smooth
+        100 // sitting: blink, breath, ear and tail still read
     }
 }
 
@@ -280,11 +314,13 @@ pub(crate) unsafe fn sync() {
                 drag: None,
                 eat_until_ms: 0,
                 saved_ms: 0,
-                home_painted_ms: 0,
+                home_sig: 0,
+                restack_ms: 0,
                 adaptive: AdaptiveTimer::default(),
                 last_cost_ms: 0,
                 work,
                 work_ms: 0,
+                has_bar: true,
             });
             created = true;
         }
@@ -321,6 +357,22 @@ pub(crate) unsafe fn sync() {
     }
 }
 
+/// Explicit z-order after a bar is (re)created, placed or revealed:
+/// the roaming pet above every bar, never left behind the pill by
+/// birth order (poin 11d7). Only the pet is raised — the weather sheet
+/// and home keep their order, so this never lifts a full-screen
+/// transparent sheet over the island or a flyout. Cheap and rare
+/// (placement, reveal, once a second from `frame`), never per frame.
+pub(crate) unsafe fn restack() {
+    WIN.with_borrow(|slot| {
+        if let Some(w) = slot.as_ref() {
+            if !w.pet.is_null() && IsWindowVisible(w.pet) != 0 {
+                SetWindowPos(w.pet, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    });
+}
+
 /// One frame: advance the brain, place the windows, paint what shows.
 /// The timer calls this; `sync` calls it once after creating a window so
 /// nothing ever shows as a 1x1 dot.
@@ -331,8 +383,37 @@ unsafe fn frame(force: bool) {
         return;
     }
     let now = crate::quick::wall_ms();
-    // fullscreen (game, F11 video, presentation): hide and slow down
-    let fs = quns_fullscreen();
+    // fullscreen (game, F11 video, presentation): hide and slow down.
+    // The bar's own fullscreen verdict counts too: QUNS alone missed
+    // F11 video, and the pet kept animating over it at full rate.
+    let fs = quns_fullscreen() || FULLSCREEN.load(Relaxed);
+    if fs && !force {
+        // honest hidden: no state/config/weather reads, no brain step,
+        // one 1 s timer watching for the way out
+        let mut host = null_mut();
+        WIN.with_borrow_mut(|slot| {
+            if let Some(w) = slot.as_mut() {
+                w.hidden_fs = true;
+                w.last_ms = now;
+                for h in [w.pet, w.home, w.weather] {
+                    if !h.is_null() {
+                        ShowWindow(h, SW_HIDE);
+                    }
+                }
+                let hosts = [w.pet, w.weather, w.home];
+                host = timer_host(!w.pet.is_null(), !w.weather.is_null(), !w.home.is_null()).map_or(null_mut(), |i| hosts[i]);
+                if w.interval != 1000 {
+                    w.interval = 1000;
+                } else {
+                    host = null_mut();
+                }
+            }
+        });
+        if !host.is_null() {
+            SetTimer(host, TIMER, 1000, None);
+        }
+        return;
+    }
     let st = state();
     let tired = st.asleep || st.needs.energy < 30.0;
     let mut paint: [(HWND, i32, i32, i32, i32, u8); 3] = [(null_mut(), 0, 0, 0, 0, 0); 3];
@@ -347,9 +428,14 @@ unsafe fn frame(force: bool) {
         // second, not per frame: monitors do not move at 60 fps
         if force || now.saturating_sub(w.work_ms) >= 1000 {
             w.work = work_area_at(POINT { x: w.roam.x as i32, y: 0 });
+            w.has_bar = monitor_has_bar(POINT { x: w.roam.x as i32, y: w.work.bottom - 1 });
             w.work_ms = now;
         }
         let work = w.work;
+        // feet on the bar's top surface (see floor_y), home on the same
+        // floor; the weather sheet keeps the whole work area
+        let floor = RECT { bottom: floor_y(work.bottom, bar_h(), dock_gap(), reserve_strip(bar_h()), w.has_bar, !vert() && !at_top()), ..work };
+        let work = floor;
         let bounds = bounds_of(work);
         let home_r = home_rect(work);
         let home = if c.home { Some(((home_r.left + home_r.right) / 2) as f32) } else { None };
@@ -423,8 +509,14 @@ unsafe fn frame(force: bool) {
         // the home corner is a still drawing: repaint on creation, on a
         // forced frame (theme/config change) and every two seconds, not
         // at the pet's frame rate
-        if !w.home.is_null() && (force || now.saturating_sub(w.home_painted_ms) >= 2_000) {
-            w.home_painted_ms = now;
+        // the home is a still: repaint only when what it draws changed
+        // (size, species, fur, theme colours), not every two seconds
+        let home_sig = {
+            let ink = Ink::of(&c);
+            ((home_r.right - home_r.left) as u64 * 1_000_003) ^ (home_r.bottom - home_r.top) as u64 ^ ink.fur as u64 ^ (ink.acc as u64) << 17 ^ (ink.bg as u64) << 33 ^ (c.species as u64) << 49
+        };
+        if !w.home.is_null() && (force || home_sig != w.home_sig) {
+            w.home_sig = home_sig;
             paint[paint_n] = (w.home, home_r.left, home_r.top, home_r.right - home_r.left, home_r.bottom - home_r.top, 1);
             paint_n += 1;
         }
@@ -438,6 +530,16 @@ unsafe fn frame(force: bool) {
     let t0 = crate::quick::wall_ms();
     for &(hwnd, x, y, wdt, hgt, which) in &paint[..paint_n] {
         present(hwnd, x, y, wdt, hgt, which, &c, &st, now);
+    }
+    // a bar revealed since the last frame raised itself over the pet;
+    // put the pet back on top, at most once a second (placement and
+    // reveal restack at once; per-frame would fight flyouts/island)
+    let due = WIN.with_borrow_mut(|slot| match slot.as_mut() {
+        Some(w) if !fs && now.saturating_sub(w.restack_ms) >= 1000 => { w.restack_ms = now; true }
+        _ => false,
+    });
+    if due {
+        restack();
     }
     let cost = crate::quick::wall_ms().saturating_sub(t0) as u32;
     WIN.with_borrow_mut(|slot| {
@@ -1448,9 +1550,9 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
             }
         }),
         _ => {
-            // design scale 0.8: the roaming pet stands ~98 logical px
-            // tall, ear tip to paw, inside its 190x150 window
-            let k = sc(80) as f32 / 100.0;
+            // design scale from the window itself: ~67 logical px tall
+            // in the 132x104 window, whatever scale made the window
+            let k = h as f32 / PET_H as f32 * 0.55;
             draw_pet_side(dc, c, st, mode, facing, turn, gait, amount, progress, w / 2, h - sc(8), k, now, look, petted, eating, ink);
         }
     };
@@ -1476,23 +1578,39 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
         }
         let s = slot.as_mut().unwrap();
         let px = std::slice::from_raw_parts_mut(s.bits, (w * h) as usize);
-        // mask pass: white shapes on black, green channel is the coverage
-        px.fill(0);
-        gfx_begin(s.dc);
-        draw(s.dc, Ink::mask());
-        gfx_end();
-        for (dst, p) in s.mask.iter_mut().zip(px.iter()) {
-            *dst = (p >> 8 & 0xFF) as u8;
-        }
-        // colour pass, then coverage becomes premultiplied alpha
-        px.fill(0);
-        gfx_begin(s.dc);
-        draw(s.dc, Ink::of(c));
-        gfx_end();
-        for (p, &cov) in px.iter_mut().zip(s.mask.iter()) {
-            let a = cov as u32;
-            let (r, g, b) = (((*p >> 16) & 255) * a / 255, ((*p >> 8) & 255) * a / 255, (*p & 255) * a / 255);
-            *p = a << 24 | r << 16 | g << 8 | b;
+        if which == 2 {
+            // weather: opaque dots/streaks on nothing. One colour pass
+            // and alpha from the ink itself — the mask pass plus two
+            // full-screen pixel loops at 30 fps was the pet system's
+            // biggest CPU line (poin 10), for a sheet of snow.
+            px.fill(0);
+            gfx_begin(s.dc);
+            draw(s.dc, Ink::of(c));
+            gfx_end();
+            for p in px.iter_mut() {
+                if *p & 0x00FF_FFFF != 0 {
+                    *p |= 0xFF00_0000;
+                }
+            }
+        } else {
+            // mask pass: white shapes on black, green channel is the coverage
+            px.fill(0);
+            gfx_begin(s.dc);
+            draw(s.dc, Ink::mask());
+            gfx_end();
+            for (dst, p) in s.mask.iter_mut().zip(px.iter()) {
+                *dst = (p >> 8 & 0xFF) as u8;
+            }
+            // colour pass, then coverage becomes premultiplied alpha
+            px.fill(0);
+            gfx_begin(s.dc);
+            draw(s.dc, Ink::of(c));
+            gfx_end();
+            for (p, &cov) in px.iter_mut().zip(s.mask.iter()) {
+                let a = cov as u32;
+                let (r, g, b) = (((*p >> 16) & 255) * a / 255, ((*p >> 8) & 255) * a / 255, (*p & 255) * a / 255);
+                *p = a << 24 | r << 16 | g << 8 | b;
+            }
         }
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         let (dst, size, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
@@ -1510,7 +1628,7 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
 pub(crate) fn dock_pet_width() -> i32 {
     let c = cfg();
     if c.enabled && c.dock {
-        sc(46)
+        sc(64) // poin 11d4: the slot reserves the whole silhouette, never over the indicators
     } else {
         0
     }
@@ -1668,12 +1786,12 @@ mod tests {
 
     #[test]
     fn frame_interval_slows_down_and_fullscreen_crawls() {
-        assert_eq!(frame_interval(RoamMode::Walk, false, false), 16);
-        assert_eq!(frame_interval(RoamMode::Pounce, false, false), 16);
-        assert_eq!(frame_interval(RoamMode::Groom, false, false), 16);
-        assert_eq!(frame_interval(RoamMode::Sit, true, false), 33);
-        assert_eq!(frame_interval(RoamMode::Sit, false, false), 33);
-        assert_eq!(frame_interval(RoamMode::Sleep, false, false), 120);
+        assert_eq!(frame_interval(RoamMode::Walk, false, false), 50);
+        assert_eq!(frame_interval(RoamMode::Pounce, false, false), 50);
+        assert_eq!(frame_interval(RoamMode::Groom, false, false), 50);
+        assert_eq!(frame_interval(RoamMode::Sit, true, false), 100);
+        assert_eq!(frame_interval(RoamMode::Sit, false, false), 100);
+        assert_eq!(frame_interval(RoamMode::Sleep, false, false), 250);
         assert_eq!(frame_interval(RoamMode::Walk, true, true), 1000);
     }
 
@@ -1684,6 +1802,20 @@ mod tests {
         assert_eq!(timer_host(false, false, true), Some(2), "weather off: home hosts");
         assert_eq!(timer_host(true, false, false), Some(0));
         assert_eq!(timer_host(false, false, false), None, "all off: no timer anywhere");
+    }
+
+    #[test]
+    fn feet_stand_on_the_bar_not_behind_it() {
+        // pill/autohide reserve nothing: work runs to the edge (1080),
+        // the floor is the pill's top (1080 - 48 - 8)
+        assert_eq!(floor_y(1080, 48, 8, 0, true, true), 1024);
+        // a strip reserves its height: work already ends at the bar top
+        assert_eq!(floor_y(1032, 48, 0, 48, true, true), 1032);
+        // mac dock keeps shelf+gap reserved
+        assert_eq!(floor_y(1024, 48, 8, 56, true, true), 1024);
+        // no bar on this monitor, top bar, side bar: the edge itself
+        assert_eq!(floor_y(1080, 48, 8, 0, false, true), 1080);
+        assert_eq!(floor_y(1080, 48, 8, 0, true, false), 1080);
     }
 
     #[test]

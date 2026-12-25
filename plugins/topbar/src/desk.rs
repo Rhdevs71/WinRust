@@ -99,6 +99,28 @@ fn skip_blit(armed: Option<(i32, i32, i32, i32)>, dirty: RECT, hash_valid: bool,
     armed == Some(rect_tuple(dirty)) && hash_valid && hash_rect == rect_tuple(dirty) && was == now
 }
 
+/// Antialiased edges over the magenta key blend toward magenta, and the
+/// colour key only removes exact magenta: the blend survives as a pink
+/// fringe dot at the card corner (run173). A pixel whose red and blue
+/// both tower over green is key fringe, never card art (no surface,
+/// accent or pet fur is magenta-dominant), so it snaps to the exact key.
+fn key_fringe(v: u32) -> bool {
+    let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255);
+    r > 90 && b > 90 && r > g + 60 && b > g + 60
+}
+
+fn scrub_key_fringe(px: &mut [u32], stride: i32, r: RECT) {
+    for y in r.top.max(0)..r.bottom {
+        for x in r.left.max(0)..r.right {
+            if let Some(p) = px.get_mut((y * stride + x) as usize) {
+                if key_fringe(*p) {
+                    *p = KEY;
+                }
+            }
+        }
+    }
+}
+
 fn take_buffer(hwnd: HWND) -> Option<BackBuffer> {
     BUFFERS.with_borrow_mut(|v| v.iter().position(|b| b.hwnd == hwnd as isize).map(|i| v.remove(i)))
 }
@@ -1553,6 +1575,7 @@ unsafe fn paint(hwnd: HWND, kind: DeskWidget) {
     paint_card(buf.dc, hwnd, kind, cr);
     SelectClipRgn(buf.dc, null_mut());
     GdiFlush();
+    scrub_key_fringe(std::slice::from_raw_parts_mut(buf.bits, (buf.w.max(0) * buf.h.max(0)) as usize), buf.w, dirty);
     let px = std::slice::from_raw_parts(buf.bits, (buf.w.max(0) * buf.h.max(0)) as usize);
     let hash = frame_hash(px, buf.w, dirty);
     // only the pet timer arms a skip, and only for the rect it invalidated
@@ -4011,6 +4034,18 @@ mod drag_tests {
         // no frame blitted yet, or the stored hash is another rect's
         assert!(!skip_blit(armed, dirty, false, rect_tuple(dirty), hash, hash));
         assert!(!skip_blit(armed, dirty, true, rect_tuple(full), hash, hash));
+    }
+
+    #[test]
+    fn key_fringe_snaps_to_the_exact_key() {
+        assert!(key_fringe(KEY));
+        assert!(key_fringe(0x00E8_40D8)); // antialiased corner over magenta
+        assert!(!key_fringe(0x00F5_E6C8)); // cream card surface
+        assert!(!key_fringe(0x00D8_7A3A)); // orange fur: blue stays low
+        assert!(!key_fringe(0x007A_4FD8)); // violet accent: red stays low
+        let mut px = vec![0x00E8_40D8, 0x00F5_E6C8];
+        scrub_key_fringe(&mut px, 2, RECT { left: 0, top: 0, right: 2, bottom: 1 });
+        assert_eq!(px, vec![KEY, 0x00F5_E6C8]);
     }
 
     #[test]

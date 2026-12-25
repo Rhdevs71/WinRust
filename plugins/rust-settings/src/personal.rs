@@ -6006,6 +6006,9 @@ mod tests {
             if k == "taskbar-type" {
                 assert_eq!(v, "c");
                 assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some("a"));
+            } else if k == "look" {
+                assert_eq!(v, "plain");
+                assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some(""));
             } else {
                 assert_eq!(pair_value(&cfg, "", &k).as_deref(), Some(v.as_str()), "{k}");
             }

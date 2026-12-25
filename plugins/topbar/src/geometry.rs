@@ -27,17 +27,46 @@ pub(super) fn floating_bar() -> bool {
     !matches!(style(), Style::Dock | Style::Mac) && floats(style(), i18n::style::side(), i18n::style::autohide(), i18n::style::floating())
 }
 
-/// The floating dock (a pill in the middle of the bottom edge); the macOS style is a dock too.
+/// Whether the bottom-edge bar floats as a pill, by style and taskbar
+/// type (Fokus 1C): the macOS style floats in type A (the icon shelf) and
+/// type B (the wide pill with its own right group), and is a full strip
+/// in type C whatever the floating switch says; every other style keeps
+/// the old rule. Pure, so the three types are testable without a screen.
+pub(super) fn dock_for(s: Style, side: i18n::style::Side, autohide: bool, floating: bool, ty: winrust_common::personal::TaskbarType) -> bool {
+    use winrust_common::personal::TaskbarType;
+    if s == Style::Mac {
+        side == i18n::style::Side::Bottom && matches!(ty, TaskbarType::DockMenu | TaskbarType::WideDock)
+    } else {
+        floats(s, side, autohide, floating)
+    }
+}
+
+/// The floating dock (a pill in the middle of the bottom edge).
 pub(super) fn dock() -> bool {
-    floats(style(), i18n::style::side(), i18n::style::autohide(), i18n::style::floating())
+    dock_for(style(), i18n::style::side(), i18n::style::autohide(), i18n::style::floating(), crate::personal_ui::taskbar_type())
 }
 /// The macOS style.
 pub(super) fn mac() -> bool {
     style() == Style::Mac
 }
+/// The type-A shelf alone: macOS style, bottom edge, taskbar type A.
+/// Types B and C are the pill/strip machines with a complete right
+/// group, so nothing keyed on the shelf (icons-only layout, menu-bar
+/// tray, stacks) may follow them.
+pub(super) fn mac_dock_for(s: Style, side: i18n::style::Side, ty: winrust_common::personal::TaskbarType) -> bool {
+    s == Style::Mac && side == i18n::style::Side::Bottom && ty == winrust_common::personal::TaskbarType::DockMenu
+}
 /// The macOS dock: a glass shelf as wide as its icons, magnifying under the pointer.
 pub(super) fn mac_dock() -> bool {
-    mac() && dock()
+    mac_dock_for(style(), i18n::style::side(), crate::personal_ui::taskbar_type())
+}
+
+/// The top menu bar is actually up: its own switch on, and no bar of
+/// ours already standing at the top or on a side. The reserved top
+/// strip, the tray host's rectangle and the tray popup's direction
+/// follow this, never the style or the shelf.
+pub(super) fn menu_bar_shown() -> bool {
+    crate::personal_ui::menu_bar_on() && !at_top() && !vert()
 }
 
 /// A floating dock whose icons wave under the pointer: the macOS shelf, or the
@@ -45,7 +74,9 @@ pub(super) fn mac_dock() -> bool {
 /// pill keeps its own look; only the wave (spread cells, grown window) is
 /// shared, so a magnification switch that did nothing on the pill now waves.
 pub(super) fn wave_dock() -> bool {
-    dock() && !vert() && !at_top() && (mac() || (crate::personal_ui::magnification().is_some() && !show_labels())) // labeled cells do not wave: no stale spread/grow in the window size
+    // the type-A shelf waves by its own engine; a wide pill (type B or the
+    // floating style) waves only with magnification switched on
+    dock() && !vert() && !at_top() && (mac_dock() || (crate::personal_ui::magnification().is_some() && !show_labels())) // labeled cells do not wave: no stale spread/grow in the window size
 }
 
 /// Enlarge-in-place magnification on a plain horizontal bar (the Windows
@@ -53,8 +84,15 @@ pub(super) fn wave_dock() -> bool {
 /// only the painted icon grows into extra window height above the bar.
 /// The macOS shelf and the unlabelled pill already magnify through
 /// `wave_dock`; a top/side bar has no room to grow into, so it stays out.
+/// The inplace gate as a pure rule: a plain horizontal bar (the Glass
+/// strip, type C, a labelled pill) magnifies in place; the shelf and
+/// the unlabelled pill magnify through the wave instead.
+pub(super) fn inplace_for(mac_dock: bool, vert: bool, at_top: bool, inplace_on: bool, labeled: bool, dock: bool) -> bool {
+    !mac_dock && !vert && !at_top && inplace_on && (labeled || !dock)
+}
+
 pub(super) fn inplace_bar() -> bool {
-    !mac_dock() && !vert() && !at_top() && crate::personal_ui::magnification_inplace() && (show_labels() || !dock())
+    inplace_for(mac_dock(), vert(), at_top(), crate::personal_ui::magnification_inplace(), show_labels(), dock())
 }
 
 /// Extra window height magnification currently wants, whichever bar
@@ -151,7 +189,8 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
     let left = sc(GEAR_X.0)
         + if start_left { compact_w + gap } else { 0 }
         + if opt(Opt::NoGear) == 0 { sc(GEAR_X.1 + 6) } else { 0 };
-    let right = sc(6) + clock_w() + sc(4) + sc(32) * power_keys().len() as i32
+    let bell = mac::bell_w();
+    let right = sc(6) + clock_w() + if bell > 0 { bell + sc(4) } else { 0 } + sc(32) * power_keys().len() as i32
         + sc(4) + sys_w() + widgets::width() + sc(24) * tray_count() as i32 + sc(16)
         + (apps_clearance() - sc(8)).max(0); // the dock extras' zone, so a fit pill widens instead of covering buttons
     Some(fit::content_width(compact_n, labeled_n, gap, compact_w, label_max, left, right))
@@ -269,4 +308,66 @@ pub(super) fn clock_cell_w(tw: i32, dw: i32) -> i32 {
 /// Screen y of the bar's top edge when it is in place (bottom of the primary monitor, or its top in the tiling style).
 pub(super) unsafe fn bar_top() -> i32 {
     if at_top() { 0 } else { GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap() }
+}
+
+#[cfg(test)]
+mod type_tests {
+    use super::*;
+    use i18n::style::Side;
+    use winrust_common::personal::TaskbarType;
+
+    #[test]
+    fn macos_types_a_b_float_c_is_a_strip() {
+        // A: the icon shelf; B: the wide pill; both float at the bottom only
+        for ty in [TaskbarType::DockMenu, TaskbarType::WideDock] {
+            assert!(dock_for(Style::Mac, Side::Bottom, false, false, ty), "{ty:?} floats at the bottom");
+            assert!(!dock_for(Style::Mac, Side::Top, false, false, ty), "{ty:?} is a strip at the top");
+            assert!(!dock_for(Style::Mac, Side::Left, false, false, ty), "{ty:?} is a strip on a side");
+        }
+        // C: a full strip, and the floating switch cannot pull it back
+        assert!(!dock_for(Style::Mac, Side::Bottom, true, true, TaskbarType::Strip));
+        // the shelf (icons only, stacks, menu-bar tray) is type A alone
+        assert!(mac_dock_for(Style::Mac, Side::Bottom, TaskbarType::DockMenu));
+        assert!(!mac_dock_for(Style::Mac, Side::Bottom, TaskbarType::WideDock));
+        assert!(!mac_dock_for(Style::Mac, Side::Bottom, TaskbarType::Strip));
+        assert!(!mac_dock_for(Style::Mac, Side::Top, TaskbarType::DockMenu));
+    }
+
+    #[test]
+    fn glass_normal_style_is_a_plain_strip() {
+        // Glass left Style::Mac (Fokus 1C): Normal + strip type never
+        // floats, never is the shelf, whatever the switches say
+        assert!(!dock_for(Style::Normal, Side::Bottom, false, false, TaskbarType::Strip));
+        assert!(!mac_dock_for(Style::Normal, Side::Bottom, TaskbarType::DockMenu));
+        // other styles keep the old floating rule in every type
+        assert!(dock_for(Style::Dock, Side::Bottom, false, false, TaskbarType::Strip));
+        assert!(dock_for(Style::Normal, Side::Bottom, true, true, TaskbarType::WideDock));
+        assert!(!dock_for(Style::Normal, Side::Bottom, true, false, TaskbarType::WideDock));
+    }
+
+    #[test]
+    fn inplace_magnification_runs_on_strips_not_the_shelf() {
+        // Glass strip / type C: inplace on, unlabelled, not a dock
+        assert!(inplace_for(false, false, false, true, false, false));
+        // a labelled wide pill (type B with labels) too
+        assert!(inplace_for(false, false, false, true, true, true));
+        // the shelf and the unlabelled pill wave instead
+        assert!(!inplace_for(true, false, false, true, false, true));
+        assert!(!inplace_for(false, false, false, true, false, true));
+        // off, top and side bars stay out
+        assert!(!inplace_for(false, false, false, false, false, false));
+        assert!(!inplace_for(false, false, true, true, false, false));
+        assert!(!inplace_for(false, true, false, true, false, false));
+    }
+
+    #[test]
+    fn reserve_strip_follows_the_type() {
+        // A shelf keeps shelf + gap (unless set to float); B pill floats
+        // over maximized windows; C strip and Glass reserve their height
+        assert_eq!(reserve_for(false, true, true, false, 48, 4), 52);
+        assert_eq!(reserve_for(false, true, true, true, 48, 4), 0);
+        assert_eq!(reserve_for(false, true, false, false, 48, 8), 0);
+        assert_eq!(reserve_for(false, false, false, false, 48, 0), 48);
+        assert_eq!(reserve_for(true, false, false, false, 48, 0), 0);
+    }
 }

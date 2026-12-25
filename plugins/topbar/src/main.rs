@@ -484,6 +484,7 @@ struct Layout {
     sys: (i32, i32),
     lead: i32, // how many slots the row gives to search and Task View
     wid: (i32, i32), // the mods' widgets, between the tray icons and the system group
+    bell: (i32, i32), // the notification bell left of the clock, empty while switched off (and on the type-A shelf: the menu bar owns it)
     clock: (i32, i32),
     btn_x: Vec<i32>,
     btn_w: Vec<i32>,
@@ -826,7 +827,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         GEAR => l.gear_x + sc(GEAR_X.1 / 2),
         TRASH => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
-        BELL => mac::bell_x(l) + mac::bell_w() / 2,
+        BELL => (l.bell.0 + l.bell.1) / 2,
         h if (STACK - 3..=STACK).contains(&h) => l.stacks.0 + (STACK - h) * mac::cell() + mac::cell() / 2,
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,

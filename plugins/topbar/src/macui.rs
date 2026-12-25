@@ -112,6 +112,29 @@ struct Ui {
     stage_forced: bool,
     genie_hwnd: HWND,
     genie: Option<Genie>,
+    // Mission/Launchpad/Spotlight double-buffer: `buf` is what reaches the
+    // screen, `scene` caches the base frame without the hover/selection
+    // highlight, so a hover change blits two cells instead of repainting
+    // the whole monitor. Both bitmaps are freed on close: a closed
+    // overlay holds no screen-sized bitmap (Fokus 1F poin 9/10).
+    buf_dc: HDC,
+    buf_bmp: HBITMAP,
+    buf_old: HGDIOBJ,
+    scene_dc: HDC,
+    scene_bmp: HBITMAP,
+    scene_old: HGDIOBJ,
+    buf_w: i32,
+    buf_h: i32,
+    scene_dirty: bool,
+    scene_pal: (u32, u32, u32, u32, u32),
+    // when the overlay opened and how many transient focus steals it may
+    // still shrug off (see killfocus_closes)
+    opened_at: u64,
+    refocus_left: u8,
+    // icon timer state: which cells still show a placeholder, and for how
+    // many ticks that set has not changed (the timer then stops itself)
+    icon_missing: Vec<usize>,
+    icon_stale: u8,
 }
 
 thread_local! {
@@ -294,6 +317,10 @@ unsafe fn close_overlay(cancel: bool) {
         ui.query.clear();
         ui.results.clear();
         ui.files.clear();
+        ui.icon_missing.clear();
+        ui.icon_stale = 0;
+        ui.refocus_left = 0;
+        free_bufs(ui);
         out
     });
     if !hwnd.is_null() {
@@ -304,8 +331,13 @@ unsafe fn close_overlay(cancel: bool) {
     }
 }
 
-/// Opens an overlay window of `kind` on the cursor's monitor (or a given rect),
-/// remembering the foreground window to hand focus back to.
+/// Creates an overlay window of `kind` on the cursor's monitor (or a given
+/// rect), still hidden, remembering the foreground window to hand focus
+/// back to. The caller fills in its data first and then calls
+/// `show_overlay`: the first frame the user sees is already the real one
+/// (catalogue cache, thumbnails registered), never a blank card that a
+/// slow rebuild or a focus steal can close before it is ever painted —
+/// that was Spotlight "not appearing" and Launchpad closing by itself.
 unsafe fn open_overlay(kind: Kind, rect: [i32; 4]) -> HWND {
     close_overlay(false);
     let prev = GetForegroundWindow();
@@ -321,11 +353,35 @@ unsafe fn open_overlay(kind: Kind, rect: [i32; 4]) -> HWND {
         ui.sel = 0;
         ui.page = 0;
         ui.query.clear();
+        ui.scene_dirty = true;
+        ui.opened_at = now_ms();
+        ui.refocus_left = 3;
+        ui.icon_missing.clear();
+        ui.icon_stale = 0;
     });
+    hwnd
+}
+
+/// Shows a filled overlay, takes focus and paints the first frame
+/// synchronously, so it is on screen before anything can steal focus back.
+unsafe fn show_overlay(hwnd: HWND) {
     ShowWindow(hwnd, SW_SHOW);
     force_fg(hwnd);
     SetFocus(hwnd);
-    hwnd
+    UpdateWindow(hwnd);
+}
+
+/// Whether a focus loss closes the overlay. A mouse button held down is
+/// the user clicking away: close. A focus steal in the first moments
+/// after opening with no button down is the previous app (or the shell)
+/// reasserting itself before our first frame settled — Spotlight and
+/// Launchpad used to vanish that way — so shrug off a few of those and
+/// take focus back. After that, losing focus closes like Esc.
+fn killfocus_closes(age_ms: u64, button_down: bool, refocus_left: u8) -> bool {
+    if button_down {
+        return true;
+    }
+    !(age_ms < 1500 && refocus_left > 0)
 }
 
 // ---------- paint helpers ----------
@@ -367,6 +423,126 @@ unsafe fn placeholder(dc: HDC, cx: i32, cy: i32, s: i32, name: &str) {
 
 fn contains(r: RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn grow(r: RECT, d: i32) -> RECT {
+    RECT { left: r.left - d, top: r.top - d, right: r.right + d, bottom: r.bottom + d }
+}
+
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+// ---------- overlay double-buffer + scene cache ----------
+//
+// Mission Control and Spotlight used to paint straight to the screen
+// (backdrop, then cards/rows, fullscreen invalidate on every hover
+// change) and flickered; Launchpad already double-buffered and did not.
+// All three now share this: the base scene (no hover/selection
+// highlight) is drawn once into `scene`, a paint copies only the dirty
+// rect scene -> buf, draws the highlight cells that touch it, and blits
+// only that rect to the screen. Hovering therefore repaints two cells,
+// a still overlay repaints nothing, and no half-drawn frame is visible.
+
+unsafe fn free_bufs(ui: &mut Ui) {
+    for (dc, bmp, old) in [(ui.buf_dc, ui.buf_bmp, ui.buf_old), (ui.scene_dc, ui.scene_bmp, ui.scene_old)] {
+        if !dc.is_null() {
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
+    ui.buf_dc = null_mut();
+    ui.buf_bmp = null_mut();
+    ui.buf_old = null_mut();
+    ui.scene_dc = null_mut();
+    ui.scene_bmp = null_mut();
+    ui.scene_old = null_mut();
+    ui.buf_w = 0;
+    ui.buf_h = 0;
+    ui.scene_dirty = true;
+}
+
+/// (Re)creates the two bitmaps at the overlay's size; a size change is the
+/// only reason to reallocate, and it dirties the cached scene.
+unsafe fn ensure_bufs(ui: &mut Ui, wdc: HDC, w: i32, h: i32) -> bool {
+    if !ui.buf_dc.is_null() && ui.buf_w == w && ui.buf_h == h {
+        return true;
+    }
+    free_bufs(ui);
+    let make_buf = |ui: &mut Ui, scene: bool| -> bool {
+        let dc = CreateCompatibleDC(wdc);
+        let bmp = CreateCompatibleBitmap(wdc, w.max(1), h.max(1));
+        if dc.is_null() || bmp.is_null() {
+            if !dc.is_null() {
+                DeleteDC(dc);
+            }
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            return false;
+        }
+        let old = SelectObject(dc, bmp);
+        if scene {
+            ui.scene_dc = dc;
+            ui.scene_bmp = bmp;
+            ui.scene_old = old;
+        } else {
+            ui.buf_dc = dc;
+            ui.buf_bmp = bmp;
+            ui.buf_old = old;
+        }
+        true
+    };
+    if !make_buf(ui, false) || !make_buf(ui, true) {
+        free_bufs(ui);
+        return false;
+    }
+    ui.buf_w = w;
+    ui.buf_h = h;
+    ui.scene_dirty = true;
+    true
+}
+
+/// The one geometry for a cell: paint, hit-testing and partial
+/// invalidation all read this rect, so what is painted is what is
+/// hovered and clicked (Mission's rect includes its highlight frame).
+fn overlay_cell_rect(kind: Kind, cr: RECT, ui: &Ui, index: usize) -> Option<RECT> {
+    match kind {
+        Kind::Mission => ui.rects.get(index).map(|r| grow(*r, sc(3))),
+        Kind::Launchpad => {
+            let per_page = LP_COLS * LP_ROWS;
+            let page = ui.page.min(winrust_common::personal::launchpad_pages(ui.apps.len(), per_page).saturating_sub(1));
+            winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page)
+                .into_iter()
+                .position(|i| i == index)
+                .map(|slot| lp_cell(cr, slot))
+        }
+        Kind::Spotlight => (index < ui.results.len()).then(|| spot_row_rect(cr, index)),
+        Kind::Stack => (index < ui.files.len()).then(|| stack_cell(index)),
+        _ => None,
+    }
+}
+
+fn spot_row_rect(cr: RECT, index: usize) -> RECT {
+    RECT { left: sc(10), top: sc(76) + index as i32 * sc(44), right: cr.right - sc(10), bottom: sc(76) + (index as i32 + 1) * sc(44) }
+}
+
+/// Invalidates just the given cells (old + new hover/selection), never
+/// the whole overlay, when only the highlight moved.
+unsafe fn invalidate_cells(kind: Kind, hwnd: HWND, cells: &[Option<usize>]) {
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let rects: Vec<RECT> = UI.with_borrow(|ui| cells.iter().flatten().filter_map(|&i| overlay_cell_rect(kind, cr, ui, i)).collect());
+    for r in rects {
+        InvalidateRect(hwnd, &r, 0);
+    }
+}
+
+/// Cells whose icon landed since the last timer tick: exactly those get
+/// repainted, nothing else.
+fn landed_cells(old_missing: &[usize], now_missing: &[usize]) -> Vec<usize> {
+    old_missing.iter().copied().filter(|i| !now_missing.contains(i)).collect()
 }
 
 fn search_text() -> &'static str {
@@ -824,35 +1000,35 @@ pub(super) unsafe fn toggle_mission() {
         ui.rects = rects;
         ui.ids = ids;
     });
-    InvalidateRect(hwnd, null(), 0);
+    show_overlay(hwnd);
 }
 
-unsafe fn paint_mission(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = zeroed();
-    let dc = BeginPaint(hwnd, &mut ps);
-    let mut cr: RECT = zeroed();
-    GetClientRect(hwnd, &mut cr);
+/// One Mission card; `on` draws the accent frame the hit rect includes.
+/// The live DWM thumbnail composites over the card body either way.
+unsafe fn mission_cell(dc: HDC, ui: &Ui, i: usize, on: bool) {
+    let (Some(&w), Some(r)) = (ui.wins.get(i), ui.rects.get(i)) else { return };
+    let p = pal();
+    if on {
+        fill(dc, grow(*r, sc(3)), p.accent, sc(16));
+    }
+    glass_card(dc, *r, sc(14));
+    let ic = ui.win_icons.get(i).copied().unwrap_or(null_mut());
+    if !ic.is_null() {
+        DrawIconEx(dc, r.left + sc(10), r.top + sc(7), ic, sc(18), sc(18), 0, null_mut(), DI_NORMAL);
+    }
+    line(dc, &win_title(w), RECT { left: r.left + sc(34), top: r.top + sc(4), right: r.right - sc(10), bottom: r.top + sc(30) }, p.text, 13, 600, DT_LEFT);
+}
+
+unsafe fn mission_scene(dc: HDC, cr: RECT, ui: &Ui) {
     backdrop(dc, cr);
     let p = pal();
     line(dc, "Mission Control", RECT { left: sc(48), top: sc(14), right: cr.right - sc(48), bottom: sc(52) }, p.text, 22, 700, DT_LEFT);
-    UI.with_borrow(|ui| {
-        if ui.wins.is_empty() {
-            line(dc, no_results_text(), RECT { left: sc(48), top: sc(80), right: cr.right - sc(48), bottom: sc(116) }, p.dim, 15, 400, DT_LEFT);
-        }
-        for (i, (&w, r)) in ui.wins.iter().zip(&ui.rects).enumerate() {
-            let on = ui.hover == Some(i) || ui.sel == i;
-            if on {
-                fill(dc, RECT { left: r.left - sc(3), top: r.top - sc(3), right: r.right + sc(3), bottom: r.bottom + sc(3) }, p.accent, sc(16));
-            }
-            glass_card(dc, *r, sc(14));
-            let ic = ui.win_icons.get(i).copied().unwrap_or(null_mut());
-            if !ic.is_null() {
-                DrawIconEx(dc, r.left + sc(10), r.top + sc(7), ic, sc(18), sc(18), 0, null_mut(), DI_NORMAL);
-            }
-            line(dc, &win_title(w), RECT { left: r.left + sc(34), top: r.top + sc(4), right: r.right - sc(10), bottom: r.top + sc(30) }, p.text, 13, 600, DT_LEFT);
-        }
-    });
-    EndPaint(hwnd, &ps);
+    if ui.wins.is_empty() {
+        line(dc, no_results_text(), RECT { left: sc(48), top: sc(80), right: cr.right - sc(48), bottom: sc(116) }, p.dim, 15, 400, DT_LEFT);
+    }
+    for i in 0..ui.wins.len() {
+        mission_cell(dc, ui, i, false);
+    }
 }
 
 // ---------- Launchpad ----------
@@ -874,8 +1050,8 @@ pub(super) unsafe fn toggle_launchpad() {
         return;
     }
     UI.with_borrow_mut(|ui| ui.apps = fly::ranked_apps("", 700));
-    SetTimer(hwnd, 1, 600, None); // icons land in the background; repaint as they arrive
-    InvalidateRect(hwnd, null(), 0);
+    arm_icon_timer(Kind::Launchpad, hwnd);
+    show_overlay(hwnd);
 }
 
 fn lp_cell(cr: RECT, index_in_page: usize) -> RECT {
@@ -890,70 +1066,52 @@ fn lp_cell(cr: RECT, index_in_page: usize) -> RECT {
     }
 }
 
-unsafe fn paint_launchpad(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = zeroed();
-    let wdc = BeginPaint(hwnd, &mut ps);
-    let mut cr: RECT = zeroed();
-    GetClientRect(hwnd, &mut cr);
-    // double-buffered: the whole screen repainting straight to the window
-    // (backdrop, then 35 icons, on every hover change and icon timer tick)
-    // flickered and tore; draw off-screen and blit once
-    let dc = CreateCompatibleDC(wdc);
-    let bmp = CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1));
-    let old_bmp = SelectObject(dc, bmp);
+/// One Launchpad cell; `on` draws the hover/selection plate behind it.
+unsafe fn launchpad_cell(dc: HDC, cr: RECT, ui: &Ui, slot: usize, i: usize, on: bool) {
+    let Some((name, path, _)) = ui.apps.get(i) else { return };
+    let p = pal();
+    let r = lp_cell(cr, slot);
+    if on {
+        fill(dc, RECT { left: r.left + sc(6), top: r.top + sc(4), right: r.right - sc(6), bottom: r.bottom - sc(4) }, mix(p.bg, p.text, 0.14), sc(18));
+    }
+    let (cx, cy) = ((r.left + r.right) / 2, r.top + (r.bottom - r.top) / 2 - sc(16));
+    let ic = fly::app_icon(path, sc(72));
+    if ic.is_null() {
+        placeholder(dc, cx, cy, sc(64), name);
+    } else {
+        mac::draw_icon(dc, ic, (cx - sc(32)) as f32, (cy - sc(32)) as f32, sc(64) as f32, 0.0);
+    }
+    line(dc, name, RECT { left: r.left + sc(4), top: cy + sc(38), right: r.right - sc(4), bottom: cy + sc(62) }, p.text, 13, 500, DT_CENTER);
+}
+
+unsafe fn launchpad_scene(dc: HDC, cr: RECT, ui: &Ui) {
     backdrop(dc, cr);
     let p = pal();
-    UI.with_borrow(|ui| {
-        // search field, centred like the Mac's
-        let field = RECT { left: cr.right / 2 - sc(170), top: sc(34), right: cr.right / 2 + sc(170), bottom: sc(74) };
-        glass_card(dc, field, sc(20));
-        mac::magnifier_pub(dc, field.left + sc(24), (field.top + field.bottom) / 2, sc(15), p.dim);
-        let shown = if ui.query.is_empty() { search_text().to_string() } else { format!("{}|", ui.query) };
-        line(dc, &shown, RECT { left: field.left + sc(44), top: field.top, right: field.right - sc(14), bottom: field.bottom }, if ui.query.is_empty() { p.dim } else { p.text }, 15, 400, DT_LEFT);
-        let per_page = LP_COLS * LP_ROWS;
-        let pages = winrust_common::personal::launchpad_pages(ui.apps.len(), per_page);
-        let page = ui.page.min(pages.saturating_sub(1));
-        for (slot, i) in winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page).into_iter().enumerate() {
-            let (name, path, _) = &ui.apps[i];
-            let r = lp_cell(cr, slot);
-            if ui.hover == Some(i) || ui.sel == i {
-                fill(dc, RECT { left: r.left + sc(6), top: r.top + sc(4), right: r.right - sc(6), bottom: r.bottom - sc(4) }, mix(p.bg, p.text, 0.14), sc(18));
-            }
-            let (cx, cy) = ((r.left + r.right) / 2, r.top + (r.bottom - r.top) / 2 - sc(16));
-            let ic = fly::app_icon(path, sc(72));
-            if ic.is_null() {
-                placeholder(dc, cx, cy, sc(64), name);
-            } else {
-                mac::draw_icon(dc, ic, (cx - sc(32)) as f32, (cy - sc(32)) as f32, sc(64) as f32, 0.0);
-            }
-            line(dc, name, RECT { left: r.left + sc(4), top: cy + sc(38), right: r.right - sc(4), bottom: cy + sc(62) }, p.text, 13, 500, DT_CENTER);
+    // search field, centred like the Mac's
+    let field = RECT { left: cr.right / 2 - sc(170), top: sc(34), right: cr.right / 2 + sc(170), bottom: sc(74) };
+    glass_card(dc, field, sc(20));
+    mac::magnifier_pub(dc, field.left + sc(24), (field.top + field.bottom) / 2, sc(15), p.dim);
+    let shown = if ui.query.is_empty() { search_text().to_string() } else { format!("{}|", ui.query) };
+    line(dc, &shown, RECT { left: field.left + sc(44), top: field.top, right: field.right - sc(14), bottom: field.bottom }, if ui.query.is_empty() { p.dim } else { p.text }, 15, 400, DT_LEFT);
+    let per_page = LP_COLS * LP_ROWS;
+    let pages = winrust_common::personal::launchpad_pages(ui.apps.len(), per_page);
+    let page = ui.page.min(pages.saturating_sub(1));
+    for (slot, i) in winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page).into_iter().enumerate() {
+        launchpad_cell(dc, cr, ui, slot, i, false);
+    }
+    if ui.apps.is_empty() {
+        line(dc, no_results_text(), RECT { left: sc(80), top: sc(140), right: cr.right - sc(80), bottom: sc(180) }, p.dim, 15, 400, DT_CENTER);
+    }
+    // page dots
+    if pages > 1 {
+        let total = pages as i32 * sc(18);
+        for i in 0..pages {
+            let cx = cr.right / 2 - total / 2 + i as i32 * sc(18) + sc(9);
+            let cy = cr.bottom - sc(42);
+            let d = if i == page { sc(9) } else { sc(7) };
+            fill(dc, RECT { left: cx - d / 2, top: cy - d / 2, right: cx + d / 2, bottom: cy + d / 2 }, if i == page { p.text } else { p.dim }, d);
         }
-        if ui.apps.is_empty() {
-            line(dc, no_results_text(), RECT { left: sc(80), top: sc(140), right: cr.right - sc(80), bottom: sc(180) }, p.dim, 15, 400, DT_CENTER);
-        }
-        // icons land in the background; once the page is fully dressed, stop repainting
-        let dressed = winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page)
-            .into_iter()
-            .all(|i| !fly::app_icon(&ui.apps[i].1, sc(72)).is_null());
-        if dressed && !ui.apps.is_empty() {
-            KillTimer(hwnd, 1);
-        }
-        // page dots
-        if pages > 1 {
-            let total = pages as i32 * sc(18);
-            for i in 0..pages {
-                let cx = cr.right / 2 - total / 2 + i as i32 * sc(18) + sc(9);
-                let cy = cr.bottom - sc(42);
-                let d = if i == page { sc(9) } else { sc(7) };
-                fill(dc, RECT { left: cx - d / 2, top: cy - d / 2, right: cx + d / 2, bottom: cy + d / 2 }, if i == page { p.text } else { p.dim }, d);
-            }
-        }
-    });
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    EndPaint(hwnd, &ps);
+    }
 }
 
 unsafe fn launchpad_pick(index: usize) {
@@ -984,9 +1142,11 @@ pub(super) unsafe fn toggle_spotlight() {
         return;
     }
     SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, sc(24), sc(24)), 1);
+    // results from the catalogue cache before the window is shown, so the
+    // first painted frame is the real list, not an empty card
     spotlight_rebuild();
-    SetTimer(hwnd, 1, 600, None);
-    InvalidateRect(hwnd, null(), 0);
+    arm_icon_timer(Kind::Spotlight, hwnd);
+    show_overlay(hwnd);
 }
 
 /// Results: apps by Start's own ranking, then open windows whose title matches.
@@ -1019,49 +1179,233 @@ unsafe fn spotlight_rebuild() {
     });
 }
 
-unsafe fn paint_spotlight(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = zeroed();
-    let dc = BeginPaint(hwnd, &mut ps);
-    let mut cr: RECT = zeroed();
-    GetClientRect(hwnd, &mut cr);
+/// One Spotlight row; `on` draws the selection plate behind it.
+unsafe fn spotlight_row(dc: HDC, cr: RECT, ui: &Ui, i: usize, on: bool) {
+    let Some(item) = ui.results.get(i) else { return };
+    let p = pal();
+    let r = spot_row_rect(cr, i);
+    if on {
+        fill(dc, r, mix(p.accent, p.bg, 0.55), sc(12));
+    }
+    let (name, sub) = match item {
+        Spot::App(name, path, _) => {
+            let ic = fly::app_icon(path, sc(40));
+            if ic.is_null() {
+                placeholder(dc, r.left + sc(28), (r.top + r.bottom) / 2, sc(30), name);
+            } else {
+                mac::draw_icon(dc, ic, (r.left + sc(12)) as f32, (r.top + sc(6)) as f32, sc(32) as f32, 0.0);
+            }
+            (name.clone(), t!("Приложение", "Application", ja: "アプリケーション", pt: "Aplicativo", zh: "应用程序", cs: "Aplikace", es: "Aplicación", de: "Programm", fr: "Application", tr: "Uygulama", tw: "應用程式", ko: "응용 프로그램"))
+        }
+        Spot::Window(w, title) => {
+            let ic = icon_of(*w);
+            if !ic.is_null() {
+                DrawIconEx(dc, r.left + sc(12), r.top + sc(6), ic, sc(32), sc(32), 0, null_mut(), DI_NORMAL);
+            }
+            (title.clone(), t!("Окно", "Window", ja: "ウィンドウ", pt: "Janela", zh: "窗口", cs: "Okno", es: "Ventana", de: "Fenster", fr: "Fenêtre", tr: "Pencere", tw: "視窗", ko: "창"))
+        }
+    };
+    line(dc, &name, RECT { left: r.left + sc(56), top: r.top + sc(3), right: r.right - sc(120), bottom: r.top + sc(26) }, p.text, 14, 500, DT_LEFT);
+    line(dc, sub, RECT { left: r.right - sc(116), top: r.top + sc(10), right: r.right - sc(14), bottom: r.bottom - sc(6) }, p.dim, 11, 400, DT_RIGHT);
+}
+
+unsafe fn spotlight_scene(dc: HDC, cr: RECT, ui: &Ui) {
     let p = pal();
     glass_card(dc, cr, sc(24));
-    UI.with_borrow(|ui| {
-        mac::magnifier_pub(dc, sc(34), sc(34), sc(20), p.dim);
-        let shown = if ui.query.is_empty() { search_text().to_string() } else { format!("{}|", ui.query) };
-        line(dc, &shown, RECT { left: sc(58), top: sc(8), right: cr.right - sc(20), bottom: sc(60) }, if ui.query.is_empty() { p.dim } else { p.text }, 21, 400, DT_LEFT);
-        fill(dc, RECT { left: sc(18), right: cr.right - sc(18), top: sc(66), bottom: sc(67) }, mix(p.bg, p.text, 0.20), 0);
-        if ui.results.is_empty() {
-            line(dc, no_results_text(), RECT { left: sc(24), top: sc(84), right: cr.right - sc(24), bottom: sc(120) }, p.dim, 14, 400, DT_LEFT);
-        }
-        for (i, item) in ui.results.iter().enumerate() {
-            let r = RECT { left: sc(10), top: sc(76) + i as i32 * sc(44), right: cr.right - sc(10), bottom: sc(76) + (i as i32 + 1) * sc(44) };
-            if ui.sel == i || ui.hover == Some(i) {
-                fill(dc, r, mix(p.accent, p.bg, 0.55), sc(12));
+    mac::magnifier_pub(dc, sc(34), sc(34), sc(20), p.dim);
+    let shown = if ui.query.is_empty() { search_text().to_string() } else { format!("{}|", ui.query) };
+    line(dc, &shown, RECT { left: sc(58), top: sc(8), right: cr.right - sc(20), bottom: sc(60) }, if ui.query.is_empty() { p.dim } else { p.text }, 21, 400, DT_LEFT);
+    fill(dc, RECT { left: sc(18), right: cr.right - sc(18), top: sc(66), bottom: sc(67) }, mix(p.bg, p.text, 0.20), 0);
+    if ui.results.is_empty() {
+        line(dc, no_results_text(), RECT { left: sc(24), top: sc(84), right: cr.right - sc(24), bottom: sc(120) }, p.dim, 14, 400, DT_LEFT);
+    }
+    for i in 0..ui.results.len() {
+        spotlight_row(dc, cr, ui, i, false);
+    }
+}
+
+// ---------- shared overlay paint + icon timer ----------
+
+/// Paints Mission/Launchpad/Spotlight through the scene cache and the
+/// back buffer; only the dirty rect reaches the screen.
+unsafe fn paint_overlay(kind: Kind, hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let wdc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let dirty = RECT {
+        left: ps.rcPaint.left.max(cr.left),
+        top: ps.rcPaint.top.max(cr.top),
+        right: ps.rcPaint.right.min(cr.right),
+        bottom: ps.rcPaint.bottom.min(cr.bottom),
+    };
+    let dirty = if dirty.right > dirty.left && dirty.bottom > dirty.top { dirty } else { cr };
+    UI.with_borrow_mut(|ui| {
+        if !ensure_bufs(ui, wdc, cr.right, cr.bottom) {
+            // allocation failed: draw the scene straight to the window
+            // rather than showing nothing (highlight included)
+            match kind {
+                Kind::Mission => mission_scene(wdc, cr, ui),
+                Kind::Launchpad => launchpad_scene(wdc, cr, ui),
+                _ => spotlight_scene(wdc, cr, ui),
             }
-            let (name, sub) = match item {
-                Spot::App(name, path, _) => {
-                    let ic = fly::app_icon(path, sc(40));
-                    if ic.is_null() {
-                        placeholder(dc, r.left + sc(28), (r.top + r.bottom) / 2, sc(30), name);
-                    } else {
-                        mac::draw_icon(dc, ic, (r.left + sc(12)) as f32, (r.top + sc(6)) as f32, sc(32) as f32, 0.0);
-                    }
-                    (name.clone(), t!("Приложение", "Application", ja: "アプリケーション", pt: "Aplicativo", zh: "应用程序", cs: "Aplikace", es: "Aplicación", de: "Programm", fr: "Application", tr: "Uygulama", tw: "應用程式", ko: "응용 프로그램"))
-                }
-                Spot::Window(w, title) => {
-                    let ic = icon_of(*w);
-                    if !ic.is_null() {
-                        DrawIconEx(dc, r.left + sc(12), r.top + sc(6), ic, sc(32), sc(32), 0, null_mut(), DI_NORMAL);
-                    }
-                    (title.clone(), t!("Окно", "Window", ja: "ウィンドウ", pt: "Janela", zh: "窗口", cs: "Okno", es: "Ventana", de: "Fenster", fr: "Fenêtre", tr: "Pencere", tw: "視窗", ko: "창"))
-                }
-            };
-            line(dc, &name, RECT { left: r.left + sc(56), top: r.top + sc(3), right: r.right - sc(120), bottom: r.top + sc(26) }, p.text, 14, 500, DT_LEFT);
-            line(dc, sub, RECT { left: r.right - sc(116), top: r.top + sc(10), right: r.right - sc(14), bottom: r.bottom - sc(6) }, p.dim, 11, 400, DT_RIGHT);
+            draw_highlights(kind, wdc, cr, ui, cr);
+            return;
         }
+        let p = pal();
+        if ui.scene_pal != (p.bg, p.text, p.accent, p.hover, p.dim) {
+            ui.scene_pal = (p.bg, p.text, p.accent, p.hover, p.dim);
+            ui.scene_dirty = true;
+        }
+        if ui.scene_dirty {
+            let scene_dc = ui.scene_dc;
+            match kind {
+                Kind::Mission => mission_scene(scene_dc, cr, ui),
+                Kind::Launchpad => launchpad_scene(scene_dc, cr, ui),
+                _ => spotlight_scene(scene_dc, cr, ui),
+            }
+            ui.scene_dirty = false;
+        }
+        BitBlt(ui.buf_dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, ui.scene_dc, dirty.left, dirty.top, SRCCOPY);
+        let buf_dc = ui.buf_dc;
+        draw_highlights(kind, buf_dc, cr, ui, dirty);
+        BitBlt(wdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, ui.buf_dc, dirty.left, dirty.top, SRCCOPY);
     });
     EndPaint(hwnd, &ps);
+}
+
+/// The hover/selection highlight cells that touch the dirty rect, drawn
+/// over the cached scene (cell content redrawn on its plate).
+unsafe fn draw_highlights(kind: Kind, dc: HDC, cr: RECT, ui: &Ui, dirty: RECT) {
+    let mut cells: Vec<usize> = Vec::new();
+    if ui.hover.is_some_and(|h| h != ui.sel) {
+        cells.push(ui.hover.unwrap());
+    }
+    cells.push(ui.sel);
+    for i in cells {
+        let Some(r) = overlay_cell_rect(kind, cr, ui, i) else { continue };
+        if !intersects(r, dirty) {
+            continue;
+        }
+        match kind {
+            Kind::Mission => mission_cell(dc, ui, i, true),
+            Kind::Launchpad => {
+                let per_page = LP_COLS * LP_ROWS;
+                let page = ui.page.min(winrust_common::personal::launchpad_pages(ui.apps.len(), per_page).saturating_sub(1));
+                if let Some(slot) = winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page).into_iter().position(|x| x == i) {
+                    launchpad_cell(dc, cr, ui, slot, i, true);
+                }
+            }
+            Kind::Spotlight => spotlight_row(dc, cr, ui, i, true),
+            _ => {}
+        }
+    }
+}
+
+/// Which visible cells still show a placeholder icon, and whether the app
+/// catalogue itself is still loading (empty list, empty query). Asking
+/// also queues the missing icons in the background (fly::app_icon).
+unsafe fn icon_state(kind: Kind) -> (Vec<usize>, bool) {
+    UI.with_borrow(|ui| match kind {
+        Kind::Launchpad => {
+            let per_page = LP_COLS * LP_ROWS;
+            let page = ui.page.min(winrust_common::personal::launchpad_pages(ui.apps.len(), per_page).saturating_sub(1));
+            let missing = winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page)
+                .into_iter()
+                .filter(|&i| fly::app_icon(&ui.apps[i].1, sc(72)).is_null())
+                .collect();
+            (missing, ui.apps.is_empty() && ui.query.is_empty())
+        }
+        Kind::Spotlight => {
+            let missing = ui
+                .results
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| matches!(item, Spot::App(_, path, _) if fly::app_icon(path, sc(40)).is_null()))
+                .map(|(i, _)| i)
+                .collect();
+            let pending = ui.query.is_empty() && !ui.results.iter().any(|item| matches!(item, Spot::App(..)));
+            (missing, pending)
+        }
+        _ => (Vec::new(), false),
+    })
+}
+
+/// Starts the icon timer only while something is actually still coming:
+/// a fully dressed overlay has no timer and repaints nothing while still.
+unsafe fn arm_icon_timer(kind: Kind, hwnd: HWND) {
+    let (missing, pending) = icon_state(kind);
+    UI.with_borrow_mut(|ui| {
+        ui.icon_missing = missing.clone();
+        ui.icon_stale = 0;
+    });
+    if pending || !missing.is_empty() {
+        SetTimer(hwnd, 1, 600, None);
+    } else {
+        KillTimer(hwnd, 1);
+    }
+}
+
+/// The 600 ms icon tick. It never closes the overlay and never repaints
+/// blindly: only cells whose icon just landed are invalidated, and the
+/// timer kills itself once everything is dressed, or after ~10 s with no
+/// change (a broken shortcut's icon is not coming; the placeholder
+/// stays, honestly, with no timer left running).
+unsafe fn icon_timer(kind: Kind, hwnd: HWND) {
+    // the catalogue was still loading at open: fill in when it lands
+    let (_, pending) = icon_state(kind);
+    if pending {
+        let filled = match kind {
+            Kind::Launchpad => {
+                let apps = fly::ranked_apps("", 700);
+                if apps.is_empty() {
+                    false
+                } else {
+                    UI.with_borrow_mut(|ui| {
+                        ui.apps = apps;
+                        ui.scene_dirty = true;
+                    });
+                    true
+                }
+            }
+            Kind::Spotlight => {
+                spotlight_rebuild();
+                let has_apps = UI.with_borrow(|ui| ui.results.iter().any(|item| matches!(item, Spot::App(..))));
+                if has_apps {
+                    UI.with_borrow_mut(|ui| ui.scene_dirty = true);
+                }
+                has_apps
+            }
+            _ => false,
+        };
+        if filled {
+            arm_icon_timer(kind, hwnd);
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
+    }
+    let (missing, pending) = icon_state(kind);
+    let (landed, stale) = UI.with_borrow_mut(|ui| {
+        let landed = landed_cells(&ui.icon_missing, &missing);
+        if !landed.is_empty() {
+            ui.icon_stale = 0;
+        } else {
+            // nothing landed this tick (icons or the catalogue itself):
+            // count toward giving up instead of waking forever
+            ui.icon_stale = ui.icon_stale.saturating_add(1);
+        }
+        ui.icon_missing = missing.clone();
+        if !landed.is_empty() {
+            ui.scene_dirty = true; // the cache still holds placeholders there
+        }
+        (landed, ui.icon_stale)
+    });
+    for i in landed {
+        invalidate_cells(kind, hwnd, &[Some(i)]);
+    }
+    if (missing.is_empty() && !pending) || stale >= 16 {
+        KillTimer(hwnd, 1);
+    }
 }
 
 unsafe fn spotlight_pick(index: usize) {
@@ -1145,7 +1489,7 @@ pub(super) unsafe fn toggle_stack(_index: usize, folder: PathBuf, cx: i32) {
         ui.files = files;
         ui.file_icons = file_icons;
     });
-    InvalidateRect(hwnd, null(), 0);
+    show_overlay(hwnd);
 }
 
 fn stack_cell(index: usize) -> RECT {
@@ -1318,25 +1662,28 @@ unsafe fn paint_genie(hwnd: HWND) {
 
 // ---------- window procedure ----------
 
+/// Hit-testing reads the same rects paint draws (overlay_cell_rect):
+/// hovering a Mission thumbnail, a Launchpad cell or a Spotlight row is
+/// hovering that cell, never "outside" — and hover alone never closes
+/// anything; only a click outside, Esc, or a real focus loss does.
 unsafe fn overlay_hover(kind: Kind, hwnd: HWND, x: i32, y: i32) -> Option<usize> {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    UI.with_borrow(|ui| match kind {
-        Kind::Mission => ui.rects.iter().position(|r| contains(*r, x, y)),
-        Kind::Launchpad => {
+    UI.with_borrow(|ui| {
+        if kind == Kind::Launchpad {
             let per_page = LP_COLS * LP_ROWS;
             let page = ui.page.min(winrust_common::personal::launchpad_pages(ui.apps.len(), per_page).saturating_sub(1));
-            winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page)
+            return winrust_common::personal::launchpad_page_items(ui.apps.len(), per_page, page)
                 .into_iter()
-                .enumerate()
-                .find(|(slot, _)| contains(lp_cell(cr, *slot), x, y))
-                .map(|(_, i)| i)
+                .find(|&i| overlay_cell_rect(kind, cr, ui, i).is_some_and(|r| contains(r, x, y)));
         }
-        Kind::Spotlight => (0..ui.results.len()).find(|&i| {
-            contains(RECT { left: sc(10), top: sc(76) + i as i32 * sc(44), right: cr.right - sc(10), bottom: sc(76) + (i as i32 + 1) * sc(44) }, x, y)
-        }),
-        Kind::Stack => (0..ui.files.len()).find(|&i| contains(stack_cell(i), x, y)),
-        _ => None,
+        let count = match kind {
+            Kind::Mission => ui.wins.len(),
+            Kind::Spotlight => ui.results.len(),
+            Kind::Stack => ui.files.len(),
+            _ => 0,
+        };
+        (0..count).find(|&i| overlay_cell_rect(kind, cr, ui, i).is_some_and(|r| contains(r, x, y)))
     })
 }
 
@@ -1379,10 +1726,9 @@ unsafe fn overlay_key(kind: Kind, hwnd: HWND, vk: u16) {
             }
         }
         VK_BACK if matches!(kind, Kind::Launchpad | Kind::Spotlight) => {
-            UI.with_borrow_mut(|ui| {
-                ui.query.pop();
-            });
-            query_changed(kind, hwnd);
+            if UI.with_borrow_mut(|ui| ui.query.pop()).is_some() {
+                query_changed(kind, hwnd);
+            }
         }
         VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
             let step = match (kind, vk) {
@@ -1397,7 +1743,10 @@ unsafe fn overlay_key(kind: Kind, hwnd: HWND, vk: u16) {
                 (_, VK_LEFT) | (_, VK_UP) => -1,
                 _ => 1,
             };
-            UI.with_borrow_mut(|ui| {
+            // only the cells whose highlight moved repaint; a clamped
+            // arrow at the edge repaints nothing
+            let (old_sel, old_hover, page_changed) = UI.with_borrow_mut(|ui| {
+                let (old_sel, old_hover, old_page) = (ui.sel, ui.hover, ui.page);
                 if count > 0 {
                     ui.sel = (ui.sel as i32 + step).clamp(0, count as i32 - 1) as usize;
                     ui.hover = None;
@@ -1405,17 +1754,35 @@ unsafe fn overlay_key(kind: Kind, hwnd: HWND, vk: u16) {
                         ui.page = ui.sel / (LP_COLS * LP_ROWS);
                     }
                 }
+                (old_sel, old_hover, ui.page != old_page)
             });
-            InvalidateRect(hwnd, null(), 0);
+            if page_changed {
+                UI.with_borrow_mut(|ui| ui.scene_dirty = true);
+                arm_icon_timer(kind, hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                invalidate_cells(kind, hwnd, &[Some(old_sel), old_hover]);
+                let sel = UI.with_borrow(|ui| ui.sel);
+                invalidate_cells(kind, hwnd, &[Some(sel)]);
+            }
         }
         VK_PRIOR | VK_NEXT if kind == Kind::Launchpad => {
-            UI.with_borrow_mut(|ui| {
+            let changed = UI.with_borrow_mut(|ui| {
                 let pages = winrust_common::personal::launchpad_pages(ui.apps.len(), LP_COLS * LP_ROWS);
-                ui.page = if vk == VK_PRIOR { ui.page.saturating_sub(1) } else { (ui.page + 1).min(pages.saturating_sub(1)) };
-                ui.sel = ui.page * LP_COLS * LP_ROWS;
-                ui.hover = None;
+                let page = if vk == VK_PRIOR { ui.page.saturating_sub(1) } else { (ui.page + 1).min(pages.saturating_sub(1)) };
+                let changed = page != ui.page;
+                if changed {
+                    ui.page = page;
+                    ui.sel = ui.page * LP_COLS * LP_ROWS;
+                    ui.hover = None;
+                    ui.scene_dirty = true;
+                }
+                changed
             });
-            InvalidateRect(hwnd, null(), 0);
+            if changed {
+                arm_icon_timer(kind, hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         _ => {}
     }
@@ -1433,8 +1800,11 @@ unsafe fn query_changed(kind: Kind, hwnd: HWND) {
             });
         }
         Kind::Spotlight => spotlight_rebuild(),
-        _ => {}
+        _ => return,
     }
+    // new list: the cached scene is stale and new icons may be coming
+    UI.with_borrow_mut(|ui| ui.scene_dirty = true);
+    arm_icon_timer(kind, hwnd);
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -1447,9 +1817,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PAINT => {
             match kind {
                 Kind::Menu => paint_menu(hwnd),
-                Kind::Mission => paint_mission(hwnd),
-                Kind::Launchpad => paint_launchpad(hwnd),
-                Kind::Spotlight => paint_spotlight(hwnd),
+                Kind::Mission | Kind::Launchpad | Kind::Spotlight => paint_overlay(kind, hwnd),
                 Kind::Stage => paint_stage(hwnd),
                 Kind::Stack => paint_stack(hwnd),
                 Kind::Genie => paint_genie(hwnd),
@@ -1459,20 +1827,34 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE if matches!(kind, Kind::Menu | Kind::Stage | Kind::Genie) => 3, // MA_NOACTIVATE
         WM_TIMER => {
+            if wp == 2 {
+                // one-shot: take focus back after a transient steal
+                KillTimer(hwnd, 2);
+                if UI.with_borrow(|ui| ui.overlay == hwnd) && GetForegroundWindow() != hwnd {
+                    force_fg(hwnd);
+                    SetFocus(hwnd);
+                }
+                return 0;
+            }
             match kind {
                 Kind::Menu => { menu_notch(hwnd); InvalidateRect(hwnd, null(), 0); }
                 Kind::Stage => stage_tick(hwnd),
                 Kind::Genie => genie_tick(hwnd),
-                Kind::Launchpad | Kind::Spotlight => { InvalidateRect(hwnd, null(), 0); } // icons landing
+                // icons landing; the tick itself decides what (if
+                // anything) repaints and when the timer stops — it
+                // never closes the overlay
+                Kind::Launchpad | Kind::Spotlight => icon_timer(kind, hwnd),
                 _ => {}
             }
             0
         }
         WM_MOUSEMOVE if matches!(kind, Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack) => {
+            // hover only moves the highlight between two cells; it
+            // never closes the overlay, wherever the pointer goes
             let hit = overlay_hover(kind, hwnd, x, y);
-            let changed = UI.with_borrow_mut(|ui| std::mem::replace(&mut ui.hover, hit) != hit);
-            if changed {
-                InvalidateRect(hwnd, null(), 0);
+            let old = UI.with_borrow_mut(|ui| std::mem::replace(&mut ui.hover, hit));
+            if old != hit {
+                invalidate_cells(kind, hwnd, &[old, hit]);
             }
             0
         }
@@ -1514,21 +1896,34 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let delta = (wp >> 16) as i16;
             match kind {
                 Kind::Launchpad => {
-                    UI.with_borrow_mut(|ui| {
+                    let changed = UI.with_borrow_mut(|ui| {
                         let pages = winrust_common::personal::launchpad_pages(ui.apps.len(), LP_COLS * LP_ROWS);
-                        ui.page = if delta > 0 { ui.page.saturating_sub(1) } else { (ui.page + 1).min(pages.saturating_sub(1)) };
-                        ui.hover = None;
+                        let page = if delta > 0 { ui.page.saturating_sub(1) } else { (ui.page + 1).min(pages.saturating_sub(1)) };
+                        let changed = page != ui.page;
+                        if changed {
+                            ui.page = page;
+                            ui.hover = None;
+                            ui.scene_dirty = true;
+                        }
+                        changed
                     });
-                    InvalidateRect(hwnd, null(), 0);
+                    if changed {
+                        arm_icon_timer(kind, hwnd);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                 }
                 Kind::Spotlight => {
-                    UI.with_borrow_mut(|ui| {
+                    let (old, sel) = UI.with_borrow_mut(|ui| {
+                        let old = ui.sel;
                         if !ui.results.is_empty() {
                             let step = if delta > 0 { -1 } else { 1 };
                             ui.sel = (ui.sel as i32 + step).clamp(0, ui.results.len() as i32 - 1) as usize;
                         }
+                        (old, ui.sel)
                     });
-                    InvalidateRect(hwnd, null(), 0);
+                    if old != sel {
+                        invalidate_cells(kind, hwnd, &[Some(old), Some(sel)]);
+                    }
                 }
                 _ => {}
             }
@@ -1541,26 +1936,43 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CHAR if matches!(kind, Kind::Launchpad | Kind::Spotlight) => {
             if let Some(c) = char::from_u32(wp as u32) {
                 if !c.is_control() {
-                    UI.with_borrow_mut(|ui| {
-                        if ui.query.chars().count() < 80 {
+                    let pushed = UI.with_borrow_mut(|ui| {
+                        let room = ui.query.chars().count() < 80;
+                        if room {
                             ui.query.push(c);
                         }
+                        room
                     });
-                    query_changed(kind, hwnd);
+                    if pushed {
+                        query_changed(kind, hwnd);
+                    }
                 }
             }
             0
         }
         WM_KILLFOCUS if matches!(kind, Kind::Mission | Kind::Launchpad | Kind::Spotlight | Kind::Stack) => {
-            // clicked away: close like Esc, without fighting for focus back
-            let open = UI.with_borrow(|ui| ui.overlay == hwnd);
-            if open {
-                close_overlay(false);
+            if UI.with_borrow(|ui| ui.overlay == hwnd) {
+                let button_down = GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0;
+                let closes = UI.with_borrow_mut(|ui| {
+                    let closes = killfocus_closes(now_ms().saturating_sub(ui.opened_at), button_down, ui.refocus_left);
+                    if !closes {
+                        ui.refocus_left -= 1;
+                    }
+                    closes
+                });
+                if closes {
+                    // clicked away (or a settled focus loss): close
+                    // like Esc, without fighting for focus back
+                    close_overlay(false);
+                } else {
+                    SetTimer(hwnd, 2, 120, None);
+                }
             }
             0
         }
         WM_DESTROY => {
             KillTimer(hwnd, 1);
+            KillTimer(hwnd, 2);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1593,6 +2005,51 @@ mod tests {
         let one = PersonalConfig::from_text("macos-mission-control=1\n");
         assert!(surface_on(&one, Kind::Mission));
         assert!(!surface_on(&one, Kind::Launchpad) && !surface_on(&one, Kind::Spotlight) && !want_menu(&one, false, false, false));
+    }
+
+    #[test]
+    fn transient_focus_steal_does_not_close_overlay() {
+        // Spotlight/Launchpad vanishing right after opening: a steal in
+        // the first moments with no button down is shrugged off a few
+        // times; clicking away always closes, and so does a settled loss
+        assert!(!killfocus_closes(200, false, 3));
+        assert!(!killfocus_closes(1499, false, 1));
+        assert!(killfocus_closes(200, true, 3), "click away closes at once");
+        assert!(killfocus_closes(200, false, 0), "refocus budget spent");
+        assert!(killfocus_closes(1500, false, 3), "settled overlay yields focus");
+        assert!(killfocus_closes(60_000, false, 3));
+    }
+
+    #[test]
+    fn landed_cells_are_exactly_the_new_icons() {
+        assert_eq!(landed_cells(&[1, 4, 9], &[4]), [1, 9]);
+        assert_eq!(landed_cells(&[2], &[2]), Vec::<usize>::new(), "nothing landed, nothing repaints");
+        assert_eq!(landed_cells(&[], &[3]), Vec::<usize>::new());
+        assert_eq!(landed_cells(&[0, 1], &[]), [0, 1], "all dressed: timer stops");
+    }
+
+    #[test]
+    fn hit_rect_is_the_painted_rect() {
+        // Mission: the hit rect is the card plus its painted highlight
+        // frame, so hovering the thumbnail or its frame is hovering the
+        // card — never "outside" — while the gap between cards is out
+        let mut ui = Ui::default();
+        ui.rects = vec![RECT { left: 100, top: 100, right: 400, bottom: 300 }];
+        ui.wins = vec![null_mut()];
+        let cr = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let r = overlay_cell_rect(Kind::Mission, cr, &ui, 0).unwrap();
+        assert!(contains(r, 250, 200), "thumbnail centre hits the card");
+        assert!(contains(r, 100 - sc(3), 100 - sc(3)), "painted frame hits too");
+        assert!(!contains(r, 100 - sc(3) - 1, 200), "the gap is outside");
+        assert!(overlay_cell_rect(Kind::Mission, cr, &ui, 1).is_none());
+        // Spotlight rows and Launchpad cells share the paint geometry
+        ui.results = vec![Spot::Window(null_mut(), "x".into()), Spot::Window(null_mut(), "y".into())];
+        assert_eq!(overlay_cell_rect(Kind::Spotlight, cr, &ui, 1).map(|r| (r.top, r.bottom)), Some((sc(76) + sc(44), sc(76) + 2 * sc(44))));
+        ui.apps = (0..40).map(|i| (format!("app{i}"), Vec::new(), false)).collect();
+        let cell = overlay_cell_rect(Kind::Launchpad, cr, &ui, 8).unwrap();
+        let painted = lp_cell(cr, 8);
+        assert_eq!((cell.left, cell.top, cell.right, cell.bottom), (painted.left, painted.top, painted.right, painted.bottom));
+        assert!(overlay_cell_rect(Kind::Launchpad, cr, &ui, 39).is_none(), "off-page app has no cell");
     }
 
     #[test]

@@ -308,6 +308,9 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     let desk = !fs && hides && now.saturating_sub(DESK_T.get()) >= delay;
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
+        if !desk && !fs {
+            crate::pet_roam::restack(); // the revealed bar must not land over the pet
+        }
     }
     if FULLSCREEN.swap(fs, Relaxed) != fs {
         island::wake(); // hides over a fullscreen app, comes back after it

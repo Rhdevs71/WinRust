@@ -70,6 +70,7 @@ pub(super) unsafe fn place(hwnd: HWND) {
     }
     InvalidateRect(hwnd, null(), 0);
     second::sync();
+    crate::pet_roam::restack(); // bar (re)placed above the pet by birth order: pet back on top (poin 11d7)
     morphbar::replace(); // the morph bar keeps clear of the bar's new place, not the old one
 }
 

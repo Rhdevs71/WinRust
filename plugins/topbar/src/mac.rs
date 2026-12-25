@@ -248,6 +248,52 @@ thread_local! {
     // and the shelf move as one; three separate per-frame fractions made the dock jump and settle in pieces.
     static MAG: Cell<(f32, f32, u64)> = const { Cell::new((0.0, 0.0, 0)) };
     static MAG_GROW: Cell<f32> = const { Cell::new(0.0) }; // extra height the current magnification wants
+    // A newly running app's cell grows in damped (seen count, when it
+    // appeared, its width factor 0..1) instead of shoving the stacks
+    // one cell sideways in a single frame under the pointer.
+    static REFLOW: Cell<(i32, u64, f32)> = const { Cell::new((0, 0, 1.0)) };
+}
+
+/// Width factor of the newest app cell: 0 the frame it appears,
+/// easing to 1 over 260 ms. Pure, so the damped reflow is testable.
+pub(crate) fn reflow_factor(elapsed_ms: u64) -> f32 {
+    ease((elapsed_ms as f32 / 260.0).clamp(0.0, 1.0))
+}
+
+/// The newest cell's factor now. Only a paint frame (`advance`)
+/// moves it; measuring/hit layouts read the painted factor (0 for a
+/// button no frame has painted yet, so the shelf never jumps wide
+/// before the icon is even seen).
+fn reflow(n: i32, advance: bool) -> f32 {
+    let (seen, since, factor) = REFLOW.get();
+    if !advance {
+        return if n > seen && seen > 0 { 0.0 } else { factor };
+    }
+    if n != seen {
+        let f = if n > seen && seen > 0 { 0.0 } else { 1.0 };
+        REFLOW.set((n, unsafe { now_ms() }, f));
+        if f < 1.0 {
+            BUSY.set(true);
+        }
+        return f;
+    }
+    if factor >= 1.0 {
+        return 1.0;
+    }
+    let f = reflow_factor(unsafe { now_ms() }.saturating_sub(since));
+    REFLOW.set((seen, since, f));
+    if f < 1.0 {
+        BUSY.set(true); // the next frame continues the glide
+    }
+    f
+}
+
+/// One spread frame: app cells and stack cells as painted.
+pub(crate) struct Spread {
+    pub btn_x: Vec<i32>,
+    pub btn_w: Vec<i32>,
+    pub stack_x: Vec<i32>,
+    pub stack_w: Vec<i32>,
 }
 
 /// Exponential damping factor for `dt_ms` toward a target with time constant `tau_ms`.
@@ -266,6 +312,7 @@ pub(crate) fn grow_reset() {
     LAST_SPREAD.set(0.0);
     MAG.set((0.0, 0.0, 0));
     MAG_GROW.set(0.0);
+    REFLOW.set((0, 0, 1.0));
 }
 
 /// Width the magnification spread added to the window (0 at rest): layout takes it back out of the
@@ -388,26 +435,45 @@ pub(crate) fn wave_row(cells: &[WaveCell], px: f32, strength: f32, max: f32, rad
 /// `strength` 0..1. Returns (btn_x, btn_w, tallest icon) for buttons 0..n
 /// (button 0 is Start, never magnified by the layout; its mark still grows
 /// in the paint, see `mag_scale_at`).
+#[cfg(test)]
 fn dock_cells(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, air: f32, px: f32, strength: f32, max: f32, radius: f32) -> (Vec<i32>, Vec<i32>, f32) {
-    let mut cells: Vec<WaveCell> = Vec::with_capacity(n.max(0) as usize);
+    let (sp, tallest) = row_cells(a0, bw, gap, edge0, n, start_w, pad, app_rest, air, &[], 1.0, px, strength, max, radius);
+    (sp.btn_x, sp.btn_w, tallest)
+}
+
+/// The whole dock row as wave cells: Start, the apps (the newest
+/// scaled by the reflow `factor`), then the folder stacks after
+/// their divider — one geometry for paint, hit, divider and target
+/// width, so a stack's folder ink can never outgrow its hit cell.
+/// `stacks`: (resting x, cell width, icon, air) per stack; their
+/// frame x shifts left by the reflow still owed, so they glide with
+/// the new app instead of teleporting. Returns (spread, tallest app icon).
+fn row_cells(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, pad: i32, app_rest: f32, air: f32, stacks: &[(i32, i32, f32, f32)], factor: f32, px: f32, strength: f32, max: f32, radius: f32) -> (Spread, f32) {
+    let mut cells: Vec<WaveCell> = Vec::with_capacity((n.max(0) as usize) + stacks.len());
     for i in 0..n {
         if i == 0 {
             cells.push(WaveCell { x: pad, w: start_w, cx_rest: pad as f32 + start_w as f32 / 2.0, icon: app_rest, air: (start_w as f32 - app_rest).max(0.0), magnify: false });
         } else {
             let rest_x = a0 + (i - 1) * (bw + gap);
+            let f = if i == n - 1 { factor.clamp(0.0, 1.0) } else { 1.0 };
             cells.push(WaveCell {
                 x: edge0 + (i - 1) * (bw + gap),
-                w: bw,
+                w: (bw as f32 * f).round() as i32,
                 cx_rest: rest_x as f32 + bw as f32 / 2.0,
-                icon: app_rest,
-                air,
-                magnify: true,
+                icon: app_rest * f,
+                air: air * f,
+                magnify: f > 0.0,
             });
         }
     }
+    let owed = if n > 1 { (bw as f32 * (1.0 - factor.clamp(0.0, 1.0))).round() as i32 } else { 0 };
+    for &(rest_x, w, icon, air) in stacks {
+        cells.push(WaveCell { x: rest_x - owed, w, cx_rest: rest_x as f32 + w as f32 / 2.0, icon, air, magnify: true });
+    }
     let (xs, ws, icons) = wave_row(&cells, px, strength, max, radius);
-    let tallest = icons.into_iter().fold(app_rest, f32::max);
-    (xs, ws, tallest)
+    let apps = n.max(0) as usize;
+    let tallest = icons.iter().take(apps).copied().fold(app_rest, f32::max);
+    (Spread { btn_x: xs[..apps].to_vec(), btn_w: ws[..apps].to_vec(), stack_x: xs[apps..].to_vec(), stack_w: ws[apps..].to_vec() }, tallest)
 }
 
 /// The in-place caps, one place: a small gap to the neighbour's column,
@@ -469,15 +535,22 @@ pub(crate) fn reveal_wanted(hidden: bool, fullscreen: bool, menu_open: bool, poi
     pointer_y >= screen_h - strip && pointer_y < screen_h && dock_top < screen_h
 }
 
-/// Magnification spread for the app cells (layout/target_w/hit test all read it, so it must be
-/// one stable answer per frame): the pointer and the strength damp by elapsed time toward where
-/// the pointer is, entering and leaving glide instead of snapping, and while either is still
-/// moving the painter is asked for another frame. Pointer away: strength falls to 0 and the
-/// cells settle back to rest. Magnification off: rest at once.
-pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
+/// Magnification spread for the app and stack cells. Only a paint
+/// frame (`advance`) reads the pointer and damps the state toward
+/// it; every other caller (hit snapshot fallback, target width)
+/// gets the cells of the state the last frame painted, so geometry
+/// never moves between seeing and clicking.
+pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32, n_stacks: i32, advance: bool) -> Spread {
     let air = (bw as f32 - icon_rest()).max(sc(4) as f32);
     let app_rest = (bw as f32 - air).max(sc(10) as f32);
-    spread_inner(a0, bw, 0, a0, n, cell(), pad(), app_rest, air)
+    let stacks: Vec<(i32, i32, f32, f32)> = (0..n_stacks.max(0))
+        .map(|i| {
+            let rest_x = a0 + (n - 1).max(0) * bw + divider_room() + i * stack_cell();
+            let icon = icon_rest() * 0.80;
+            (rest_x, stack_cell(), icon, (stack_cell() as f32 - icon).max(sc(4) as f32))
+        })
+        .collect();
+    spread_inner(a0, bw, 0, a0, n, cell(), pad(), app_rest, air, &stacks, advance)
 }
 
 /// The same wave for the floating (Hyprland-style) pill, which is not the macOS
@@ -485,97 +558,115 @@ pub(crate) unsafe fn spread(a0: i32, bw: i32, n: i32) -> (Vec<i32>, Vec<i32>) {
 /// it, and the whole row is offset by half the spread because that window
 /// widens symmetrically around its centre. `a0` is the first app cell in
 /// resting coordinates; the returned positions are in the grown window.
-pub(crate) unsafe fn spread_floating(a0: i32, bw: i32, gap: i32, n: i32, start_x: i32, start_w: i32, icon: i32) -> (Vec<i32>, Vec<i32>) {
+pub(crate) unsafe fn spread_floating(a0: i32, bw: i32, gap: i32, n: i32, start_x: i32, start_w: i32, icon: i32, advance: bool) -> Spread {
     let app_rest = (icon as f32).max(sc(10) as f32);
     let air = (bw as f32 - app_rest).max(sc(4) as f32);
     let off = (LAST_SPREAD.get() / 2.0).round() as i32;
-    spread_inner(a0, bw, gap, a0 + off, n, start_w, start_x + off, app_rest, air)
+    spread_inner(a0, bw, gap, a0 + off, n, start_w, start_x + off, app_rest, air, &[], advance)
 }
 
-unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, start_x: i32, app_rest: f32, air: f32) -> (Vec<i32>, Vec<i32>) {
-    let rest_cells = || {
-        LAST_SPREAD.set(0.0);
-        MAG_GROW.set(0.0);
-        ((0..n).map(|i| if i == 0 { start_x } else { edge0 + (i - 1) * (bw + gap) }).collect(), (0..n).map(|i| if i == 0 { start_w } else { bw }).collect())
-    };
+unsafe fn spread_inner(a0: i32, bw: i32, gap: i32, edge0: i32, n: i32, start_w: i32, start_x: i32, app_rest: f32, air: f32, stacks: &[(i32, i32, f32, f32)], advance: bool) -> Spread {
+    let factor = reflow(n, advance);
+    let rest = |px: f32, strength: f32, max: f32, radius: f32| row_cells(a0, bw, gap, edge0, n, start_w, start_x, app_rest, air, stacks, factor, px, strength, max, radius).0;
     let Some((max, radius)) = personal_ui::magnification() else {
-        MAG.set((0.0, 0.0, 0));
-        return rest_cells();
-    };
-    if n <= 1 {
-        MAG.set((0.0, 0.0, 0));
-        return rest_cells();
-    }
-    // where the pointer wants the magnification: over the apps themselves (not the clock, tray or stacks).
-    // Pointer and bar rect are cached for 8 ms: layout, paint and hit
-    // test ask within the same frame and must agree, not re-ask Win32.
-    thread_local! { static PTR: Cell<(u64, i32, i32, [i32; 4], bool)> = const { Cell::new((0, 0, 0, [0; 4], false)) }; }
-    let now0 = now_ms();
-    let (pt, wr, over_bar) = {
-        let (at, px0, py0, r, over) = PTR.get();
-        if now0.saturating_sub(at) < 8 && at != 0 {
-            (POINT { x: px0, y: py0 }, RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }, over)
-        } else {
-            let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
-            GetCursorPos(&mut pt);
-            let bar = BAR.load(Relaxed) as HWND;
-            let over = !bar.is_null() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom && pt.x >= wr.left && pt.x < wr.right;
-            PTR.set((now0, pt.x, pt.y, [wr.left, wr.top, wr.right, wr.bottom], over));
-            (pt, wr, over)
+        if advance {
+            MAG.set((0.0, 0.0, 0));
+            LAST_SPREAD.set(0.0);
+            MAG_GROW.set(0.0);
         }
+        return rest(0.0, 0.0, 1.0, 1.0);
     };
-    // pointer in resting coordinates: the grown window's left edge moved by half the spread
-    let want_px = (pt.x - wr.left) as f32 - LAST_SPREAD.get() / 2.0;
-    let apps_end = (a0 + (n - 2).max(0) * (bw + gap) + bw) as f32;
-    let want = if over_bar && want_px >= a0 as f32 - radius && want_px <= apps_end + radius { 1.0 } else { 0.0 };
-    let now = now_ms();
+    if n <= 1 && stacks.is_empty() {
+        if advance {
+            MAG.set((0.0, 0.0, 0));
+            LAST_SPREAD.set(0.0);
+            MAG_GROW.set(0.0);
+        }
+        return rest(0.0, 0.0, 1.0, 1.0);
+    }
+    // where the pointer wants the magnification: over the apps and
+    // the stacks (hovering Downloads used to let the wave die under
+    // it, shifting the folder away from the click). Only paint asks.
     let (mut px, mut strength, last) = MAG.get();
-    if last != now {
-        let dt = if last == 0 { 16.0 } else { now.saturating_sub(last).min(100) as f32 };
-        if want > 0.0 {
-            // entering from rest: start under the pointer, never slide in from where it left last time
-            if strength <= 0.0 {
-                px = want_px;
+    if advance {
+        thread_local! { static PTR: Cell<(u64, i32, i32, [i32; 4], bool)> = const { Cell::new((0, 0, 0, [0; 4], false)) }; }
+        let now0 = now_ms();
+        let (pt, wr, over_bar) = {
+            let (at, px0, py0, r, over) = PTR.get();
+            if now0.saturating_sub(at) < 8 && at != 0 {
+                (POINT { x: px0, y: py0 }, RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }, over)
             } else {
-                px += (want_px - px) * damp(dt, 40.0);
+                let (mut pt, mut wr): (POINT, RECT) = (zeroed(), zeroed());
+                GetCursorPos(&mut pt);
+                let bar = BAR.load(Relaxed) as HWND;
+                let over = !bar.is_null() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut wr) != 0 && pt.y >= wr.top && pt.y < wr.bottom && pt.x >= wr.left && pt.x < wr.right;
+                PTR.set((now0, pt.x, pt.y, [wr.left, wr.top, wr.right, wr.bottom], over));
+                (pt, wr, over)
             }
+        };
+        // pointer in resting coordinates: the grown window's left edge moved by half the spread
+        let want_px = (pt.x - wr.left) as f32 - LAST_SPREAD.get() / 2.0;
+        let row_end = stacks.last().map_or((a0 + (n - 2).max(0) * (bw + gap) + bw) as f32, |&(x, w, _, _)| (x + w) as f32);
+        let want = if over_bar && want_px >= a0 as f32 - radius && want_px <= row_end + radius { 1.0 } else { 0.0 };
+        let now = now_ms();
+        if last != now {
+            let dt = if last == 0 { 16.0 } else { now.saturating_sub(last).min(100) as f32 };
+            if want > 0.0 {
+                // entering from rest: start under the pointer, never slide in from where it left last time
+                if strength <= 0.0 {
+                    px = want_px;
+                } else {
+                    px += (want_px - px) * damp(dt, 40.0);
+                }
+            }
+            let tau = if want > strength { 75.0 } else { 120.0 }; // up a little quicker than down, as the real dock settles
+            strength += (want - strength) * damp(dt, tau);
+            if (want - strength).abs() < 0.002 {
+                strength = want;
+            }
+            if want > 0.0 && (want_px - px).abs() < 0.05 {
+                px = want_px;
+            }
+            MAG.set((px, strength, now));
         }
-        let tau = if want > strength { 75.0 } else { 120.0 }; // up a little quicker than down, as the real dock settles
-        strength += (want - strength) * damp(dt, tau);
-        if (want - strength).abs() < 0.002 {
-            strength = want;
+        if strength != want || (want > 0.0 && px != want_px) {
+            BUSY.set(true); // the next frame continues the glide, also after the pointer has left
         }
-        if want > 0.0 && (want_px - px).abs() < 0.05 {
-            px = want_px;
-        }
-        MAG.set((px, strength, now));
-    }
-    if strength != want || (want > 0.0 && px != want_px) {
-        BUSY.set(true); // the next frame continues the glide, also after the pointer has left
     }
     if strength <= 0.0 {
-        return rest_cells();
+        if advance {
+            LAST_SPREAD.set(0.0);
+            MAG_GROW.set(0.0);
+        }
+        return rest(px, 0.0, max, radius);
     }
-    let (btn_x, btn_w, tallest) = dock_cells(a0, bw, gap, edge0, n, start_w, start_x, app_rest, air, px, strength, max, radius);
-    MAG_GROW.set((tallest - app_rest + sc(4) as f32).max(0.0));
+    let (sp, tallest) = row_cells(a0, bw, gap, edge0, n, start_w, start_x, app_rest, air, stacks, factor, px, strength, max, radius);
     if personal_ui::magnification_inplace() {
         // enlarge in place: cells (layout + hit test) stay at rest, only
         // the painted icon grows (mag_scale_at) into the extra height;
         // neighbours never shift. The extra height follows the capped
         // scale the paint will use, not the wave's tallest, or the
         // window grows taller than any icon needs.
-        LAST_SPREAD.set(0.0);
-        let (xs, ws) = rest_cells();
-        let peak = winrust_common::tepi_glass::DockCell { cx: px, cell_w: bw as f32, icon: app_rest, baseline_y: 0.0 };
-        let capped = crate::tepi_glass::magnify_icons(&[peak], Some(px), strength.clamp(0.0, 1.0), inplace_params(max, radius, f32::MAX / 4.0))
-            .first()
-            .map_or(app_rest, |i| i.size);
-        MAG_GROW.set((capped - app_rest + sc(4) as f32).max(0.0));
-        return (xs, ws);
+        if advance {
+            LAST_SPREAD.set(0.0);
+            let peak = winrust_common::tepi_glass::DockCell { cx: px, cell_w: bw as f32, icon: app_rest, baseline_y: 0.0 };
+            let capped = crate::tepi_glass::magnify_icons(&[peak], Some(px), strength.clamp(0.0, 1.0), inplace_params(max, radius, f32::MAX / 4.0))
+                .first()
+                .map_or(app_rest, |i| i.size);
+            MAG_GROW.set((capped - app_rest + sc(4) as f32).max(0.0));
+        }
+        return rest(px, 0.0, max, radius);
     }
-    // the spread the window really gained (rounded cells), so resting coordinates stay exact
-    LAST_SPREAD.set(btn_w.iter().skip(1).map(|&w| (w - bw) as f32).sum());
-    (btn_x, btn_w)
+    if advance {
+        MAG_GROW.set((tallest - app_rest + sc(4) as f32).max(0.0));
+        // the spread the window really gained (rounded cells, stacks
+        // included, reflow owed excluded), so resting coordinates and
+        // the room layout measures stay exact
+        let apps_rest = (n - 2).max(0) as f32 * bw as f32 + if n > 1 { bw as f32 * factor } else { 0.0 };
+        let stacks_rest: i32 = stacks.iter().map(|&(_, w, _, _)| w).sum();
+        LAST_SPREAD.set(sp.btn_w.iter().skip(1).sum::<i32>() as f32 - apps_rest + (sp.stack_w.iter().sum::<i32>() - stacks_rest) as f32);
+    }
+    sp
 }
 
 /// Whether the pointer is close enough to the app row for in-place
@@ -711,7 +802,9 @@ pub(crate) unsafe fn width_step(hwnd: HWND) {
     SetWindowPos(hwnd, null_mut(), x, bar_y(), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     // the pill region follows the wave resize, pill and grow strip
     // together (placement::pill_region decides glass vs DWM rounding)
-    let corner = pill_corner();
+    // the pill region (paint, every material) owns the shape; DWM
+    // rounding on top of it was the ghost second outline
+    let corner = if dock() || floating_bar() { 1 } else { pill_corner() };
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
     pill_region(hwnd, w, dwm);
     // dirty only what the resize actually changed: the strip past the
@@ -1314,10 +1407,12 @@ pub(crate) unsafe fn label(i: i32) -> String {
         name
     } else if !stem.is_empty() {
         stem
-    } else if !w.is_null() {
+    } else if !w.is_null() && !win_title(w).is_empty() {
         win_title(w)
+    } else if let Some(stem) = std::path::Path::new(&exe).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()) {
+        stem // a tooltip always names its app, never an empty box
     } else {
-        String::new()
+        t!("Приложение", "App", ja: "アプリ", pt: "Aplicativo", zh: "应用", cs: "Aplikace", es: "Aplicación", de: "App", fr: "Application", tr: "Uygulama", tw: "應用程式", ko: "앱").into()
     }
 }
 
@@ -1344,14 +1439,14 @@ pub(crate) unsafe fn clock_line() -> String {
 
 /// Paints the shelf over its glass. Returns the content's right edge,
 /// where the dock extras' reserved zone ends.
-pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
+pub(crate) unsafe fn paint(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
     let [_, f_small, _, _] = fonts;
     // the window may be taller than the resting dock (magnification): everything but the
     // magnified icons lives in the bottom `h` px, the extra room is above them
     let h = bar_height().min(cr.bottom);
     let oy = cr.bottom - h;
     let _l = liquid::Span::new("    layout");
-    let l = layout(cr.right);
+    let l = layout_paint(hwnd, cr.right); // the frame snapshot hit/tooltip read
     drop(_l);
     let fg = GetForegroundWindow();
     let hot = HOT.get();
@@ -1419,7 +1514,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
                 (bw_i as f32 - air).max(app_rest)
             };
             let room = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - sc(1) as f32).max(app_rest);
-            let s = (full.min(room) * (0.7 + 0.3 * appear(key))).round();
+            let s = (full.min(room) * (0.7 + 0.3 * appear(key)) * (bw_i as f32 / l.bw.max(1) as f32).clamp(0.0, 1.0)).round(); // reflow: icon grows with its cell
             let tile_top = (oy as f32 + h as f32 / 2.0 + app_rest / 2.0 - s - sc(3) as f32).max(0.0) as i32;
             wash(dc, RECT { left: x + sc(2), top: tile_top, right: x + bw_i - sc(2), bottom: oy + h - sc(3) }, if act { 0.13 } else { 0.0 } + lit(k, hot == k), tile_rad);
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
@@ -1451,12 +1546,19 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) -> i32 {
     if l.stacks.1 > 0 {
         let tints = [rgb(96, 165, 250), rgb(52, 199, 123), rgb(250, 176, 96), rgb(196, 141, 250)];
         for (i, (_, label)) in stacks().iter().enumerate() {
-            let x = l.stacks.0 + i as i32 * stack_cell();
-            wash(dc, tile(x, stack_cell()), lit(STACK - i as i32, hot == STACK - i as i32), tile_rad);
-            let f_s = rest * 0.80 * mag_scale_at(x + stack_cell() / 2, 1.35, stack_cell() as f32, rest * 0.80);
-            folder_mark(dc, x as f32 + stack_cell() as f32 / 2.0, (mid - sc(7)) as f32 + (rest * 0.80 - f_s) / 2.0, f_s, tints[i % tints.len()]);
+            // the painted wave cell is the hit cell: folder and label
+            // stay inside it at every magnification strength
+            let (x, cw) = (l.stack_x.get(i).copied().unwrap_or(l.stacks.0), l.stack_w.get(i).copied().unwrap_or(stack_cell()));
+            wash(dc, tile(x, cw), lit(STACK - i as i32, hot == STACK - i as i32), tile_rad);
+            let air = (stack_cell() as f32 - rest * 0.80).max(sc(4) as f32);
+            let f_s = if personal_ui::magnification_inplace() {
+                (rest * 0.80 * mag_scale_at(x + cw / 2, 1.35, stack_cell() as f32, rest * 0.80)).min((cw - sc(8)).max(1) as f32)
+            } else {
+                (cw as f32 - air).max(rest * 0.80)
+            };
+            folder_mark(dc, x as f32 + cw as f32 / 2.0, (mid - sc(7)) as f32 + (rest * 0.80 - f_s) / 2.0, f_s, tints[i % tints.len()]);
             SelectObject(dc, f_small);
-            text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + stack_cell() - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
+            text(dc, label, RECT { left: x + sc(2), top: oy + h - sc(18), right: x + cw - sc(2), bottom: oy + h - sc(2) }, ink, DT_CENTER);
         }
         if extras_reserve() > 0 {
             divider(dc, l.stacks.0 + l.stacks.1 + divider_room() / 2, oy, oy + h);
@@ -1626,7 +1728,7 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod dock_tests {
-    use super::{apps_x0, cell, divider_room, dock_cells, inplace_params, inplace_want, pad, reveal_wanted, search, stack_cell, taskview, wave_row, WaveCell};
+    use super::{apps_x0, cell, divider_room, dock_cells, dock_hit, inplace_params, inplace_want, pad, reflow_factor, reveal_wanted, row_cells, search, stack_cell, taskview, wave_row, WaveCell};
 
     // a0=100, five apps of 56, icon 38 with 18 air, pointer over the middle app
     fn cells(strength: f32, px: f32) -> (Vec<i32>, Vec<i32>, f32) {
@@ -1744,6 +1846,36 @@ mod dock_tests {
         for i in 1..6 {
             assert!(half[i] >= 56 && half[i] <= full[i], "half strength sits between rest and full: {half:?} {full:?}");
         }
+    }
+
+    #[test]
+    fn hit_matches_paint_at_every_strength_and_new_app_reflow() {
+        // Start + 3 apps (56) from a0=100, divider 13, one stack (76)
+        let stacks = [(100 + 3 * 56 + 13, 76, 30.4, 45.6)];
+        for strength in [0.0, 0.5, 1.0] {
+            // pointer over Downloads, then over the last app
+            for px in [319.0, 240.0] {
+                let (sp, _) = row_cells(100, 56, 0, 100, 4, 56, 12, 38.0, 18.0, &stacks, 1.0, px, strength, 1.6, 90.0);
+                let centre = |x: &[i32], w: &[i32], i: usize| x[i] + w[i] / 2;
+                assert_eq!(dock_hit(centre(&sp.stack_x, &sp.stack_w, 0), 68, &sp.btn_x, &sp.btn_w, &sp.stack_x, &sp.stack_w), super::STACK, "strength {strength} px {px}");
+                assert_eq!(dock_hit(centre(&sp.btn_x, &sp.btn_w, 3), 68, &sp.btn_x, &sp.btn_w, &sp.stack_x, &sp.stack_w), 3, "strength {strength} px {px}");
+                // cells tile: stack starts after divider past last app
+                assert_eq!(sp.stack_x[0], sp.btn_x[3] + sp.btn_w[3] + 13);
+            }
+        }
+        // a new app (4th) grows in: stack glides right damped, its
+        // centre hits the stack at every step, never the new app
+        let mut last_x = 0;
+        for factor in [0.0, 0.5, 1.0] {
+            let (sp, _) = row_cells(100, 56, 0, 100, 5, 56, 12, 38.0, 18.0, &[(100 + 4 * 56 + 13, 76, 30.4, 45.6)], factor, 357.0, 1.0, 1.6, 90.0);
+            assert!(sp.stack_x[0] >= last_x, "stack only glides right: {} after {last_x}", sp.stack_x[0]);
+            last_x = sp.stack_x[0];
+            assert_eq!(dock_hit(sp.stack_x[0] + sp.stack_w[0] / 2, 68, &sp.btn_x, &sp.btn_w, &sp.stack_x, &sp.stack_w), super::STACK, "factor {factor}");
+        }
+        assert_eq!(reflow_factor(0), 0.0);
+        assert!(reflow_factor(130) > 0.0 && reflow_factor(130) < 1.0);
+        assert_eq!(reflow_factor(260), 1.0);
+        assert_eq!(reflow_factor(10_000), 1.0);
     }
 
     #[test]

@@ -205,6 +205,65 @@ pub unsafe fn apply_region_blur(hwnd: HWND, shape: Option<(RECT, i32)>) {
     }
 }
 
+thread_local! {
+    /// Last pill region applied per window: (pill rect, radius, window height).
+    static PILL_RGN: RefCell<HashMap<isize, Option<(i32, i32, i32, i32, i32, i32)>>> = RefCell::new(HashMap::new());
+}
+
+/// The floating pill's window region, every material: the rounded
+/// pill plus the full-width grow strip magnified icons rise into.
+/// Opaque pills carried no region (DWM rounding alone), so the
+/// square strip behind the pill read as a second taskbar; blur
+/// pills need the same shape the blur-behind is clipped to. The
+/// painted per-pixel mask anti-aliases the corners the 1-bit
+/// region cannot. `shape` None (strip/side/square) clears it.
+///
+/// # Safety
+/// `hwnd` must be a live window handle for the duration of the call.
+pub unsafe fn apply_pill_region(hwnd: HWND, shape: Option<(RECT, i32)>, win_h: i32) {
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetWindowRgn, RGN_OR, SetWindowRgn};
+    let want = shape.map(|(r, rad)| (r.left, r.top, r.right, r.bottom, rad.max(0), win_h));
+    let changed = PILL_RGN.with_borrow_mut(|m| {
+        if m.len() > 16 {
+            m.retain(|&k, _| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(k as HWND) } != 0);
+        }
+        if m.get(&(hwnd as isize)) == Some(&want) {
+            false
+        } else {
+            m.insert(hwnd as isize, want);
+            true
+        }
+    });
+    if !changed {
+        // placement may have cleared the region behind this cache
+        // (its glass-only rule); re-apply only if it is really gone
+        if want.is_none() {
+            return;
+        }
+        let probe = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        let kind = unsafe { GetWindowRgn(hwnd, probe) };
+        unsafe { DeleteObject(probe) };
+        if kind > 1 {
+            return; // a region (ours or placement's same shape) stands
+        }
+    }
+    let Some((l, t, r, b, rad, h)) = want else {
+        unsafe { SetWindowRgn(hwnd, std::ptr::null_mut(), 1) };
+        return;
+    };
+    let rgn = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, rad * 2, rad * 2) };
+    if t > 0 {
+        // the grow strip, full width: magnified icons and the dock
+        // pet at the pill's ends must not be clipped by the region;
+        // the painted mask keeps its background transparent
+        let strip = unsafe { CreateRectRgn(l, 0, r, t + rad) };
+        unsafe { CombineRgn(rgn, rgn, strip, RGN_OR) };
+        unsafe { DeleteObject(strip) };
+    }
+    let _ = h;
+    unsafe { SetWindowRgn(hwnd, rgn, 1) }; // the system owns it now
+}
+
 /// One surface's live-glass state: the motion gate plus the decision.
 /// The painter asks once per frame and gets back what to paint.
 #[derive(Clone, Copy, Debug, Default)]

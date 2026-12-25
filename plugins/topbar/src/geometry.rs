@@ -201,7 +201,21 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
 /// there and the pet is not painted). Layout must reserve this: painting
 /// them over the row's last buttons is what turning them on used to do.
 pub(super) fn dock_extras_w() -> i32 {
-    if vert() { 0 } else { crate::dock_widgets::dock_widgets_width(true) + crate::pet_roam::dock_pet_width() }
+    if vert() {
+        0
+    } else {
+        let pet = crate::pet_roam::dock_pet_width();
+        // the pet's slot plus air: at its bare 46 px the animal was
+        // squeezed against the divider and the pill's end (cut tail/
+        // ears); the reserve, not the painter, owns the room
+        crate::dock_widgets::dock_widgets_width(true) + if pet > 0 { pet + sc(18) } else { 0 }
+    }
+}
+
+/// The dock pet's painted width inside its reserve (0 = off).
+pub(super) fn dock_pet_reserve() -> i32 {
+    let pet = crate::pet_roam::dock_pet_width();
+    if pet > 0 && !vert() { pet + sc(18) } else { 0 }
 }
 
 /// How far left of the tray (`Layout::apps.0`) the app row must end: the

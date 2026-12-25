@@ -320,7 +320,7 @@ pub(super) unsafe fn count_badge(dc: HDC, x: i32, y: i32, size: i32, label: &str
 /// tray, system, clock), icons only.
 pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let [f_txt, f_small, f_glyph, f_bold] = fonts;
-    let l = layout(cr.bottom);
+    let l = layout_paint(hwnd, cr.bottom);
     let fg = GetForegroundWindow();
     let (lft, rgt) = (sc(6), cr.right - sc(6));
     let cx = (lft + rgt) / 2;
@@ -480,13 +480,95 @@ pub(super) fn key_of(v: impl std::hash::Hash) -> u64 {
 /// upward), so the pill sits at the bottom. None for a full strip or a
 /// side bar, whose background is the whole rect.
 pub(super) fn pill_shape(cr: RECT) -> Option<(RECT, i32)> {
-    if vert() || !(dock() || floating_bar()) {
+    if vert() || style().square() || !(dock() || floating_bar()) {
         return None;
     }
     let h = cr.bottom;
-    let oy = if mac_dock() { (h - mac::bar_height()).max(0) } else if wave_dock() || inplace_bar() { (h - bar_h()).max(0) } else { 0 };
+    // the resting pill always sits at the window's bottom: a window
+    // left taller by a stale magnification grow (wave switched off
+    // mid-grow) painted the background pill from y=0 while content and
+    // outline sat at h-bar_h — a second pill offset above the first
+    // (double taskbar, run175 screenshot/dump: window 83 tall, pill 71)
+    let oy = if mac_dock() { (h - mac::bar_height()).max(0) } else { (h - bar_h()).max(0) };
     let radius = if mac_dock() { mac::radius(mac::bar_height()) } else { (h - oy) / 2 };
     Some((RECT { left: 0, top: oy, right: cr.right, bottom: h }, radius))
+}
+
+/// Paw-pattern alpha at a point: a whisper inside icon/indicator
+/// zones (ENG/AC/clock must stay readable over it), a soft trail
+/// elsewhere. Pure, so the cap is testable.
+pub(super) fn paw_alpha(in_zone: bool) -> u32 {
+    if in_zone { 16 } else { 48 }
+}
+
+/// Icon/indicator zones of the current layout, as rects the paw
+/// pattern must stay faint inside.
+unsafe fn paw_zones(cr: RECT) -> Vec<(i32, i32, i32, i32)> {
+    let l = layout(if vert() { cr.bottom } else { cr.right });
+    let mut zones = Vec::new();
+    if vert() {
+        for i in 0..primary_n() as i32 {
+            zones.push((0, l.btn_pos(i), cr.right, l.btn_pos(i) + l.btn_width(i)));
+        }
+        for (a, b) in [l.apps, l.sys, l.clock, l.bell, l.power, l.wid] {
+            if b > a {
+                zones.push((0, a, cr.right, b));
+            }
+        }
+    } else {
+        for i in 0..primary_n() as i32 {
+            zones.push((l.btn_pos(i), 0, l.btn_pos(i) + l.btn_width(i), cr.bottom));
+        }
+        for (x, w) in l.stack_x.iter().zip(&l.stack_w) {
+            zones.push((*x, 0, x + w, cr.bottom));
+        }
+        for (a, b) in [l.apps, l.sys, l.clock, l.bell, l.power, l.wid] {
+            if b > a {
+                zones.push((a, 0, b, cr.bottom));
+            }
+        }
+        // the dock extras (pet/widgets) at the right end
+        let e = dock_extras_w();
+        if e > 0 {
+            zones.push((cr.right - e - sc(16), 0, cr.right, cr.bottom));
+        }
+    }
+    // snapped: the wave moves cells by a px a frame, and the cached
+    // background must not redraw for that; alpha zones are coarse
+    zones.iter_mut().for_each(|z| *z = (z.0 & !15, z.1 & !15, (z.2 + 15) & !15, (z.3 + 15) & !15));
+    zones
+}
+
+/// Paw prints walking over `r` (the pill/strip itself, never the
+/// square window behind it) in the theme's soft wash, faint inside
+/// `zones`. Vector ellipses only, like the shared backdrop.
+unsafe fn paw_pattern(dc: HDC, r: RECT, wash: u32, zones: &[(i32, i32, i32, i32)]) {
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+    let step = 92.0 * display_scale().max(0.5);
+    let mut row = 0;
+    let mut y = r.top as f32 + step * 0.35;
+    while y < r.bottom as f32 + step {
+        let mut x = r.left as f32 + step * if row % 2 == 0 { 0.3 } else { 0.8 };
+        while x < r.right as f32 + step {
+            let in_zone = zones.iter().any(|&(l, t, rr, b)| x >= l as f32 && x < rr as f32 && y >= t as f32 && y < b as f32);
+            let argb = (paw_alpha(in_zone) << 24) | (wash & 255) << 16 | (wash & 0xFF00) | (wash >> 16 & 255);
+            let mut br: *mut GpSolidFill = null_mut();
+            GdipCreateSolidFill(argb, &mut br);
+            winrust_common::style::paw_print(g, br, x, y, step * 0.30);
+            GdipDeleteBrush(br as *mut GpBrush);
+            x += step;
+        }
+        y += step * 0.82;
+        row += 1;
+    }
+    RestoreDC(dc, saved);
+    GdipDeleteGraphics(g);
 }
 
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
@@ -498,7 +580,8 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     // of painting over it solid
     let base = if tint_pct > 0 { mix(p.bg, p.accent, tint_pct as f32 / 100.0) } else { p.bg };
     let pill = pill_shape(cr).map(|(r, rad)| (r.left, r.top, r.right, r.bottom, rad));
-    let key = key_of(((cr.right, h, pill), vert(), at_top(), dock(), floating_bar(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, (crate::retro::active().map(|r| r.key), i18n::style::active_cartoon().map(|t| t.id), bar_glass_fill())));
+    let zones = if i18n::style::active_cartoon().is_some() { paw_zones(cr) } else { Vec::new() };
+    let key = key_of(((cr.right, h, pill), vert(), at_top(), dock(), floating_bar(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, (crate::retro::active().map(|r| r.key), i18n::style::active_cartoon().map(|t| t.id), bar_glass_fill(), &zones)));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -520,9 +603,20 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     // a cartoon theme: flat opaque colour with paw prints walking over it.
     // No gradient, no hairline, no highlight band — those straight lines
     // across a rounded pill were the ghost second edge.
-    if i18n::style::active_cartoon().is_some() {
-        fill(dc, cr, base, 0);
-        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if let Some(t) = i18n::style::active_cartoon() {
+        // flat opaque pill/strip; the paw trail lives inside that
+        // shape only (over the whole window it read as a second bar
+        // behind the pill) and stays faint under icons/indicators
+        match pill_shape(cr) {
+            Some((r, rad)) => {
+                fill(dc, r, base, rad * 2);
+                paw_pattern(dc, r, t.paw_soft, &zones);
+            }
+            None => {
+                fill(dc, cr, base, 0);
+                paw_pattern(dc, cr, t.paw_soft, &zones);
+            }
+        }
         return dc;
     }
     // glass, one path for every glass bar (the macOS style and a
@@ -745,7 +839,9 @@ unsafe fn dwm_frame_apply(hwnd: HWND, glass: bool) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     thread_local! { static FRAMES: std::cell::RefCell<std::collections::HashMap<isize, (i32, bool, u64)>> = std::cell::RefCell::new(std::collections::HashMap::new()) }
     let pill = hwnd as isize == BAR.load(Relaxed) && (dock() || floating_bar());
-    let (corner, border_none) = winrust_common::tepi_glass::dwm_frame(glass, pill, style().square());
+    // a pill's window region + painted mask own its shape in every
+    // material now; DWM rounding/border on top is a second outline
+    let (corner, border_none) = if pill && !style().square() { (1, true) } else { winrust_common::tepi_glass::dwm_frame(glass, pill, style().square()) };
     let now = now_ms();
     let due = FRAMES.with_borrow_mut(|m| {
         if m.len() > 16 {
@@ -898,12 +994,21 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     // layer (the glass fill, rounded to the pill) copied in, content over
     // it, present cuts the translucent background to the pill mask. The
     // bar is never baked by liquid.rs.
-    let (bmp, bits) = back_buffer(wdc, cr.right, h, alpha < 255);
+    // a floating pill is per-pixel in every material: the mask cuts
+    // its background to the rounded shape (opaque included), so no
+    // square strip stands behind it as a second bar
+    let pill = pill_shape(cr);
+    if hwnd as isize == BAR.load(Relaxed) {
+        crate::tepi_glass::apply_pill_region(hwnd, pill, h);
+        layer(hwnd, alpha < 255 || pill.is_some());
+    }
+    let per_pixel = alpha < 255 || pill.is_some();
+    let (bmp, bits) = back_buffer(wdc, cr.right, h, per_pixel);
     let old = SelectObject(dc, bmp);
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
     BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr, tint_pct), 0, 0, SRCCOPY);
     let bg = background(bits, cr.right, h);
-    let _pm = winrust_common::dwrite::premultiplied_scope(alpha < 255);
+    let _pm = winrust_common::dwrite::premultiplied_scope(per_pixel);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -919,10 +1024,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             // the dock paint is a sub-span of this bar frame, logged as its own surface
             let _dock = crate::perf::span(winrust_common::perf::Surface::Dock);
             let _c = liquid::Span::new("  bar-content");
-            let content_r = mac::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+            let content_r = mac::paint(hwnd, dc, cr, [f_txt, f_small, f_glyph, f_bold]);
             // the extras sit in the zone layout reserved at the shelf's
             // right end, after the apps/stacks divider
-            let pw = crate::pet_roam::dock_pet_width();
+            let pw = dock_pet_reserve();
             let dw = crate::dock_widgets::dock_widgets_width(true);
             let zone_r = content_r - sc(5);
             if dw == 0 {
@@ -931,7 +1036,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 crate::dock_widgets::paint_dock_widgets(hwnd, true, dc, RECT { left: zone_r - pw - dw, top: cr.bottom - mac::bar_height() + sc(4), right: zone_r - pw, bottom: cr.bottom - sc(4) }, crate::quick::wall_ms());
             }
             if pw > 0 {
-                crate::pet_roam::paint_dock_pet(dc, RECT { left: zone_r - pw, top: cr.bottom - mac::bar_height(), right: zone_r, bottom: cr.bottom }, crate::quick::wall_ms());
+                // the whole reserve and a little headroom above the
+                // shelf: ears/tail are not cut by the slot or the top
+                crate::pet_roam::paint_dock_pet(dc, RECT { left: zone_r - pw, top: (cr.bottom - mac::bar_height() - sc(12)).max(0), right: zone_r, bottom: cr.bottom - sc(2) }, crate::quick::wall_ms());
             }
             // the one rim and specular over the compositor glass, drawn
             // last like the pill's: DWM rounding/border are off (see
@@ -950,7 +1057,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         mac::follow_width(hwnd);
         break 'horiz;
     }
-    let l = layout(cr.right);
+    let l = layout_paint(hwnd, cr.right);
     let fg = GetForegroundWindow();
     // the floating pill's wave grows the window upward: the resting bar sits
     // at the bottom of the taller window and magnified icons rise into it
@@ -1091,7 +1198,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     });
 
     // the dock widgets and pet sit just left of the tray hairline when enabled
-    let pw = crate::pet_roam::dock_pet_width();
+    let pw = dock_pet_reserve();
     let dw = crate::dock_widgets::dock_widgets_width(true);
     if dw == 0 {
         crate::dock_widgets::clear_rects(hwnd);
@@ -1099,7 +1206,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         crate::dock_widgets::paint_dock_widgets(hwnd, true, dc, RECT { left: l.apps.0 - sc(5) - pw - dw, top, right: l.apps.0 - sc(5) - pw, bottom: bot }, crate::quick::wall_ms());
     }
     if pw > 0 {
-        crate::pet_roam::paint_dock_pet(dc, RECT { left: l.apps.0 - sc(5) - pw, top, right: l.apps.0 - sc(5), bottom: bot }, crate::quick::wall_ms());
+        crate::pet_roam::paint_dock_pet(dc, RECT { left: l.apps.0 - sc(5) - pw, top: (top - sc(10)).max(0), right: l.apps.0 - sc(5), bottom: bot + sc(2) }, crate::quick::wall_ms());
     }
     // a hairline between the app buttons and the tray side
     fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
@@ -1222,9 +1329,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     }
 
-    // a translucent floating pill is cut to its rounded shape in present;
-    // an opaque one keeps DWM rounding as its shape (alpha 255, no mask)
-    PILL_MASK.set(if alpha < 255 { pill_shape(cr) } else { None });
+    // every floating pill is cut to its rounded shape in present,
+    // opaque included; drawn content above it stays solid
+    PILL_MASK.set(pill);
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     SelectObject(dc, of);
     SelectObject(dc, old);
@@ -1243,4 +1350,14 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         KillTimer(hwnd, 9);
     }
     EndPaint(hwnd, &ps);
+}
+
+#[cfg(test)]
+mod paw_tests {
+    #[test]
+    fn paw_pattern_stays_faint_under_icons_and_indicators() {
+        assert!(super::paw_alpha(true) <= 20, "zone alpha {}", super::paw_alpha(true));
+        assert!(super::paw_alpha(false) > super::paw_alpha(true));
+        assert!(super::paw_alpha(false) <= 64, "trail alpha {}", super::paw_alpha(false));
+    }
 }

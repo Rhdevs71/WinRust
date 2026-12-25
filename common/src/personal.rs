@@ -2627,6 +2627,10 @@ pub struct PersonalConfig {
     pub accent_from_wallpaper: bool,
     pub accent: Option<Rgb>,
     pub glass_accent: bool,
+    /// The wide search field on the bar (a template key: Glass carries
+    /// it, the plain desktop does not; the bar's own wide-search toggle
+    /// is the other door to the same field).
+    pub search_pill: bool,
     pub glass_opacity_pct: u8,
     pub transitions: bool,
     pub transition_steps: usize,
@@ -2769,6 +2773,7 @@ impl Default for PersonalConfig {
             accent_from_wallpaper: false,
             accent: None,
             glass_accent: false,
+            search_pill: false,
             glass_opacity_pct: 72,
             transitions: false,
             transition_steps: 12,
@@ -2971,6 +2976,7 @@ impl PersonalConfig {
             kv("accent", accent.to_hex());
         }
         kv("glass-accent", b(self.glass_accent).into());
+        kv("search-pill", b(self.search_pill).into());
         kv("glass-opacity", self.glass_opacity_pct.to_string());
         kv("transitions", b(self.transitions).into());
         kv("transition-steps", self.transition_steps.to_string());
@@ -3186,6 +3192,7 @@ impl PersonalConfig {
                 "accent-from-wallpaper" => flag(&mut cfg.accent_from_wallpaper),
                 "accent" => cfg.accent = Rgb::parse(value),
                 "glass-accent" => flag(&mut cfg.glass_accent),
+                "search-pill" => flag(&mut cfg.search_pill),
                 "glass-opacity" => {
                     if let Ok(v) = value.parse::<u8>() {
                         cfg.glass_opacity_pct = v.min(100);

@@ -73,6 +73,7 @@ pub mod usage;
 pub mod utf16;
 pub mod svc;
 pub mod wallpaper;
+pub mod wallpaper_gallery;
 pub mod widgetfree;
 pub mod window_list;
 

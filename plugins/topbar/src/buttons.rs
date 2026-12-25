@@ -285,7 +285,8 @@ pub(super) fn refresh_status() {
         shelf::retop();
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
-        BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, false) });
+        // no battery (a desktop) still reports its AC state: the cell stays, labelled AC, instead of vanishing
+        BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, p.ACLineStatus == 1) });
         CHARGING.store(ok && p.BatteryFlag & 8 != 0, Relaxed);
         read_volume();
         let up = !find_other("Shell_TrayWnd").is_null();
@@ -692,7 +693,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
             return if d < st.lang { LANG } else if d < st.cuts.0 { WIFI_I } else if d < st.cuts.1 || BAT.get().0 < 0 { VOL_I } else { BAT_I };
         }
         let (lw, ww) = (sc(lang_slot()), sc(SYS_WIFI));
-        return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
+        return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else { BAT_I };
     }
     if x >= l.wid.0 {
         return if x < l.wid.0 + widgets::meter_width() { CPU_METER } else { NONE };

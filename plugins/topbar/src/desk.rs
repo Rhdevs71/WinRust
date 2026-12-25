@@ -15,7 +15,7 @@
 //! opacity, click-through, scale (70..=150%), shape (rounded/pill/square/round) and accent
 //! (theme/blue/pink/green/amber/violet/mono) are per card.
 use super::*;
-use crate::widgetcfg::{Cfg, DESK_ALL, DeskState, DeskWidget, calendar_grid, next_photo, photo_files, rel_to_abs};
+use crate::widgetcfg::{Cfg, DESK_ALL, DeskState, DeskWidget, calendar_grid, deoverlap, next_photo, photo_files, rel_to_abs};
 use winrust_common::pet::{Accessory, Drink, Food, Mood, PetConfig, PetState, Pose, Species};
 
 const CLASS: &str = "WinRustDeskWidget";
@@ -253,7 +253,33 @@ fn seen_key(c: &Cfg) -> String {
 /// Builds, removes and re-places the cards to match the choices. Called at start and after every
 /// settings change; `sync_if_changed` covers hand edits of the file.
 pub(crate) unsafe fn sync() {
-    let c = crate::widgets::cfg();
+    let mut c = crate::widgets::cfg();
+    // De-overlap only when the set of shown cards changes — first sync
+    // (inherited places from older builds) or a template/switch turning
+    // cards on over each other (run169: Weather buried under Calendar).
+    // A drag changes no set, so a dropped card is never shuffled by the
+    // save that follows it, and a neat hand arrangement never moves
+    // (widgetcfg::deoverlap only untangles heavy overlaps anyway).
+    thread_local! {
+        static LAST_ON: Cell<Option<[bool; 21]>> = const { Cell::new(None) };
+    }
+    let on: [bool; 21] = std::array::from_fn(|i| c.desk[i].on || personal_on(DESK_ALL[i]));
+    let last = LAST_ON.with(|v| v.replace(Some(on)));
+    if last != Some(on) {
+        // cards already shown keep their place; newly shown ones step aside
+        let keep = last.unwrap_or(on);
+        let sizes: [(i32, i32); 21] = std::array::from_fn(|i| {
+            let (w, h) = card_size(DESK_ALL[i], &c.desk[i]);
+            (sc(w), sc(h))
+        });
+        let mons = crate::appmenu::monitors();
+        if deoverlap(&mut c.desk, &on, &keep, &sizes, &mons) {
+            // persist the untangled places; save_cfg re-enters sync with
+            // the same set, which then builds the cards from them
+            crate::widgets::save_cfg(&c);
+            return;
+        }
+    }
     SEEN.with_borrow_mut(|s| *s = seen_key(&c));
     for kind in DESK_ALL {
         let st = *c.desk(kind);
@@ -950,10 +976,39 @@ fn countdown_text() -> String {
     format!("{}|{}|{}", cfg.countdown_label, cfg.countdown_date, days.map_or_else(|| "?".into(), |d| d.to_string()))
 }
 
+/// A press on a card, waiting to learn whether it is a click or a drag:
+/// the cursor's screen point and the window's place when it landed, so a
+/// drag moves the body itself by exactly the cursor's travel. The system
+/// move loop (HTCAPTION) only drags an outline when the owner's
+/// DragFullWindows is off — the card stayed behind until the drop, which
+/// read as the body not following at all.
+#[derive(Clone, Copy)]
+struct Press {
+    hwnd: isize,
+    sx: i32,
+    sy: i32,
+    wx: i32,
+    wy: i32,
+    dragging: bool,
+}
+
 thread_local! {
-    /// A press on a click-or-drag card (pet/music/vinyl), waiting to learn
-    /// whether it is a click or a drag: (hwnd, client x, client y).
-    static PRESS: Cell<Option<(isize, i32, i32)>> = const { Cell::new(None) };
+    static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
+}
+
+/// Does this client point on the note card drag it (title strip and
+/// frame, never the EDIT)? The same geometry WM_NCHITTEST used.
+unsafe fn note_press_drags(hwnd: HWND, st: &DeskState, x: i32, y: i32) -> bool {
+    let mut r: RECT = zeroed();
+    GetWindowRect(hwnd, &mut r);
+    let pct = card_pct(st);
+    let edit = RECT {
+        left: sc(20 * pct / 100),
+        top: sc(50 * pct / 100),
+        right: sc(20 * pct / 100) + (r.right - r.left - sc(28 * pct / 100)).max(1),
+        bottom: sc(50 * pct / 100) + (r.bottom - r.top - sc(58 * pct / 100)).max(1),
+    };
+    note_drag_at(sc(48 * pct / 100), edit, x, y)
 }
 
 /// Has a press moved far enough to be a drag, not a click? The same
@@ -999,105 +1054,104 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_NCHITTEST => {
+            // Every unlocked card is HTCLIENT: the press reaches
+            // WM_LBUTTONDOWN, where distance tells a click (pet care
+            // buttons, music/vinyl transport thirds) from a body drag
+            // that moves the card itself. HTCAPTION handed the drag to
+            // the system move loop, which drags only an outline when
+            // DragFullWindows is off. The note's EDIT child keeps its
+            // own presses; its title strip and frame drag (see
+            // note_press_drags). Locked: no drag, clicks still land.
             let st = *crate::widgets::cfg().desk(kind);
-            if st.click_through {
-                HTTRANSPARENT as LRESULT
-            } else if st.locked {
-                HTCLIENT as LRESULT // locked: no drag
-            } else if matches!(kind, DeskWidget::Pet | DeskWidget::Music | DeskWidget::Vinyl) {
-                // the whole body is click-or-drag: HTCLIENT so the press
-                // reaches WM_LBUTTONDOWN, where distance decides — a still
-                // press clicks (care buttons / transport thirds), a moved
-                // press hands the card to the system move loop. HTCAPTION
-                // here ate every click; a title-strip-only handle left the
-                // body feeling stuck (owner: drag the body, card follows).
-                HTCLIENT as LRESULT
-            } else if kind == DeskWidget::Note {
-                // title strip and frame drag; the EDIT keeps its presses
-                // for typing and selection (see note_drag_at)
+            if st.click_through { HTTRANSPARENT as LRESULT } else { HTCLIENT as LRESULT }
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            // An unlocked card records the press and captures it;
+            // WM_MOUSEMOVE promotes it to a drag past the threshold,
+            // WM_LBUTTONUP before that is the click. A locked card
+            // records nothing: it cannot drag, its click lands on the
+            // up as before. The note drags by title/frame only.
+            let st = *crate::widgets::cfg().desk(kind);
+            let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+            if !st.locked && !st.click_through && (kind != DeskWidget::Note || note_press_drags(hwnd, &st, x, y)) {
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
                 let mut r: RECT = zeroed();
                 GetWindowRect(hwnd, &mut r);
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32 - r.left, (lp >> 16) as i16 as i32 - r.top);
-                let pct = card_pct(&st);
-                let edit = RECT {
-                    left: sc(20 * pct / 100),
-                    top: sc(50 * pct / 100),
-                    right: sc(20 * pct / 100) + (r.right - r.left - sc(28 * pct / 100)).max(1),
-                    bottom: sc(50 * pct / 100) + (r.bottom - r.top - sc(58 * pct / 100)).max(1),
-                };
-                if note_drag_at(sc(48 * pct / 100), edit, x, y) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT }
-            } else {
-                HTCAPTION as LRESULT // the whole card is its own handle
-            }
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if matches!(kind, DeskWidget::Pet | DeskWidget::Music | DeskWidget::Vinyl) => {
-            // an unlocked click-or-drag card records the press and captures
-            // it; WM_MOUSEMOVE promotes it to a drag past the threshold,
-            // WM_LBUTTONUP before that is the click. A locked card records
-            // nothing: it cannot drag, its click lands on the up as before.
-            let st = *crate::widgets::cfg().desk(kind);
-            if !st.locked && !st.click_through {
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                PRESS.with(|p| p.set(Some((hwnd as isize, x, y))));
+                PRESS.with(|p| p.set(Some(Press { hwnd: hwnd as isize, sx: pt.x, sy: pt.y, wx: r.left, wy: r.top, dragging: false })));
                 SetCapture(hwnd);
             }
             0
         }
-        WM_MOUSEMOVE if matches!(kind, DeskWidget::Pet | DeskWidget::Music | DeskWidget::Vinyl) => {
-            if let Some((h, x0, y0)) = PRESS.with(|p| p.get()) {
-                if h == hwnd as isize {
-                    let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                    if drag_started(x - x0, y - y0, sc(6)) {
-                        // the body drags: hand the card to the system move
-                        // loop at the pointer's screen point, so the drop
-                        // is WM_EXITSIZEMOVE/save_place like every other
-                        // card — free slot, no snap unless the owner chose it
-                        PRESS.with(|p| p.set(None));
-                        ReleaseCapture();
-                        let mut r: RECT = zeroed();
-                        GetWindowRect(hwnd, &mut r);
-                        let at = (((r.top + y) & 0xFFFF) << 16) | ((r.left + x) & 0xFFFF);
-                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, at as LPARAM);
+        WM_MOUSEMOVE => {
+            if let Some(mut press) = PRESS.with(|p| p.get()) {
+                if press.hwnd == hwnd as isize {
+                    let mut pt: POINT = zeroed();
+                    GetCursorPos(&mut pt);
+                    let (dx, dy) = (pt.x - press.sx, pt.y - press.sy);
+                    if !press.dragging && drag_started(dx, dy, sc(6)) {
+                        press.dragging = true;
                     }
+                    if press.dragging {
+                        // the body itself follows, in the z-order it had
+                        SetWindowPos(hwnd, null_mut(), press.wx + dx, press.wy + dy, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+                    }
+                    PRESS.with(|p| p.set(Some(press)));
                 }
             }
             0
         }
         WM_CAPTURECHANGED => {
-            // capture lost without an up (another window took it): the
-            // press is neither click nor drag any more
-            PRESS.with(|p| {
-                if p.get().is_some_and(|(h, _, _)| h == hwnd as isize) {
+            // Capture lost without an up (another window took it): a drag
+            // in flight still persists where the card now stands, a press
+            // that never moved is neither click nor drag any more.
+            let press = PRESS.with(|p| {
+                let cur = p.get().filter(|pr| pr.hwnd == hwnd as isize);
+                if cur.is_some() {
                     p.set(None);
                 }
+                cur
             });
-            0
-        }
-        WM_LBUTTONUP if kind == DeskWidget::Pet => {
-            let st = *crate::widgets::cfg().desk(kind);
-            // unlocked: only a press that stayed a click (recorded, never
-            // promoted to a drag); locked: the click as before
-            let pressed = PRESS.with(|p| p.take().is_some_and(|(h, _, _)| h == hwnd as isize));
-            let click = st.locked || pressed;
-            if click && !st.click_through {
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                pet_click(hwnd, x, y);
+            if let Some(press) = press {
+                if press.dragging {
+                    save_place(kind, hwnd);
+                }
             }
             0
         }
-        WM_LBUTTONUP if kind == DeskWidget::Music || kind == DeskWidget::Vinyl => {
-            // unlocked card, still press: left third previous, middle
-            // play/pause, right third next; a promoted drag never reaches
-            // here as a click
+        WM_LBUTTONUP => {
             let st = *crate::widgets::cfg().desk(kind);
-            let click = PRESS.with(|p| p.take().is_some_and(|(h, _, _)| h == hwnd as isize));
-            if click && !st.locked && !st.click_through {
-                let mut r: RECT = zeroed();
-                GetClientRect(hwnd, &mut r);
-                let x = (lp & 0xFFFF) as i16 as i32;
-                let third = ((r.right - r.left) / 3).max(1);
-                crate::quick::media(if x < third { 0 } else if x < third * 2 { 1 } else { 2 });
-                InvalidateRect(hwnd, null(), 0);
+            let press = PRESS.with(|p| {
+                let cur = p.get().filter(|pr| pr.hwnd == hwnd as isize);
+                if cur.is_some() {
+                    p.set(None);
+                }
+                cur
+            });
+            if press.is_some() {
+                ReleaseCapture();
+            }
+            match press {
+                // the drop persists exactly where the body was let go;
+                // the save's sync cannot shuffle it (same shown set, and
+                // apply leaves an at-place card untouched)
+                Some(pr) if pr.dragging => save_place(kind, hwnd),
+                _ if st.click_through => {}
+                // a still press is the click: pet care, transport thirds.
+                // Locked pet keeps its click; locked music/vinyl never had one.
+                _ if kind == DeskWidget::Pet && (st.locked || press.is_some()) => {
+                    let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                    pet_click(hwnd, x, y);
+                }
+                _ if (kind == DeskWidget::Music || kind == DeskWidget::Vinyl) && press.is_some() && !st.locked => {
+                    let mut r: RECT = zeroed();
+                    GetClientRect(hwnd, &mut r);
+                    let x = (lp & 0xFFFF) as i16 as i32;
+                    let third = ((r.right - r.left) / 3).max(1);
+                    crate::quick::media(if x < third { 0 } else if x < third * 2 { 1 } else { 2 });
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                _ => {}
             }
             0
         }
@@ -1774,6 +1828,21 @@ fn scatter(i: u32, span: i32) -> i32 {
 /// Sun by day, moon by night, riding the same arc across the card; the
 /// position is the local hour, so the card is a clock you read by the sky.
 unsafe fn paint_sun_moon(dc: HDC, body: RECT, t: &SYSTEMTIME, acc: u32, surface: u32) {
+    // The hills are ovals centred past the card's edges and the orb's
+    // rays reach past the horizon ends: unclipped they painted over the
+    // wallpaper below the card (run169, Aurora). Clip the whole scene
+    // to the body, restore the caller's clip after.
+    let saved = SaveDC(dc);
+    let clip = CreateRoundRectRgn(body.left, body.top, body.right + 1, body.bottom + 1, s(32), s(32));
+    if !clip.is_null() {
+        SelectClipRgn(dc, clip);
+        DeleteObject(clip);
+    }
+    paint_sun_moon_scene(dc, body, t, acc, surface);
+    RestoreDC(dc, saved);
+}
+
+unsafe fn paint_sun_moon_scene(dc: HDC, body: RECT, t: &SYSTEMTIME, acc: u32, surface: u32) {
     let p = pal();
     let (bw, bh) = (body.right - body.left, body.bottom - body.top);
     let hour = t.wHour as f32 + t.wMinute as f32 / 60.0;
@@ -2763,6 +2832,31 @@ fn scold_label(variant: u32, what: &str) -> String {
     }
 }
 
+/// The fur as painted against the scene backdrop: a pale coat (cream or
+/// white, kept from the cat theme) on Gerimis Cokelat's cream card read
+/// as an empty card (run169) because the template brings the dog but the
+/// fur is the owner's own. When fur and backdrop are too close in
+/// luminance the coat steps away from it — darkened toward brown on a
+/// light backdrop, lightened on a dark one — until the silhouette reads;
+/// a coat that already contrasts is painted exactly as chosen.
+fn pet_fur_readable(fur: u32, backdrop: u32) -> u32 {
+    // colour distance, not luminance alone: the ginger cat's luminance
+    // sits near the cream backdrop's but its hue reads clearly, while a
+    // cream coat is near the backdrop in every channel and vanishes
+    let dist = |a: u32, b: u32| {
+        let d = |s: u32| ((a >> s) & 255) as f32 - ((b >> s) & 255) as f32;
+        (d(0) * d(0) + d(8) * d(8) + d(16) * d(16)).sqrt()
+    };
+    let lum = |c: u32| 0.299 * (c & 255) as f32 + 0.587 * ((c >> 8) & 255) as f32 + 0.114 * ((c >> 16) & 255) as f32;
+    if dist(fur, backdrop) >= 56.0 {
+        fur
+    } else if lum(backdrop) > 128.0 {
+        mix(fur, rgb(96, 58, 32), 0.55)
+    } else {
+        mix(fur, rgb(250, 240, 225), 0.55)
+    }
+}
+
 /// The pet card: a vector-drawn cat or dog that breathes, blinks, wags,
 /// stretches, yawns, curls up asleep, eats from a bowl, chases a ball,
 /// leans into a stroke and glares when focus is broken — over its name,
@@ -2796,7 +2890,10 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
         Act::Idle | Act::Groom | Act::Roll | Act::Look | Act::Sniff | Act::Beg | Act::Shake => Pose::Idle,
     };
     let (fr, fg, fb) = cfg.fur.rgb();
-    let fur = rgb(fr, fg, fb);
+    // the scene backdrop the pet is read against (painted below), and
+    // the coat stepped away from it when the two would melt together
+    let backdrop = mix(p.bg, acc, 0.30);
+    let fur = pet_fur_readable(rgb(fr, fg, fb), backdrop);
     let ink = PetInk {
         fur,
         dark: mix(fur, rgb(0, 0, 0), 0.30),
@@ -2812,8 +2909,12 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
     let scene = RECT { bottom: body.bottom - s(104), ..body };
     let cx = (scene.left + scene.right) / 2;
     let ground = scene.bottom - s(10);
+    // the scene panel behind the pet: a tinted ground the silhouette
+    // reads against on any card surface, never a bare cream void
+    fill_card(dc, scene, backdrop, s(18));
+    ring_outline(dc, scene, s(18), mix(backdrop, p.text, 0.22));
     // the rug the pet sits on, and its soft shadow
-    oval(dc, RECT { left: cx - s(92), right: cx + s(92), top: ground - s(12), bottom: ground + s(8) }, mix(acc, p.bg, 0.72));
+    oval(dc, RECT { left: cx - s(92), right: cx + s(92), top: ground - s(12), bottom: ground + s(8) }, mix(acc, p.bg, 0.55));
     oval(dc, RECT { left: cx - s(58), right: cx + s(58), top: ground - s(8), bottom: ground + s(4) }, mix(p.bg, p.text, 0.18));
 
     let breath = winrust_common::pet::breath(now, st.asleep);
@@ -3466,6 +3567,31 @@ unsafe fn pet_heart(dc: HDC, x: i32, y: i32, r: i32, c: u32) {
 #[cfg(test)]
 mod drag_tests {
     use super::*;
+
+    #[test]
+    fn pale_fur_reads_on_a_cream_card() {
+        // Gerimis Cokelat: cream card, backdrop a light tan, the owner's
+        // cream/white coat kept from the cat theme must not melt into it
+        let backdrop = mix(rgb(247, 239, 227), rgb(169, 116, 63), 0.30);
+        let dist = |a: u32, b: u32| {
+            let d = |s: u32| ((a >> s) & 255) as f32 - ((b >> s) & 255) as f32;
+            (d(0) * d(0) + d(8) * d(8) + d(16) * d(16)).sqrt()
+        };
+        // cream melts into the backdrop and steps away; white already
+        // reads against the tinted panel and stays as chosen
+        let cream = pet_fur_readable(rgb(240, 219, 178), backdrop);
+        assert_ne!(cream, rgb(240, 219, 178), "cream coat stepped away");
+        assert!(dist(cream, backdrop) >= 56.0, "silhouette reads");
+        assert_eq!(pet_fur_readable(rgb(242, 242, 240), backdrop), rgb(242, 242, 240));
+        // a coat that already contrasts is painted exactly as chosen:
+        // ginger cat on Senja cream, brown dog on Gerimis cream, black anywhere light
+        assert_eq!(pet_fur_readable(rgb(232, 145, 62), backdrop), rgb(232, 145, 62));
+        assert_eq!(pet_fur_readable(rgb(146, 96, 62), backdrop), rgb(146, 96, 62));
+        assert_eq!(pet_fur_readable(rgb(58, 58, 66), backdrop), rgb(58, 58, 66));
+        // and a dark coat on a dark backdrop lightens instead
+        let dark = mix(rgb(30, 32, 44), rgb(90, 90, 120), 0.30);
+        assert_ne!(pet_fur_readable(rgb(58, 58, 66), dark), rgb(58, 58, 66));
+    }
 
     #[test]
     fn pet_buttons_click_and_the_rest_drags() {

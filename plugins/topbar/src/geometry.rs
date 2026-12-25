@@ -273,7 +273,10 @@ pub(super) fn sys_w() -> i32 {
     if mac_dock() {
         return unsafe { mac::status().0.w }; // the Oxid dock lays the group out by its symbols' ink
     }
-    sc(lang_slot() + SYS_WIFI + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { SYS_BAT } else { 0 })
+    // the battery cell is always reserved (icon + percent, or AC on a
+    // desktop): a group that shrank without a battery read as the
+    // indicator missing, and the row jumped when one appeared
+    sc(lang_slot() + SYS_WIFI + SYS_VOL + SYS_BAT + SYS_END)
 }
 
 /// Width and height of `s` in the font `f` of `dc`.

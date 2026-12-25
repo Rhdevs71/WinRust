@@ -192,6 +192,33 @@ pub(super) unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
     winrust_common::dwrite::draw_text(dc, s, r, c, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
+/// The network symbol at `size` px, centred on (cx, cy), drawn inside
+/// its cell in every state: wifi arcs, or for a cable a monitor with
+/// its stand and plug dot. The old path drew the cable plug at twice
+/// the wifi size, so it overflowed the menu bar and read as a stray
+/// glyph instead of a network icon (run169, every theme).
+pub(crate) unsafe fn net_icon_fit(dc: HDC, cx: i32, cy: i32, size: i32) {
+    let on = pal().text;
+    match net() {
+        Link::Cable => {
+            let (w, h) = (size * 6 / 5, size * 4 / 5);
+            let scr = RECT { left: cx - w / 2, top: cy - h / 2 - size / 8, right: cx + w / 2, bottom: cy + h / 2 - size / 8 };
+            stroke_round(dc, scr, on, sc(6), (size as f32 * 0.11).max(1.6), 255);
+            fill(dc, RECT { left: cx - size / 10, top: scr.bottom, right: cx + size / 10, bottom: scr.bottom + size / 5 }, on, 0); // stand
+            fill(dc, RECT { left: cx - w / 4, top: scr.bottom + size / 5, right: cx + w / 4, bottom: scr.bottom + size / 5 + (size / 10).max(2) }, on, sc(2)); // foot
+            fill(dc, RECT { left: scr.right - size / 5, top: scr.bottom - size / 5, right: scr.right - size / 10, bottom: scr.bottom - size / 10 }, on, size / 10); // plug dot
+        }
+        // wifi / offline arcs already fit their cell at this size
+        _ => net_icon(dc, cx, cy, size, null_mut()),
+    }
+}
+
+/// The battery cell's text: the percent, or AC where there is no
+/// battery to read (a desktop) — the cell is reserved either way.
+pub(crate) fn bat_label(pct: i32, ac: bool) -> String {
+    if pct >= 0 { format!("{pct}%") } else if ac { "AC".into() } else { "\u{2014}".into() }
+}
+
 pub(super) unsafe fn icon_of(h: HWND) -> HICON {
     for which in [1usize, 2] {
         // ICON_BIG, ICON_SMALL2
@@ -401,23 +428,24 @@ pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]
         paint_language(dc, cell(l.sys.0, sc(lang_slot())), pal().text);
     }
     let y0 = l.sys.0 + sc(lang_slot());
-    net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), f_glyph);
+    net_icon_fit(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17));
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let y1 = y0 + sc(SYS_WIFI);
     let vc = cell(y1, sc(SYS_VOL));
     draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { pal().text });
     let (pct, ac) = BAT.get();
-    if pct >= 0 {
-        let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
+    {
+        // always drawn: percent with a battery, AC on a desktop
+        let col = if pct < 0 { pal().dim } else if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
         let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
         let (bx, by) = (cx - bw / 2 - sc(1), y1 + sc(SYS_VOL));
         fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
         fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
-        battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct, ac, col);
+        battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct.max(0), ac, col);
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
         SelectObject(dc, f_small);
-        text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
+        text(dc, &bat_label(pct, ac), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
@@ -742,13 +770,15 @@ unsafe fn dwm_frame_apply(hwnd: HWND, glass: bool) {
 /// too, only when it actually changes (plus a once-a-second re-assert).
 ///
 /// One glass path for the bar, whatever asked for it — the macOS style or
-/// a Blur/Acrylic effect: DWM acrylic behind supplies backdrop blur and
-/// saturation at the minimum live tint (accent alpha 1), the painted
-/// white/light fill carries the alpha (0.18-0.35 in a light look, more body
-/// in a dark one so white text stays readable), one rim over it, and the
-/// pill mask cuts the corners. The bar is never baked by liquid.rs any
-/// more, and no second translucency stacks under the fill. A cartoon theme
-/// is the opposite: fully opaque, accent off, whatever effect a template left.
+/// a Blur/Acrylic effect: DWM supplies the backdrop blur (the accent at
+/// the minimum live tint on a full strip; region-clipped blur-behind on
+/// a floating pill, whose square accent ghosted around the corners),
+/// the painted white/light fill carries the alpha (0.18-0.35 in a light
+/// look, more body in a dark one so white text stays readable), one rim
+/// over it, and the pill mask cuts the corners. The bar is never baked
+/// by liquid.rs any more, and no second translucency stacks under the
+/// fill. A cartoon theme is the opposite: fully opaque, accent off,
+/// whatever effect a template left.
 pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
     use winrust_common::personal::BarEffect;
     // the accent call only on a change (plus the re-assert): paint runs
@@ -785,7 +815,19 @@ pub(crate) unsafe fn bar_material(hwnd: HWND) -> (u8, u8) {
                 surface.settle();
             }
             let clarity = winrust_common::tepi_glass::Clarity::Balanced;
-            surface.frame(hwnd, want, clarity, tokens.fill, style().light(), now_ms()).0
+            // the pill shape the backdrop must stay inside: the main
+            // bar's own pill, a second monitor's capsule. A strip (or
+            // a square style) has no shape to clip to and keeps the
+            // accent; a pill's blur is region-clipped instead, so no
+            // square acrylic ghost survives around its corners.
+            let pill = if (dock() || floating_bar()) && !vert() && !style().square() {
+                let mut cr: RECT = zeroed();
+                GetClientRect(hwnd, &mut cr);
+                if hwnd as isize == BAR.load(Relaxed) { pill_shape(cr) } else { Some((cr, cr.bottom / 2)) }
+            } else {
+                None
+            };
+            surface.frame(hwnd, want, clarity, tokens.fill, style().light(), now_ms(), pill).0
         })
     };
     if i18n::style::active_cartoon().is_some() {
@@ -1104,24 +1146,25 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     if lang_slot() > 0 {
         paint_language(dc, cell(tb.left, sc(lang_slot())), pal().text);
     }
-    net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
+    net_icon_fit(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17));
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let xv = x + sc(SYS_WIFI);
     let vc = cell(xv, sc(SYS_VOL));
     draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { pal().text });
     let (pct, ac) = BAT.get();
-    if pct >= 0 {
+    {
+        // always drawn: percent with a battery, AC on a desktop
         let x = xv + sc(SYS_VOL);
-        let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
+        let col = if pct < 0 { pal().dim } else if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
         let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
         let by = mid - bh / 2;
         fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
         fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
-        battery_level(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, pct, ac, col);
+        battery_level(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, pct.max(0), ac, col);
         fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
         SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        text(dc, &bat_label(pct, ac), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
     }
 
     // the notification bell left of the clock (its layout span is empty

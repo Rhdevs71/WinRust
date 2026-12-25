@@ -228,7 +228,9 @@ pub(super) unsafe fn template_card(dc: HDC, r: RECT, i: usize, font: isize, t: &
             draw::shape(dc, inset(view, -p(3)), t.accent, corner(11));
             draw::shape(dc, inset(view, -p(1)), t.card, corner(9));
         }
-        draw::shape(dc, view, pal.bg, corner(8));
+        // a retro card's screen is its sky (the bar gradient's head), so
+        // the bar at its foot reads as a bar, not as the whole card
+        draw::shape(dc, view, if card.retro { pal.line } else { pal.bg }, corner(8));
         let w = view.right - view.left - p(20);
         let line = |top: i32, w: i32, h: i32, c: u32| draw::shape(dc, RECT { left: view.left + p(10), top: view.top + p(top), right: view.left + p(10) + w, bottom: view.top + p(top + h) }, c, corner(2));
         if card.menu_bar {
@@ -243,13 +245,42 @@ pub(super) unsafe fn template_card(dc: HDC, r: RECT, i: usize, font: isize, t: &
         }
         line(18, w * 2 / 3, 6, pal.text);
         line(29, w / 2, 4, pal.dim);
-        // the dock floats as a pill; the plain bar hugs the bottom edge
+        // the cartoon themes' mascot stands on the card in its own coat:
+        // cat ears up, dog ears down — the animal applying brings
+        if let (Some(species), Some(fur)) = (card.pet, card.pet_fur) {
+            let (r, g, b) = fur.rgb();
+            let coat = st::rgb(r, g, b);
+            let cx = view.right - p(26);
+            let base = view.bottom - p(21);
+            // body, then head
+            draw::shape(dc, RECT { left: cx - p(13), top: base - p(11), right: cx + p(13), bottom: base }, coat, p(11));
+            draw::shape(dc, RECT { left: cx - p(8), top: base - p(22), right: cx + p(8), bottom: base - p(7) }, coat, p(15));
+            match species {
+                winrust_common::pet::Species::Cat => {
+                    draw::shape(dc, RECT { left: cx - p(8), top: base - p(26), right: cx - p(3), bottom: base - p(19) }, coat, p(2));
+                    draw::shape(dc, RECT { left: cx + p(3), top: base - p(26), right: cx + p(8), bottom: base - p(19) }, coat, p(2));
+                }
+                winrust_common::pet::Species::Dog => {
+                    draw::shape(dc, RECT { left: cx - p(11), top: base - p(21), right: cx - p(6), bottom: base - p(11) }, coat, p(5));
+                    draw::shape(dc, RECT { left: cx + p(6), top: base - p(21), right: cx + p(11), bottom: base - p(11) }, coat, p(5));
+                }
+            }
+            // eyes
+            draw::shape(dc, RECT { left: cx - p(4), top: base - p(16), right: cx - p(2), bottom: base - p(13) }, pal.text, p(2));
+            draw::shape(dc, RECT { left: cx + p(2), top: base - p(16), right: cx + p(4), bottom: base - p(13) }, pal.text, p(2));
+        }
+        // the dock floats as a pill; the plain bar hugs the bottom edge.
+        // A retro bar wears its bar colour with the Start block in the
+        // Start colour at its left end, as applying leaves it.
         let bar = if card.dock {
             RECT { left: view.left + p(14), top: view.bottom - p(19), right: view.right - p(14), bottom: view.bottom - p(5) }
         } else {
             RECT { left: view.left, top: view.bottom - p(14), right: view.right, bottom: view.bottom }
         };
-        draw::shape(dc, bar, pal.active, if card.dock { p(14) } else { corner(3) });
+        draw::shape(dc, bar, if card.retro { pal.bg } else { pal.active }, if card.dock { p(14) } else { corner(3) });
+        if card.retro {
+            draw::shape(dc, RECT { left: bar.left + p(2), top: bar.top + p(2), right: bar.left + p(30), bottom: bar.bottom - p(2) }, pal.active, corner(4));
+        }
         for (k, c) in [pal.accent, pal.text, pal.dim, pal.line].into_iter().enumerate() {
             let x = (bar.left + bar.right) / 2 - p(22) + p(12) * k as i32;
             draw::shape(dc, RECT { left: x, top: bar.top + p(3), right: x + p(7), bottom: bar.bottom - p(3) }, c, corner(3));

@@ -102,15 +102,16 @@ thread_local! {
 /// Measured again only when the fonts or the percentage change.
 pub(crate) unsafe fn status() -> (Status, [i32; 4]) {
     let [_, f_small, _, _] = bar_fonts();
-    let pct = BAT.get().0;
+    let (pct, ac) = BAT.get();
     let u = side().1 * crate::SCALE.get();
-    let key = crate::FONTS.get()[0].1 ^ key_of((pct, u.to_bits())) | 1;
+    let key = crate::FONTS.get()[0].1 ^ key_of((pct, ac, u.to_bits())) | 1;
     let (k, st, ink) = STATUS.get();
     if k == key {
         return (st, ink);
     }
     let dc = CreateCompatibleDC(null_mut());
-    let pw = (pct >= 0).then(|| text_size(dc, f_small, &format!("{pct}%")).0);
+    // the battery cell is always reserved: percent, or AC on a desktop
+    let pw = Some(text_size(dc, f_small, &crate::bat_label(pct, ac)).0 + sc(4));
     DeleteDC(dc);
     let vol_w = (17.0 * u).round() as i32;
     let st = status_layout(u, vol_w, pw);

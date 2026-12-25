@@ -129,8 +129,16 @@ pub(crate) unsafe fn sync_host() {
         SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return;
     }
-    // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first
-    SetWindowPos(host, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+    // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first.
+    // While the top menu bar is up the tray lives there, so the host
+    // itself takes that strip: an app placing its tray menu by the
+    // Shell_TrayWnd rect (not TrayNotifyWnd) opened it by the dock at
+    // the bottom, clipped against the menu bar it was clicked in.
+    if menu_bar_shown() {
+        SetWindowPos(host, HWND_TOPMOST, 0, 0, GetSystemMetrics(SM_CXSCREEN), sc(28), SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(host, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+    }
     if NOTIFY.get().is_null() {
         let (hi, class) = (GetModuleHandleW(null()), wide("TrayNotifyWnd"));
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
@@ -140,13 +148,12 @@ pub(crate) unsafe fn sync_host() {
         }
     }
     if menu_bar_shown() {
-        // the tray lives in the top menu bar while it is up: TrayNotifyWnd
-        // answers with that strip's right end, so an app placing its tray
-        // menu by this rect opens it by the menu bar, not by the dock.
-        // (Child coordinates may leave the host; GetWindowRect still
-        // reports the screen rect the app asked for.)
-        let (sw, w, h) = (GetSystemMetrics(SM_CXSCREEN), sc(360), sc(28));
-        SetWindowPos(NOTIFY.get(), null_mut(), sw - w - r.left, -r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        // TrayNotifyWnd answers with the menu strip's right end — tray,
+        // status group and clock, as wide as they are drawn — inside
+        // the host, which now is that strip (above).
+        let (sw, h) = (GetSystemMetrics(SM_CXSCREEN), sc(28));
+        let w = (tray_count() as i32 * sc(24) + sc(360)).min(sw);
+        SetWindowPos(NOTIFY.get(), null_mut(), sw - w, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         return;
     }
     let l = layout(if vert() { c.bottom } else { c.right });

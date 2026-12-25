@@ -196,6 +196,36 @@ fn settings_default_place(i: usize) -> Option<(i32, i32)> {
     }
 }
 
+/// The arrange-v3 default table, recognised the same way: its slots were
+/// disjoint at 1920x1080 but the theme set (clock/calendar/weather/
+/// system/music/pet) stacked over itself at 1024x768, so an untouched
+/// v3 card takes its v4 slot below.
+fn v3_default_place(i: usize) -> (i32, i32) {
+    match i {
+        0 => (966, 17),
+        1 => (966, 198),
+        2 => (966, 456),
+        3 => (781, 18),
+        4 => (781, 239),
+        5 => (602, 19),
+        6 => (790, 622),
+        7 => (781, 417),
+        8 => (386, 19),
+        9 => (781, 817),
+        10 => (602, 271),
+        11 => (588, 935),
+        12 => (395, 277),
+        13 => (395, 534),
+        14 => (395, 871),
+        15 => (200, 21),
+        16 => (198, 415),
+        17 => (602, 475),
+        18 => (198, 805),
+        19 => (602, 737),
+        _ => (990, 971),
+    }
+}
+
 impl DeskState {
     fn default_for(i: usize) -> DeskState {
         // UNLOCKED: a fresh card must be draggable the moment it is switched
@@ -205,38 +235,38 @@ impl DeskState {
         // Calendar/Weather/Network on, impossible to arrange). Locking stays
         // one right-click away and is respected once chosen.
         //
-        // Every card owns a slot no other default touches (arrange-v3): five
-        // columns on a 1920x1080 reference, prime cards (clock/calendar/
-        // weather/pet) down the right edge, the leftmost strip left to the
-        // desktop icons. The old table shared slots (network on weather,
-        // analog on photo, pet on system), so switching two cards on hid
-        // one under the other. Places are permille of the monitor span, so
-        // a bigger monitor only spreads the slots further apart; the test
-        // below proves pairwise disjoint at 1920x1080 and 2560x1440. All
-        // twenty-one cannot fit a small screen at once (their area alone
-        // beats 1366x768) — there the owner arranges, as before.
+        // Every card owns a slot no other default touches (arrange-v4).
+        // The theme set a template switches on together — clock, calendar
+        // and weather down the right edge, music, system and the pet in
+        // the next column in — fits BOTH 1920x1080 and 1024x768 (the
+        // owner's second monitor): v3 stacked that set over itself at
+        // 1024 wide because its permille rows were tuned on 1080 alone.
+        // All twenty-one are pairwise disjoint at 1920x1080 and
+        // 2560x1440 (test below); all twenty-one cannot fit a small
+        // screen at once (their area alone beats 1366x768) — there the
+        // owner arranges, and `deoverlap` only untangles heavy overlaps.
         let (rx, ry) = match i {
             0 => (966, 17),   // clock, right column
-            1 => (966, 198),  // calendar under it
-            2 => (966, 456),  // weather
+            1 => (966, 293),  // calendar under it, clear at 768 tall too
+            2 => (966, 634),  // weather
             3 => (781, 18),   // note, next column in
-            4 => (781, 239),  // system
-            5 => (602, 19),   // photo
+            4 => (623, 288),  // system, under music
+            5 => (800, 250),  // photo
             6 => (790, 622),  // agenda
-            7 => (781, 417),  // network: its own slot now, not weather's
+            7 => (781, 980),  // network, foot of the note column
             8 => (386, 19),   // analog clock
             9 => (781, 817),  // disk
-            10 => (602, 271), // music
-            11 => (588, 935), // countdown
+            10 => (602, 19),  // music, top of the pet column
+            11 => (200, 980), // countdown, foot of the left column
             12 => (395, 277), // sun/moon
             13 => (395, 534), // vinyl
             14 => (395, 871), // orbit
             15 => (200, 21),  // polaroid
-            16 => (198, 415), // plant
+            16 => (198, 405), // plant
             17 => (602, 475), // aquarium
-            18 => (198, 805), // rocket
-            19 => (602, 737), // living weather
-            _ => (990, 971),  // pet, bottom-right corner
+            18 => (198, 780), // rocket
+            19 => (966, 970), // living weather, foot of the right column
+            _ => (602, 974),  // pet, bottom of its column
         };
         DeskState { on: false, locked: false, click_through: false, monitor: 0, rx, ry, opacity: 92, scale: 100, shape: 0, accent: 0 }
     }
@@ -292,11 +322,14 @@ impl Cfg {
         // a choice, and behind the icons it could never be undone by pointer.
         // Without the marker the cards start unlocked once; serialize()
         // writes the marker, so a lock chosen from then on is respected.
-        // Arrange-v3 is the de-overlapped default table: a pre-v3 card still
-        // sitting exactly on an old default place (either writer's) was
-        // never moved, so it takes its v3 slot; a dragged card keeps its
-        // place, and once serialize() writes =3 even a card put back on an
-        // old slot by hand stays there.
+        // Arrange-v4 is the default table that also fits 1024x768: a
+        // pre-v4 card still sitting exactly on an older default place
+        // (either writer's, or v3's) was never moved, so it takes its v4
+        // slot; a dragged card keeps its place, and once serialize()
+        // writes =4 even a card put back on an old slot by hand stays
+        // there. Inherited places that are no default at all but bury
+        // each other are untangled by `deoverlap` in desk::sync, which
+        // knows the real monitors and which cards a template switched on.
         let mut arrange = 0;
         for line in s.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -342,9 +375,10 @@ impl Cfg {
                 d.locked = false;
             }
         }
-        if arrange < 3 {
+        if arrange < 4 {
             for (i, d) in c.desk.iter_mut().enumerate() {
-                let untouched = d.monitor == 0 && ((d.rx, d.ry) == old_default_place(i) || settings_default_place(i) == Some((d.rx, d.ry)));
+                let untouched = d.monitor == 0
+                    && ((d.rx, d.ry) == old_default_place(i) || settings_default_place(i) == Some((d.rx, d.ry)) || (d.rx, d.ry) == v3_default_place(i));
                 if untouched {
                     let fresh = DeskState::default_for(i);
                     (d.rx, d.ry) = (fresh.rx, fresh.ry);
@@ -355,7 +389,7 @@ impl Cfg {
     }
 
     pub(crate) fn serialize(&self) -> String {
-        let mut s = String::from("desk-arrange=3\n");
+        let mut s = String::from("desk-arrange=4\n");
         if self.bar_chosen {
             s += &format!("bar={}\n", self.bar.iter().map(|w| w.name()).collect::<Vec<_>>().join(","));
         }
@@ -626,6 +660,98 @@ pub(crate) fn abs_to_rel(m: [i32; 4], size: (i32, i32), x: i32, y: i32) -> (i32,
         ((v - lo).clamp(0, span) * 1000 / span).clamp(0, 1000)
     };
     (per(m[0], m[2], size.0, x), per(m[1], m[3], size.1, y))
+}
+
+/// Untangles inherited places that bury each other (run169: a template
+/// switched clock/calendar/weather/system/music on over places saved by
+/// older builds and Weather vanished under Calendar). Only a HEAVY
+/// overlap moves a card — more than an eighth of the smaller card — so
+/// an arrangement the owner placed by hand, neat or slightly touching,
+/// is never shuffled. `keep` cards (already on before this apply) claim
+/// their place first; a card that must move takes the nearest free slot
+/// on its own monitor (its default slot is one candidate), and if the
+/// monitor has no free slot at all it stays where it was rather than
+/// being exiled. `sizes` are the cards' pixel sizes as painted (scale
+/// and DPI already in). Returns whether any place changed.
+pub(crate) fn deoverlap(desk: &mut [DeskState; 21], on: &[bool; 21], keep: &[bool; 21], sizes: &[(i32, i32); 21], mons: &[[i32; 4]]) -> bool {
+    if mons.is_empty() {
+        return false;
+    }
+    type R = (usize, i32, i32, i32, i32); // monitor, left, top, right, bottom
+    let eff = |d: &DeskState| if d.monitor < mons.len() { d.monitor } else { 0 };
+    let rect_of = |i: usize, desk: &[DeskState; 21]| -> R {
+        let m = eff(&desk[i]);
+        let (x, y) = rel_to_abs(mons[m], sizes[i], desk[i].rx, desk[i].ry);
+        (m, x, y, x + sizes[i].0, y + sizes[i].1)
+    };
+    let overlap = |a: R, b: R| -> i64 {
+        if a.0 != b.0 {
+            return 0;
+        }
+        let w = (a.3.min(b.3) - a.1.max(b.1)).max(0) as i64;
+        let h = (a.4.min(b.4) - a.2.max(b.2)).max(0) as i64;
+        w * h
+    };
+    let heavy = |a: R, b: R| -> bool {
+        let min_area = ((a.3 - a.1) as i64 * (a.4 - a.2) as i64).min((b.3 - b.1) as i64 * (b.4 - b.2) as i64);
+        overlap(a, b) * 8 > min_area
+    };
+    // keepers first, then the rest, each in desk order: the first card of
+    // a buried pair is the one that stays visible where the owner left it
+    let mut order: Vec<usize> = (0..21).filter(|&i| on[i] && keep[i]).collect();
+    order.extend((0..21).filter(|&i| on[i] && !keep[i]));
+    let mut placed: Vec<R> = Vec::new();
+    let mut changed = false;
+    for i in order {
+        let r = rect_of(i, desk);
+        if !placed.iter().any(|&q| heavy(r, q)) {
+            placed.push(r);
+            continue;
+        }
+        let m = mons[r.0];
+        let (w, h) = sizes[i];
+        let free = |x: i32, y: i32| {
+            let cand = (r.0, x - 6, y - 6, x + w + 6, y + h + 6);
+            placed.iter().all(|&q| overlap(cand, q) == 0)
+        };
+        // candidates: the default slot, then a grid over the monitor;
+        // nearest to where the card was wins, so it steps aside, it does
+        // not teleport across the desktop
+        let mut best: Option<(i64, i32, i32)> = None;
+        let consider = |x: i32, y: i32, best: &mut Option<(i64, i32, i32)>| {
+            if x < m[0] + 8 || y < m[1] + 8 || x + w > m[2] - 8 || y + h > m[3] - 8 || !free(x, y) {
+                return;
+            }
+            let d = (x - r.1) as i64 * (x - r.1) as i64 + (y - r.2) as i64 * (y - r.2) as i64;
+            if best.is_none_or(|(bd, _, _)| d < bd) {
+                *best = Some((d, x, y));
+            }
+        };
+        let fresh = DeskState::default_for(i);
+        let (dx, dy) = rel_to_abs(m, sizes[i], fresh.rx, fresh.ry);
+        consider(dx, dy, &mut best);
+        let mut y = m[1] + 10;
+        while y + h <= m[3] - 8 {
+            let mut x = m[0] + 10;
+            while x + w <= m[2] - 8 {
+                consider(x, y, &mut best);
+                x += 16;
+            }
+            y += 16;
+        }
+        match best {
+            Some((_, x, y)) => {
+                let (rx, ry) = abs_to_rel(m, sizes[i], x, y);
+                if (rx, ry) != (desk[i].rx, desk[i].ry) {
+                    (desk[i].rx, desk[i].ry) = (rx, ry);
+                    changed = true;
+                }
+                placed.push(rect_of(i, desk));
+            }
+            None => placed.push(r), // no free slot: leave it, honestly
+        }
+    }
+    changed
 }
 
 // ---------- calendar ----------
@@ -943,7 +1069,7 @@ mod tests {
         let mut c = old.clone();
         c.desk_mut(DeskWidget::Calendar).locked = true;
         let text = c.serialize();
-        assert!(text.starts_with("desk-arrange=3\n"));
+        assert!(text.starts_with("desk-arrange=4\n"));
         assert_eq!(Cfg::parse(&text), c);
         assert!(Cfg::parse(&text).desk(DeskWidget::Calendar).locked);
         // snap is optional and exact
@@ -992,9 +1118,104 @@ mod tests {
         assert!(old.desk(DeskWidget::Network).locked, "a chosen lock survives migration");
         assert_eq!((old.desk(DeskWidget::Note).rx, old.desk(DeskWidget::Note).ry), (123, 456), "dragged card unmoved");
         assert_eq!((old.desk(DeskWidget::System).monitor, old.desk(DeskWidget::System).rx), (1, 960), "another monitor is a choice");
-        // once =3 is written, even an old slot chosen by hand is respected
-        let v3 = Cfg::parse("desk-arrange=3\ndesk.weather=1,0,0,0,960,500,92\n");
-        assert_eq!((v3.desk(DeskWidget::Weather).rx, v3.desk(DeskWidget::Weather).ry), (960, 500));
+        // a v3 file: an untouched v3 slot (weather at 966,456) takes its
+        // v4 slot; once =4 is written, even an old slot chosen by hand
+        // is respected
+        let v3 = Cfg::parse("desk-arrange=3\ndesk.weather=1,0,0,0,966,456,92\ndesk.note=1,0,0,0,123,456,92\n");
+        assert_eq!((v3.desk(DeskWidget::Weather).rx, v3.desk(DeskWidget::Weather).ry), (fresh.desk(DeskWidget::Weather).rx, fresh.desk(DeskWidget::Weather).ry));
+        assert_eq!((v3.desk(DeskWidget::Note).rx, v3.desk(DeskWidget::Note).ry), (123, 456), "dragged card unmoved");
+        let v4 = Cfg::parse("desk-arrange=4\ndesk.weather=1,0,0,0,960,500,92\n");
+        assert_eq!((v4.desk(DeskWidget::Weather).rx, v4.desk(DeskWidget::Weather).ry), (960, 500));
+    }
+
+    #[test]
+    fn theme_set_defaults_fit_1024x768() {
+        // the set a template switches on together (plus the pet) must not
+        // stack over itself on the owner's 1024x768 second monitor, nor
+        // on 1920x1080 — v3 buried weather under calendar at 1024 wide
+        let fresh = Cfg::default();
+        for m in [[0, 0, 1024, 768], [0, 0, 1920, 1080], [1920, 0, 2944, 768]] {
+            let rects: Vec<_> = [DeskWidget::Clock, DeskWidget::Calendar, DeskWidget::Weather, DeskWidget::System, DeskWidget::Music, DeskWidget::Pet]
+                .iter()
+                .map(|w| {
+                    let d = *fresh.desk(*w);
+                    let (x, y) = rel_to_abs(m, w.size(), d.rx, d.ry);
+                    (w.name(), x, y, x + w.size().0, y + w.size().1)
+                })
+                .collect();
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.1 >= m[0] && a.2 >= m[1] && a.3 <= m[2] && a.4 <= m[3], "{} inside {m:?}", a.0);
+                for b in &rects[i + 1..] {
+                    assert!(a.3 <= b.1 || b.3 <= a.1 || a.4 <= b.2 || b.4 <= a.2, "{} overlaps {} on {m:?}", a.0, b.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deoverlap_untangles_inherited_but_never_shuffles_neat() {
+        // run169's inherited stack, as permille places: calendar over
+        // weather, clock over music, system over music, pet over all
+        let sizes: [(i32, i32); 21] = std::array::from_fn(|i| DESK_ALL[i].size());
+        for m in [[0, 0, 1920, 1080], [0, 0, 1024, 768]] {
+            let mut c = Cfg::default();
+            let mut on = [false; 21];
+            for (w, rx, ry) in [
+                (DeskWidget::Clock, 700, 120),
+                (DeskWidget::Calendar, 820, 140),
+                (DeskWidget::Weather, 830, 300),
+                (DeskWidget::System, 760, 330),
+                (DeskWidget::Music, 660, 260),
+                (DeskWidget::Pet, 740, 200),
+            ] {
+                let i = DESK_ALL.iter().position(|&x| x == w).unwrap();
+                on[i] = true;
+                let d = c.desk_mut(w);
+                (d.on, d.rx, d.ry) = (true, rx, ry);
+            }
+            assert!(deoverlap(&mut c.desk, &on, &on, &sizes, &[m]), "changed on {m:?}");
+            let rects: Vec<_> = DESK_ALL
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| on[*i])
+                .map(|(_, w)| {
+                    let d = *c.desk(*w);
+                    let (x, y) = rel_to_abs(m, w.size(), d.rx, d.ry);
+                    (w.name(), x, y, x + w.size().0, y + w.size().1)
+                })
+                .collect();
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    let ox = (a.3.min(b.3) - a.1.max(b.1)).max(0) as i64;
+                    let oy = (a.4.min(b.4) - a.2.max(b.2)).max(0) as i64;
+                    let min_area = ((a.3 - a.1) as i64 * (a.4 - a.2) as i64).min((b.3 - b.1) as i64 * (b.4 - b.2) as i64);
+                    assert!(ox * oy * 8 <= min_area, "{} still buries {} on {m:?}", a.0, b.0);
+                }
+            }
+            // a second pass is a no-op: the result is stable, not a shuffle
+            assert!(!deoverlap(&mut c.desk, &on, &on, &sizes, &[m]), "stable on {m:?}");
+        }
+        // a neat hand arrangement (and a slight touch) never moves
+        let mut c = Cfg::default();
+        let mut on = [false; 21];
+        for (w, rx, ry) in [(DeskWidget::Clock, 900, 40), (DeskWidget::Calendar, 900, 300), (DeskWidget::Music, 600, 40)] {
+            let i = DESK_ALL.iter().position(|&x| x == w).unwrap();
+            on[i] = true;
+            let d = c.desk_mut(w);
+            (d.on, d.rx, d.ry) = (true, rx, ry);
+        }
+        let was = c.desk;
+        assert!(!deoverlap(&mut c.desk, &on, &on, &sizes, &[[0, 0, 1920, 1080]]));
+        assert_eq!(c.desk, was, "neat arrangement untouched");
+        // a newly switched-on card steps aside; the card already there stays
+        let mut on2 = on;
+        let wi = DESK_ALL.iter().position(|&x| x == DeskWidget::Weather).unwrap();
+        on2[wi] = true;
+        let d = c.desk_mut(DeskWidget::Weather);
+        (d.on, d.rx, d.ry) = (true, 900, 300); // exactly on calendar
+        assert!(deoverlap(&mut c.desk, &on2, &on, &sizes, &[[0, 0, 1920, 1080]]));
+        assert_eq!((c.desk(DeskWidget::Calendar).rx, c.desk(DeskWidget::Calendar).ry), (900, 300), "keeper stays");
+        assert_ne!((c.desk(DeskWidget::Weather).rx, c.desk(DeskWidget::Weather).ry), (900, 300), "new card moved");
     }
 
     #[test]

@@ -218,6 +218,12 @@ pub(super) unsafe fn sync(cfg: &PersonalConfig) {
             destroy_genie(ui);
         }
     });
+    if want_menu {
+        let menu = UI.with_borrow(|ui| ui.menu);
+        if !menu.is_null() {
+            menu_notch(menu);
+        }
+    }
     // an overlay whose switch went off closes like Esc
     let open = UI.with_borrow(|ui| ui.kind);
     let still_on = open.is_none_or(|kind| surface_on(cfg, kind));
@@ -402,23 +408,24 @@ unsafe fn menu_items() -> Vec<(String, MenuAct)> {
 
 /// The status cells of the menu bar's right end, left to right, with
 /// their widths: language, network, volume (drawn speaker + percent),
-/// battery (drawn battery + percent). A reading that does not exist
-/// (no volume endpoint, no battery, language switched off) gets no
-/// cell at all instead of a dead one. `unit` is one scaled px, the
+/// battery (drawn battery + percent, AC where there is no battery).
+/// A missing volume endpoint or language switched off drops its cell;
+/// wifi and battery are always reserved. `unit` is one scaled px, the
 /// text widths are measured by the caller. Pure, so the complete
 /// indicator set of type A is testable without a screen.
-fn menu_status_widths(lang_w: i32, vol_text_w: Option<i32>, bat_text_w: Option<i32>, unit: i32) -> Vec<(MenuAct, i32)> {
+fn menu_status_widths(lang_w: i32, vol_text_w: Option<i32>, bat_text_w: i32, unit: i32) -> Vec<(MenuAct, i32)> {
     let mut cells = Vec::new();
     if lang_w > 0 {
         cells.push((MenuAct::Lang, lang_w));
     }
-    cells.push((MenuAct::Wifi, 24 * unit));
+    cells.push((MenuAct::Wifi, 28 * unit));
+    // measured text plus real slack: a cell exactly the measured width
+    // ellipsised the volume percent live ("3..." for 30%, run169)
     if let Some(w) = vol_text_w {
-        cells.push((MenuAct::Vol, 24 * unit + w + 4 * unit));
+        cells.push((MenuAct::Vol, 24 * unit + w + 10 * unit));
     }
-    if let Some(w) = bat_text_w {
-        cells.push((MenuAct::Bat, 30 * unit + w + 4 * unit));
-    }
+    // the battery cell is always there: percent, or AC on a desktop
+    cells.push((MenuAct::Bat, 30 * unit + bat_text_w + 10 * unit));
     cells
 }
 
@@ -445,11 +452,11 @@ unsafe fn menu_layout(dc: HDC, cr: RECT) -> Vec<(RECT, MenuAct, String)> {
     let (pct, _ac) = BAT.get();
     let (vol, muted) = VOL.get();
     let vol_label = if vol >= 0 { format!("{}%", if muted { 0 } else { vol }) } else { String::new() };
-    let bat_label = if pct >= 0 { format!("{pct}%") } else { String::new() };
+    let bat_text = bat_label(pct, _ac);
     let status = menu_status_widths(
         sc(lang_slot()),
         (!vol_label.is_empty()).then(|| measure(&vol_label, 12, 400)),
-        (!bat_label.is_empty()).then(|| measure(&bat_label, 12, 400)),
+        measure(&bat_text, 12, 400),
         sc(1).max(1),
     );
     let status_w: i32 = status.iter().map(|(_, w)| w).sum();
@@ -482,7 +489,7 @@ unsafe fn menu_layout(dc: HDC, cr: RECT) -> Vec<(RECT, MenuAct, String)> {
     for (act, w) in status {
         let label = match act {
             MenuAct::Vol => vol_label.clone(),
-            MenuAct::Bat => bat_label.clone(),
+            MenuAct::Bat => bat_text.clone(),
             _ => String::new(),
         };
         cells.push((cell(sx, sx + w), act, label));
@@ -490,6 +497,45 @@ unsafe fn menu_layout(dc: HDC, cr: RECT) -> Vec<(RECT, MenuAct, String)> {
     }
     cells.push((clock_r, MenuAct::Clock, clock));
     cells
+}
+
+/// The island sits in the menu bar as its notch: the menu window's
+/// region is cut around the island's pill, so the two never paint
+/// over each other (the island pill covered the menu's centre live,
+/// run169) and clicks in the notch reach the island. The island
+/// keeps its own placement (island.rs renders at the top edge);
+/// this only stops the menu claiming the same pixels. Re-asserted
+/// on the menu's 1 s tick, cached so an unchanged shape costs no
+/// region churn while the island expands and shrinks.
+unsafe fn menu_notch(hwnd: HWND) {
+    thread_local! { static NOTCH: Cell<(isize, Option<(i32, i32, i32, i32)>)> = const { Cell::new((0, None)) } }
+    let island = FindWindowW(wide("topbar_island").as_ptr(), null());
+    let mut shape = None;
+    if !island.is_null() && IsWindowVisible(island) != 0 {
+        let (mut ir, mut mr) = (RECT::default(), RECT::default());
+        if GetWindowRect(island, &mut ir) != 0 && GetWindowRect(hwnd, &mut mr) != 0 && ir.top < mr.bottom && ir.bottom > mr.top && ir.left < mr.right && ir.right > mr.left {
+            shape = Some((ir.left - mr.left - sc(2), ir.top - mr.top - sc(2), ir.right - mr.left + sc(2), ir.bottom - mr.top + sc(2)));
+        }
+    }
+    if NOTCH.replace((hwnd as isize, shape)) == (hwnd as isize, shape) {
+        return; // same menu window, same notch: nothing to re-apply
+    }
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    match shape {
+        None => {
+            SetWindowRgn(hwnd, null_mut(), 1);
+        }
+        Some((l, t, r, b)) => {
+            let full = CreateRectRgn(0, 0, cr.right, cr.bottom);
+            let rad = (b - t).min(cr.bottom + sc(4));
+            let cut = CreateRoundRectRgn(l, t, r + 1, b + 1, rad, rad);
+            CombineRgn(full, full, cut, RGN_DIFF);
+            DeleteObject(cut);
+            SetWindowRgn(hwnd, full, 1); // the system owns the region
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
 }
 
 unsafe fn paint_menu(hwnd: HWND) {
@@ -520,10 +566,7 @@ unsafe fn paint_menu(hwnd: HWND) {
                 }
             }
             MenuAct::Lang => paint_language(dc, RECT { left: r.left, top: 0, right: r.right, bottom: cr.bottom }, p.text),
-            MenuAct::Wifi => {
-                let [_, _, f_glyph, _] = bar_fonts();
-                net_icon(dc, (r.left + r.right) / 2, mid, sc(15), f_glyph);
-            }
+            MenuAct::Wifi => net_icon_fit(dc, (r.left + r.right) / 2, mid, sc(15)),
             MenuAct::Vol => {
                 let (vol, muted) = VOL.get();
                 draw_vec_icon(dc, speaker_icon(vol, muted), r.left + sc(12), mid, sc(17), if muted { BAD } else { p.text });
@@ -531,8 +574,8 @@ unsafe fn paint_menu(hwnd: HWND) {
             }
             MenuAct::Bat => {
                 let (pct, ac) = BAT.get();
-                let col = if ac { GOOD } else if pct <= 15 { BAD } else { p.text };
-                draw_battery(dc, r.left + sc(15), mid, sc(24), sc(12), pct, ac, col, mix(p.bg, p.hover, 0.45));
+                let col = if pct < 0 { p.dim } else if ac { GOOD } else if pct <= 15 { BAD } else { p.text };
+                draw_battery(dc, r.left + sc(15), mid, sc(24), sc(12), pct.max(0), ac, col, mix(p.bg, p.hover, 0.45));
                 line(dc, &label, RECT { left: r.left + sc(30), right: r.right, top: 0, bottom: cr.bottom }, p.dim, 12, 400, DT_LEFT);
             }
             MenuAct::Clock => line(dc, &label, RECT { left: r.left + sc(6), right: r.right, top: 0, bottom: cr.bottom }, p.text, 13, 500, DT_LEFT),
@@ -1417,7 +1460,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEACTIVATE if matches!(kind, Kind::Menu | Kind::Stage | Kind::Genie) => 3, // MA_NOACTIVATE
         WM_TIMER => {
             match kind {
-                Kind::Menu => { InvalidateRect(hwnd, null(), 0); }
+                Kind::Menu => { menu_notch(hwnd); InvalidateRect(hwnd, null(), 0); }
                 Kind::Stage => stage_tick(hwnd),
                 Kind::Genie => genie_tick(hwnd),
                 Kind::Launchpad | Kind::Spotlight => { InvalidateRect(hwnd, null(), 0); } // icons landing
@@ -1563,15 +1606,16 @@ mod tests {
     #[test]
     fn menu_status_cells_are_complete() {
         // language + wifi + volume icon/percent + battery icon/percent
-        let cells = menu_status_widths(36, Some(30), Some(30), 1);
+        let cells = menu_status_widths(36, Some(30), 30, 1);
         let acts: Vec<MenuAct> = cells.iter().map(|(a, _)| *a).collect();
         assert_eq!(acts, [MenuAct::Lang, MenuAct::Wifi, MenuAct::Vol, MenuAct::Bat]);
         assert!(cells.iter().all(|(_, w)| *w > 0));
-        // missing readings drop their cell, never leave a dead one;
-        // language off drops only the language
-        let acts: Vec<MenuAct> = menu_status_widths(0, None, None, 1).iter().map(|(a, _)| *a).collect();
-        assert_eq!(acts, [MenuAct::Wifi]);
-        let acts: Vec<MenuAct> = menu_status_widths(36, Some(30), None, 1).iter().map(|(a, _)| *a).collect();
-        assert_eq!(acts, [MenuAct::Lang, MenuAct::Wifi, MenuAct::Vol]);
+        // percent cells carry slack past the measured text, so the
+        // label is never ellipsised at its exact measured width
+        assert!(cells[2].1 > 24 + 30 && cells[3].1 > 30 + 30);
+        // the battery cell is always reserved (AC on a desktop); a
+        // missing volume reading and language-off drop only their own
+        let acts: Vec<MenuAct> = menu_status_widths(0, None, 18, 1).iter().map(|(a, _)| *a).collect();
+        assert_eq!(acts, [MenuAct::Wifi, MenuAct::Bat]);
     }
 }

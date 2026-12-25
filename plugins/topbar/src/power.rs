@@ -316,13 +316,29 @@ pub(super) fn lead_keys() -> &'static [i32] {
         return &[]; // shortcut: no Recycle Bin button in the Oxid dock either, it needs a tile of its own there
     }
     // the wide search field takes four slots (#228): the bar's own
-    // toggle, or the template's key (Glass carries the pill)
-    let search = match opt(Opt::NoSearch) {
-        0 if (opt(Opt::SearchPill) != 0 || crate::personal_ui::search_pill()) && !vert() => 4,
-        0 => 1,
-        _ => 0,
-    };
+    // toggle, the template's key (Glass carries the pill), or a plain
+    // Windows-style strip itself — Windows and Glass both showed the
+    // bare magnifier live (run169) because the template key alone did
+    // not reach the bar, and a strip taskbar carries a search field
+    let strip = style() == Style::Normal && !dock() && !floating_bar()
+        && i18n::style::autohide_mode() == i18n::style::AutoHide::Off
+        && i18n::style::active_cartoon().is_none() && crate::retro::active().is_none();
+    let search = search_slots(opt(Opt::NoSearch) != 0, opt(Opt::SearchPill) != 0 || crate::personal_ui::search_pill(), strip, vert());
     lead_row(search, opt(Opt::NoTaskView) == 0, opt(Opt::RecycleBin) != 0)
+}
+
+/// Search slots in the lead row: 4 = the wide "Cari" pill, 1 = the
+/// magnifier alone, 0 = hidden. The pill wins on a Windows-style
+/// strip and wherever a template/toggle asked for it; a side bar
+/// keeps the single icon (no room for a field).
+fn search_slots(no_search: bool, pill_asked: bool, windows_strip: bool, vert: bool) -> usize {
+    if no_search {
+        0
+    } else if (pill_asked || windows_strip) && !vert {
+        4
+    } else {
+        1
+    }
 }
 
 fn lead_row(search: usize, taskview: bool, trash: bool) -> &'static [i32] {
@@ -358,7 +374,7 @@ pub(super) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
             match fly::typed().filter(|q| !q.is_empty()) {
                 Some(q) => text(dc, &pill_text(&q), at, pal().text, DT_LEFT),
-                None => text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색"), at, pal().dim, DT_LEFT),
+                None => text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색", id: "Cari"), at, pal().dim, DT_LEFT),
             }
             SelectObject(dc, f_glyph);
             continue;
@@ -372,6 +388,15 @@ pub(super) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_pill_on_windows_and_glass_strips() {
+        assert_eq!(search_slots(false, false, true, false), 4); // Windows strip, no template key
+        assert_eq!(search_slots(false, true, false, false), 4); // Glass template key
+        assert_eq!(search_slots(false, false, false, false), 1); // dock/pill styles: icon alone
+        assert_eq!(search_slots(false, true, true, true), 1); // side bar: no field
+        assert_eq!(search_slots(true, true, true, false), 0); // hidden wins
+    }
 
     struct FakeCloseEnv {
         ready_seq: Vec<bool>,

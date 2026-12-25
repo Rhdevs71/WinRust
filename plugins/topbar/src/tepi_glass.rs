@@ -151,6 +151,58 @@ pub unsafe fn apply_backdrop(hwnd: HWND, backdrop: tg::Backdrop, tint_colorref: 
 /// Forget a closed window's applied accent (its hwnd may be recycled).
 pub fn forget(hwnd: HWND) {
     APPLIED.with_borrow_mut(|m| m.remove(&(hwnd as isize)));
+    BLUR.with_borrow_mut(|m| m.remove(&(hwnd as isize)));
+}
+
+thread_local! {
+    /// Last blur-behind shape applied per window: (left, top, right,
+    /// bottom, radius), None = blur-behind off. The accent policy has
+    /// no sub-rectangle: on a floating pill it blurred the whole
+    /// window and ghosted as a square around the pill's corners, and
+    /// the window region did not clip it on the layered bar (proven
+    /// live, run169, primary dock and second monitor alike).
+    /// `DwmEnableBlurBehindWindow` is the one DWM backdrop that takes
+    /// a region, so a pill's blur lives inside the pill shape itself.
+    static BLUR: RefCell<HashMap<isize, Option<(i32, i32, i32, i32, i32)>>> = RefCell::new(HashMap::new());
+}
+
+/// Apply (or remove) region-clipped blur-behind on `hwnd`: `shape` is
+/// the pill rect in client px plus its corner radius. Only on change,
+/// so paint may ask every frame. Where the call is unavailable the
+/// painted fill alone carries the pill — still no square ghost,
+/// because the accent stays off on this path (see `frame`).
+///
+/// # Safety
+/// `hwnd` must be a live window handle for the duration of the call.
+pub unsafe fn apply_region_blur(hwnd: HWND, shape: Option<(RECT, i32)>) {
+    let want = shape.map(|(r, rad)| (r.left, r.top, r.right, r.bottom, rad.max(0)));
+    let changed = BLUR.with_borrow_mut(|m| {
+        if m.len() > 16 {
+            m.retain(|&k, _| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(k as HWND) } != 0);
+        }
+        if m.get(&(hwnd as isize)) == Some(&want) {
+            false
+        } else {
+            m.insert(hwnd as isize, want);
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+    use windows_sys::Win32::Graphics::Dwm::{DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow};
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject};
+    let rgn = want.map_or(std::ptr::null_mut(), |(l, t, r, b, rad)| unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, rad * 2, rad * 2) });
+    let bb = DWM_BLURBEHIND {
+        dwFlags: DWM_BB_ENABLE | if want.is_some() { DWM_BB_BLURREGION } else { 0 },
+        fEnable: i32::from(want.is_some()),
+        hRgnBlur: rgn,
+        fTransitionOnMaximized: 0,
+    };
+    unsafe { DwmEnableBlurBehindWindow(hwnd, &bb) };
+    if !rgn.is_null() {
+        unsafe { DeleteObject(rgn) }; // DWM copied the region
+    }
 }
 
 /// One surface's live-glass state: the motion gate plus the decision.
@@ -179,7 +231,7 @@ impl BackdropSurface {
     ///
     /// # Safety
     /// `hwnd` must be a live window handle for the duration of the call.
-    pub unsafe fn frame(&mut self, hwnd: HWND, want: tg::BackdropWant, clarity: tg::Clarity, tint_colorref: u32, light: bool, now_ms: u64) -> (tg::Backdrop, u8) {
+    pub unsafe fn frame(&mut self, hwnd: HWND, want: tg::BackdropWant, clarity: tg::Clarity, tint_colorref: u32, light: bool, now_ms: u64, pill: Option<(RECT, i32)>) -> (tg::Backdrop, u8) {
         let backdrop = tg::decide(tg::BackdropInputs {
             want,
             dwm_available: dwm_available(),
@@ -191,7 +243,20 @@ impl BackdropSurface {
         // Passing the fill alpha as the accent tint stacked a second
         // tint under the fill (ghost halo, accent leaking into glass).
         let fill = tg::fill_alpha_clarity(backdrop, clarity, light);
-        unsafe { apply_backdrop(hwnd, backdrop, tint_colorref, tg::accent_tint_alpha(backdrop)) };
+        // One backdrop owner per shape: a floating pill's blur is the
+        // region-clipped blur-behind alone (the accent has no region
+        // and ghosted square around the pill); a full strip's rect is
+        // the bar itself, so the accent is exact there and stays.
+        match pill {
+            Some(shape) if backdrop != tg::Backdrop::Plain => unsafe {
+                apply_backdrop(hwnd, tg::Backdrop::Plain, tint_colorref, tg::accent_tint_alpha(tg::Backdrop::Plain));
+                apply_region_blur(hwnd, Some(shape));
+            },
+            _ => unsafe {
+                apply_region_blur(hwnd, None);
+                apply_backdrop(hwnd, backdrop, tint_colorref, tg::accent_tint_alpha(backdrop));
+            },
+        }
         (backdrop, fill)
     }
 }

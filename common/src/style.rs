@@ -1281,6 +1281,21 @@ pub const AURORA_MALAM_TOKENS: LookTokens = LookTokens {
     indicator: 0,
 };
 
+/// The Minimal template's tokens, in the same one definition: a quiet
+/// pale surface with dark text and a slate accent, carried as the
+/// template's own colours like Aurora Malam's. Minimal used to carry no
+/// palette at all — a transparent bar over whatever wallpaper happened
+/// to be there, unreadable on a brown one and nothing like its black
+/// gallery card. Pale against any mid/dark wallpaper, dark text and a
+/// dim that still reads on it, a dot under the running app.
+pub const MINIMAL_TOKENS: LookTokens = LookTokens {
+    pal: Pal { bg: rgb(242, 242, 240), line: rgb(216, 216, 212), hover: rgb(232, 232, 228), active: rgb(222, 226, 230), accent: rgb(84, 104, 124), text: rgb(43, 43, 46), dim: rgb(90, 94, 102) },
+    radius: 20,
+    opacity: 92,
+    icon_variant: 0,
+    indicator: 1,
+};
+
 /// Which cartoon theme a palette belongs to, by its accent and species.
 /// Anything else is not a cartoon theme.
 pub fn classify_cartoon(accent: u32, species: crate::pet::Species) -> Option<&'static CartoonTheme> {

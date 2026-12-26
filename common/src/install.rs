@@ -42,9 +42,15 @@ pub fn installed_version() -> Option<String> {
     installed_version_in(&home(), arp.as_deref())
 }
 
-/// Whether automatic updates are enabled (`HKLM\...\Uninstall\WinRust\AutoUpdate != 0`). Defaults to `true` when missing.
+fn autoupdate_enabled_value(value: Option<u32>) -> bool {
+    // Fork default is off: upstream releases must never replace this build
+    // unless the user explicitly opted in with a non-zero AutoUpdate value.
+    matches!(value, Some(v) if v != 0)
+}
+
+/// Whether automatic updates are enabled (`HKLM\...\Uninstall\WinRust\AutoUpdate != 0`). Defaults to `false` when missing.
 pub fn autoupdate_enabled() -> bool {
-    crate::reg::get_dword(ARP_KEY, "AutoUpdate") != Some(0)
+    autoupdate_enabled_value(crate::reg::get_dword(ARP_KEY, "AutoUpdate"))
 }
 
 /// `Some(enabled)` when `WinRust.exe` is installed under `%ProgramFiles%\WinRust`, or `None` when not installed.
@@ -74,5 +80,13 @@ mod tests {
         assert_eq!(installed_version_in(&dir, Some("0.8.7")).as_deref(), Some("v0.8.7"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autoupdate_defaults_off_and_only_explicit_nonzero_enables() {
+        assert!(!autoupdate_enabled_value(None));
+        assert!(!autoupdate_enabled_value(Some(0)));
+        assert!(autoupdate_enabled_value(Some(1)));
+        assert!(autoupdate_enabled_value(Some(2)));
     }
 }

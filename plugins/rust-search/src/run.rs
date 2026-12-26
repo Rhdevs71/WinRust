@@ -164,6 +164,30 @@ pub fn past_alias(file: &str) -> String {
     file.to_string()
 }
 
+/// A bare program name ("shutdown") resolved to its full path on PATH (PATHEXT order), the way the Windows
+/// Run box finds it. ShellExecuteEx alone does not reliably look extensionless names up, so a typed command
+/// with arguments ("shutdown /s /t 3600") could fail to start at all. Names with a path or an extension, and
+/// names not found, come back unchanged; the arguments are never touched (no shell interprets them).
+pub fn resolve_bare(file: &str) -> String {
+    resolve_bare_in(file, &std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default(),
+        &std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()))
+}
+
+fn resolve_bare_in(file: &str, dirs: &[PathBuf], pathext: &str) -> String {
+    if file.is_empty() || file.contains(['\\', '/', ':', '.']) {
+        return file.to_string();
+    }
+    for dir in dirs {
+        for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+            let cand = dir.join(format!("{file}{}", ext.to_lowercase()));
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    file.to_string()
+}
+
 /// The KNOWN entry for exactly this command, any case.
 pub fn describe(line: &str) -> Option<usize> {
     KNOWN.iter().position(|k| k.0.eq_ignore_ascii_case(line.trim()))
@@ -308,6 +332,23 @@ mod tests {
         // a drive letter is not a scheme: C:\x y is a program and an argument unless the whole path exists
         assert_eq!(split_cmd(r"C:\tools\x.exe y", none), (r"C:\tools\x.exe".into(), "y".into()));
         assert_eq!(split_cmd(r"C:\Program Files", |p| p == r"C:\Program Files"), (r"C:\Program Files".into(), "".into()));
+    }
+
+    #[test]
+    fn bare_command_with_arguments_resolves_on_path() {
+        // the reported case: a command with switches, not an app/doc search hit
+        assert_eq!(split_cmd("shutdown /s /t 3600", |_| false), ("shutdown".into(), "/s /t 3600".into()));
+        let base = std::env::temp_dir().join("rs-run-test-9b41");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("shutdown.exe"), "").unwrap();
+        let dirs = vec![base.clone()];
+        assert_eq!(resolve_bare_in("shutdown", &dirs, ".COM;.EXE;.BAT;.CMD"), base.join("shutdown.exe").to_string_lossy());
+        // a path, an extension or an unknown name is left exactly as typed
+        assert_eq!(resolve_bare_in(r"C:\Windows\System32\shutdown.exe", &dirs, ".EXE"), r"C:\Windows\System32\shutdown.exe");
+        assert_eq!(resolve_bare_in("shutdown.exe", &dirs, ".EXE"), "shutdown.exe");
+        assert_eq!(resolve_bare_in("no-such-cmd-9b41", &dirs, ".EXE"), "no-such-cmd-9b41");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

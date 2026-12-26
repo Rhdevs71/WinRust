@@ -658,7 +658,7 @@ unsafe fn start_cmd(file: String, args: String, admin: bool) -> bool {
         return true;
     }
     let (file, args) = run::control_applet(file, args);
-    let file = run::past_alias(&file);
+    let file = run::resolve_bare(&run::past_alias(&file));
     if !admin && let Some(rx) = winrust_common::replacement_file_manager() {
         use winrust_common::files::{Target, windows_explorer};
         // A bare Explorer command is still available for starting the Windows shell.

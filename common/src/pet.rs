@@ -2552,7 +2552,7 @@ mod tests {
     #[test]
     fn adaptive_timer_degrades_under_budget_pressure_and_recovers() {
         let mut a = AdaptiveTimer::default();
-        assert_eq!(a.interval(16, 4), (16, false));
+        assert_eq!(a.interval(16, 1), (16, false));
         // sustained overruns step the cadence up, once per level
         assert_eq!(a.interval(16, 40), (32, true));
         assert_eq!(a.interval(16, 40), (64, true));

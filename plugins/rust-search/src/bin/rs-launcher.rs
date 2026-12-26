@@ -1292,7 +1292,10 @@ fn launcher_hotkey_sig(table: &winrust_common::shortcuts::Table, bar: bool) -> (
 /// Returns `None` when the relevant shortcuts and topbar state are unchanged (unless `force`), else `Some(search_open_ok)`.
 unsafe fn sync_hotkeys(h: HWND, force: bool) -> Option<bool> {
     use winrust_common::shortcuts::{self as sc, Action};
-    let bar = !FindWindowW(wide("topbar").as_ptr(), null()).is_null();
+    // a topbar window that exists but no longer answers (hung bar, taskbar gone) cannot run its keyboard
+    // hook either: deferring Win+R to it left the chord dead, so only a responsive bar counts as running
+    let bar_h = FindWindowW(wide("topbar").as_ptr(), null());
+    let bar = !bar_h.is_null() && SendMessageTimeoutW(bar_h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 200, null_mut()) != 0;
     let table = sc::snapshot();
     let sig = launcher_hotkey_sig(&table, bar);
     {

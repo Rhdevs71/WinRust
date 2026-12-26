@@ -808,7 +808,7 @@ unsafe fn paint(hwnd: HWND) {
         }
         set_pill_mask(Some((cr, cr.bottom / 2)));
     }
-    present(hwnd, wdc, dc, bits, &bg, cr, alpha);
+    present_done(hwnd, present(hwnd, wdc, dc, bits, &bg, cr, alpha));
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);

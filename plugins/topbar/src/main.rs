@@ -1001,8 +1001,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             KillTimer(hwnd, LOOK_SETTLE_TIMER);
             i18n::style::reload();
             personal_ui::tick(hwnd); // Settings may have written personal.txt with the look
-            reload_icons();
+            // The bar takes its new place and shape first: reload_icons is
+            // synchronous shell work for every pin, and while it ran (or
+            // hung on a shell call) the bar still wore the old theme's
+            // place — a small pill, or nothing where the new strip should
+            // stand (run183). Icons reload after, then one repaint.
             relook(true);
+            reload_icons();
+            InvalidateRect(hwnd, null(), 0);
             second::invalidate();
         }
         WM_TIMER if wp == personal_ui::TICK_TIMER => personal_ui::tick(hwnd),
@@ -1521,6 +1527,14 @@ fn main() {
         BAR.store(hwnd as isize, Relaxed); // before place()/first paint: paint keys the pill region + per-pixel layer on it (run177 invisible bar)
         lang::init(hwnd);
         refresh_lang();
+        // The real look and the real buttons before the first place: with
+        // the default personal config and an empty button list the first
+        // place reserved the wrong strip and sized a mac dock to a small
+        // pill of three icons, and only the relook after init corrected
+        // it — if anything in between stalled, that pill was the bar
+        // (run183). The window is still hidden here, so this is free.
+        personal_ui::preload();
+        refresh_buttons();
         place(hwnd);
         refresh();
         update_remote_fg(GetForegroundWindow());
@@ -2214,6 +2228,18 @@ mod opacity_tests {
         assert_eq!(composite_pixel(bg, 0xFF10_2030, 128), 0xFF10_2030); // an icon pixel
     }
 
+    #[test]
+    fn layered_mode_rebuilds_only_on_a_real_change() {
+        assert!(!layer_rebuild(true, false, true)); // per-pixel already
+        assert!(!layer_rebuild(true, true, false)); // attributes already
+        assert!(layer_rebuild(true, true, true)); // attributes, paint is per-pixel
+        assert!(layer_rebuild(true, false, false)); // per-pixel, paint is attributes
+        assert!(layer_rebuild(false, false, true)); // WS_EX_LAYERED lost: ULW could never land
+        assert!(layer_rebuild(false, false, false));
+        assert!(present_retry_due(1) && present_retry_due(2));
+        assert!(!present_retry_due(3) && !present_retry_due(99)); // bounded: no paint loop
+    }
+
     /// The window must keep getting WM_PAINT and take each mode in turn, or the bar would stay invisible.
     #[test]
     fn a_window_changes_between_both_layered_modes() {
@@ -2241,6 +2267,11 @@ mod opacity_tests {
                 DeleteDC(dc);
                 ReleaseDC(w, wdc);
                 ValidateRect(w, null());
+                // the same mode again must not invalidate: layer runs inside
+                // WM_PAINT, and re-invalidating there painted for ever and
+                // starved Start and clicks on the same thread (run183)
+                layer(w, per_pixel);
+                assert_eq!(GetUpdateRect(w, null_mut(), 0), 0, "same layered mode re-invalidated");
             }
             DestroyWindow(w);
         }

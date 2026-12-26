@@ -221,7 +221,7 @@ thread_local! {
 /// # Safety
 /// `hwnd` must be a live window handle for the duration of the call.
 pub unsafe fn apply_pill_region(hwnd: HWND, shape: Option<(RECT, i32)>, win_h: i32) {
-    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetWindowRgn, RGN_OR, SetWindowRgn};
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetRgnBox, GetWindowRgn, RGN_OR, SetWindowRgn};
     let want = shape.map(|(r, rad)| (r.left, r.top, r.right, r.bottom, rad.max(0), win_h));
     let changed = PILL_RGN.with_borrow_mut(|m| {
         if m.len() > 16 {
@@ -235,16 +235,29 @@ pub unsafe fn apply_pill_region(hwnd: HWND, shape: Option<(RECT, i32)>, win_h: i
         }
     });
     if !changed {
-        // placement may have cleared the region behind this cache
-        // (its glass-only rule); re-apply only if it is really gone
-        if want.is_none() {
-            return;
-        }
+        // Placement writes the same region behind this cache (its
+        // glass-only rule clears it, a wave resize re-cuts it), so the
+        // cache alone cannot be trusted — but mere existence cannot
+        // either: a stale smaller region passed the old probe and kept
+        // clipping the bar to an earlier pill (run183's small pill), and
+        // a stale region under a new full strip was never cleared at
+        // all (the bar stayed cut away after a theme change). The
+        // region standing must be exactly the wanted one: none, or a
+        // box of exactly the pill plus its grow strip.
         let probe = unsafe { CreateRectRgn(0, 0, 0, 0) };
         let kind = unsafe { GetWindowRgn(hwnd, probe) };
+        let mut standing: RECT = unsafe { std::mem::zeroed() };
+        let boxed = kind > 1 && unsafe { GetRgnBox(probe, &mut standing) } > 1;
         unsafe { DeleteObject(probe) };
-        if kind > 1 {
-            return; // a region (ours or placement's same shape) stands
+        let exact = match want {
+            None => kind <= 1,
+            Some((l, t, r, b, rad, _)) => {
+                let bottom = if t > 0 { (b + 1).max(t + rad) } else { b + 1 }; // the grow strip's own bottom
+                boxed && (standing.left, standing.top, standing.right, standing.bottom) == (l, if t > 0 { 0 } else { t }, r + 1, bottom)
+            }
+        };
+        if exact {
+            return;
         }
     }
     let Some((l, t, r, b, rad, h)) = want else {

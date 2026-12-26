@@ -133,13 +133,31 @@ pub(super) fn dock_gap() -> i32 {
 /// unless it is set to float, every other bar keeps exactly its height.
 /// `dock_pill` is `dock()` (already gated on the bottom edge, so a Dock
 /// style moved to the top/side is a plain strip there and reserves it).
-pub(super) fn reserve_for(autohide: bool, dock_pill: bool, mac_dock: bool, mac_floats: bool, bar_px: i32, gap: i32) -> i32 {
-    if autohide || (mac_dock && mac_floats) || (dock_pill && !mac_dock) { 0 } else if mac_dock { bar_px + gap } else { bar_px }
+/// A cartoon (pet) theme keeps bar + gap, pill or shelf alike, while
+/// the Floating bar switch is off: maximized windows sliding under the
+/// cartoon pill cut the pet walking on it, hid the pill's outline and
+/// covered the bottom input row. Floating on is the user's explicit
+/// overlay choice and reserves nothing; auto-hide likewise gives the
+/// whole screen back, because a hidden bar must not keep a strip.
+/// `cartoon_or_dock` also covers Style::Dock without the exact cartoon
+/// palette (a hand-edited colour must not silently turn the pet theme
+/// back into an overlay), so the applied style, not a palette guess,
+/// owns the reserve.
+pub(super) fn reserve_for(autohide: bool, dock_pill: bool, mac_dock: bool, mac_floats: bool, cartoon_or_dock: bool, floating: bool, bar_px: i32, gap: i32) -> i32 {
+    if autohide {
+        0
+    } else if cartoon_or_dock && !floating || mac_dock && !mac_floats {
+        bar_px + gap
+    } else if (mac_dock && mac_floats) || dock_pill {
+        0
+    } else {
+        bar_px
+    }
 }
 
 /// `reserve_for` at the current look, for a bar `bar_px` thick on its monitor.
 pub(super) fn reserve_strip(bar_px: i32) -> i32 {
-    reserve_for(i18n::style::autohide(), dock(), mac_dock(), mac_dock() && mac::floats(), bar_px, dock_gap())
+    reserve_for(i18n::style::autohide(), dock(), mac_dock(), mac_dock() && mac::floats(), i18n::style::active_cartoon().is_some() || style() == Style::Dock, i18n::style::floating(), bar_px, dock_gap())
 }
 
 /// Screen x and width of the bar: the whole screen, the dock, or a centered bar sized to its contents.
@@ -394,12 +412,23 @@ mod type_tests {
 
     #[test]
     fn reserve_strip_follows_the_type() {
+        // (autohide, dock pill, mac dock, mac floats, cartoon/dock, floating, bar, gap)
         // A shelf keeps shelf + gap (unless set to float); B pill floats
         // over maximized windows; C strip and Glass reserve their height
-        assert_eq!(reserve_for(false, true, true, false, 48, 4), 52);
-        assert_eq!(reserve_for(false, true, true, true, 48, 4), 0);
-        assert_eq!(reserve_for(false, true, false, false, 48, 8), 0);
-        assert_eq!(reserve_for(false, false, false, false, 48, 0), 48);
-        assert_eq!(reserve_for(true, false, false, false, 48, 0), 0);
+        assert_eq!(reserve_for(false, true, true, false, false, false, 48, 4), 52);
+        assert_eq!(reserve_for(false, true, true, true, false, false, 48, 4), 0);
+        assert_eq!(reserve_for(false, true, false, false, false, false, 48, 8), 0);
+        assert_eq!(reserve_for(false, false, false, false, false, false, 48, 0), 48);
+        assert_eq!(reserve_for(true, false, false, false, false, false, 48, 0), 0);
+        // a cartoon theme keeps bar + gap as pill, shelf or strip alike,
+        // so maximized windows never slide under the pet's floor;
+        // auto-hide alone still gives the whole screen back
+        assert_eq!(reserve_for(false, true, false, false, true, false, 48, 8), 56);
+        assert_eq!(reserve_for(false, true, true, true, true, false, 48, 4), 52);
+        assert_eq!(reserve_for(false, false, false, false, true, false, 48, 0), 48);
+        assert_eq!(reserve_for(true, true, false, false, true, false, 48, 8), 0);
+        // Floating on is the explicit overlay choice in Dock & taskbar:
+        // only then may the pet pill cover the bottom row again
+        assert_eq!(reserve_for(false, true, false, false, true, true, 48, 8), 0);
     }
 }

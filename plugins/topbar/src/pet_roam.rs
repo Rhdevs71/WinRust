@@ -14,7 +14,7 @@
 
 use super::*;
 use winrust_common::pet::{
-    Accessory, AdaptiveTimer, DockAction, DockMood, DockSignals, ParticleField, ParticleKind, PetConfig, PetState, Reaction, Roam, RoamBounds, RoamMode, Species,
+    Accessory, AdaptiveTimer, BreakWatch, DockAction, DockMood, DockSignals, Emotion, FocusConfig, ParticleField, ParticleKind, PetConfig, PetState, Reaction, Roam, RoamBounds, RoamMode, Species,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{GdipDrawLines, GdipSetPenLineJoin, LineJoinRound, PointF};
 use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
@@ -64,6 +64,18 @@ thread_local! {
     static DOCK_EAT_UNTIL: Cell<u64> = const { Cell::new(0) };
     static DOCK_PET_UNTIL: Cell<u64> = const { Cell::new(0) };
     static DOCK_RECT: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
+    static FOCUS_CFG: RefCell<Option<(Option<(std::time::SystemTime, u64)>, FocusConfig, u64)>> = const { RefCell::new(None) };
+    /// The break reminder: its clock, the overlay window while it is
+    /// up, when it was shown and when it gives up on its own.
+    static BREAK: RefCell<BreakState> = const { RefCell::new(BreakState { watch: BreakWatch::new(), hwnd: null_mut(), shown_ms: 0, until_ms: 0, break_min: 5 }) };
+}
+
+struct BreakState {
+    watch: BreakWatch,
+    hwnd: HWND,
+    shown_ms: u64,
+    until_ms: u64,
+    break_min: u32,
 }
 
 /// The focus watch lives on the desktop card; it reports scolding here so
@@ -93,6 +105,29 @@ fn cfg() -> PetConfig {
         }
         let text = path.as_ref().map(|p| std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default();
         let cfg = PetConfig::from_personal_text(&text);
+        *slot = Some((now_stamp, cfg.clone(), now));
+        cfg
+    })
+}
+
+/// The pet-focus-* keys, cached like `cfg()` (the break tick asks once
+/// a second; the file rarely moves).
+fn focus_cfg() -> FocusConfig {
+    let now = crate::quick::wall_ms();
+    if let Some(c) = FOCUS_CFG.with_borrow(|slot| slot.as_ref().filter(|(_, _, at)| now.saturating_sub(*at) < 250).map(|(_, c, _)| c.clone())) {
+        return c;
+    }
+    let path = winrust_common::style::data_file("personal.txt");
+    let now_stamp = path.as_ref().and_then(|p| stamp(p));
+    FOCUS_CFG.with_borrow_mut(|slot| {
+        if let Some((was, cfg, at)) = slot.as_mut() {
+            *at = now;
+            if *was == now_stamp {
+                return cfg.clone();
+            }
+        }
+        let text = path.as_ref().map(|p| std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default();
+        let cfg = FocusConfig::from_personal_text(&text);
         *slot = Some((now_stamp, cfg.clone(), now));
         cfg
     })
@@ -207,6 +242,21 @@ unsafe fn monitor_has_bar(pt: POINT) -> bool {
     mi.dwFlags & 1 != 0 || crate::second::has_bar(crate::mon_id(mon)) // MONITORINFOF_PRIMARY
 }
 
+/// What the home drawing depends on, position included: a work-area
+/// move (monitor change, bar reserve change) shifts left/top, and the
+/// still house must repaint at its new place instead of staying painted
+/// where the old work area put it.
+fn home_signature(r: RECT, fur: u32, acc: u32, bg: u32, species: Species) -> u64 {
+    ((r.right - r.left) as u64 * 1_000_003)
+        ^ (r.bottom - r.top) as u64
+        ^ (r.left as i64 as u64).wrapping_mul(0x9E37_79B9)
+        ^ (r.top as i64 as u64).wrapping_mul(0x85EB_CA6B)
+        ^ fur as u64
+        ^ (acc as u64) << 17
+        ^ (bg as u64) << 33
+        ^ (species as u64) << 49
+}
+
 /// The home corner: bottom-left of the work area, clear of the edge.
 fn home_rect(work: RECT) -> RECT {
     let (w, h) = (sc(HOME_W), sc(HOME_H));
@@ -224,7 +274,7 @@ fn home_rect(work: RECT) -> RECT {
 fn frame_interval(mode: RoamMode, weather: bool, hidden_fs: bool) -> u32 {
     if hidden_fs {
         1000
-    } else if mode.locomoting() || mode == RoamMode::Dragged || mode.acting() {
+    } else if mode.locomoting() || mode == RoamMode::Dragged || mode == RoamMode::Fall || mode.acting() {
         50
     } else if weather {
         100
@@ -279,6 +329,7 @@ fn timer_host(pet: bool, weather: bool, home: bool) -> Option<usize> {
 /// broadcast); while everything is off it is one cached config read and
 /// no window or timer exists.
 pub(crate) unsafe fn sync() {
+    break_tick(); // the focus break reminder rides the same once-a-second tick
     let c = cfg();
     let want_pet = c.roam_window();
     let want_home = c.enabled && c.home;
@@ -376,6 +427,192 @@ pub(crate) unsafe fn restack() {
             }
         }
     });
+}
+
+/// The break reminder, once a second from `sync`: inside a running
+/// focus session (the schedule, or a timed session) every
+/// `pet-focus-break-every` minutes the big pet blocks the screen and
+/// orders a break. Outside the schedule, with the pet or focus off, or
+/// over a fullscreen app, it does not exist — no window, no disturb.
+/// The overlay dismisses on click (after a beat, so the click that was
+/// already landing does not eat it) or on its own after 90 seconds.
+unsafe fn break_tick() {
+    let now = crate::quick::wall_ms();
+    let c = cfg();
+    let focus = focus_cfg();
+    let mut t: SYSTEMTIME = zeroed();
+    GetLocalTime(&mut t);
+    let active = c.enabled && focus.active_at(now_unix(), t.wHour * 60 + t.wMinute);
+    let fs = quns_fullscreen() || FULLSCREEN.load(Relaxed);
+    let mut fire = false;
+    let mut close = null_mut();
+    BREAK.with_borrow_mut(|b| {
+        if !b.hwnd.is_null() && (!active || fs || now >= b.until_ms) {
+            close = b.hwnd;
+            b.hwnd = null_mut();
+        }
+        if !fs {
+            // over fullscreen the clock waits: the break fires when
+            // the screen is back, still inside the schedule
+            fire = b.watch.observe(now, active, focus.break_every_min);
+        } else if !active {
+            b.watch.observe(now, false, focus.break_every_min);
+        }
+        if fire {
+            b.break_min = focus.break_min;
+        }
+    });
+    if !close.is_null() {
+        KillTimer(close, TIMER);
+        DestroyWindow(close);
+    }
+    if fire {
+        break_show(now);
+    }
+}
+
+unsafe fn break_show(now: u64) {
+    if !BREAK.with_borrow(|b| b.hwnd).is_null() {
+        return; // one overlay at a time, never a leaked second window
+    }
+    static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REGISTERED.swap(true, Relaxed) {
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(break_proc), hInstance: GetModuleHandleW(null()), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: wide("WinRustPetBreak").as_ptr(), ..zeroed() });
+    }
+    let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        wide("WinRustPetBreak").as_ptr(),
+        null(),
+        WS_POPUP | WS_VISIBLE,
+        0,
+        0,
+        cx,
+        cy,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if hwnd.is_null() {
+        return;
+    }
+    BREAK.with_borrow_mut(|b| {
+        b.hwnd = hwnd;
+        b.shown_ms = now;
+        b.until_ms = now + 90_000;
+    });
+    SetTimer(hwnd, TIMER, 100, None); // stamp animation, not a frame rate
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn break_close() {
+    let hwnd = BREAK.with_borrow_mut(|b| {
+        let h = b.hwnd;
+        b.hwnd = null_mut();
+        h
+    });
+    if !hwnd.is_null() {
+        KillTimer(hwnd, TIMER);
+        DestroyWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn break_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            let now = crate::quick::wall_ms();
+            if now >= BREAK.with_borrow(|b| b.until_ms) {
+                break_close();
+            } else {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            // a click dismisses it, but not the click already in
+            // flight when it appeared
+            if crate::quick::wall_ms().saturating_sub(BREAK.with_borrow(|b| b.shown_ms)) > 2_500 {
+                break_close();
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            break_paint(dc, hwnd);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The big pet, centre screen, angry, with its order in a bubble: the
+/// same side painter at five times the roaming size, so cat and dog
+/// both block the screen in their own anatomy.
+unsafe fn break_paint(dc: HDC, hwnd: HWND) {
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let (w, h) = (cr.right, cr.bottom);
+    let c = cfg();
+    let st = state();
+    let now = crate::quick::wall_ms();
+    let break_min = BREAK.with_borrow(|b| b.break_min);
+    fill(dc, cr, mix(pal().bg, rgb(0, 0, 0), 0.62), 0);
+    // speech bubble over the pet
+    let bw = (w * 3 / 5).min(sc(760));
+    let bubble = RECT { left: (w - bw) / 2, right: (w + bw) / 2, top: h / 8, bottom: h / 8 + sc(150) };
+    fill(dc, bubble, pal().bg, sc(28));
+    poly(dc, &[(w / 2 - sc(22), bubble.bottom - sc(4)), (w / 2 + sc(22), bubble.bottom - sc(4)), (w / 2, bubble.bottom + sc(34))], pal().bg);
+    let title = tf!(
+        "Стоп! Перерыв {break_min} мин.",
+        "Stop! Break time: {break_min} min.",
+        ja: "ストップ！{break_min} 分休憩。",
+        pt: "Pare! Pausa de {break_min} min.",
+        zh: "停！休息 {break_min} 分钟。",
+        cs: "Stop! Přestávka {break_min} min.",
+        es: "¡Alto! Descanso de {break_min} min.",
+        de: "Stopp! {break_min} Min. Pause.",
+        fr: "Stop ! Pause de {break_min} min.",
+        tr: "Dur! {break_min} dk mola.",
+        tw: "停！休息 {break_min} 分鐘。",
+        ko: "멈춰요! {break_min}분 쉬어요.",
+        id: "Berhenti! Istirahat {break_min} menit."
+    );
+    let sub = t!(
+        "Встань, потянись, посмотри вдаль. Клик — закрыть.",
+        "Stand up, stretch, look far away. Click to dismiss.",
+        ja: "立って伸びをして、遠くを見て。クリックで閉じる。",
+        pt: "Levante, alongue, olhe longe. Clique para fechar.",
+        zh: "站起来伸展，看看远处。点击关闭。",
+        cs: "Vstaň, protáhni se, podívej se do dálky. Klikni pro zavření.",
+        es: "Levántate, estírate, mira a lo lejos. Clic para cerrar.",
+        de: "Aufstehen, strecken, in die Ferne schauen. Klicken zum Schließen.",
+        fr: "Lève-toi, étire-toi, regarde au loin. Clique pour fermer.",
+        tr: "Kalk, gerin, uzağa bak. Kapatmak için tıkla.",
+        tw: "站起來伸展，看看遠處。點擊關閉。",
+        ko: "일어나서 기지개 켜고 멀리 봐요. 클릭하면 닫혀요.",
+        id: "Berdiri, regangkan badan, lihat jauh. Klik untuk menutup."
+    );
+    let face = wide(ui_face());
+    let big = CreateFontW(-sc(38).max(20), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let old = SelectObject(dc, big);
+    text(dc, &title, RECT { top: bubble.top + sc(14), bottom: bubble.top + sc(76), ..bubble }, pal().text, DT_CENTER);
+    SelectObject(dc, old);
+    DeleteObject(big);
+    let small = CreateFontW(-sc(19).max(12), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let old = SelectObject(dc, small);
+    text(dc, sub, RECT { top: bubble.top + sc(82), bottom: bubble.bottom - sc(10), ..bubble }, pal().dim, DT_CENTER);
+    SelectObject(dc, old);
+    DeleteObject(small);
+    // the pet itself, huge, sitting and cross; a stamp every beat
+    let k = (h as f32 / 340.0).min(w as f32 / 460.0);
+    let ground = h - sc(36);
+    gfx_begin(dc);
+    draw_pet_side(dc, &c, &st, RoamMode::Sit, 1, 1.0, 0.0, 0.0, 0.0, w / 2, ground, k, now, (0.0, 0.0), false, false, Ink::of(&c), Emotion::Angry);
+    gfx_end();
 }
 
 /// One frame: advance the brain, place the windows, paint what shows.
@@ -521,17 +758,21 @@ unsafe fn frame(force: bool) {
         // (size, species, fur, theme colours), not every two seconds
         let home_sig = {
             let ink = Ink::of(&c);
-            ((home_r.right - home_r.left) as u64 * 1_000_003) ^ (home_r.bottom - home_r.top) as u64 ^ ink.fur as u64 ^ (ink.acc as u64) << 17 ^ (ink.bg as u64) << 33 ^ (c.species as u64) << 49
+            home_signature(home_r, ink.fur, ink.acc, ink.bg, c.species)
         };
         if !w.home.is_null() && (force || home_sig != w.home_sig) {
             w.home_sig = home_sig;
             paint[paint_n] = (w.home, home_r.left, home_r.top, home_r.right - home_r.left, home_r.bottom - home_r.top, 1);
             paint_n += 1;
         }
-        if !w.pet.is_null() {
+        if !w.pet.is_null() && w.roam.mode != RoamMode::Dragged {
+            // while dragged the window follows the hand (mouse-move
+            // presents it); the timer painting it back on the floor
+            // mid-drag was the pet snapping out of the user's grip.
+            // Falling, the window rides fall_y above the floor.
             let (pw, ph) = (sc(PET_W), sc(PET_H));
             let x = (w.roam.x as i32 - pw / 2).clamp(work.left, (work.right - pw).max(work.left));
-            paint[paint_n] = (w.pet, x, work.bottom - ph, pw, ph, 0);
+            paint[paint_n] = (w.pet, x, work.bottom - ph - w.roam.fall_y() as i32, pw, ph, 0);
             paint_n += 1;
         }
     });
@@ -618,7 +859,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         was = w.drag.map(|d| d.2).unwrap_or(false);
                         w.drag = None;
                         if was {
-                            w.roam.release(now);
+                            // dropped from wherever the hand left it:
+                            // feet (window bottom less the paint pad)
+                            // above this monitor's floor is the fall
+                            let mut wr: RECT = zeroed();
+                            GetWindowRect(hwnd, &mut wr);
+                            let centre = POINT { x: (wr.left + wr.right) / 2, y: (wr.top + wr.bottom) / 2 };
+                            let work = work_area_at(centre);
+                            let floor = floor_y(work.bottom, bar_h(), dock_gap(), reserve_strip(bar_h()), monitor_has_bar(POINT { x: centre.x, y: work.bottom - 1 }), !vert() && !at_top());
+                            let height = ((floor - (wr.bottom - sc(8))).max(0) as f32).min((work.bottom - work.top) as f32);
+                            w.roam.release_from(now, height);
                         } else {
                             w.roam.pet(now);
                         }
@@ -990,20 +1240,48 @@ unsafe fn leg(dc: HDC, fr: &Frame, ink: Ink, hip: Pt, swing: f32, lift: f32, thi
     ell_o(dc, fr.x(paw.0 + 3.0), fr.y(paw.1 + 4.0), 7.5 * fr.k, 4.0 * fr.k, ink.light, ink.line, fr.w(1.2));
 }
 
+/// The mouth in profile at (mx, my): smile, frown with a fang, flat
+/// annoyed line, sulky pout, hungry little o.
+unsafe fn mouth_side(dc: HDC, fr: &Frame, ink: Ink, mx: f32, my: f32, emotion: Emotion) {
+    let k = fr.k;
+    match emotion {
+        Emotion::Angry => {
+            arc(dc, fr.x(mx).round() as i32, fr.y(my - 6.0).round() as i32, (5.5 * k).round() as i32, (4.5 * k).round() as i32, 200.0, 140.0, ink.ink, (fr.w(2.0)).round() as i32);
+            shape(dc, &[fr.p(mx + 2.0, my - 2.0), fr.p(mx + 6.0, my - 2.0), fr.p(mx + 4.0, my - 8.0)], ink.white);
+        }
+        Emotion::Annoyed => tube(dc, &[fr.p(mx - 5.0, my - 3.0), fr.p(mx + 5.0, my - 3.0)], ink.ink, fr.w(2.0)),
+        Emotion::Sulky => arc(dc, fr.x(mx).round() as i32, fr.y(my - 7.0).round() as i32, (4.0 * k).round() as i32, (3.5 * k).round() as i32, 200.0, 140.0, ink.ink, (fr.w(1.8)).round() as i32),
+        Emotion::Hungry => ell_o(dc, fr.x(mx), fr.y(my - 4.0), 3.2 * k, 4.0 * k, ink.door, ink.line, fr.w(1.0)),
+        _ => arc(dc, fr.x(mx).round() as i32, fr.y(my).round() as i32, (5.0 * k).round() as i32, (4.0 * k).round() as i32, 20.0, 140.0, ink.ink, (fr.w(1.8)).round() as i32),
+    }
+}
+
 /// The head in profile at design (hx, hy): ears, skull, muzzle or snout,
-/// one eye. `shut` squeezes the eye closed (stretch, petted).
+/// one eye. `shut` squeezes the eye closed (stretch, petted). Emotion
+/// moves the ears (flat when angry/annoyed, drooping when sulky), the
+/// lid and brow, the pupil and the mouth — same read, species' anatomy.
 #[allow(clippy::too_many_arguments)]
-unsafe fn head_side(dc: HDC, fr: &Frame, ink: Ink, species: Species, hx: f32, hy: f32, blink: f32, shut: bool, look: (f32, f32), twitch: f32) {
+unsafe fn head_side(dc: HDC, fr: &Frame, ink: Ink, species: Species, hx: f32, hy: f32, blink: f32, shut: bool, look: (f32, f32), twitch: f32, emotion: Emotion) {
     let k = fr.k;
     let cat = species == Species::Cat;
+    // how far the ears fold down/back for this emotion
+    let ear_drop = match emotion {
+        Emotion::Angry => 16.0,
+        Emotion::Annoyed => 9.0,
+        Emotion::Sulky => 12.0,
+        Emotion::Sleepy => 6.0,
+        _ => 0.0,
+    };
     if cat {
         // far ear darker behind, near ear tall with a pink inside; the
         // near ear flicks with the twitch
-        shape_o(dc, &[fr.p(hx - 16.0, hy + 12.0), fr.p(hx - 4.0, hy + 17.0), fr.p(hx - 13.0, hy + 36.0)], ink.dark, ink.line, fr.w(1.6));
+        shape_o(dc, &[fr.p(hx - 16.0, hy + 12.0 - ear_drop * 0.4), fr.p(hx - 4.0, hy + 17.0 - ear_drop * 0.4), fr.p(hx - 13.0 - ear_drop * 0.8, hy + 36.0 - ear_drop)], ink.dark, ink.line, fr.w(1.6));
         ell_o(dc, fr.x(hx), fr.y(hy), 23.0 * k, 20.0 * k, ink.fur, ink.line, fr.w(1.6));
         let tw = twitch * 3.0;
-        shape_o(dc, &[fr.p(hx - 12.0, hy + 13.0 - tw), fr.p(hx + 6.0, hy + 18.0 - tw), fr.p(hx - 4.0, hy + 40.0 - tw)], ink.fur, ink.line, fr.w(1.6));
-        shape(dc, &[fr.p(hx - 7.0, hy + 17.0 - tw), fr.p(hx + 2.0, hy + 19.0 - tw), fr.p(hx - 4.0, hy + 33.0 - tw)], ink.pink);
+        shape_o(dc, &[fr.p(hx - 12.0, hy + 13.0 - tw - ear_drop * 0.4), fr.p(hx + 6.0, hy + 18.0 - tw - ear_drop * 0.4), fr.p(hx - 4.0 - ear_drop * 0.8, hy + 40.0 - tw - ear_drop)], ink.fur, ink.line, fr.w(1.6));
+        if ear_drop < 12.0 {
+            shape(dc, &[fr.p(hx - 7.0, hy + 17.0 - tw - ear_drop * 0.4), fr.p(hx + 2.0, hy + 19.0 - tw - ear_drop * 0.4), fr.p(hx - 4.0 - ear_drop * 0.8, hy + 33.0 - tw - ear_drop)], ink.pink);
+        }
         for (i, dx) in [6.0f32, 13.0].into_iter().enumerate() {
             tube(dc, &[fr.p(hx + dx, hy + 17.0 - i as f32 * 2.0), fr.p(hx + dx + 1.0, hy + 11.0 - i as f32 * 2.0)], ink.dark, fr.w(3.2));
         }
@@ -1014,7 +1292,7 @@ unsafe fn head_side(dc: HDC, fr: &Frame, ink: Ink, species: Species, hx: f32, hy
         ]);
         shape_o(dc, &muzzle, ink.belly, ink.line, fr.w(1.2));
         shape(dc, &[fr.p(hx + 22.0, hy - 2.0), fr.p(hx + 28.0, hy - 4.0), fr.p(hx + 22.0, hy - 8.0)], ink.nose);
-        arc(dc, fr.x(hx + 19.0).round() as i32, fr.y(hy - 8.0).round() as i32, (5.0 * k).round() as i32, (4.0 * k).round() as i32, 20.0, 140.0, ink.ink, (fr.w(1.8)).round() as i32);
+        mouth_side(dc, fr, ink, hx + 19.0, hy - 8.0, emotion);
         for dy in [-4.0f32, 0.0, 4.0] {
             tube(dc, &bez2(fr.p(hx + 20.0, hy - 7.0 - dy * 0.4), fr.p(hx + 34.0, hy - 6.0 - dy), fr.p(hx + 46.0, hy - 4.0 - dy * 1.6)), mix(ink.ink, ink.fur, 0.35), fr.w(1.6));
         }
@@ -1029,9 +1307,21 @@ unsafe fn head_side(dc: HDC, fr: &Frame, ink: Ink, species: Species, hx: f32, hy
         shape_o(dc, &snout, ink.belly, ink.line, fr.w(1.2));
         ell(dc, fr.x(hx + 33.0), fr.y(hy + 2.0), 7.5 * k, 6.0 * k, ink.nose);
         ell(dc, fr.x(hx + 30.5), fr.y(hy + 4.5), 2.4 * k, 1.8 * k, ink.white);
-        arc(dc, fr.x(hx + 24.0).round() as i32, fr.y(hy - 8.0).round() as i32, (7.0 * k).round() as i32, (5.0 * k).round() as i32, 20.0, 130.0, ink.ink, (fr.w(2.0)).round() as i32);
-        // the floppy ear hangs over the cheek, swinging a little as it walks
-        rell(dc, fr.x(hx - 9.0), fr.y(hy - 3.0), 11.0 * k, 25.0 * k, fr.f * (12.0 + twitch * 6.0), ink.dark, ink.line, fr.w(1.6));
+        mouth_side(dc, fr, ink, hx + 24.0, hy - 8.0, emotion);
+        if emotion == Emotion::Happy {
+            // tongue out over the smile
+            ell_o(dc, fr.x(hx + 26.0), fr.y(hy - 15.0), 5.0 * k, 7.0 * k, ink.pink, ink.line, fr.w(1.0));
+        }
+        // the floppy ear hangs over the cheek, swinging a little as it
+        // walks; pinned back angry, drooping low sulky, perked happy
+        let (ear_x, ear_y, ear_deg) = match emotion {
+            Emotion::Angry => (hx - 14.0, hy + 3.0, 36.0),
+            Emotion::Annoyed => (hx - 11.0, hy - 5.0, 20.0),
+            Emotion::Sulky => (hx - 11.0, hy - 9.0, 16.0),
+            Emotion::Happy => (hx - 8.0, hy + 1.0, 5.0),
+            _ => (hx - 9.0, hy - 3.0, 12.0 + twitch * 6.0),
+        };
+        rell(dc, fr.x(ear_x), fr.y(ear_y), 11.0 * k, 25.0 * k, fr.f * ear_deg, ink.dark, ink.line, fr.w(1.6));
         ell(dc, fr.x(hx + 8.0), fr.y(hy + 18.0), 4.0 * k, 2.6 * k, ink.belly); // brow dot
     }
     // the one visible eye
@@ -1041,13 +1331,41 @@ unsafe fn head_side(dc: HDC, fr: &Frame, ink: Ink, species: Species, hx: f32, hy
     } else if blink > 0.85 {
         arc(dc, fr.x(ex).round() as i32, fr.y(ey + 2.0).round() as i32, (6.0 * k).round() as i32, (4.5 * k).round() as i32, 20.0, 140.0, ink.ink, (fr.w(2.4)).round() as i32);
     } else {
-        let (erx, ery) = if cat { (6.0, 7.5 * (1.0 - blink) + 0.7) } else { (5.2, 6.0 * (1.0 - blink) + 0.7) };
+        // the lid carries the emotion: narrowed angry, half-mast
+        // annoyed/sleepy, wide hungry
+        let lid = match emotion {
+            Emotion::Angry => 0.55,
+            Emotion::Annoyed => 0.5,
+            Emotion::Sulky => 0.72,
+            Emotion::Sleepy => 0.45,
+            Emotion::Hungry => 1.12,
+            _ => 1.0,
+        };
+        let (erx, ery) = if cat { (6.0, (7.5 * (1.0 - blink) + 0.7) * lid) } else { (5.2, (6.0 * (1.0 - blink) + 0.7) * lid) };
+        // sulky looks away and down, angry stares forward: the pupil
+        // stops following the pointer until the mood lifts
+        let look = match emotion {
+            Emotion::Sulky => (-0.85, -0.55),
+            Emotion::Angry => (0.65, 0.0),
+            Emotion::Annoyed => (0.0, -0.45),
+            _ => look,
+        };
         let iris = ink.iris;
         ell_o(dc, fr.x(ex), fr.y(ey), erx * k, ery * k, iris, ink.line, fr.w(1.3));
         if cat {
             ell(dc, fr.x(ex + 1.0 + look.0 * 1.5), fr.y(ey - look.1 * 1.5), 1.7 * k, ery * 0.78 * k, ink.ink);
+        } else {
+            ell(dc, fr.x(ex + look.0 * 1.8), fr.y(ey - look.1 * 1.8), 2.2 * k, 2.2 * k, ink.ink);
         }
         ell(dc, fr.x(ex + 2.4), fr.y(ey + 3.0), 1.4 * k, 1.4 * k, ink.white);
+        // the brow: slashing down-forward angry, flat annoyed,
+        // slanting up-forward (sad) sulky
+        match emotion {
+            Emotion::Angry => tube(dc, &[fr.p(ex - 8.0, ey + 12.0), fr.p(ex + 7.0, ey + 6.0)], ink.ink, fr.w(3.6)),
+            Emotion::Annoyed => tube(dc, &[fr.p(ex - 7.0, ey + 9.0), fr.p(ex + 7.0, ey + 9.0)], ink.ink, fr.w(3.0)),
+            Emotion::Sulky => tube(dc, &[fr.p(ex - 7.0, ey + 7.0), fr.p(ex + 7.0, ey + 12.0)], ink.ink, fr.w(3.0)),
+            _ => {}
+        }
     }
 }
 
@@ -1077,14 +1395,38 @@ unsafe fn accessory_side(dc: HDC, fr: &Frame, ink: Ink, kind: Accessory, hx: f32
     }
 }
 
+/// One roll leg in profile: hip, knee, paw as two outlined segments
+/// (dark tube under, fur over, so it reads against the belly), the paw
+/// ellipse centred on the segment's end so it overlaps the leg instead
+/// of floating beside it.
+unsafe fn roll_leg_side(dc: HDC, fr: &Frame, ink: Ink, hip: Pt, knee: Pt, paw: Pt, col: u32) {
+    for (from, to, thick) in [(hip, knee, 11.0f32), (knee, paw, 9.0)] {
+        tube(dc, &[fr.p(from.0, from.1), fr.p(to.0, to.1)], ink.line, fr.w(thick + 2.6));
+        tube(dc, &[fr.p(from.0, from.1), fr.p(to.0, to.1)], col, fr.w(thick));
+    }
+    ell_o(dc, fr.x(paw.0 + 2.0), fr.y(paw.1 + 2.0), 8.5 * fr.k, 6.0 * fr.k, ink.light, ink.line, fr.w(1.3));
+    for dx in [-3.0f32, 2.0] {
+        tube(dc, &[fr.p(paw.0 + 2.0 + dx, paw.1 + 7.0), fr.p(paw.0 + 2.0 + dx, paw.1 + 2.0)], ink.line, fr.w(1.4));
+    }
+}
+
 /// The pet from the side, centred at `cx` with feet on `ground`, drawn
 /// at scale `k` (1.0 = the design's ~175x122 units). `look` is the pupil
 /// pull toward the pointer, -1..=1 each way.
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, facing: i32, turn: f32, gait: f32, amount: f32, progress: f32, cx: i32, ground: i32, k: f32, now: u64, look: (f32, f32), petted: bool, eating: bool, ink: Ink) {
+unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, facing: i32, turn: f32, gait: f32, amount: f32, progress: f32, cx: i32, ground: i32, k: f32, now: u64, look: (f32, f32), petted: bool, eating: bool, ink: Ink, emotion: Emotion) {
     let cat = c.species == Species::Cat;
     let breath = winrust_common::pet::breath(now, mode == RoamMode::Sleep);
-    let sway = winrust_common::pet::tail_sway(now, c.species, st.needs.happiness, mode == RoamMode::Sleep);
+    // the tail tells it too: still and low sulky, stiff trembling
+    // angry, thumping annoyed, wide happy
+    let sway = winrust_common::pet::tail_sway(now, c.species, st.needs.happiness, mode == RoamMode::Sleep)
+        * match emotion {
+            Emotion::Sulky => 0.22,
+            Emotion::Angry => 0.3,
+            Emotion::Annoyed => 0.55,
+            Emotion::Happy => 1.45,
+            _ => 1.0,
+        };
     let blink = winrust_common::pet::blink_amount(now);
     let twitch = winrust_common::pet::ear_twitch(now);
     let tilt = winrust_common::pet::head_tilt(now);
@@ -1099,11 +1441,19 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
     let crouch = match mode {
         RoamMode::Play => a * 5.0 + (tsec * 9.0).sin().abs() * 2.0 * a,
         RoamMode::Pounce => a * 7.0 * (1.0 - (pr * std::f32::consts::PI).sin()),
-        RoamMode::Land => a * 6.0,
+        // the squash: amount already carries the impact (present
+        // scales it), so a hard drop flattens deeper than a put-down
+        RoamMode::Land => a * 9.0,
         RoamMode::ChaseTail => (tsec * 10.0).sin().abs() * 3.0 * a,
         _ => 0.0,
     };
-    let shake_x = if mode == RoamMode::Shake { (tsec * 46.0).sin() * 4.5 * a * (1.0 - pr * 0.5) } else { 0.0 };
+    let shake_x = if mode == RoamMode::Shake {
+        (tsec * 46.0).sin() * 4.5 * a * (1.0 - pr * 0.5)
+    } else if emotion == Emotion::Angry && mode == RoamMode::Sit {
+        (tsec * 30.0).sin() * 1.2 // trembling with it, sitting still
+    } else {
+        0.0
+    };
     let wiggle_x = if matches!(mode, RoamMode::Play | RoamMode::Pounce) { (tsec * 13.0).sin() * 2.0 * a } else { 0.0 };
     let bob = if walking { phase.sin().abs() * 2.5 } else if eating { (tsec * 6.0).sin().abs() * 2.0 } else { 0.0 };
     // eased turn: the body squashes through the flip instead of mirroring
@@ -1113,11 +1463,13 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
     // props, all scaled by the envelope so they blend in and out
     let base = match mode {
         RoamMode::Groom | RoamMode::Yawn | RoamMode::Look | RoamMode::Beg => RoamMode::Sit,
-        RoamMode::Play | RoamMode::Pounce | RoamMode::ChaseTail | RoamMode::Sniff | RoamMode::Shake | RoamMode::Land => RoamMode::Walk,
+        RoamMode::Play | RoamMode::Pounce | RoamMode::ChaseTail | RoamMode::Sniff | RoamMode::Shake | RoamMode::Land | RoamMode::Fall => RoamMode::Walk,
         m => m,
     };
-    // soft shadow on the ground (not while dragged through the air)
-    if mode != RoamMode::Dragged {
+    // soft shadow on the ground (not while dragged or falling through
+    // the air: the ground is below the window then, and a shadow glued
+    // to the feet would float with the pet)
+    if mode != RoamMode::Dragged && mode != RoamMode::Fall {
         ell(dc, cx as f32, ground as f32 - 2.0 * k, 62.0 * k, 7.0 * k, mix(ink.bg, ink.dim, 0.35));
     }
 
@@ -1205,7 +1557,7 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 tube(dc, &[fr.p(30.0, 30.0 - dy), fr.p(62.0, 9.0 - dy * 0.4)], col, fr.w(11.0));
                 ell_o(dc, fr.x(68.0), fr.y(6.0 - dy * 0.4), 10.0 * k, 5.0 * k, ink.light, ink.line, fr.w(1.2));
             }
-            head_side(dc, &fr, ink, c.species, 48.0, 48.0, blink, true, look, twitch);
+            head_side(dc, &fr, ink, c.species, 48.0, 48.0, blink, true, look, twitch, emotion);
             accessory_side(dc, &fr, ink, c.accessory, 48.0, 48.0);
         }
         RoamMode::Roll => {
@@ -1218,6 +1570,20 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             ]);
             tube(dc, &pts, ink.line, fr.w(14.0));
             tube(dc, &pts, if cat { ink.fur } else { ink.dark }, fr.w(11.5));
+            // four legs up, in diagonal pairs (far hind + near front
+            // paddle together, the other pair against them), each two
+            // outlined segments ending in an overlapping paw; the
+            // envelope lifts them from the ground into the air and
+            // settles them back, never a pop. Far pair first, behind
+            // the belly; near pair after it, in front.
+            let roll_leg = |hip: Pt, front: bool, phase: f32, col: u32| {
+                let pad = (tsec * 8.0 + phase).sin() * 6.0 * a;
+                let paw = (hip.0 + pad + if front { 7.0 } else { -7.0 } * a, 10.0 + 44.0 * a + (tsec * 8.0 + phase).cos() * 3.0 * a);
+                let knee = ((hip.0 + paw.0) / 2.0 + if front { 8.0 } else { -8.0 } * a, (hip.1 + paw.1) / 2.0);
+                roll_leg_side(dc, &fr, ink, hip, knee, paw, col);
+            };
+            roll_leg((-34.0, 28.0), false, 0.0, ink.dark); // far hind
+            roll_leg((20.0, 32.0), true, std::f32::consts::PI, ink.dark); // far front
             ell_o(dc, fr.x(-4.0 + wrig * 0.4), fr.y(24.0), 54.0 * k, 24.0 * k, ink.fur, ink.line, fr.w(1.6));
             ell(dc, fr.x(-2.0 + wrig * 0.4), fr.y(30.0 + breath * 1.2), 36.0 * k, 16.0 * k, ink.belly);
             if cat {
@@ -1228,14 +1594,10 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             } else {
                 ell(dc, fr.x(-30.0), fr.y(34.0), 13.0 * k, 10.0 * k, ink.dark);
             }
-            // four paws up, paddling out of phase
-            for (i, (px, py)) in [(-38.0f32, 40.0f32), (-24.0, 46.0), (18.0, 46.0), (32.0, 40.0)].into_iter().enumerate() {
-                let pad = (tsec * 8.0 + i as f32 * 1.7).sin() * 6.0 * a;
-                tube(dc, &[fr.p(px, py - 12.0), fr.p(px + pad, py + 8.0)], if i % 2 == 0 { ink.dark } else { ink.fur }, fr.w(10.0));
-                ell_o(dc, fr.x(px + pad + 2.0), fr.y(py + 11.0), 8.0 * k, 5.5 * k, ink.light, ink.line, fr.w(1.2));
-            }
+            roll_leg((-20.0, 30.0), false, std::f32::consts::PI, ink.fur); // near hind
+            roll_leg((32.0, 28.0), true, 0.0, ink.fur); // near front
             let (hx, hy) = (44.0, 26.0 + wrig * 0.5);
-            head_side(dc, &fr, ink, c.species, hx, hy, blink, a > 0.6, look, twitch);
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, a > 0.6, look, twitch, if emotion == Emotion::Content { Emotion::Happy } else { emotion });
             accessory_side(dc, &fr, ink, c.accessory, hx, hy);
         }
         RoamMode::Sit => {
@@ -1274,10 +1636,13 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             // Groom/Beg raise the front paws themselves; drawing the
             // sitting front leg under them gave Beg three front legs
             if !matches!(mode, RoamMode::Groom | RoamMode::Beg) {
-                tube(dc, &[fr.p(24.0, 46.0), fr.p(24.0, 10.0)], ink.fur, fr.w(13.0));
-                tube(dc, &[fr.p(17.5, 40.0), fr.p(17.5, 12.0)], ink.line, fr.w(1.8));
-                tube(dc, &[fr.p(30.5, 40.0), fr.p(30.5, 12.0)], ink.line, fr.w(1.8));
-                ell_o(dc, fr.x(26.0), fr.y(6.0), 10.5 * k, 6.0 * k, ink.light, ink.line, fr.w(1.6));
+                // angry stamps the front paw; sulky tucks it back
+                let stamp = if emotion == Emotion::Angry && mode == RoamMode::Sit { (tsec * 9.0).sin().abs() * 9.0 } else { 0.0 };
+                let paw_x = if emotion == Emotion::Sulky { 19.0 } else { 26.0 };
+                tube(dc, &[fr.p(24.0, 46.0), fr.p(paw_x - 2.0, 10.0 + stamp)], ink.fur, fr.w(13.0));
+                tube(dc, &[fr.p(paw_x - 8.5, 40.0), fr.p(paw_x - 8.5, 12.0 + stamp)], ink.line, fr.w(1.8));
+                tube(dc, &[fr.p(paw_x + 4.5, 40.0), fr.p(paw_x + 4.5, 12.0 + stamp)], ink.line, fr.w(1.8));
+                ell_o(dc, fr.x(paw_x), fr.y(6.0 + stamp), 10.5 * k, 6.0 * k, ink.light, ink.line, fr.w(1.6));
             } else if mode == RoamMode::Groom {
                 // the far front leg stays planted while the near paw licks
                 tube(dc, &[fr.p(17.0, 42.0), fr.p(17.0, 10.0)], ink.dark, fr.w(11.0));
@@ -1289,10 +1654,14 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 RoamMode::Yawn => (26.0 + 3.0 * a, 92.0 + 5.0 * a),
                 RoamMode::Look => (26.0 + tilt * 7.0 * a + 3.0, 92.0 + 3.0 * a + breath * 1.2),
                 RoamMode::Beg => (26.0, 92.0 + 8.0 * a + (tsec * 6.0).sin() * 1.5 * a),
+                // sulky turns the head away and down; angry leans in
+                _ if emotion == Emotion::Sulky => (17.0 + tilt * 2.0, 85.0 + breath * 1.2),
+                _ if emotion == Emotion::Angry => (31.0, 94.0 + breath * 1.2),
+                _ if emotion == Emotion::Annoyed => (24.0 + tilt * 3.0, 89.0 + breath * 1.2),
                 _ => (26.0 + tilt * 3.0, 92.0 + breath * 1.2),
             };
             let shut = petted || mode == RoamMode::Yawn && a > 0.5 || mode == RoamMode::Groom && a > 0.7;
-            head_side(dc, &fr, ink, c.species, hx, hy, blink, shut, look, if mode == RoamMode::Look { twitch.max(a * 0.7) } else { twitch });
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, shut, look, if mode == RoamMode::Look { twitch.max(a * 0.7) } else { twitch }, emotion);
             accessory_side(dc, &fr, ink, c.accessory, hx, hy);
             match mode {
                 RoamMode::Groom => {
@@ -1331,13 +1700,22 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
         _ => {
             // walking (or dragged, legs dangling): tapered body, neck,
             // four legs in diagonal pairs, tail curving up behind
+            // sulky/annoyed tail hangs low; angry tail stands stiff
+            // and puffed; falling, it streams up behind
+            let tail_drop = match emotion {
+                Emotion::Sulky => 38.0,
+                Emotion::Annoyed => 20.0,
+                Emotion::Angry => -6.0,
+                _ => 0.0,
+            } + if mode == RoamMode::Fall { -14.0 } else { 0.0 };
             let tail = if cat {
-                bez3(fr.p(-42.0, 56.0), fr.p(-70.0, 62.0), fr.p(-80.0, 96.0), fr.p(-64.0 + sway * 8.0, 114.0))
+                bez3(fr.p(-42.0, 56.0), fr.p(-70.0, 62.0 - tail_drop * 0.5), fr.p(-80.0, 96.0 - tail_drop), fr.p(-64.0 + sway * 8.0, 114.0 - tail_drop))
             } else {
-                bez3(fr.p(-44.0, 58.0), fr.p(-66.0, 74.0), fr.p(-62.0 + sway * 12.0, 96.0), fr.p(-48.0 + sway * 16.0, 102.0))
+                bez3(fr.p(-44.0, 58.0), fr.p(-66.0, 74.0 - tail_drop * 0.5), fr.p(-62.0 + sway * 12.0, 96.0 - tail_drop), fr.p(-48.0 + sway * 16.0, 102.0 - tail_drop))
             };
-            tube(dc, &tail, ink.line, fr.w(13.5));
-            tube(dc, &tail, if cat { ink.fur } else { ink.dark }, fr.w(11.0));
+            let puff = if emotion == Emotion::Angry { 3.5 } else { 0.0 };
+            tube(dc, &tail, ink.line, fr.w(13.5 + puff));
+            tube(dc, &tail, if cat { ink.fur } else { ink.dark }, fr.w(11.0 + puff));
             if cat {
                 for t in [0.45f32, 0.65, 0.85] {
                     let (rx, ry) = tail[(t * (tail.len() - 1) as f32) as usize];
@@ -1365,8 +1743,18 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             };
             let (s1, l1) = stride(phase + std::f32::consts::PI);
             let (s2, l2) = stride(phase);
-            leg(dc, &fr, ink, (26.0, 36.0), s1, l1, 11.0, ink.dark); // far front
-            leg(dc, &fr, ink, (-30.0, 36.0), s2, l2, 12.0, ink.dark); // far hind
+            // falling: all four legs reach and splay for the floor,
+            // paddling; landing: splayed by the squash envelope
+            let paddle = (tsec * 11.0).sin() * 4.0;
+            let (ff, fh, nf, nh) = if mode == RoamMode::Fall {
+                ((12.0 + paddle, 2.0), (-12.0 - paddle, 2.0), (16.0 - paddle, 0.0), (-16.0 + paddle, 0.0))
+            } else if mode == RoamMode::Land {
+                ((9.0 * a, 0.0), (-9.0 * a, 0.0), (12.0 * a, 0.0), (-12.0 * a, 0.0))
+            } else {
+                ((s1, l1), (s2, l2), (s2, l2), (s1, l1))
+            };
+            leg(dc, &fr, ink, (26.0, 36.0), ff.0, ff.1, 11.0, ink.dark); // far front
+            leg(dc, &fr, ink, (-30.0, 36.0), fh.0, fh.1, 12.0, ink.dark); // far hind
             let body = join(vec![
                 bez3(fr.p(-46.0, 52.0), fr.p(-48.0, 70.0), fr.p(-20.0, 74.0), fr.p(8.0, 72.0)),
                 bez3(fr.p(8.0, 72.0), fr.p(38.0, 70.0), fr.p(48.0, 58.0), fr.p(46.0, 44.0)),
@@ -1389,9 +1777,9 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 ell(dc, fr.x(24.0), fr.y(60.0), 5.0 * k, 4.0 * k, dirt);
             }
             if mode != RoamMode::Play {
-                leg(dc, &fr, ink, (32.0, 36.0), s2, l2, 12.0, ink.fur); // near front (Play reaches with it below)
+                leg(dc, &fr, ink, (32.0, 36.0), nf.0, nf.1, 12.0, ink.fur); // near front (Play reaches with it below)
             }
-            leg(dc, &fr, ink, (-36.0, 36.0), s1, l1, 13.0, ink.fur); // near hind
+            leg(dc, &fr, ink, (-36.0, 36.0), nh.0, nh.1, 13.0, ink.fur); // near hind
             // neck into the head; eating lowers it to the bowl
             let (hx, hy) = match mode {
                 RoamMode::Sniff => (58.0, 71.0 - 38.0 * a + (tsec * 9.0).sin() * 2.0 * a),
@@ -1399,11 +1787,14 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 RoamMode::Play => (50.0 + 4.0 * a, 71.0 - 8.0 * a + (tsec * 8.0).sin() * 2.0 * a),
                 RoamMode::Pounce => (52.0, 71.0 - 6.0 * a + (pr * std::f32::consts::PI).sin() * 4.0),
                 RoamMode::Shake => (50.0 + (tsec * 46.0 + 1.2).sin() * 5.0 * a, 71.0),
-                RoamMode::Land => (50.0, 71.0 - 7.0 * a),
+                RoamMode::Land => (50.0, 71.0 - 9.0 * a),
+                RoamMode::Fall => (54.0, 76.0),
+                _ if emotion == Emotion::Sulky => (43.0 + tilt * 2.0, 63.0 + breath * 0.8),
+                _ if emotion == Emotion::Angry => (54.0, 73.0 + breath * 0.8),
                 _ => (50.0 + tilt * 2.0, (if cat { 71.0 } else { 73.0 }) + breath * 0.8 - if eating { 16.0 + (tsec * 6.0).sin() * 3.0 } else { 0.0 }),
             };
             shape(dc, &[fr.p(30.0, 68.0), fr.p(hx - 6.0, hy + 14.0), fr.p(hx - 8.0, hy - 16.0), fr.p(34.0, 34.0)], ink.fur);
-            head_side(dc, &fr, ink, c.species, hx, hy, blink, petted, look, if walking { phase.sin().abs() * 0.4 } else if mode == RoamMode::Shake { a } else { twitch });
+            head_side(dc, &fr, ink, c.species, hx, hy, blink, petted, look, if walking { phase.sin().abs() * 0.4 } else if mode == RoamMode::Shake { a } else { twitch }, if mode == RoamMode::Fall { Emotion::Annoyed } else { emotion });
             accessory_side(dc, &fr, ink, c.accessory, hx, hy);
             if mode == RoamMode::Play {
                 // the toy: yarn ball for the cat, plain ball for the dog,
@@ -1555,7 +1946,9 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
             win.roam.facing,
             win.roam.turn(),
             win.roam.gait(),
-            win.roam.act_amount(now),
+            // a landing's envelope carries its impact, so the squash
+            // depth in the painter is the drop's, not a constant
+            win.roam.act_amount(now) * if win.roam.mode == RoamMode::Land { win.roam.land_impact() } else { 1.0 },
             win.roam.act_progress(now),
             win.roam.petted(now),
             now < win.eat_until_ms,
@@ -1580,7 +1973,7 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
             // design scale from the window itself: ~67 logical px tall
             // in the 132x104 window, whatever scale made the window
             let k = h as f32 / PET_H as f32 * 0.55;
-            draw_pet_side(dc, c, st, mode, facing, turn, gait, amount, progress, w / 2, h - sc(8), k, now, look, petted, eating, ink);
+            draw_pet_side(dc, c, st, mode, facing, turn, gait, amount, progress, w / 2, h - sc(8), k, now, look, petted, eating, ink, winrust_common::pet::emotion(st, SCOLDING.get(), petted));
         }
     };
     let screen = GetDC(null_mut());
@@ -1785,8 +2178,18 @@ pub(crate) unsafe fn paint_dock_pet(dc: HDC, r: RECT, now: u64) {
         t.get()
     });
     let gait = now as f32 / 1000.0 * 6.0;
+    // the dock face is the same emotion read as everywhere else; the
+    // dock mood's own signals (scold, hunger, battery, music) win first
+    let emotion = match mood {
+        DockMood::Angry => Emotion::Angry,
+        DockMood::Hungry => Emotion::Hungry,
+        DockMood::LowBattery => Emotion::Annoyed,
+        DockMood::Sleep => Emotion::Sleepy,
+        DockMood::Dance | DockMood::Happy => Emotion::Happy,
+        DockMood::Idle => winrust_common::pet::emotion(&st, false, now < DOCK_PET_UNTIL.get()),
+    };
     gfx_begin(dc);
-    draw_pet_side(dc, &c, &st, mode, facing, turn, gait, amount, progress, cx, ground, k, now, look, now < DOCK_PET_UNTIL.get(), now < DOCK_EAT_UNTIL.get(), ink);
+    draw_pet_side(dc, &c, &st, mode, facing, turn, gait, amount, progress, cx, ground, k, now, look, now < DOCK_PET_UNTIL.get(), now < DOCK_EAT_UNTIL.get(), ink, emotion);
     // the mood's little sign, vector only
     match mood {
         DockMood::Angry => {
@@ -1844,6 +2247,7 @@ mod tests {
         assert_eq!(frame_interval(RoamMode::Sit, true, false), 100);
         assert_eq!(frame_interval(RoamMode::Sit, false, false), 100);
         assert_eq!(frame_interval(RoamMode::Sleep, false, false), 250);
+        assert_eq!(frame_interval(RoamMode::Fall, false, false), 50, "gravity needs the moving rate");
         assert_eq!(frame_interval(RoamMode::Walk, true, true), 1000);
     }
 
@@ -1879,5 +2283,17 @@ mod tests {
         assert_eq!(b.clamp_x(9999.0), b.max_x);
         let home = home_rect(work);
         assert!(home.left >= work.left && home.right <= work.right && home.bottom == work.bottom);
+    }
+
+    #[test]
+    fn home_signature_moves_with_the_house() {
+        let r = RECT { left: 10, top: 900, right: 186, bottom: 1032 };
+        let sig = home_signature(r, 1, 2, 3, Species::Cat);
+        assert_eq!(sig, home_signature(r, 1, 2, 3, Species::Cat));
+        // same size, new place (monitor/reserve change): must repaint
+        assert_ne!(sig, home_signature(RECT { left: 1930, right: 2106, ..r }, 1, 2, 3, Species::Cat));
+        assert_ne!(sig, home_signature(RECT { top: 844, bottom: 976, ..r }, 1, 2, 3, Species::Cat));
+        assert_ne!(sig, home_signature(r, 9, 2, 3, Species::Cat));
+        assert_ne!(sig, home_signature(r, 1, 2, 3, Species::Dog));
     }
 }

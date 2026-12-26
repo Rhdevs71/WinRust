@@ -14,13 +14,11 @@
 //! split token's child a basic-user token that UAC cannot raise, so a `requireAdministrator` program (the installer
 //! opened from the file manager, a .bat that runs it) starts without rights and every Program Files write is denied
 //! even though the signed-in account is an administrator. Unelevated callers go through ShellExecuteW, whose child
-//! keeps the split token and can still ask UAC. Only the elevated-caller fallback (no session-token donor) keeps
-//! `runas /trustlevel`, so an app the bar opens does not silently come up with the bar's rights.
+//! keeps the split token and can still ask UAC. An elevated caller with no session-token donor starts nothing rather
+//! than fall back to `runas /trustlevel`: that basic-user token is exactly what left the shell unable to open an
+//! installer with administrator rights.
 
 use std::{path::Path, process::Command};
-
-/// CreateProcessW flag: no console window for the helper.
-const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The extensions Explorer, not being the shell, opens as a folder instead of starting the program.
 const PROGRAM_EXTS: [&str; 7] = ["exe", "com", "scr", "bat", "cmd", "msc", "cpl"];
@@ -69,7 +67,7 @@ fn cpl_target(target: &str) -> String {
 /// `control.exe appwiz.cpl` finds the applet in System32 and hosts it the way the Run box does; a bare `.cpl` file
 /// handed to ShellExecuteW has no "open" verb on Windows 11 (SE_ERR_NOASSOC, returns 31), so it is mapped to `control.exe`.
 pub fn program(target: &str) -> bool {
-    use std::os::windows::process::CommandExt;
+
     let target = target.trim().trim_matches('"');
     if target.is_empty() {
         return false;
@@ -86,8 +84,8 @@ pub fn program(target: &str) -> bool {
     }
     if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
         if elevated() {
-            return as_session_user(&format!("\"{target}\""))
-                || Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok();
+            // donor token only: a trustlevel fallback would poison the child with a basic-user token UAC cannot raise
+            return as_session_user(&format!("\"{target}\""));
         }
         // unelevated: ShellExecuteW below, never `runas /trustlevel` (see the module note: that token cannot be
         // raised, so an installer opened this way fails with Access denied on an administrator account)
@@ -97,15 +95,14 @@ pub fn program(target: &str) -> bool {
 
 /// Starts an executable with arguments using the desktop user's normal token.
 pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
-    use std::{os::windows::process::CommandExt, process::Stdio};
+    use std::process::Stdio;
     if elevated() {
         let mut cmdline = quoted_arg(&exe.to_string_lossy());
         for arg in args {
             cmdline.push(' ');
             cmdline.push_str(&quoted_arg(arg));
         }
-        return as_session_user(&cmdline)
-            || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
+        return as_session_user(&cmdline);
     }
     Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
@@ -177,10 +174,10 @@ fn line_params(line: &str) -> String {
 }
 
 fn start_line(line: &str, exe: &str, params: &str) -> bool {
-    use std::os::windows::process::CommandExt;
+
     if elevated() {
         // never the bar's own rights, and no ShellExecute fallback (it would start an app that wants admin silently elevated)
-        return as_session_user(line) || Command::new("runas").args(["/trustlevel:0x20000", line]).creation_flags(NO_WINDOW).spawn().is_ok();
+        return as_session_user(line);
     }
     // an app that asks for admin rights cannot be created with CreateProcessW; the shell starts it (and asks UAC)
     create_process(line) || shell_execute_args(exe, params)
@@ -215,8 +212,7 @@ pub fn executable_cmdline(exe: &Path, args: &str) -> bool {
     }
     if elevated() {
         let cmdline = format!("{} {args}", quoted_arg(&exe.to_string_lossy()));
-        return as_session_user(&cmdline)
-            || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
+        return as_session_user(&cmdline);
     }
     Command::new(exe).raw_arg(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }

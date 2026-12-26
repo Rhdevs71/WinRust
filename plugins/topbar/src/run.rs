@@ -167,6 +167,12 @@ pub(crate) fn run_dialog() {
 
 /// Win+R and the Start menu's "Run": rs-launcher's own Run mode when it runs (history, folder completion, the WinRust
 /// look), else the Windows box.
+/// Whether the launcher window can take the Run request: it exists, answers messages, and the post lands.
+/// The hook eats Win+R either way, so a hung launcher with no fallback left the chord dead entirely.
+fn launcher_takes_run(exists: bool, hung: bool, posted: bool) -> bool {
+    exists && !hung && posted
+}
+
 pub(crate) unsafe fn run_box() {
     let mut h: HWND = null_mut();
     EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
@@ -176,7 +182,12 @@ pub(crate) unsafe fn run_box() {
     let mut pid = 0;
     GetWindowThreadProcessId(h, &mut pid);
     AllowSetForegroundWindow(pid); // the card must take the keyboard, or the typing goes to the window below
-    PostMessageW(h, WM_HOTKEY, 2, 0); // id 2: Run mode (1 is its Alt+Space)
+    // a hung launcher is not posted to: the queued message would open its card on top of the fallback later
+    let hung = IsHungAppWindow(h) != 0;
+    let posted = !hung && PostMessageW(h, WM_HOTKEY, 2, 0) != 0; // id 2: Run mode (1 is its Alt+Space)
+    if !launcher_takes_run(true, hung, posted) {
+        run_dialog(); // the launcher is hung or unreachable: the Windows box still opens
+    }
 }
 
 /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
@@ -633,7 +644,15 @@ fn matches_emoji_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32, explore
 
 #[cfg(test)]
 mod tests {
-    use super::{index_in, is_remote_desktop_window, stuck_win, touchpad_search_tap, win_bit, win_down_after};
+    use super::{index_in, is_remote_desktop_window, launcher_takes_run, stuck_win, touchpad_search_tap, win_bit, win_down_after};
+
+    #[test]
+    fn run_falls_back_when_the_launcher_cannot_take_it() {
+        assert!(launcher_takes_run(true, false, true));
+        assert!(!launcher_takes_run(false, false, false), "no launcher: Windows box");
+        assert!(!launcher_takes_run(true, true, false), "hung launcher: Windows box, no queued card later");
+        assert!(!launcher_takes_run(true, false, false), "post refused: Windows box");
+    }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
     #[test]

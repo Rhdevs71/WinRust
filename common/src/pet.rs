@@ -1706,7 +1706,7 @@ impl Roam {
                 let dv = (want_vel - self.vel).clamp(-rate * dt, rate * dt);
                 self.vel += dv;
                 let next = self.x + self.vel * dt;
-                self.x = bounds.clamp_x(if (self.target_x - self.x) * (self.target_x - next) < 0.0 { self.target_x } else { next });
+                if (self.target_x - self.x) * (self.target_x - next) < 0.0 { self.x = bounds.clamp_x(self.target_x); self.vel = 0.0; } else { self.x = bounds.clamp_x(next); }
                 self.gait += self.vel.abs() * dt / 34.0 * std::f32::consts::TAU;
                 if dx.abs() <= 2.0 && self.vel.abs() < 14.0 {
                     self.x = bounds.clamp_x(self.target_x);
@@ -2360,7 +2360,7 @@ mod tests {
         // it moves near the floor: chase, stopping short of the pointer
         assert!(r.observe_cursor(1_100, 820.0, 940.0, bounds, false));
         assert_eq!(r.mode, RoamMode::ChaseCursor);
-        for i in 0..40 {
+        for i in 0..60 {
             r.step(1_150 + i * 50, 50, bounds, false, None);
             assert!(r.x <= 820.0 - ROAM_CHASE_STOP_PX + 2.0, "pet sat on the cursor: {}", r.x);
         }

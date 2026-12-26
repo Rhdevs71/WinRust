@@ -16,7 +16,7 @@
 //! (theme/blue/pink/green/amber/violet/mono) are per card.
 use super::*;
 use crate::widgetcfg::{Cfg, DESK_ALL, DeskState, DeskWidget, calendar_grid, deoverlap, next_photo, photo_files, rel_to_abs};
-use winrust_common::pet::{Accessory, Drink, Food, Mood, PetConfig, PetState, Pose, Species};
+use winrust_common::pet::{Accessory, Drink, Emotion, Food, Mood, PetConfig, PetState, Pose, Species};
 
 const CLASS: &str = "WinRustDeskWidget";
 const KEY: u32 = 0x00FF_00FF; // magenta colour key = transparent corners, as the free widgets use
@@ -3331,6 +3331,7 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
                 winrust_common::pet::blink_amount(now), breath, sway,
                 winrust_common::pet::head_tilt(now), winrust_common::pet::ear_twitch(now),
                 (look_x, look_y), st.needs.cleanliness < 35.0, cfg.accessory, now,
+                winrust_common::pet::emotion(&st, pose == Pose::Angry, pose == Pose::Petted),
             );
             let (hx, hy) = (px as i32, py as i32 - s(104));
             if pose == Pose::Eat {
@@ -3540,34 +3541,66 @@ impl PetInk {
 
 /// The sitting pet from the front (idle and its reactions).
 #[allow(clippy::too_many_arguments)]
-unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, pose: Pose, act: winrust_common::pet::Act, amount: f32, mood: Mood, blink: f32, breath: f32, sway: f32, tilt: f32, twitch: f32, look: (f32, f32), dirty: bool, accessory: Accessory, now: u64) {
+unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, pose: Pose, act: winrust_common::pet::Act, amount: f32, mood: Mood, blink: f32, breath: f32, sway: f32, tilt: f32, twitch: f32, look: (f32, f32), dirty: bool, accessory: Accessory, now: u64, emotion: Emotion) {
     let k = ink.k;
     let x = |v: f32| px + v * k;
     let y = |v: f32| py - v * k; // v = height above the ground
     let p = |dx: f32, up: f32| (x(dx), y(up));
     let cat = species == Species::Cat;
-    let angry = pose == Pose::Angry;
+    let angry = pose == Pose::Angry || emotion == Emotion::Angry;
+    // the tail tells it too: still sulky, thumping annoyed, wide happy
+    let sway = sway * match emotion {
+        Emotion::Sulky => 0.22,
+        Emotion::Angry => 0.3,
+        Emotion::Annoyed => 0.55,
+        Emotion::Happy => 1.45,
+        _ => 1.0,
+    };
     use winrust_common::pet::Act;
     let eat_bob = if pose == Pose::Eat { 7.0 + (now as f32 / 150.0).sin() * 3.5 } else { 0.0 };
     // act modifiers, all scaled by the envelope amount (causal in/out):
     // sniff dips the head, groom tilts it toward the raised paw, look
     // turns the face aside, beg lifts it, roll leans the whole face over
     let sniff_dip = if act == Act::Sniff { amount * (9.0 + (now as f32 / 180.0).sin() * 3.0) } else { 0.0 };
-    let hy = 104.0 + breath * 1.5 - eat_bob - sniff_dip + if act == Act::Beg { amount * 4.0 } else { 0.0 };
-    let fx = tilt * 4.0 + match act {
+    // sulky turns the face away and down; angry leans it in
+    let (emo_fx, emo_hy) = match emotion {
+        Emotion::Sulky => (-13.0, -7.0),
+        Emotion::Annoyed => (-5.0, -3.0),
+        Emotion::Angry => (0.0, 2.0),
+        _ => (0.0, 0.0),
+    };
+    let hy = 104.0 + breath * 1.5 - eat_bob - sniff_dip + emo_hy + if act == Act::Beg { amount * 4.0 } else { 0.0 };
+    let fx = tilt * 4.0 + emo_fx + match act {
         Act::Groom => amount * 7.0,
         Act::Look => amount * 11.0,
         Act::Roll => amount * 6.0,
         Act::Shake => amount * (now as f32 / 55.0).sin() * 3.0,
         _ => 0.0,
     };
-    let look = if act == Act::Look { (amount, look.1) } else { look };
+    let look = if act == Act::Look {
+        (amount, look.1)
+    } else {
+        match emotion {
+            Emotion::Sulky => (-0.85, -0.55),
+            Emotion::Angry => (0.0, 0.15),
+            Emotion::Annoyed => (0.0, -0.45),
+            _ => look,
+        }
+    };
 
     // tail first, behind the body: the cat's curves out beside the
     // haunch and up, tip clear of the paws (a tail wrapped round the
     // front read as an ambiguous band); the dog's wags out to the side
     if cat {
-        let tip = if angry { (62.0, 66.0) } else { (58.0 + sway * 5.0, 52.0 + sway * 6.0) };
+        let tip = if angry {
+            (62.0, 66.0)
+        } else if emotion == Emotion::Sulky {
+            (56.0 + sway * 3.0, 22.0)
+        } else if emotion == Emotion::Annoyed {
+            (58.0 + sway * 5.0, 34.0 + (now as f32 / 240.0).sin().abs() * 5.0)
+        } else {
+            (58.0 + sway * 5.0, 52.0 + sway * 6.0)
+        };
         let pts = join(vec![
             bez3(p(30.0, 18.0), p(56.0, 12.0), p(64.0, 26.0), p(60.0, 40.0)),
             bez3(p(60.0, 40.0), p(57.0, 48.0), p(tip.0 - 3.0, tip.1 - 6.0), p(tip.0, tip.1)),
@@ -3580,9 +3613,15 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
             tube(dc, &[(rx - 2.0 * k, ry - 6.0 * k), (rx + 2.0 * k, ry + 5.0 * k)], ink.dark, ink.w(4.0));
         }
     } else {
-        let pts = bez3(p(36.0, 26.0), p(62.0, 34.0), p(66.0 + sway * 10.0, 58.0), p(56.0 + sway * 14.0, 72.0));
-        tube(dc, &pts, ink.line, ink.w(14.5));
-        tube(dc, &pts, ink.dark, ink.w(12.0));
+        let drop = match emotion {
+            Emotion::Sulky => 42.0,
+            Emotion::Annoyed => 24.0,
+            Emotion::Angry => -4.0,
+            _ => 0.0,
+        };
+        let pts = bez3(p(36.0, 26.0), p(62.0, 34.0 - drop * 0.4), p(66.0 + sway * 10.0, 58.0 - drop), p(56.0 + sway * 14.0, 72.0 - drop));
+        tube(dc, &pts, ink.line, ink.w(if angry { 17.5 } else { 14.5 }));
+        tube(dc, &pts, ink.dark, ink.w(if angry { 15.0 } else { 12.0 }));
     }
 
     // haunches, pear torso (it swells a touch with the breath), chest
@@ -3609,20 +3648,44 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
     // facing the viewer read as hands holding something.
     // Playing lifts the front paws off the ground, batting at the ball.
     for side in [-1.0f32, 1.0] {
+        if act == Act::Roll {
+            // on its back, all four legs up: each leg two outlined
+            // segments (hip/shoulder, knee/elbow, paw) with the paw
+            // ellipse overlapping the segment's end, paddling in
+            // diagonal pairs (left front with right hind), lifted by
+            // the envelope so they rise and settle, never pop
+            let phase = if side < 0.0 { 0.0 } else { std::f32::consts::PI };
+            let paddle = (now as f32 / 125.0 + phase).sin() * 5.0 * amount;
+            let legs: [(Pt, Pt, Pt); 2] = [
+                // hind: hip, knee out, paw up and out (against the front)
+                ((side * 34.0, 24.0), (side * (40.0 + 7.0 * amount), 16.0 + 10.0 * amount), (side * (43.0 + 7.0 * amount), 6.0 + 26.0 * amount - paddle)),
+                // front: shoulder, elbow out, paw up
+                ((side * 11.0, 50.0), (side * (16.0 + 9.0 * amount), 34.0 + 8.0 * amount), (side * (11.0 + 9.0 * amount), 6.0 + 36.0 * amount + paddle)),
+            ];
+            for (hip, knee, paw) in legs {
+                for (from, to, thick) in [(hip, knee, 14.0f32), (knee, paw, 11.5)] {
+                    tube(dc, &[p(from.0, from.1), p(to.0, to.1)], ink.line, ink.w(thick + 2.6));
+                    tube(dc, &[p(from.0, from.1), p(to.0, to.1)], ink.fur, ink.w(thick));
+                }
+                ell_o(dc, x(paw.0), y(paw.1), 11.0 * k, 7.0 * k, ink.light, ink.line, ink.w(1.6));
+                for dx in [-3.5f32, 3.5] {
+                    tube(dc, &[p(paw.0 + dx, paw.1 + 6.0), p(paw.0 + dx, paw.1 + 1.0)], ink.line, ink.w(1.6));
+                }
+            }
+            continue;
+        }
         rell(dc, x(side * 43.0), y(6.0), 12.0 * k, 5.5 * k, side * 10.0, ink.fur, ink.line, ink.w(1.6));
         for dx in [-4.0f32, 0.0, 4.0] {
             tube(dc, &[p(side * 43.0 + dx, 9.0), p(side * 43.0 + dx, 4.5)], ink.line, ink.w(1.4));
         }
         // play bats with both paws; groom raises the right paw to the
-        // cheek; beg lifts both paws to the chest; roll waves them up
+        // cheek; beg lifts both paws to the chest
         let (paw_up, paw_x) = if pose == Pose::Play {
             (20.0, side * 17.0)
         } else if act == Act::Groom && side > 0.0 {
             (6.0 + amount * 62.0, side * (11.0 + amount * 13.0))
         } else if act == Act::Beg {
             (6.0 + amount * 38.0, side * (11.0 + amount * 3.0))
-        } else if act == Act::Roll {
-            (6.0 + amount * 26.0, side * (11.0 + amount * 8.0))
         } else {
             (6.0, side * 11.0)
         };
@@ -3641,17 +3704,31 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
     for side in [-1.0f32, 1.0] {
         if cat {
             let tw = if side < 0.0 { twitch * 3.0 } else { 0.0 };
-            let tip = if angry { (side * 45.0, hy + 20.0) } else { (side * 29.0, hy + 50.0 - tw) };
+            // angry: both flat; annoyed: one flat, one tall (kesel);
+            // sulky: both drooping out and down
+            let tip = match emotion {
+                Emotion::Angry => (side * 45.0, hy + 20.0),
+                Emotion::Annoyed if side > 0.0 => (side * 44.0, hy + 24.0),
+                Emotion::Sulky => (side * 43.0, hy + 27.0),
+                Emotion::Sleepy => (side * 33.0, hy + 42.0 - tw),
+                _ => (side * 29.0, hy + 50.0 - tw),
+            };
             let ear = join(vec![
                 bez2(p(side * 35.0, hy + 14.0 - tw), p(side * 36.0, hy + 34.0 - tw), p(tip.0, tip.1)),
                 bez2(p(tip.0, tip.1), p(side * 16.0, hy + 38.0 - tw), p(side * 7.0, hy + 27.0 - tw)),
             ]);
             shape_o(dc, &ear, ink.fur, ink.line, ink.w(1.6));
-            if !angry {
+            if !angry && emotion != Emotion::Sulky {
                 shape(dc, &[p(side * 29.0, hy + 20.0 - tw), p(side * 14.0, hy + 27.0 - tw), p(side * 26.0, hy + 42.0 - tw)], ink.pink);
             }
         } else {
-            let (cx_e, up_e, deg) = if angry { (side * 38.0, hy + 8.0, side * -26.0) } else { (side * 37.0, hy - 2.0, side * -10.0) };
+            let (cx_e, up_e, deg) = match emotion {
+                Emotion::Angry => (side * 38.0, hy + 8.0, side * -26.0),
+                Emotion::Sulky => (side * 39.0, hy - 12.0, side * -4.0),
+                Emotion::Annoyed => (side * 38.0, hy - 7.0, side * -16.0),
+                Emotion::Happy => (side * 36.0, hy + 3.0, side * -16.0),
+                _ => (side * 37.0, hy - 2.0, side * -10.0),
+            };
             rell(dc, x(cx_e), y(up_e), 13.0 * k, 31.0 * k, deg, ink.dark, ink.line, ink.w(1.6));
         }
     }
@@ -3689,7 +3766,16 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
         } else if blink > 0.85 {
             arc(dc, x(ex).round() as i32, y(ey + 2.0).round() as i32, (7.0 * k).round() as i32, (5.0 * k).round() as i32, 20.0, 140.0, ink.ink, (ink.w(2.6)).round() as i32);
         } else {
-            let (erx, ery) = if cat { (7.0, 8.5 * (1.0 - blink) + 0.8) } else { (6.0, 7.0 * (1.0 - blink) + 0.8) };
+            // the lid carries the emotion, as in profile
+            let lid = match emotion {
+                Emotion::Angry => 0.55,
+                Emotion::Annoyed => 0.5,
+                Emotion::Sulky => 0.72,
+                Emotion::Sleepy => 0.45,
+                Emotion::Hungry => 1.12,
+                _ => 1.0,
+            };
+            let (erx, ery) = if cat { (7.0, (8.5 * (1.0 - blink) + 0.8) * lid) } else { (6.0, (7.0 * (1.0 - blink) + 0.8) * lid) };
             let iris = if cat { rgb(214, 154, 44) } else { rgb(40, 28, 22) };
             ell_o(dc, x(ex), y(ey), erx * k, ery * k, iris, ink.line, ink.w(1.3));
             let (ox, oy) = (look.0 * 2.0, look.1 * 2.0);
@@ -3701,8 +3787,12 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
                 arc(dc, x(ex).round() as i32, y(ey + 1.0).round() as i32, (8.5 * k).round() as i32, (9.5 * k).round() as i32, 200.0, 140.0, ink.line, (ink.w(2.2)).round() as i32);
             }
         }
-        if angry {
-            tube(dc, &[p(ex - side * 9.0, ey + 13.0), p(ex + side * 7.0, ey + 7.0)], ink.ink, ink.w(4.0));
+        // brows: slashing in angry, flat annoyed, inner ends up sulky
+        match emotion {
+            Emotion::Angry => tube(dc, &[p(ex - side * 9.0, ey + 13.0), p(ex + side * 7.0, ey + 7.0)], ink.ink, ink.w(4.0)),
+            Emotion::Annoyed => tube(dc, &[p(ex - 8.0, ey + 10.0), p(ex + 8.0, ey + 10.0)], ink.ink, ink.w(3.2)),
+            Emotion::Sulky => tube(dc, &[p(ex - side * 8.0, ey + 13.0), p(ex + side * 8.0, ey + 8.0)], ink.ink, ink.w(3.2)),
+            _ => {}
         }
     }
 
@@ -3744,12 +3834,17 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
             ell(dc, x(fx), y(hy - 23.0), 6.0 * k, 4.0 * k, rgb(140, 70, 70));
         }
         _ => {
-            if mood == Mood::Hungry || mood == Mood::Bored {
+            if emotion == Emotion::Sulky {
+                // a small pout, turned away with the face
+                arc(dc, x(fx).round() as i32, y(hy - 27.0).round() as i32, (6.0 * k).round() as i32, (5.0 * k).round() as i32, 200.0, 140.0, ink.ink, (ink.w(2.4)).round() as i32);
+            } else if emotion == Emotion::Hungry {
+                ell_o(dc, x(fx), y(hy - 24.0), 4.5 * k, 5.5 * k, rgb(120, 52, 52), ink.line, ink.w(1.2));
+            } else if emotion == Emotion::Annoyed || mood == Mood::Hungry || mood == Mood::Bored {
                 tube(dc, &[p(fx - 7.0, hy - 24.0), p(fx + 7.0, hy - 24.0)], ink.ink, ink.w(2.6));
             } else {
                 arc(dc, x(fx - 5.5).round() as i32, y(hy - 15.0).round() as i32, (5.5 * k).round() as i32, (5.0 * k).round() as i32, 15.0, 150.0, ink.ink, (ink.w(2.0)).round() as i32);
                 arc(dc, x(fx + 5.5).round() as i32, y(hy - 15.0).round() as i32, (5.5 * k).round() as i32, (5.0 * k).round() as i32, 15.0, 150.0, ink.ink, (ink.w(2.0)).round() as i32);
-                if !cat {
+                if !cat && matches!(emotion, Emotion::Happy | Emotion::Content) {
                     // the dog's tongue hangs out when it is content
                     let tongue = join(vec![
                         bez2(p(fx - 7.0, hy - 23.0), p(fx - 7.0, hy - 36.0), p(fx, hy - 38.0)),

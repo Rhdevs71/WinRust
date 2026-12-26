@@ -178,15 +178,20 @@ mod floating_bar_tests {
 
     #[test]
     fn one_strip_rule_for_every_monitor() {
-        // (autohide, dock pill, mac dock, mac floats, bar px, gap)
-        assert_eq!(super::reserve_for(false, false, false, false, 48, 0), 48);
-        assert_eq!(super::reserve_for(true, false, false, false, 48, 0), 0);
-        assert_eq!(super::reserve_for(false, true, false, false, 48, 8), 0);
-        assert_eq!(super::reserve_for(false, true, true, false, 56, 4), 60);
-        assert_eq!(super::reserve_for(false, true, true, true, 56, 4), 0);
-        assert_eq!(super::reserve_for(true, true, true, false, 56, 4), 0);
+        // (autohide, dock pill, mac dock, mac floats, cartoon/dock, floating, bar px, gap)
+        assert_eq!(super::reserve_for(false, false, false, false, false, false, 48, 0), 48);
+        assert_eq!(super::reserve_for(true, false, false, false, false, false, 48, 0), 0);
+        assert_eq!(super::reserve_for(false, true, false, false, false, false, 48, 8), 0);
+        assert_eq!(super::reserve_for(false, true, true, false, false, false, 56, 4), 60);
+        assert_eq!(super::reserve_for(false, true, true, true, false, false, 56, 4), 0);
+        assert_eq!(super::reserve_for(true, true, true, false, false, false, 56, 4), 0);
         // a Dock style off the bottom edge is no pill (dock() is false): it reserves its strip
-        assert_eq!(super::reserve_for(false, false, false, false, 48, 8), 48);
+        assert_eq!(super::reserve_for(false, false, false, false, false, false, 48, 8), 48);
+        // cartoon/Dock keeps bar + gap while Floating is off; Floating
+        // on is the explicit overlay, and autohide wins over both
+        assert_eq!(super::reserve_for(false, true, false, false, true, false, 48, 8), 56);
+        assert_eq!(super::reserve_for(true, true, false, false, true, false, 48, 8), 0);
+        assert_eq!(super::reserve_for(false, true, false, false, true, true, 48, 8), 0);
     }
 }
 

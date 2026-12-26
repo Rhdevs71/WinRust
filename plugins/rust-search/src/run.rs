@@ -94,8 +94,8 @@ pub fn remember(line: &str) {
     }
 }
 
-/// Commands people type into Run, with what they open (Russian, English, Japanese, Portuguese, Chinese). The first POPULAR ones fill an empty
-/// history. A description match finds them too: "реестр" or "registry" → regedit.
+/// Commands people type into Run, with what they open (Russian, English, Japanese, Portuguese, Chinese).
+/// A description match finds them too: "реестр" or "registry" → regedit.
 pub const KNOWN: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("cmd", "Командная строка", "Command Prompt", "コマンド プロンプト", "Prompt de Comando", "命令提示符"),
     ("powershell", "Windows PowerShell", "Windows PowerShell", "Windows PowerShell", "Windows PowerShell", "Windows PowerShell"),
@@ -154,8 +154,6 @@ pub const KNOWN: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("ms-settings:personalization", "Параметры: персонализация", "Settings: personalization", "設定: 個人用設定", "Configurações: personalização", "设置：个性化"),
     ("ms-settings:sound", "Параметры: звук", "Settings: sound", "設定: サウンド", "Configurações: som", "设置：声音"),
 ];
-const POPULAR: usize = 8;
-
 /// A bare "notepad" resolves to the Store app's execution alias, which skips the IFEO redirect (wintools);
 /// the System32 path does not.
 pub fn past_alias(file: &str) -> String {
@@ -227,26 +225,18 @@ pub enum Src {
 
 /// Rows for the typed text, best first: the text itself (Enter runs the selected row); history lines, known commands
 /// and programs that start with it; history lines and known commands whose text or description contains it; the
-/// entries of a typed folder (`C:\Us` → `C:\Users\`). Empty text: the recent history, topped up with common commands.
+/// entries of a typed folder (`C:\Us` → `C:\Users\`). Empty text: nothing at all — Win+R opens
+/// on a blank prompt, not a menu of commands the user never ran (history shows once they type).
 pub fn suggest(text: &str, history: &[String], programs: &[String]) -> Vec<(String, Src)> {
     let t = text.trim();
+    if t.is_empty() {
+        return vec![];
+    }
     let add = |s: &str, src: Src, out: &mut Vec<(String, Src)>| {
         if out.len() < 30 && !out.iter().any(|o| o.0.eq_ignore_ascii_case(s)) {
             out.push((s.to_string(), src));
         }
     };
-    if t.is_empty() {
-        let mut out = vec![];
-        for h in history.iter().take(20) {
-            add(h, Src::History, &mut out);
-        }
-        for (i, k) in KNOWN.iter().enumerate().take(POPULAR) {
-            if out.len() < 7 {
-                add(k.0, Src::Known(i), &mut out); // a new user sees what Run can do instead of a blank prompt
-            }
-        }
-        return out;
-    }
     let low = t.to_lowercase();
     let mut out = vec![(t.to_string(), Src::Typed)];
     for h in history.iter().filter(|h| h.to_lowercase().starts_with(&low)) {
@@ -367,8 +357,9 @@ mod tests {
         assert_eq!(super::suggest(r"c:\no such dir 9q\x", &[], &[])[0].1, Src::Typed);
         let suggest = |t: &str, h: &[String]| super::suggest(t, h, &[]).into_iter().map(|r| r.0).collect::<Vec<_>>();
         let h = vec!["regedit".to_string(), "cmd /k ver".to_string(), "control".to_string()];
-        // empty: the history first, topped up to 7 with common commands (no duplicates)
-        assert_eq!(suggest("", &h), ["regedit", "cmd /k ver", "control", "cmd", "powershell", "taskmgr", "msconfig"]);
+        // empty: a blank prompt, even with history — no popular-command menu
+        assert!(suggest("", &h).is_empty());
+        assert!(suggest("   ", &[]).is_empty());
         // history before known commands, prefix matches before "contains"
         assert_eq!(suggest("co", &h), ["co", "control", "compmgmt.msc"]);
         assert_eq!(suggest("ed", &h)[..2], ["ed", "regedit"]);

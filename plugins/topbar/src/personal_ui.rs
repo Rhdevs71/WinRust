@@ -545,15 +545,19 @@ pub(super) unsafe fn corner_tick(hwnd: HWND) {
 }
 
 /// Whether the shared look files moved since the last check (style, edge,
-/// sizes, auto-hide, floating, alignment): the 1 s tick's safety net for a
-/// broadcast that could not reach this elevated bar. Each getter re-reads
-/// its file at most once a second, so this costs no extra disk work.
+/// sizes, auto-hide, floating, alignment, cartoon theme): the 1 s tick's
+/// safety net for a broadcast that could not reach this elevated bar.
+/// The cartoon id is part of the look, not just paint: applying a pet
+/// theme changes the reserved strip, so a palette-only change (same
+/// style and switches) must still settle and re-place the bar instead
+/// of waiting for the user to toggle Floating off and on. Each getter
+/// re-reads its file at most once a second, so this costs no extra disk.
 pub(super) fn look_changed() -> bool {
     use i18n::style as st;
     thread_local! {
-        static LAST: std::cell::Cell<Option<(st::Style, st::Side, u8, u8, st::AutoHide, bool, bool, bool)>> = const { std::cell::Cell::new(None) };
+        static LAST: std::cell::Cell<Option<(st::Style, st::Side, u8, u8, st::AutoHide, bool, bool, bool, Option<&'static str>)>> = const { std::cell::Cell::new(None) };
     }
-    let now = (st::style(), st::side(), st::bar_size(), st::icon_size(), st::autohide_mode(), st::floating(), st::align_left(), st::start_left());
+    let now = (st::style(), st::side(), st::bar_size(), st::icon_size(), st::autohide_mode(), st::floating(), st::align_left(), st::start_left(), st::active_cartoon().map(|t| t.id));
     LAST.with(|last| {
         let changed = last.get().is_some_and(|was| was != now);
         last.set(Some(now));

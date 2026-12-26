@@ -324,6 +324,42 @@ pub enum Mood {
     Happy,
 }
 
+/// The face and posture the painter wears, cat and dog alike: the same
+/// emotion read, drawn with each species' ears, tail and mouth. Angry is
+/// the focus scolding; Annoyed (kesel) is grubby or hungry-and-low, one
+/// ear flat and a flat mouth; Sulky (merajuk) is happiness run low, head
+/// turned away, ears and tail drooping. Priority is fixed so the face
+/// never flickers between two stories.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Emotion {
+    Angry,
+    Annoyed,
+    Sulky,
+    Hungry,
+    Sleepy,
+    Happy,
+    Content,
+}
+
+pub fn emotion(state: &PetState, scolding: bool, petted: bool) -> Emotion {
+    let n = &state.needs;
+    if scolding {
+        Emotion::Angry
+    } else if state.asleep || n.energy < 25.0 {
+        Emotion::Sleepy
+    } else if n.cleanliness < 35.0 || (n.satiety < 30.0 && n.happiness < 50.0) {
+        Emotion::Annoyed
+    } else if n.happiness < 40.0 {
+        Emotion::Sulky
+    } else if n.satiety < 35.0 {
+        Emotion::Hungry
+    } else if petted || (n.happiness >= 70.0 && n.satiety >= 50.0) {
+        Emotion::Happy
+    } else {
+        Emotion::Content
+    }
+}
+
 /// What is on the menu. Cats and dogs get different food and drink; the
 /// shared bowl (kibble, water) is the only overlap.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -713,6 +749,12 @@ pub struct FocusConfig {
     pub allow: String,
     pub block: String,
     pub sound: bool,
+    /// Break reminder inside a running session: every this many minutes
+    /// of focus the big pet blocks the screen and orders a break of
+    /// `break_min` minutes. 0 = never. Only ever inside the schedule —
+    /// outside it the reminder does not exist.
+    pub break_every_min: u32,
+    pub break_min: u32,
 }
 
 impl Default for FocusConfig {
@@ -725,6 +767,8 @@ impl Default for FocusConfig {
             allow: String::new(),
             block: DEFAULT_BLOCK.into(),
             sound: true,
+            break_every_min: 50,
+            break_min: 5,
         }
     }
 }
@@ -766,6 +810,16 @@ impl FocusConfig {
                 "pet-focus-apps" => c.allow = v.chars().take(300).collect(),
                 "pet-focus-block" => c.block = v.chars().take(300).collect(),
                 "pet-focus-sound" => c.sound = v != "0",
+                "pet-focus-break-every" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        c.break_every_min = n.min(240);
+                    }
+                }
+                "pet-focus-break-minutes" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        c.break_min = n.clamp(1, 60);
+                    }
+                }
                 _ => {}
             }
         }
@@ -781,6 +835,8 @@ impl FocusConfig {
             ("pet-focus-apps", self.allow.clone()),
             ("pet-focus-block", self.block.clone()),
             ("pet-focus-sound", if self.sound { "1".into() } else { "0".into() }),
+            ("pet-focus-break-every", self.break_every_min.to_string()),
+            ("pet-focus-break-minutes", self.break_min.to_string()),
         ]
     }
 
@@ -937,6 +993,37 @@ impl FocusWatch {
     }
 }
 
+/// The break reminder's clock, pure like the watch: anchored when a
+/// focus session starts, it fires once per `break_every_min` of session
+/// and forgets everything the moment the session is not running, so it
+/// can never disturb outside the schedule and the next session starts
+/// its own count. The caller shows the big-pet overlay on `true`.
+#[derive(Clone, Copy, Default)]
+pub struct BreakWatch {
+    session_start_ms: Option<u64>,
+    fired: u32,
+}
+
+impl BreakWatch {
+    pub const fn new() -> BreakWatch {
+        BreakWatch { session_start_ms: None, fired: 0 }
+    }
+    pub fn observe(&mut self, now_ms: u64, active: bool, break_every_min: u32) -> bool {
+        if !active || break_every_min == 0 {
+            *self = BreakWatch::default();
+            return false;
+        }
+        let start = *self.session_start_ms.get_or_insert(now_ms);
+        let due = (now_ms.saturating_sub(start) / (break_every_min as u64 * 60_000)) as u32;
+        if due > self.fired {
+            self.fired = due;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // ---------- the pet's voice, synthesised ----------
 //
 // No audio assets: a short WAV is computed from sine partials, quiet on
@@ -1073,6 +1160,8 @@ pub enum RoamMode {
     Shake,
     /// Brief landing squash after a pounce or being put down.
     Land,
+    /// Dropped from a height: gravity pulls it to the floor, then Land.
+    Fall,
 }
 
 impl RoamMode {
@@ -1111,6 +1200,14 @@ pub fn envelope(p: f32, edge: f32) -> f32 {
 /// The pet accelerates and brakes toward these, never steps to them.
 pub const ROAM_SPEED: f32 = 52.0;
 pub const ROAM_HOME_SPEED: f32 = 84.0;
+/// Gravity for a dropped pet, px/s^2, and the drop height under which
+/// putting it down is just a Land, not a fall.
+pub const ROAM_GRAVITY: f32 = 2_600.0;
+pub const ROAM_FALL_MIN_PX: f32 = 28.0;
+/// Awake and this far from home for this long, the pet walks home on
+/// its own; a click (petting/feeding) restarts the minute.
+pub const ROAM_AWAY_FAR_PX: f32 = 260.0;
+pub const ROAM_AWAY_HOME_MS: u64 = 60_000;
 /// Acceleration / braking, px/s^2: about half a second to full pace.
 const ROAM_ACCEL: f32 = 190.0;
 const ROAM_BRAKE: f32 = 260.0;
@@ -1150,6 +1247,14 @@ pub struct Roam {
     turn: f32,
     last_act: Option<RoamMode>,
     queued: Option<RoamMode>,
+    /// Height above the floor while falling (0 on the ground), its
+    /// downward speed, and how hard the last landing hit (0..~1.5, the
+    /// painter's squash depth).
+    fall_y: f32,
+    fall_vy: f32,
+    land_impact: f32,
+    /// Since when it has been awake and far from home, if it is.
+    away_since_ms: Option<u64>,
 }
 
 impl Roam {
@@ -1171,6 +1276,10 @@ impl Roam {
             turn: 1.0,
             last_act: None,
             queued: None,
+            fall_y: 0.0,
+            fall_vy: 0.0,
+            land_impact: 0.0,
+            away_since_ms: None,
         }
     }
 
@@ -1191,6 +1300,14 @@ impl Roam {
     }
     pub fn turn(&self) -> f32 {
         self.turn
+    }
+    /// Height above the floor while falling, px (0 on the ground).
+    pub fn fall_y(&self) -> f32 {
+        self.fall_y
+    }
+    /// How hard the current Land hit, 0..~1.5.
+    pub fn land_impact(&self) -> f32 {
+        self.land_impact
     }
     /// Progress through the current act, 0..1 (1 for open-ended modes).
     pub fn act_progress(&self, now_ms: u64) -> f32 {
@@ -1272,7 +1389,7 @@ impl Roam {
                 self.target_x = bounds.clamp_x(self.x + self.facing as f32 * 96.0);
                 self.until_ms = now_ms + self.duration(mode);
             }
-            RoamMode::Sleep | RoamMode::Dragged | RoamMode::ReturnHome => {
+            RoamMode::Sleep | RoamMode::Dragged | RoamMode::ReturnHome | RoamMode::Fall => {
                 self.until_ms = u64::MAX / 2;
             }
             _ => {
@@ -1359,6 +1476,7 @@ impl Roam {
         match what {
             Reaction::Petted | Reaction::Fed => {
                 self.petted_until_ms = now_ms + 1_600;
+                self.away_since_ms = None; // a click postpones the walk home a full minute
                 if matches!(self.mode, RoamMode::Walk | RoamMode::ReturnHome) {
                     // brake where it stands; arrival logic sits it down
                     self.target_x = self.x + self.vel * self.vel.abs() / (2.0 * ROAM_BRAKE);
@@ -1397,12 +1515,30 @@ impl Roam {
         self.x = bounds.clamp_x(x);
         self.target_x = self.x;
         self.vel = 0.0;
+        self.fall_y = 0.0;
+        self.fall_vy = 0.0;
     }
     pub fn release(&mut self, now_ms: u64) {
-        if self.mode == RoamMode::Dragged {
-            // put down: a landing squash, then it decides for itself
+        self.release_from(now_ms, 0.0);
+    }
+    /// Let go `height_px` above the floor: a low put-down is a landing
+    /// squash at once; dropped from higher, gravity takes it (Fall,
+    /// accelerating) and the Land squash deepens with the impact.
+    pub fn release_from(&mut self, now_ms: u64, height_px: f32) {
+        if self.mode != RoamMode::Dragged {
+            return;
+        }
+        self.away_since_ms = None; // being handled postpones the walk home too
+        self.act_start_ms = now_ms;
+        if height_px > ROAM_FALL_MIN_PX {
+            self.mode = RoamMode::Fall;
+            self.fall_y = height_px;
+            self.fall_vy = 0.0;
+            self.until_ms = u64::MAX / 2;
+        } else {
             self.mode = RoamMode::Land;
-            self.act_start_ms = now_ms;
+            self.fall_y = 0.0;
+            self.land_impact = 0.3;
             self.until_ms = now_ms + 380;
         }
     }
@@ -1429,6 +1565,38 @@ impl Roam {
         }
         if self.mode == RoamMode::Dragged {
             return self.mode;
+        }
+        if self.mode == RoamMode::Fall {
+            // gravity, integrated from dt like the walk: the same drop
+            // at any timer cadence, faster the longer it falls
+            self.fall_vy += ROAM_GRAVITY * dt;
+            self.fall_y -= self.fall_vy * dt;
+            if self.fall_y <= 0.0 {
+                self.fall_y = 0.0;
+                self.land_impact = (self.fall_vy / 900.0).clamp(0.3, 1.5);
+                self.fall_vy = 0.0;
+                self.start(RoamMode::Land, now_ms, bounds);
+                // a harder hit squashes longer
+                self.until_ms = now_ms + 320 + (240.0 * self.land_impact) as u64;
+            }
+            return self.mode;
+        }
+        // awake, far from home, for a full minute: walk home. Near
+        // home, tired (handled below), asleep or home-less resets it;
+        // a click already reset it in react().
+        if !tired && self.mode != RoamMode::Sleep && self.mode != RoamMode::ReturnHome {
+            match home_x {
+                Some(hx) if (bounds.clamp_x(hx) - self.x).abs() > ROAM_AWAY_FAR_PX => {
+                    let since = *self.away_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= ROAM_AWAY_HOME_MS {
+                        self.away_since_ms = None;
+                        self.go_home(hx, bounds);
+                    }
+                }
+                _ => self.away_since_ms = None,
+            }
+        } else {
+            self.away_since_ms = None;
         }
         if tired && self.mode != RoamMode::Sleep {
             match home_x {
@@ -1489,6 +1657,7 @@ impl Roam {
                 self.x = bounds.clamp_x(self.start_x + (self.target_x - self.start_x) * p);
                 if now_ms >= self.until_ms {
                     self.x = bounds.clamp_x(self.target_x);
+                    self.land_impact = 0.5;
                     self.start(RoamMode::Land, now_ms, bounds);
                 }
             }
@@ -2160,6 +2329,121 @@ mod tests {
         let mut stray = Roam::new(800.0, 9);
         assert_eq!(stray.step(0, 100, bounds, true, None), RoamMode::Sleep);
         assert_eq!(stray.x, 800.0);
+    }
+
+    #[test]
+    fn emotion_names_angry_annoyed_sulky_and_the_rest() {
+        let st = |n: Needs| PetState { needs: n, ..PetState::default() };
+        assert_eq!(emotion(&st(Needs::default()), true, false), Emotion::Angry, "scolding outranks everything");
+        assert_eq!(emotion(&st(Needs { cleanliness: 20.0, ..Needs::default() }), false, false), Emotion::Annoyed);
+        assert_eq!(emotion(&st(Needs { satiety: 20.0, happiness: 45.0, ..Needs::default() }), false, false), Emotion::Annoyed);
+        assert_eq!(emotion(&st(Needs { happiness: 30.0, ..Needs::default() }), false, false), Emotion::Sulky);
+        assert_eq!(emotion(&st(Needs { satiety: 30.0, happiness: 60.0, ..Needs::default() }), false, false), Emotion::Hungry);
+        assert_eq!(emotion(&st(Needs { energy: 20.0, ..Needs::default() }), false, false), Emotion::Sleepy);
+        assert_eq!(emotion(&st(Needs::default()), false, false), Emotion::Happy);
+        assert_eq!(emotion(&st(Needs { happiness: 55.0, ..Needs::default() }), false, true), Emotion::Happy, "a stroke lifts the face");
+        assert_eq!(emotion(&st(Needs { happiness: 55.0, ..Needs::default() }), false, false), Emotion::Content);
+    }
+
+    #[test]
+    fn dropped_from_height_falls_with_gravity_then_lands() {
+        let bounds = RoamBounds { min_x: 0.0, max_x: 1600.0, ground_y: 900.0 };
+        let mut r = Roam::new(800.0, 5);
+        r.drag_to(800.0, bounds);
+        r.release_from(0, 400.0);
+        assert_eq!(r.mode, RoamMode::Fall);
+        assert_eq!(r.fall_y(), 400.0);
+        // height shrinks slowly at first, then faster (gravity, not a slide)
+        let mut heights = Vec::new();
+        let mut now = 0u64;
+        while r.mode == RoamMode::Fall && now < 5_000 {
+            now += 50;
+            r.step(now, 50, bounds, false, None);
+            heights.push(r.fall_y());
+        }
+        assert_eq!(r.mode, RoamMode::Land, "the fall ends in a landing squash");
+        assert_eq!(r.fall_y(), 0.0);
+        assert!(r.land_impact() > 1.0, "a 400 px drop hits hard: {}", r.land_impact());
+        let drops: Vec<f32> = heights.windows(2).map(|w| w[0] - w[1]).collect();
+        assert!(drops.len() > 4 && drops[1] > drops[0] && drops[3] > drops[1], "accelerating: {drops:?}");
+        // a low put-down skips the fall entirely
+        let mut low = Roam::new(800.0, 5);
+        low.drag_to(800.0, bounds);
+        low.release_from(0, 10.0);
+        assert_eq!(low.mode, RoamMode::Land);
+        assert!(low.land_impact() < r.land_impact());
+    }
+
+    #[test]
+    fn awake_far_from_home_for_a_minute_walks_home_click_postpones() {
+        let bounds = RoamBounds { min_x: 0.0, max_x: 1600.0, ground_y: 900.0 };
+        let home = Some(120.0);
+        // far and awake: at 60 s it heads home on its own
+        let mut r = Roam::new(1400.0, 11);
+        r.mode = RoamMode::Sit;
+        let mut now = 0u64;
+        let mut headed = None;
+        for _ in 0..700 {
+            now += 100;
+            r.x = 1400.0; // hold it far: the timer, not the walk, is under test
+            if r.step(now, 100, bounds, false, home) == RoamMode::ReturnHome {
+                headed = Some(now);
+                break;
+            }
+            r.mode = RoamMode::Sit;
+        }
+        assert_eq!(headed, Some(60_100), "one minute away, then home");
+        // a click at 59 s buys a whole new minute
+        let mut p = Roam::new(1400.0, 11);
+        for t in (0..=59_000).step_by(100) {
+            p.x = 1400.0;
+            p.step(t, 100, bounds, false, home);
+            p.mode = RoamMode::Sit;
+        }
+        p.pet(59_000);
+        for t in (59_100..=118_000).step_by(100) {
+            p.x = 1400.0;
+            assert_ne!(p.step(t, 100, bounds, false, home), RoamMode::ReturnHome, "click postponed it, t={t}");
+            p.mode = RoamMode::Sit;
+        }
+        p.x = 1400.0;
+        assert_eq!(p.step(119_100, 100, bounds, false, home), RoamMode::ReturnHome);
+        // near home, or with no home, the minute never starts
+        let mut near = Roam::new(200.0, 11);
+        for t in (0..=120_000).step_by(100) {
+            near.x = 200.0;
+            assert_ne!(near.step(t, 100, bounds, false, home), RoamMode::ReturnHome);
+            near.mode = RoamMode::Sit;
+        }
+    }
+
+    #[test]
+    fn break_reminder_fires_inside_the_schedule_only() {
+        let mut w = BreakWatch::default();
+        // outside the schedule: silent forever, and no anchor kept
+        assert!(!w.observe(0, false, 50));
+        assert!(!w.observe(10_000_000, false, 50));
+        // session starts at 1_000_000: first break 50 minutes in, once
+        let t0 = 1_000_000u64;
+        assert!(!w.observe(t0, true, 50));
+        assert!(!w.observe(t0 + 49 * 60_000, true, 50));
+        assert!(w.observe(t0 + 50 * 60_000, true, 50));
+        assert!(!w.observe(t0 + 50 * 60_000 + 1_000, true, 50), "once per interval");
+        assert!(w.observe(t0 + 100 * 60_000, true, 50));
+        // session ends: forgotten; the next session counts from its start
+        assert!(!w.observe(t0 + 101 * 60_000, false, 50));
+        assert!(!w.observe(t0 + 200 * 60_000, true, 50));
+        assert!(w.observe(t0 + 250 * 60_000, true, 50));
+        // switched off (0) never fires
+        let mut off = BreakWatch::default();
+        assert!(!off.observe(0, true, 0));
+        assert!(!off.observe(999_999_999, true, 0));
+        // config keys parse, clamp and round-trip
+        let c = FocusConfig::from_personal_text("pet-focus-break-every=25\npet-focus-break-minutes=10\n");
+        assert_eq!((c.break_every_min, c.break_min), (25, 10));
+        assert_eq!(FocusConfig::from_personal_text(&c.key()), c);
+        let clamped = FocusConfig::from_personal_text("pet-focus-break-every=9999\npet-focus-break-minutes=0\n");
+        assert_eq!((clamped.break_every_min, clamped.break_min), (240, 1));
     }
 
     #[test]

@@ -269,13 +269,56 @@ fn ensure_admin(args: &mut Vec<String>) -> Result<(), i32> {
             }
         }
     }
-    args.retain(|a| a != ELEVATED_GUARD && !a.starts_with(ELEVATED_OUT));
+    let task_tried = args.iter().any(|a| a == "--wr-task-tried");
+    args.retain(|a| a != ELEVATED_GUARD && a != "--wr-task-tried" && !a.starts_with(ELEVATED_OUT));
     if winrust_common::proc::elevated() || args.first().is_some_and(|a| a == "list") || args.iter().any(|a| a == "--dry-run") {
         return Ok(());
     }
     let cli_mode = !args.is_empty();
     if guarded {
-        let msg = t!("Windows не дала установщику права администратора: он открыт из оболочки с пониженными правами, и такой токен нельзя поднять. Откройте установщик из меню «Пуск» или Проводника Windows.", "Windows did not give the installer administrator rights: it was opened from a de-elevated shell, and that token cannot be raised. Open the installer from the Start menu or Windows Explorer.", ja: "Windows はインストーラーに管理者権限を与えませんでした: 権限を下げたシェルから開かれており、そのトークンは上げられません。スタート メニューか Windows エクスプローラーから開いてください。", pt: "O Windows não deu direitos de administrador ao instalador: ele foi aberto de um shell sem elevação, e esse token não pode ser elevado. Abra o instalador pelo menu Iniciar ou pelo Explorador de Arquivos.", zh: "Windows 没有给安装程序管理员权限：它是从降权的外壳打开的，那种令牌无法提升。请从开始菜单或 Windows 资源管理器打开安装程序。", es: "Windows no dio derechos de administrador al instalador: se abrió desde un shell sin elevación y ese token no se puede elevar. Ábrelo desde el menú Inicio o el Explorador de Windows.", de: "Windows hat dem Setup keine Administratorrechte gegeben: Es wurde aus einer Shell ohne erhöhte Rechte geöffnet, und dieses Token lässt sich nicht erhöhen. Öffnen Sie das Setup über das Startmenü oder den Windows-Explorer.", fr: "Windows n’a pas donné les droits d’administrateur à l’installeur : il a été ouvert depuis un shell désélevé, et ce jeton ne peut pas être élevé. Ouvrez l’installeur depuis le menu Démarrer ou l’Explorateur Windows.", tr: "Windows kurucuya yönetici izni vermedi: yetkisiz bir kabuktan açılmış ve bu token yükseltilemiyor. Kurucuyu Başlat menüsünden ya da Windows Gezgini’nden aç.", tw: "Windows 沒有給安裝程式系統管理員權限：它是从降權的外殼開啟的，那種權杖無法提升。請從開始功能表或 Windows 檔案總管開啟安裝程式。", ko: "Windows가 설치 프로그램에 관리자 권한을 주지 않았습니다. 권한이 낮아진 셸에서 열렸고, 그 토큰은 높일 수 없습니다. 시작 메뉴나 Windows 탐색기에서 설치 프로그램을 여세요.");
+        // The basic-user token cannot be raised by UAC, but Task Scheduler runs a HighestAvailable task with the
+        // account's full token: register a one-shot copy of ourselves, run it, and relay its output. No manual step.
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let out_file = cli_mode.then(|| {
+            let path = env::temp_dir().join(format!("winrust-launcher-{}-{stamp}.txt", std::process::id()));
+            let _ = fs::write(&path, "");
+            path
+        });
+        let user = match (env::var("USERDOMAIN"), env::var("USERNAME")) {
+            (Ok(d), Ok(u)) if !d.is_empty() => format!("{d}\\{u}"),
+            (_, Ok(u)) => u,
+            _ => String::new(),
+        };
+        let name = format!("WinRust-elevate-{}", std::process::id());
+        let exe = env::current_exe().unwrap_or_default();
+        let params = format!("{} --wr-task-tried", winrust_common::launch::elevated_params(args, out_file.as_deref()));
+        let task = crate::task::Task { name: &name, exe: &exe, args: &params, user: Some(&user), highest: true, when: crate::task::When::OnDemand };
+        if !task_tried && !user.is_empty() && task.register().is_ok() && crate::task::run(&name).is_ok() {
+            if !cli_mode {
+                return Err(0); // the elevated window copy is on its way
+            }
+            let mut seen = false;
+            let mut code = 1;
+            for _ in 0..600 {
+                match crate::task::state(&name) {
+                    Some((true, _)) => seen = true,
+                    Some((false, c)) if seen => { code = c; break; }
+                    _ => {}
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            let _ = crate::task::delete(&name);
+            if let Some(path) = &out_file {
+                if let Ok(text) = fs::read_to_string(path) {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
+                let _ = fs::remove_file(path);
+            }
+            return Err(code);
+        }
+        let _ = crate::task::delete(&name);
+        let msg = t!("Windows не дала установщику права администратора, и запланированная задача с наивысшими правами тоже не запустилась. Ничего не установлено.", "Windows did not give the installer administrator rights, and a highest-privileges scheduled task could not start either. Nothing was installed.");
         if cli_mode {
             eprintln!("{msg}");
         } else {

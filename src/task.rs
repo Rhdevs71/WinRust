@@ -85,6 +85,15 @@ pub fn run(name: &str) -> Result<(), String> {
     unsafe { root()?.GetTask(&BSTR::from(name)).and_then(|t| t.Run(&VARIANT::default())) }.map(|_| ()).map_err(|e| format!("task {name}: {e}"))
 }
 
+/// Whether a registered task is running now, and its last exit code once it is not.
+pub fn state(name: &str) -> Option<(bool, i32)> {
+    unsafe {
+        let t = root().ok()?.GetTask(&BSTR::from(name)).ok()?;
+        let running = t.State().map(|s| s.0 == 4).unwrap_or(false); // TASK_STATE_RUNNING
+        Some((running, t.LastTaskResult().unwrap_or(1)))
+    }
+}
+
 /// Removes a task; a missing one is not an error worth reporting (callers ignore the result).
 pub fn delete(name: &str) -> Result<(), String> {
     unsafe { root()?.DeleteTask(&BSTR::from(name), 0) }.map_err(|e| format!("task {name}: {e}"))

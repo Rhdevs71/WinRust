@@ -541,6 +541,51 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     })
 }
 
+/// Lead row width here (search pill/icon, Task View, trash): the same
+/// keys the primary bar carries, at this bar's button cell. This bar
+/// had no lead row at all, so Glass's search pill never appeared on
+/// monitor 2 however correctly it was configured (run202).
+fn lead_cell() -> i32 {
+    sc(BTN_W)
+}
+
+fn lead_w() -> i32 {
+    let n = lead_keys().len() as i32;
+    if n == 0 { 0 } else { n * (lead_cell() + sc(BTN_GAP)) }
+}
+
+/// One folder stack's cell here: folder over its label, label room
+/// included ("Downloads" must not ellipsise).
+fn stack_cell2() -> i32 {
+    sc(76)
+}
+
+/// Width the folder stacks take here, divider included (0 = none).
+/// Stacks existed only on the primary dock; monitor 2 got a generic
+/// pill without Downloads in the macOS template (run202).
+fn stacks_w2() -> i32 {
+    let n = crate::mac::stacks().len() as i32;
+    if n == 0 { 0 } else { n * stack_cell2() + sc(13) }
+}
+
+/// Which lead key sits at `x` (lead row starts at `left`), if any. Pure.
+fn lead_hit(x: i32, left: i32, cell: i32, gap: i32, keys: &[i32]) -> Option<i32> {
+    if x < left || cell <= 0 {
+        return None;
+    }
+    let slot = ((x - left) / (cell + gap)) as usize;
+    keys.get(slot).copied().filter(|_| x < left + slot as i32 * (cell + gap) + cell)
+}
+
+/// Which stack index sits at `x` (cells start at `left`), if any. Pure.
+fn stack_hit(x: i32, left: i32, cell: i32, n: usize) -> Option<usize> {
+    if x < left || cell <= 0 {
+        return None;
+    }
+    let i = ((x - left) / cell) as usize;
+    (i < n).then_some(i)
+}
+
 /// Each button's (x, width) on a bar `width` wide that shows `kept` tray icons. Reserving room for up to 8 tray icons
 /// of the whole tray here, as before, squeezed the buttons on bars that show only a few of them.
 unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
@@ -551,9 +596,11 @@ unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
     // a labelled retro Start plate is wider here too, reserved in the
     // row like the primary bar, or the word clipped on monitor 2
     let extra = crate::retro::start_extra();
-    let side = side_w(kept) + extra + if dw > 0 { dw + sc(12) } else { 0 };
+    let side = side_w(kept) + extra + stacks_w2() + if dw > 0 { dw + sc(12) } else { 0 };
+    let lead = lead_w();
     if !crate::uncombine() {
-        let (x0, bw) = row(width, list.len() as i32, gap, sc(16), sc(BTN_W + crate::spacing_delta()), side, i18n::style::align_left());
+        let (x0, bw) = row(width - lead, list.len() as i32, gap, sc(16), sc(BTN_W + crate::spacing_delta()), side, i18n::style::align_left());
+        let x0 = x0 + lead;
         return (0..list.len()).map(|slot| if slot == 0 && list.first() == Some(&0) { (x0, bw + extra) } else { (x0 + slot as i32 * (bw + gap) + extra, bw) }).collect();
     }
     let own = crate::opt(crate::Opt::OwnMonitor) != 0;
@@ -564,12 +611,12 @@ unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
     });
     let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
     let compact_n = labeled.len() as i32 - labeled_n;
-    let avail = (width - side - 2 * gap).max(1);
+    let avail = (width - lead - side - 2 * gap).max(1);
     let (icon_min, icon_max, label_max) = limits();
     let (bw, lw) = crate::compute_widths(avail, gap, compact_n, labeled_n, icon_min, icon_max, label_max, false);
     let row_w = compact_n * bw + labeled_n * lw + (labeled.len() as i32 - 1).max(0) * gap;
     let right_limit = width - side - gap - row_w;
-    let mut cur = if i18n::style::align_left() { gap } else { ((width - row_w) / 2).min(right_limit).max(gap) };
+    let mut cur = if i18n::style::align_left() { gap + lead } else { ((width - row_w) / 2).min(right_limit).max(gap + lead) };
     labeled
         .into_iter()
         .enumerate()
@@ -600,8 +647,23 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
         let k = ((x - tray_x(r.right, n_icons, 0)) / sc(TRAY_W).max(1)) as usize;
         return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
     }
+    if let Some(k) = lead_hit(x, sc(BTN_GAP), lead_cell(), sc(BTN_GAP), lead_keys()) {
+        return k;
+    }
     let list = shown(w);
-    slots(r.right, &list, n_icons).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or(NONE, |(idx, _)| list[idx] as i32)
+    let cells = slots(r.right, &list, n_icons);
+    if let Some((idx, _)) = cells.iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw) {
+        return list[idx] as i32;
+    }
+    // folder stacks after the apps, before the tray (reserved in slots)
+    let stacks = crate::mac::stacks();
+    if !stacks.is_empty() {
+        let start = cells.last().map_or(sc(BTN_GAP) + lead_w(), |&(sx, sw)| sx + sw) + sc(13);
+        if let Some(i) = stack_hit(x, start, stack_cell2(), stacks.len()) {
+            return STACK - i as i32;
+        }
+    }
+    NONE
 }
 
 /// `hit` for where the pointer is right now: a drag over the bar sends it no mouse messages (dnd.rs).
@@ -642,7 +704,8 @@ unsafe fn paint(hwnd: HWND) {
     // This bar painted flat pal().bg, so monitor 2 wore a different
     // look from monitor 1 — two taskbars, two themes (poin 6).
     if crate::retro::paint_ground(dc, cr) {
-        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+        // no backdrop over a retro ground: it could only draw the
+        // cartoon paw trail here (run202 hybrid)
     } else {
         fill(dc, cr, base, 0);
         if cartoon.is_some() || bar_glass_fill().is_none() {
@@ -667,6 +730,34 @@ unsafe fn paint(hwnd: HWND) {
     let list = shown(hwnd);
     let kept = icons(hwnd);
     let slots = slots(cr.right, &list, kept.len());
+    // the lead row (search pill/icon, Task View, trash), same keys and
+    // look as the primary bar's lead row
+    {
+        let keys = lead_keys();
+        let mut i = 0;
+        while i < keys.len() {
+            let k = keys[i];
+            let run = keys[i..].iter().take_while(|&&x| x == k).count() as i32;
+            let x = sc(BTN_GAP) + i as i32 * (lead_cell() + sc(BTN_GAP));
+            let rc = RECT { left: x, top, right: x + run * lead_cell() + (run - 1) * sc(BTN_GAP), bottom: bot };
+            if run > 1 {
+                crate::mac::wash(dc, rc, 0.08 + if hot == k { 0.10 } else { 0.0 }, sc(16));
+                SelectObject(dc, bar_fonts()[2]);
+                text(dc, "\u{E721}", RECT { right: rc.left + sc(36), ..rc }, bar_ink_dim(), DT_CENTER);
+                SelectObject(dc, f_txt);
+                let label = fly::typed().filter(|q| !q.is_empty());
+                text(dc, label.as_deref().unwrap_or(t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색", id: "Cari")), RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc }, if label.is_some() { bar_ink() } else { bar_ink_dim() }, DT_LEFT);
+            } else {
+                if hot == k {
+                    fill(dc, rc, pal().hover, sc(8));
+                }
+                SelectObject(dc, bar_fonts()[2]);
+                text(dc, match k { SEARCH => "\u{E721}", TASKVIEW => "\u{E7C4}", _ => "\u{E74D}" }, rc, if hot == k { bar_ink() } else { bar_ink_dim() }, DT_CENTER);
+            }
+            i += run as usize;
+        }
+        SelectObject(dc, f_txt);
+    }
     BTNS.with_borrow(|btns| {
         for (slot, &i) in list.iter().enumerate() {
             let Some(b) = btns.get(i) else { continue };
@@ -728,6 +819,27 @@ unsafe fn paint(hwnd: HWND) {
         }
     });
 
+    // folder stacks after the apps: drawn folder + label, the painted
+    // cell is the hit cell (stack_hit reads the same start)
+    {
+        let stacks = crate::mac::stacks();
+        if !stacks.is_empty() {
+            let start = slots.last().map_or(sc(BTN_GAP) + lead_w(), |&(sx, sw)| sx + sw) + sc(13);
+            fill(dc, RECT { left: start - sc(7), top: mid - sc(9), right: start - sc(6), bottom: mid + sc(9) }, pal().line, 0);
+            let tints = [rgb(96, 165, 250), rgb(52, 199, 123), rgb(250, 176, 96), rgb(196, 141, 250)];
+            for (i, (_, label)) in stacks.iter().enumerate() {
+                let x = start + i as i32 * stack_cell2();
+                let rc = RECT { left: x, top, right: x + stack_cell2(), bottom: bot };
+                if hot == STACK - i as i32 {
+                    fill(dc, rc, pal().hover, sc(8));
+                }
+                crate::mac::folder_mark(dc, (x + stack_cell2() / 2) as f32, (mid - sc(7)) as f32, sc(24) as f32, tints[i % tints.len()]);
+                SelectObject(dc, f_small);
+                text(dc, label, RECT { left: x + sc(2), top: bot - sc(15), right: x + stack_cell2() - sc(2), bottom: bot }, bar_ink(), DT_CENTER);
+            }
+            SelectObject(dc, f_txt);
+        }
+    }
     let cell = |k: usize| {
         let left = tray_x(cr.right, kept.len(), k);
         RECT { left, top, right: left + sc(TRAY_W), bottom: bot }
@@ -765,12 +877,12 @@ unsafe fn paint(hwnd: HWND) {
             if hot == LANG {
                 fill(dc, RECT { left: sx, top, right: sx + sc(lang_slot()), bottom: bot }, pal().hover, sc(8));
             }
-            paint_language(dc, RECT { left: sx, top, right: sx + sc(lang_slot()), bottom: bot }, pal().text);
+            paint_language(dc, RECT { left: sx, top, right: sx + sc(lang_slot()), bottom: bot }, bar_ink());
         }
         let sx = sx + sc(lang_slot());
-        net_icon_fit(dc, sx + sc(SYS_WIFI) / 2, mid, icon_sc(17));
+        net_icon_fit_ink(dc, sx + sc(SYS_WIFI) / 2, mid, icon_sc(17), bar_ink());
         let (vol, muted) = VOL.get();
-        draw_vec_icon(dc, speaker_icon(vol, muted), sx + sc(SYS_WIFI + SYS_VOL / 2), mid, icon_sc(19), if muted { BAD } else { pal().text });
+        draw_vec_icon(dc, speaker_icon(vol, muted), sx + sc(SYS_WIFI + SYS_VOL / 2), mid, icon_sc(19), if muted { BAD } else { bar_ink() });
         let (pct, ac) = BAT.get();
         let bx = sx + sc(SYS_WIFI + SYS_VOL);
         let col = if pct < 0 { pal().dim } else if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
@@ -781,7 +893,7 @@ unsafe fn paint(hwnd: HWND) {
         battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct.max(0), ac, col);
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
         SelectObject(dc, f_txt);
-        text(dc, &bat_label(pct, ac), RECT { left: bx + bw + sc(8), top, right: bx + bw + sc(8 + SYS_BAT_PCT), bottom: bot }, pal().text, DT_LEFT);
+        text(dc, &bat_label(pct, ac), RECT { left: bx + bw + sc(8), top, right: bx + bw + sc(8 + SYS_BAT_PCT), bottom: bot }, bar_ink(), DT_LEFT);
     }
     let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
     crate::retro::paint_clock_plate(dc, cb);
@@ -793,9 +905,9 @@ unsafe fn paint(hwnd: HWND) {
     let tb = RECT { left: cb.left + sc(4), right: cb.right - inset, ..cb };
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { top: tb.top + sc(1), bottom: mid + sc(1), ..tb }, pal().text, DT_CENTER);
+    text(dc, &tm, RECT { top: tb.top + sc(1), bottom: mid + sc(1), ..tb }, bar_ink(), DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { top: mid - sc(1), bottom: tb.bottom - sc(1), ..tb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(dc, &dt, RECT { top: mid - sc(1), bottom: tb.bottom - sc(1), ..tb }, bar_ink_dim(), DT_CENTER);
 
     if pill {
         let surf = RECT { left: 1, top: 1, right: cr.right - 1, bottom: cr.bottom - 1 };
@@ -828,6 +940,20 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32, wp: WPARAM) {
         LANG if msg == WM_LBUTTONDOWN => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I | VOL_I | BAT_I if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Quick),
         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
+        SEARCH if msg == WM_LBUTTONDOWN && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => panel(hwnd, fly::Kind::Start),
+        SEARCH | TASKVIEW | TRASH if msg == WM_LBUTTONDOWN => click(i, true, false),
+        h if (STACK - 3..=STACK).contains(&h) && msg == WM_LBUTTONDOWN => {
+            let idx = (STACK - h) as usize;
+            if let Some((folder, _)) = crate::mac::stacks().into_iter().nth(idx) {
+                let (mut r, mut b): (RECT, RECT) = (zeroed(), zeroed());
+                GetClientRect(hwnd, &mut r);
+                GetWindowRect(hwnd, &mut b);
+                let list = shown(hwnd);
+                let cells = slots(r.right, &list, icons(hwnd).len());
+                let start = cells.last().map_or(sc(BTN_GAP) + lead_w(), |&(sx, sw)| sx + sw) + sc(13);
+                macui::toggle_stack(idx, folder, b.left + start + idx as i32 * stack_cell2() + stack_cell2() / 2);
+            }
+        }
         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
         1.. => {
             if (shift_click(msg, wp) || (msg == WM_MBUTTONDOWN && crate::opt(crate::Opt::MidNew) != 0)) && let Some(button) = button_key(i) {
@@ -901,6 +1027,12 @@ unsafe fn right_click(hwnd: HWND, x: i32) {
             CHEV => return choose(hwnd),
             CLOCK => clock_menu(cx),
             0 => start_menu(cx),
+            h if (STACK - 3..=STACK).contains(&h) => {
+                if let Some((folder, _)) = crate::mac::stacks().into_iter().nth((STACK - h) as usize) {
+                    open(&wide(&folder.to_string_lossy()));
+                }
+                return;
+            }
             i if i > 0 => return app_menu_on(hwnd, i, Some((cx, hwnd, top))),
             _ => return, // a tray icon: its own menu comes from the icon itself on WM_RBUTTONUP
         }
@@ -1037,6 +1169,22 @@ mod tests {
         let (x0, bw) = row(1000, 40, 4, 14, 44, 96, false);
         let used = 40 * (bw + 4) - 4;
         assert!(bw < 44 && x0 >= 4 && x0 + used <= 1000 - 96 - 4); // pushed left, clear of the tray and clock
+    }
+
+    #[test]
+    fn lead_and_stack_cells_hit_where_they_paint() {
+        // search pill = four SEARCH slots, then Task View
+        let keys = [SEARCH, SEARCH, SEARCH, SEARCH, TASKVIEW];
+        assert_eq!(lead_hit(2, 2, 36, 2, &keys), Some(SEARCH));
+        assert_eq!(lead_hit(2 + 3 * 38 + 35, 2, 36, 2, &keys), Some(SEARCH));
+        assert_eq!(lead_hit(2 + 4 * 38, 2, 36, 2, &keys), Some(TASKVIEW));
+        assert_eq!(lead_hit(2 + 5 * 38, 2, 36, 2, &keys), None);
+        assert_eq!(lead_hit(0, 2, 36, 2, &keys), None);
+        // stacks: Downloads cell then the next, nothing past the last
+        assert_eq!(stack_hit(500, 500, 76, 2), Some(0));
+        assert_eq!(stack_hit(575, 500, 76, 2), Some(0));
+        assert_eq!(stack_hit(576, 500, 76, 2), Some(1));
+        assert_eq!(stack_hit(652, 500, 76, 2), None);
     }
 
     #[test]

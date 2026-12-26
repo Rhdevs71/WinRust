@@ -22,7 +22,7 @@ pub(super) fn active() -> Option<&'static Retro> {
     let now = unsafe { now_ms() };
     let (at, stamp, cached) = CACHE.get();
     if now.saturating_sub(at) < 1000 {
-        return cached.filter(|r| style() == r.style() && !mac_dock());
+        return cached.filter(|r| style() == r.style() && !mac_dock() && retro_look_allows(r.key));
     }
     // one stat a second: personal.txt's mtime+len is the stamp; the file is
     // read only when it actually changed
@@ -38,7 +38,28 @@ pub(super) fn active() -> Option<&'static Retro> {
             .and_then(|text| winrust_common::widgetfree::retro_from_text(&text))
     };
     CACHE.set((now, stamp_now, found));
-    found.filter(|r| style() == r.style() && !mac_dock())
+    found.filter(|r| style() == r.style() && !mac_dock() && retro_look_allows(r.key))
+}
+
+/// The look marker rules identity (common::style): stale retro keys
+/// under look=cartoon:/plain do not paint a retro bar over the cartoon
+/// palette, and vice versa. Legacy state without the marker keeps the
+/// keys' own say.
+fn retro_look_allows(key: &str) -> bool {
+    i18n::style::retro_allowed(i18n::style::active_look_identity().as_ref(), key)
+}
+
+/// Ink for status/clock text while a retro template paints: the
+/// template's own text colour, never the palette a previous theme
+/// left behind (dark Senja ink on Meadow's dark clock plate was
+/// unreadable, run202). None = the palette's ink, as before.
+pub(super) fn ink() -> Option<u32> {
+    active().map(|r| cr(r.text))
+}
+
+/// The dimmer companion of `ink` (the date line under the clock).
+pub(super) fn ink_dim() -> Option<u32> {
+    active().map(|r| winrust_common::style::mix(cr(r.text), cr(r.bar_bottom), 0.35))
 }
 
 /// Extra width the Start button takes for its word, 0 without a labelled

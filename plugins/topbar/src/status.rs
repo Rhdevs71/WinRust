@@ -233,14 +233,14 @@ pub(crate) unsafe fn chevron(dc: HDC, cx: i32, cy: i32, s: i32, deg: f32, c: u32
     GdipDeleteGraphics(g);
 }
 
-/// The network icon of the bar and the panels, for the current state.
-// the cable is drawn now (vecicon); the glyph font stays in the signature for its callers
-pub(crate) unsafe fn net_icon(dc: HDC, cx: i32, cy: i32, s: i32, _f_glyph: HFONT) {
-    let (on, off) = (pal().text, mix(pal().dim, pal().bg, 0.45));
+/// The network icon of the bar and the panels, for the current state,
+/// in a caller-chosen ink (a retro bar's own text colour).
+pub(crate) unsafe fn net_icon_ink(dc: HDC, cx: i32, cy: i32, s: i32, on: u32) {
+    let off = mix(on, pal().bg, 0.55);
     match net() {
         Link::Wifi(q) => wifi_glyph(dc, cx, cy, s, arcs_lit(q), on, off, 0),
         Link::NoInternet(q) => wifi_glyph(dc, cx, cy, s, arcs_lit(q), mix(on, pal().bg, 0.3), off, 2),
-        Link::Offline => wifi_glyph(dc, cx, cy, s, 0, on, mix(pal().dim, pal().bg, 0.2), 1),
+        Link::Offline => wifi_glyph(dc, cx, cy, s, 0, on, mix(on, pal().bg, 0.7), 1),
         Link::Cable => draw_vec_icon(dc, VecIcon::Cable, cx, cy, s * 2, on),
     }
 }

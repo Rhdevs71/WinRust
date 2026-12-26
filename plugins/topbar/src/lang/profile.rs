@@ -107,7 +107,9 @@ pub(crate) fn has_icon() -> bool {
 pub(crate) unsafe fn paint_language(dc: HDC, mut rc: RECT, color: u32) {
     let icon = CURRENT.with_borrow(|i| i.as_ref().map_or(null_mut(), |i| i.icon));
     LANG_LABEL.with_borrow(|label| {
-        let label = if mac() { shelf::short_lang(label) } else { label.clone() };
+        // the full label everywhere the slot fits it (ENG, not EN):
+        // only the notch shelf shortens, and it calls short_lang itself
+        let label = label.clone();
         if !icon.is_null() {
             let mode = matches!(label.as_str(), "中" | "英");
             let size = sc(16).min(rc.bottom - rc.top).min(rc.right - rc.left);

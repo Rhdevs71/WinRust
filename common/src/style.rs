@@ -1302,16 +1302,86 @@ pub fn classify_cartoon(accent: u32, species: crate::pet::Species) -> Option<&'s
     CARTOON_THEMES.iter().find(|t| t.pal.accent == accent && t.species == species)
 }
 
+/// The one active look Settings derived into personal.txt (`look=`):
+/// plain, one cartoon theme, or one retro variant. Painters used to
+/// guess identity separately — cartoon from the palette, retro from
+/// its keys — so a partial/stale state assembled both at once (a blue
+/// retro bar under a giant paw pattern, run202). The marker is the
+/// precedence: when it is present, only the side it names may paint.
+/// Absent (a legacy install from before the marker) keeps the old
+/// palette/keys inference, so nothing loses its look on upgrade.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LookIdentity {
+    Plain,
+    Cartoon(String),
+    Retro(String),
+}
+
+/// The last `look=` line of personal.txt, parsed; None when the key
+/// is absent or names nothing known (legacy/hand-edited state).
+pub fn parse_look_identity(text: &str) -> Option<LookIdentity> {
+    let value = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .rfind(|(k, _)| k.trim().eq_ignore_ascii_case("look"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())?;
+    if value == "plain" {
+        return Some(LookIdentity::Plain);
+    }
+    if let Some(id) = value.strip_prefix("cartoon:") {
+        return cartoon_theme(id).map(|t| LookIdentity::Cartoon(t.id.to_string()));
+    }
+    if let Some(key) = value.strip_prefix("retro:") {
+        return (!key.is_empty()).then(|| LookIdentity::Retro(key.to_string()));
+    }
+    None
+}
+
+/// Whether cartoon theme `id` may paint under look `look`: only the
+/// cartoon the marker names, or any under a legacy marker-less state.
+pub fn cartoon_allowed(look: Option<&LookIdentity>, id: &str) -> bool {
+    match look {
+        None => true,
+        Some(LookIdentity::Cartoon(named)) => named.eq_ignore_ascii_case(id),
+        Some(_) => false,
+    }
+}
+
+/// Whether retro variant `key` may paint under look `look`.
+pub fn retro_allowed(look: Option<&LookIdentity>, key: &str) -> bool {
+    match look {
+        None => true,
+        Some(LookIdentity::Retro(named)) => named.eq_ignore_ascii_case(key),
+        Some(_) => false,
+    }
+}
+
+/// The active look marker, re-read at most once a second like the
+/// style and colours (paint paths ask every frame).
+pub fn active_look_identity() -> Option<LookIdentity> {
+    static CACHE: std::sync::Mutex<Option<Option<LookIdentity>>> = std::sync::Mutex::new(None);
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let mut cache = CACHE.lock().unwrap();
+    if cache.is_none() || now_ms().saturating_sub(AT.load(Relaxed)) > 1000 {
+        *cache = Some(read_file("personal.txt").and_then(|text| parse_look_identity(&text)));
+        AT.store(now_ms().max(1), Relaxed);
+    }
+    cache.clone().flatten()
+}
+
 /// The cartoon theme in force right now, recognised by the exact palette a
 /// template applied (background + accent + text). Painters ask this instead
 /// of trusting the style/material a template left behind: while it matches,
 /// the surface is solid cartoon whatever the leftover settings say.
 pub fn active_cartoon() -> Option<&'static CartoonTheme> {
     let p = pal();
+    let look = active_look_identity();
     // the pre-mockup palettes too, so a theme applied before the palette
-    // was aligned to the mockup still paints cartoon until reapplied
+    // was aligned to the mockup still paints cartoon until reapplied;
+    // the look marker still rules: a stale Senja palette under
+    // look=retro:meadow is not a cartoon theme (run202 paw hybrid)
     let legacy = [(rgb(255, 243, 223), rgb(240, 125, 26)), (rgb(38, 56, 74), rgb(232, 164, 92))];
-    CARTOON_THEMES.iter().find(|t| (t.pal.bg == p.bg && t.pal.accent == p.accent && t.pal.text == p.text) || legacy.iter().any(|&(bg, accent)| bg == p.bg && accent == p.accent && t.pal.accent != accent && (bg == legacy[0].0) == (t.species == crate::pet::Species::Cat)))
+    CARTOON_THEMES.iter().find(|t| cartoon_allowed(look.as_ref(), t.id) && ((t.pal.bg == p.bg && t.pal.accent == p.accent && t.pal.text == p.text) || legacy.iter().any(|&(bg, accent)| bg == p.bg && accent == p.accent && t.pal.accent != accent && (bg == legacy[0].0) == (t.species == crate::pet::Species::Cat))))
 }
 
 /// The active cartoon tokens, when a cartoon theme is in force.
@@ -1860,6 +1930,31 @@ mod tests {
         assert_eq!(pet_glass_theme("kucing-glass").map(|t| t.id), Some("senja-oren"));
         assert_eq!(pet_glass_theme("Anjing-Glass").map(|t| t.id), Some("gerimis-cokelat"));
         assert_eq!(PET_GLASS_THEMES[0].id, "senja-oren");
+    }
+
+    #[test]
+    fn look_marker_rules_one_identity_never_a_hybrid() {
+        // last line wins, case/space tolerant, unknown = legacy None
+        assert_eq!(parse_look_identity("look=cartoon:senja-oren\nlook=retro:meadow\n"), Some(LookIdentity::Retro("meadow".into())));
+        assert_eq!(parse_look_identity(" Look = Cartoon:GERIMIS-COKELAT \n"), Some(LookIdentity::Cartoon("gerimis-cokelat".into())));
+        assert_eq!(parse_look_identity("look=plain\n"), Some(LookIdentity::Plain));
+        assert_eq!(parse_look_identity("pet-enabled=1\n"), None);
+        assert_eq!(parse_look_identity("look=cartoon:nope\n"), None);
+        assert_eq!(parse_look_identity("look=retro:\n"), None);
+        // the run202 hybrid: retro marker over a stale Senja palette
+        let retro = parse_look_identity("look=retro:meadow\n");
+        assert!(!cartoon_allowed(retro.as_ref(), "senja-oren"));
+        assert!(retro_allowed(retro.as_ref(), "meadow"));
+        assert!(!retro_allowed(retro.as_ref(), "teal"));
+        // and the mirror: cartoon marker over stale retro keys
+        let cartoon = parse_look_identity("look=cartoon:senja-oren\n");
+        assert!(cartoon_allowed(cartoon.as_ref(), "senja-oren"));
+        assert!(!cartoon_allowed(cartoon.as_ref(), "gerimis-cokelat"));
+        assert!(!retro_allowed(cartoon.as_ref(), "meadow"));
+        // plain names neither side; legacy absence keeps inference
+        let plain = parse_look_identity("look=plain\n");
+        assert!(!cartoon_allowed(plain.as_ref(), "senja-oren") && !retro_allowed(plain.as_ref(), "meadow"));
+        assert!(cartoon_allowed(None, "senja-oren") && retro_allowed(None, "meadow"));
     }
 
     #[test]

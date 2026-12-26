@@ -74,6 +74,13 @@ unsafe fn variant(icon: HICON, size: i32, bg: u32, text: u32) -> Variant {
     Variant(result)
 }
 
+/// Drop every contrast variant: reload_icons destroys the source
+/// icons, and a recycled handle with the same bg/text would otherwise
+/// draw another app's variant; per-theme variants also piled up.
+pub(super) fn clear() {
+    ICONS.with_borrow_mut(|cache| cache.clear());
+}
+
 pub(super) unsafe fn draw(dc: HDC, x: i32, y: i32, icon: HICON, size: i32) {
     if icon.is_null() || size <= 0 { return; }
     if opt(Opt::NoIconContrast) != 0 {

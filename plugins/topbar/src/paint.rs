@@ -6,7 +6,7 @@ use super::*;
 thread_local! {
     // the running-app mark's own colour per app, by exe path (lower case): "path\tRRGGBB" lines
     pub(super) static MARK_COLORS: RefCell<Option<HashMap<String, u32>>> = const { RefCell::new(None) };
-    pub(super) static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
+    pub(super) static BG: Cell<(HDC, HBITMAP, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), null_mut(), 0)) }; // cached background layer, its bitmap, the DC's stock bitmap, key
 }
 
 /// Fills `r` (right / bottom exclusive) in colour `c`; `rad` > 0 rounds the corners (rad = corner diameter), anti-aliased
@@ -197,8 +197,23 @@ pub(super) unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
 /// its stand and plug dot. The old path drew the cable plug at twice
 /// the wifi size, so it overflowed the menu bar and read as a stray
 /// glyph instead of a network icon (run169, every theme).
+/// Ink for the bar's status/clock group: a retro template's own text
+/// colour while it paints, else the palette's. The palette can be a
+/// previous theme's leavings under a retro bar (run202).
+pub(crate) fn bar_ink() -> u32 {
+    crate::retro::ink().unwrap_or(pal().text)
+}
+
+/// Dim companion of `bar_ink` (date line, chevron).
+pub(crate) fn bar_ink_dim() -> u32 {
+    crate::retro::ink_dim().unwrap_or_else(|| mix(pal().dim, pal().text, 0.35))
+}
+
 pub(crate) unsafe fn net_icon_fit(dc: HDC, cx: i32, cy: i32, size: i32) {
-    let on = pal().text;
+    net_icon_fit_ink(dc, cx, cy, size, pal().text)
+}
+
+pub(crate) unsafe fn net_icon_fit_ink(dc: HDC, cx: i32, cy: i32, size: i32, on: u32) {
     match net() {
         Link::Cable => {
             let (w, h) = (size * 6 / 5, size * 4 / 5);
@@ -209,7 +224,7 @@ pub(crate) unsafe fn net_icon_fit(dc: HDC, cx: i32, cy: i32, size: i32) {
             fill(dc, RECT { left: scr.right - size / 5, top: scr.bottom - size / 5, right: scr.right - size / 10, bottom: scr.bottom - size / 10 }, on, size / 10); // plug dot
         }
         // wifi / offline arcs already fit their cell at this size
-        _ => net_icon(dc, cx, cy, size, null_mut()),
+        _ => net_icon_ink(dc, cx, cy, size, on),
     }
 }
 
@@ -425,15 +440,15 @@ pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]
     }
     SelectObject(dc, f_bold);
     if lang_slot() > 0 {
-        paint_language(dc, cell(l.sys.0, sc(lang_slot())), pal().text);
+        paint_language(dc, cell(l.sys.0, sc(lang_slot())), bar_ink());
     }
     let y0 = l.sys.0 + sc(lang_slot());
-    net_icon_fit(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17));
+    net_icon_fit_ink(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), bar_ink());
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let y1 = y0 + sc(SYS_WIFI);
     let vc = cell(y1, sc(SYS_VOL));
-    draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { pal().text });
+    draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { bar_ink() });
     let (pct, ac) = BAT.get();
     {
         // always drawn: percent with a battery, AC on a desktop
@@ -445,7 +460,7 @@ pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]
         battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct.max(0), ac, col);
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
         SelectObject(dc, f_small);
-        text(dc, &bat_label(pct, ac), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
+        text(dc, &bat_label(pct, ac), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), bar_ink(), DT_CENTER);
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
@@ -454,9 +469,9 @@ pub(super) unsafe fn paint_vert(hwnd: HWND, dc: HDC, cr: RECT, fonts: [HFONT; 4]
     let (tm, dt) = clock_texts();
     let mid = (cb.top + cb.bottom) / 2;
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, bar_ink(), DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, bar_ink_dim(), DT_CENTER);
     // the one edge facing the windows: cartoon outline or glass rim
     if let Some(t) = i18n::style::cartoon_tokens() {
         let w = sc(t.outline_width).max(2);
@@ -582,22 +597,31 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT, tint_pct: u8) -> HDC {
     let pill = pill_shape(cr).map(|(r, rad)| (r.left, r.top, r.right, r.bottom, rad));
     let zones = if i18n::style::active_cartoon().is_some() { paw_zones(cr) } else { Vec::new() };
     let key = key_of(((cr.right, h, pill), vert(), at_top(), dock(), floating_bar(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), tint_pct, (crate::retro::active().map(|r| r.key), i18n::style::active_cartoon().map(|t| t.id), bar_glass_fill(), &zones)));
-    let (mut dc, mut bmp, k) = BG.get();
+    let (mut dc, bmp, mut stock, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
     }
     if dc.is_null() {
         dc = CreateCompatibleDC(wdc);
     }
+    // select the new bitmap first, then delete the old: DeleteObject
+    // on the bitmap still selected into the DC fails silently, so
+    // every theme/size key change leaked a full bar bitmap (1152x60
+    // and up) — topbar RAM climbed 50 -> 93 MB over one 12-theme
+    // cycle (run202)
+    let new_bmp = CreateCompatibleBitmap(wdc, cr.right, h);
+    let prev = SelectObject(dc, new_bmp);
+    if stock.is_null() {
+        stock = prev; // the DC's stock 1x1 bitmap, kept for restore
+    }
     if !bmp.is_null() {
         DeleteObject(bmp);
     }
-    bmp = CreateCompatibleBitmap(wdc, cr.right, h);
-    SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
-    BG.set((dc, bmp, key));
+    BG.set((dc, new_bmp, stock, key));
     // a retro template paints its own ground: gradient and bevel, solid
     if crate::retro::paint_ground(dc, cr) {
-        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+        // no backdrop over a retro ground: in this style it could only
+        // draw the cartoon paw trail (run202 hybrid)
         return dc;
     }
     // a cartoon theme: flat opaque colour with paw prints walking over it.
@@ -1312,14 +1336,14 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let x = tb.left + sc(lang_slot());
     SelectObject(dc, f_bold);
     if lang_slot() > 0 {
-        paint_language(dc, cell(tb.left, sc(lang_slot())), pal().text);
+        paint_language(dc, cell(tb.left, sc(lang_slot())), bar_ink());
     }
-    net_icon_fit(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17));
+    net_icon_fit_ink(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), bar_ink());
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let xv = x + sc(SYS_WIFI);
     let vc = cell(xv, sc(SYS_VOL));
-    draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { pal().text });
+    draw_vec_icon(dc, speaker_icon(vol, muted), (vc.left + vc.right) / 2, (vc.top + vc.bottom) / 2, icon_sc(19), if muted { BAD } else { bar_ink() });
     let (pct, ac) = BAT.get();
     {
         // always drawn: percent with a battery, AC on a desktop
@@ -1332,7 +1356,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         battery_level(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, pct.max(0), ac, col);
         fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
         SelectObject(dc, f_txt);
-        text(dc, &bat_label(pct, ac), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        text(dc, &bat_label(pct, ac), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), bar_ink(), DT_LEFT);
     }
 
     // the notification bell left of the clock (its layout span is empty
@@ -1356,9 +1380,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only(), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, bar_ink(), DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, bar_ink_dim(), DT_CENTER);
 
     // the one surface edge, drawn last so nothing paints over it: a cartoon
     // pill's thick outline, or a glass pill's single brighter rim with its

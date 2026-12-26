@@ -294,6 +294,7 @@ pub(super) unsafe fn reload_icons() {
     META.with_borrow_mut(|m| m.clear());
     fly::clear_icons();
     second::clear_icons();
+    icon_contrast::clear();
     refresh_buttons();
 }
 

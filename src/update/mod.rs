@@ -198,6 +198,13 @@ fn enable() -> Result<(), String> {
     for (name, kind, data) in vals {
         soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”", es: "no hay entrada en Aplicaciones instaladas", de: "kein Eintrag unter „Installierte Apps“", fr: "aucune entrée dans les applications installées", tr: "Yüklü uygulamalar listesinde kayıt yok", tw: "「已安裝的應用程式」中沒有項目"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
     }
+    // Fork default off, persisted so a later upstream installer cannot
+    // silently turn it back on by treating a missing value as enabled.
+    // An explicit non-zero opt-in is respected; otherwise no task is
+    // registered here and any task left by an upstream install is disabled.
+    if i18n::reg::get_dword(ARP, "AutoUpdate").is_none() {
+        soft("AutoUpdate", run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", "0", "/f"]));
+    }
     if !autoupdate_enabled() {
         let _ = crate::task::set_enabled(TASK, false);
         return Ok(());

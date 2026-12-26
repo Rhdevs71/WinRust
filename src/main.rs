@@ -40,7 +40,7 @@ use windows_sys::Win32::{
             GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, SmoothingModeAntiAlias,
         },
     },
-    System::{Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE}, LibraryLoader::GetModuleHandleW},
+    System::{Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle}, LibraryLoader::GetModuleHandleW},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -246,8 +246,71 @@ static MSG: Mutex<(String, bool)> = Mutex::new((String::new(), true));
 thread_local! { static SETTINGS: Cell<Option<usize>> = const { Cell::new(None) }; } // plugin whose settings panel is open
 thread_local! { static HOVER: Cell<Option<usize>> = const { Cell::new(None) }; }
 
+/// The manifest demands administrator, but a copy started from a de-elevated shell (the file manager's basic-user
+/// token, which UAC cannot raise) reaches here without rights anyway: the account being an administrator does not
+/// help, the token is what counts. Such a copy relaunches itself through the `runas` verb once; the guarded copy
+/// Windows still gave no rights says so once, instead of failing every component with Access denied. Read-only
+/// commands (`list`, a dry-run preview) need no rights and run as they are. True when main should carry on.
+fn ensure_admin(args: &mut Vec<String>) -> Result<(), i32> {
+    use winrust_common::launch::{ELEVATED_GUARD, ELEVATED_OUT, elevated_out_ok, relaunch_elevated};
+    let guarded = args.iter().any(|a| a == ELEVATED_GUARD);
+    // the elevated CLI copy writes to the file its waiting parent made in the temp folder, so a .bat log keeps the
+    // output the separate elevated console would have lost
+    if let Some(out) = args.iter().find_map(|a| a.strip_prefix(ELEVATED_OUT).map(str::to_string)) {
+        let path = PathBuf::from(&out);
+        if elevated_out_ok(&path, &env::temp_dir()) {
+            if let Ok(f) = fs::OpenOptions::new().append(true).open(&path) {
+                use std::os::windows::io::IntoRawHandle;
+                let h = f.into_raw_handle();
+                unsafe {
+                    SetStdHandle(STD_OUTPUT_HANDLE, h);
+                    SetStdHandle(STD_ERROR_HANDLE, h);
+                }
+            }
+        }
+    }
+    args.retain(|a| a != ELEVATED_GUARD && !a.starts_with(ELEVATED_OUT));
+    if winrust_common::proc::elevated() || args.first().is_some_and(|a| a == "list") || args.iter().any(|a| a == "--dry-run") {
+        return Ok(());
+    }
+    let cli_mode = !args.is_empty();
+    if guarded {
+        let msg = t!("Windows не дала установщику права администратора: он открыт из оболочки с пониженными правами, и такой токен нельзя поднять. Откройте установщик из меню «Пуск» или Проводника Windows.", "Windows did not give the installer administrator rights: it was opened from a de-elevated shell, and that token cannot be raised. Open the installer from the Start menu or Windows Explorer.", ja: "Windows はインストーラーに管理者権限を与えませんでした: 権限を下げたシェルから開かれており、そのトークンは上げられません。スタート メニューか Windows エクスプローラーから開いてください。", pt: "O Windows não deu direitos de administrador ao instalador: ele foi aberto de um shell sem elevação, e esse token não pode ser elevado. Abra o instalador pelo menu Iniciar ou pelo Explorador de Arquivos.", zh: "Windows 没有给安装程序管理员权限：它是从降权的外壳打开的，那种令牌无法提升。请从开始菜单或 Windows 资源管理器打开安装程序。", es: "Windows no dio derechos de administrador al instalador: se abrió desde un shell sin elevación y ese token no se puede elevar. Ábrelo desde el menú Inicio o el Explorador de Windows.", de: "Windows hat dem Setup keine Administratorrechte gegeben: Es wurde aus einer Shell ohne erhöhte Rechte geöffnet, und dieses Token lässt sich nicht erhöhen. Öffnen Sie das Setup über das Startmenü oder den Windows-Explorer.", fr: "Windows n’a pas donné les droits d’administrateur à l’installeur : il a été ouvert depuis un shell désélevé, et ce jeton ne peut pas être élevé. Ouvrez l’installeur depuis le menu Démarrer ou l’Explorateur Windows.", tr: "Windows kurucuya yönetici izni vermedi: yetkisiz bir kabuktan açılmış ve bu token yükseltilemiyor. Kurucuyu Başlat menüsünden ya da Windows Gezgini’nden aç.", tw: "Windows 沒有給安裝程式系統管理員權限：它是从降權的外殼開啟的，那種權杖無法提升。請從開始功能表或 Windows 檔案總管開啟安裝程式。", ko: "Windows가 설치 프로그램에 관리자 권한을 주지 않았습니다. 권한이 낮아진 셸에서 열렸고, 그 토큰은 높일 수 없습니다. 시작 메뉴나 Windows 탐색기에서 설치 프로그램을 여세요.");
+        if cli_mode {
+            eprintln!("{msg}");
+        } else {
+            unsafe { MessageBoxW(null_mut(), wide(msg).as_ptr(), wide("WinRust").as_ptr(), MB_ICONWARNING) };
+        }
+        return Err(1);
+    }
+    // the waiting CLI parent collects the elevated copy's output from its temp file and prints it where its own
+    // stdout goes (the console, or the .bat log)
+    let out_file = cli_mode.then(|| {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = env::temp_dir().join(format!("winrust-launcher-{}-{stamp}.txt", std::process::id()));
+        let _ = fs::write(&path, "");
+        path
+    });
+    match relaunch_elevated(args, out_file.as_deref(), cli_mode) {
+        Some(code) => {
+            if let Some(path) = &out_file {
+                if let Ok(text) = fs::read_to_string(path) {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
+                let _ = fs::remove_file(path);
+            }
+            Err(code)
+        }
+        None => Err(1), // the UAC prompt was refused: nothing was installed, and the user already said no
+    }
+}
+
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    if let Err(code) = ensure_admin(&mut args) {
+        std::process::exit(code);
+    }
     if !args.is_empty() {
         std::process::exit(cli(&args));
     }

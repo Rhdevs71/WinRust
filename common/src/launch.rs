@@ -10,7 +10,12 @@
 //! the program gets the session's own token, borrowed from sihost.exe (or Explorer), so it can still ask UAC for more.
 //! `runas /trustlevel:0x20000` made a "basic user" token out of the caller's admin one instead, and UAC cannot raise that:
 //! an app opened from the bar that asked for admin rights got a copy without them, quietly (WinRust Disk relaunched
-//! itself that way forever). Other callers keep `runas /trustlevel`; ShellExecuteW is the last resort.
+//! itself that way forever). An unelevated caller must never use `runas /trustlevel` either: it would hand its own
+//! split token's child a basic-user token that UAC cannot raise, so a `requireAdministrator` program (the installer
+//! opened from the file manager, a .bat that runs it) starts without rights and every Program Files write is denied
+//! even though the signed-in account is an administrator. Unelevated callers go through ShellExecuteW, whose child
+//! keeps the split token and can still ask UAC. Only the elevated-caller fallback (no session-token donor) keeps
+//! `runas /trustlevel`, so an app the bar opens does not silently come up with the bar's rights.
 
 use std::{path::Path, process::Command};
 
@@ -84,9 +89,8 @@ pub fn program(target: &str) -> bool {
             return as_session_user(&format!("\"{target}\""))
                 || Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok();
         }
-        if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
-            return true;
-        }
+        // unelevated: ShellExecuteW below, never `runas /trustlevel` (see the module note: that token cannot be
+        // raised, so an installer opened this way fails with Access denied on an administrator account)
     }
     shell_execute(target)
 }
@@ -319,6 +323,77 @@ fn as_session_user(cmdline: &str) -> bool {
     }
 }
 
+
+/// The internal argument a self-elevating relaunch adds, so the copy Windows still did not give rights (a basic-user
+/// token UAC cannot raise) reports that once instead of relaunching itself forever or failing every component.
+pub const ELEVATED_GUARD: &str = "--wr-elevated";
+
+/// The internal argument naming the file an elevated CLI copy writes its output to, for the unelevated parent that
+/// waited for it (a .bat redirecting to a log keeps the log). Only a file the parent made in the temp folder counts.
+pub const ELEVATED_OUT: &str = "--wr-elevated-out=";
+
+/// True when `path` is one of our elevated-output files directly in `temp_dir`: the elevated copy must not be told to
+/// truncate an arbitrary file, so anything else (another folder, a subfolder, another name) is refused.
+pub fn elevated_out_ok(path: &Path, temp_dir: &Path) -> bool {
+    let name_ok = path.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        n.starts_with("winrust-launcher-") && n.ends_with(".txt")
+    });
+    name_ok && path.parent().is_some_and(|d| d == temp_dir)
+}
+
+/// The parameter string for a self-elevating relaunch: the original arguments, the guard, and the output file.
+pub fn elevated_params(args: &[String], out: Option<&Path>) -> String {
+    let mut parts: Vec<String> = args.iter().map(|a| quoted_arg(a)).collect();
+    parts.push(ELEVATED_GUARD.to_string());
+    if let Some(out) = out {
+        parts.push(quoted_arg(&format!("{ELEVATED_OUT}{}", out.display())));
+    }
+    parts.join(" ")
+}
+
+/// Relaunches this program through the shell's `runas` verb (the UAC prompt; on a PC that elevates without one, no
+/// prompt), keeping the original arguments. `wait` (the command line) waits and returns the copy's exit code; the
+/// window form returns 0 as soon as the copy started. None when Windows would not start it (the prompt was refused).
+/// A basic-user token cannot be raised this way either: that copy carries [`ELEVATED_GUARD`] and must say so.
+pub fn relaunch_elevated(args: &[String], out: Option<&Path>, wait: bool) -> Option<i32> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+        UI::{
+            Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    let exe = std::env::current_exe().ok()?;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&elevated_params(args, out)));
+    let dir = std::env::current_dir().map(|d| wide(&d.to_string_lossy())).unwrap_or_else(|_| vec![0]);
+    unsafe {
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.lpDirectory = dir.as_ptr();
+        sei.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut sei) == 0 || sei.hProcess.is_null() {
+            return None;
+        }
+        let code = if wait {
+            WaitForSingleObject(sei.hProcess, INFINITE);
+            let mut code = 1u32;
+            GetExitCodeProcess(sei.hProcess, &mut code);
+            code as i32
+        } else {
+            0
+        };
+        CloseHandle(sei.hProcess);
+        Some(code)
+    }
+}
+
 /// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.bat`.
 fn shell_execute(target: &str) -> bool {
     shell_execute_args(target, "")
@@ -335,7 +410,8 @@ fn shell_execute_args(file: &str, args: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cpl_target, file_command_lines, is_program, line_params, shortcut_line};
+    use super::{cpl_target, elevated_out_ok, elevated_params, file_command_lines, is_program, line_params, shortcut_line};
+    use std::path::Path;
 
     #[test]
     fn new_instance_keeps_shortcut_arguments_without_an_empty_file() {
@@ -371,6 +447,23 @@ mod tests {
         let lines = file_command_lines(r"c:\app\app.exe", r#"--profile-directory="Profile 1""#, &files);
         assert_eq!(lines, vec![r#""c:\app\app.exe" --profile-directory="Profile 1" "C:\Users\me\a b.txt" "D:\x\\""#.to_string()]);
         assert_eq!(line_params(&lines[0]), r#"--profile-directory="Profile 1" "C:\Users\me\a b.txt" "D:\x\\""#);
+    }
+
+    #[test]
+    fn an_elevated_relaunch_keeps_the_arguments_and_adds_the_guard() {
+        let args = vec!["update".to_string(), "all".to_string()];
+        assert_eq!(elevated_params(&args, None), "\"update\" \"all\" --wr-elevated");
+        let out = Path::new(r"C:\Users\me\AppData\Local\Temp\winrust-launcher-1-2.txt");
+        assert_eq!(elevated_params(&args, Some(out)), "\"update\" \"all\" --wr-elevated \"--wr-elevated-out=C:\\Users\\me\\AppData\\Local\\Temp\\winrust-launcher-1-2.txt\"");
+    }
+
+    #[test]
+    fn elevated_output_is_only_our_temp_file() {
+        let temp = Path::new(r"C:\Users\me\AppData\Local\Temp");
+        assert!(elevated_out_ok(&temp.join("winrust-launcher-1-2.txt"), temp));
+        assert!(!elevated_out_ok(Path::new(r"C:\Windows\winrust-launcher-1-2.txt"), temp));
+        assert!(!elevated_out_ok(&temp.join(r"sub\winrust-launcher-1-2.txt"), temp));
+        assert!(!elevated_out_ok(&temp.join("other.txt"), temp));
     }
 
     #[test]

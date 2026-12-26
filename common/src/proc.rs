@@ -177,18 +177,11 @@ pub fn kill_shell_explorers() -> usize {
     v.len()
 }
 
-/// Whether this process runs with an elevated (administrator) token.
+/// Whether this process really has administrator rights: the Administrators group is on. TokenElevation alone lies
+/// for the "basic user" token `runas /trustlevel` makes (High integrity, group deny-only): the installer opened from
+/// a de-elevated shell reported "running as administrator" and then every Program Files write was denied.
 pub fn elevated() -> bool {
-    use windows_sys::Win32::{Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
-    let (mut t, mut e, mut n) = (null_mut(), TOKEN_ELEVATION { TokenIsElevated: 0 }, 0u32);
-    unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
-            return false;
-        }
-        let ok = GetTokenInformation(t, TokenElevation, &mut e as *mut _ as _, size_of::<TOKEN_ELEVATION>() as u32, &mut n);
-        CloseHandle(t);
-        ok != 0 && e.TokenIsElevated != 0
-    }
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
 /// Starts Explorer as the shell with the user's normal token. From an elevated caller (the installer's uninstall, the bar)

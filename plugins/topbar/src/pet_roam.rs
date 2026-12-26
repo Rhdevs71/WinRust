@@ -685,7 +685,16 @@ unsafe fn frame(force: bool) {
         // behind the wall/window side
         let home = if c.home { Some((home_r.left + sc(64)) as f32) } else { None };
         w.roam.set_context(c.species, st.needs);
-        if c.roam {
+        if c.chase_cursor && !w.pet.is_null() && !fs {
+            // opt-in chase: one GetCursorPos on the frame that already
+            // runs — no mouse hook, no extra timer, cursor untouched.
+            // A parked or high pointer never engages (see observe_cursor).
+            let mut pt: POINT = zeroed();
+            if GetCursorPos(&mut pt) != 0 {
+                w.roam.observe_cursor(now, pt.x as f32, pt.y as f32, bounds, tired);
+            }
+        }
+        if c.roam || c.chase_cursor {
             w.roam.step(now, dt, bounds, tired, home);
         } else if c.home {
             // no roaming: the pet lives at home, sitting or asleep there
@@ -700,7 +709,7 @@ unsafe fn frame(force: bool) {
         // falling asleep at home is written back; waking is the decay's
         // job. Weather-only has no pet on screen: a stale Sleep mode
         // from an earlier roam must not write the pet asleep.
-        if (c.roam || c.home) && w.roam.mode == RoamMode::Sleep && !st.asleep && now.saturating_sub(w.saved_ms) > 5_000 {
+        if (c.roam || c.chase_cursor || c.home) && w.roam.mode == RoamMode::Sleep && !st.asleep && now.saturating_sub(w.saved_ms) > 5_000 {
             w.saved_ms = now;
             care(|s| s.asleep = true);
         }

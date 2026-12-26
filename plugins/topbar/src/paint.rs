@@ -705,18 +705,32 @@ pub(super) unsafe fn bar_fonts() -> [HFONT; 4] {
     fonts
 }
 
+/// Whether the layered mode must be rebuilt: the window lost WS_EX_LAYERED
+/// altogether (GetLayeredWindowAttributes then fails in both modes, and a
+/// per-pixel present could never succeed again), or it is driven by the
+/// other call than the one about to paint it.
+pub(super) fn layer_rebuild(layered: bool, lwa_mode: bool, per_pixel: bool) -> bool {
+    !layered || lwa_mode == per_pixel
+}
+
 /// A layered window is driven either by SetLayeredWindowAttributes or by UpdateLayeredWindow; changing over takes a
 /// fresh WS_EX_LAYERED. GetLayeredWindowAttributes succeeds only in the first mode.
+/// Only a real change invalidates: this runs inside WM_PAINT (the bar and the
+/// second bars paint through it), and an unconditional InvalidateRect there
+/// re-queued WM_PAINT for ever — the UI thread painted without pause and
+/// Start, the clock and every click starved behind it (run183 freeze).
+/// Callers outside paint (place, relook, second::sync) invalidate themselves.
 pub(super) unsafe fn layer(hwnd: HWND, per_pixel: bool) {
-    if (GetLayeredWindowAttributes(hwnd, null_mut(), null_mut(), null_mut()) != 0) == per_pixel {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let lwa_mode = GetLayeredWindowAttributes(hwnd, null_mut(), null_mut(), null_mut()) != 0;
+    if layer_rebuild(ex & WS_EX_LAYERED as isize != 0, lwa_mode, per_pixel) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+        if !per_pixel {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+        InvalidateRect(hwnd, null(), 0);
     }
-    if !per_pixel {
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    }
-    InvalidateRect(hwnd, null(), 0);
 }
 
 /// The bar's back buffer. For per-pixel alpha it is a 32-bit DIB whose pixels `present` can read.
@@ -814,7 +828,54 @@ pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: 
     let size = SIZE { cx: cr.right, cy: cr.bottom };
     let from = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0
+    if UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0 {
+        return true;
+    }
+    // One retry on a rebuilt layered mode, with the same already-composited
+    // bits (re-compositing would darken them): a window left in
+    // SetLayeredWindowAttributes mode, or stripped of WS_EX_LAYERED by a
+    // style switch, rejects every UpdateLayeredWindow, and the caller used
+    // to ignore that — the bar stayed invisible until a theme change
+    // happened to rebuild the mode (run183: taskbar gone after a theme).
+    let err = GetLastError();
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+    let ok = UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0;
+    liquid::note(&format!("present failed err={err} {}x{} retry={ok}", cr.right, cr.bottom));
+    ok
+}
+
+/// Whether a failed present may ask for one more paint: at most three
+/// retries for the same window, then the next natural repaint (the 1 s
+/// tick, a hover, a look change) tries again. An unbounded invalidate here
+/// would rebuild the paint loop `layer` used to cause.
+pub(super) fn present_retry_due(failures: u32) -> bool {
+    failures < 3
+}
+
+/// The painters' half of a present: success clears the window's failure
+/// count, failure logs (in `present`) and re-invalidates only within the
+/// bound above, so a bar that cannot present is retried promptly but
+/// never spins the UI thread.
+pub(crate) unsafe fn present_done(hwnd: HWND, ok: bool) {
+    thread_local! { static FAILURES: std::cell::RefCell<HashMap<isize, u32>> = std::cell::RefCell::new(HashMap::new()) }
+    let failures = FAILURES.with_borrow_mut(|m| {
+        if m.len() > 16 {
+            m.retain(|&k, _| unsafe { IsWindow(k as HWND) } != 0);
+        }
+        if ok {
+            m.remove(&(hwnd as isize));
+            0
+        } else {
+            let n = m.entry(hwnd as isize).or_insert(0);
+            *n = n.saturating_add(1);
+            *n
+        }
+    });
+    if !ok && present_retry_due(failures) {
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 thread_local! {
@@ -1332,7 +1393,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     // every floating pill is cut to its rounded shape in present,
     // opaque included; drawn content above it stays solid
     PILL_MASK.set(pill);
-    present(hwnd, wdc, dc, bits, &bg, cr, alpha);
+    present_done(hwnd, present(hwnd, wdc, dc, bits, &bg, cr, alpha));
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);

@@ -354,17 +354,37 @@ pub(super) unsafe fn dock_covered() -> bool {
     r.bottom > top && r.right > x && r.left < x + w
 }
 
+/// Whether a corrective place() may run for a bar still sitting at
+/// `rect`: a rect that changed since the last correction is a new state
+/// (content grew, the bar was moved) and places at once; the same rect
+/// again means the last place did not take, and re-placing it on every
+/// 1 s tick and window event only churned the appbar, the work area and
+/// every second bar. Retry that rect at most once per two seconds.
+pub(super) fn keep_place_due(last: (u64, [i32; 4]), now: u64, rect: [i32; 4]) -> bool {
+    last.1 != rect || now.saturating_sub(last.0) >= 2_000
+}
+
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 pub(super) unsafe fn keep_in_place(hwnd: HWND) {
+    thread_local! { static LAST_CORRECT: Cell<(u64, [i32; 4])> = const { Cell::new((0, [0; 4])) } }
     let mut r: RECT = zeroed();
     GetWindowRect(hwnd, &mut r);
+    let rect = [r.left, r.top, r.right, r.bottom];
+    // One bounded door for every corrective place below (see keep_place_due).
+    let correct = || {
+        let now = now_ms();
+        if keep_place_due(LAST_CORRECT.get(), now, rect) {
+            LAST_CORRECT.set((now, rect));
+            place(hwnd);
+        }
+    };
     // A content-fit bar has to take its new width even while it is slid away: with auto-hide "always" the bar is off
     // screen most of the time and no window event would re-place it, so it kept the width of an earlier content and
     // the row ran over the tray and the widget pills (#540). Never touch it over a fullscreen game.
     let wrong_height = if vert() { r.bottom - r.top != GetSystemMetrics(SM_CYSCREEN) } else { r.bottom - r.top != bar_h() + mag_grow_px() };
     let wrong_width = !vert() && r.right - r.left != bar_x_w().1;
     if !FULLSCREEN.load(Relaxed) && (wrong_height || wrong_width) {
-        place(hwnd);
+        correct();
         return;
     }
     if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) || i18n::style::autohide_mode() == i18n::style::AutoHide::Always {
@@ -374,15 +394,31 @@ pub(super) unsafe fn keep_in_place(hwnd: HWND) {
         bar_anim(hwnd);
         return;
     }
-    if IsWindowVisible(hwnd) == 0 || (r.left, r.top) != bar_pos() {
+    if IsWindowVisible(hwnd) == 0 {
+        // Showing is not placing: a bar hidden at its right place (a theme
+        // switch hid it, a present failed) only needs to be shown and
+        // repainted, not re-placed with the whole appbar/work-area churn.
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        place(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+    }
+    if (r.left, r.top) != bar_pos() {
+        correct();
     }
 }
 
 #[cfg(test)]
 mod quns_tests {
-    use super::quns_is_fullscreen;
+    use super::{keep_place_due, quns_is_fullscreen};
+
+    #[test]
+    fn a_place_that_did_not_take_is_not_repeated_every_tick() {
+        let rect = [0, 1000, 800, 1060];
+        assert!(keep_place_due((0, [0; 4]), 10_000, rect)); // first correction
+        assert!(!keep_place_due((10_000, rect), 10_500, rect)); // same rect: bounded
+        assert!(!keep_place_due((10_000, rect), 11_999, rect));
+        assert!(keep_place_due((10_000, rect), 12_000, rect)); // retry after the bound
+        assert!(keep_place_due((10_000, rect), 10_100, [0, 1000, 900, 1060])); // new state places at once
+    }
 
     #[test]
     fn matches_fullscreen_and_presentation_states() {

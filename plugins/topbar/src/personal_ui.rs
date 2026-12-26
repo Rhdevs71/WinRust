@@ -400,6 +400,15 @@ pub(super) fn wallpaper_dominant() -> Option<u32> {
     })
 }
 
+/// Loads personal.txt into the cache without applying anything, so the
+/// bar's first place() already uses the real taskbar type/material/menu
+/// switches instead of the all-default config (and then re-placing after
+/// init, run177's invisible/wrong-shape first bar). Applying stays in
+/// `init`/`tick`, once the bar window exists in its final place.
+pub(super) fn preload() {
+    let _ = reload();
+}
+
 /// Starts the personalisation timers and applies whatever is switched on right away.
 pub(super) unsafe fn init(hwnd: HWND) {
     tick(hwnd);

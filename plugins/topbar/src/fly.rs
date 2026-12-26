@@ -1985,7 +1985,11 @@ unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
             n += 1;
             crate::mac::wash(dc, *rc, if hot(*a) { 0.09 } else { 0.0 }, sc(14));
             let sz = sc(44);
-            let ic = ICONS.with_borrow_mut(|m| *m.entry(app.1.clone()).or_insert_with(|| lnk_icon_at(&app.1, sz.max(sc(48)).max(icon_px()))));
+            // cache only, queued in the background on a miss (app_icon):
+            // a synchronous shell icon load per tile/row in paint froze
+            // Start on the UI thread, worst right after a theme settle
+            // cleared the icon cache (run183)
+            let ic = app_icon(&app.1, sz.max(icon_px()));
             let ix = (rc.left + rc.right - sz) / 2;
             if !ic.is_null() {
                 crate::mac::draw_icon(dc, ic, ix as f32, (rc.top + sc(10)) as f32, sz as f32, 0.0);
@@ -2060,12 +2064,7 @@ unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
             SelectObject(dc, f_glyph);
             text(dc, if folder == open_group { "\u{E838}" } else { "\u{E8B7}" }, icon, ink(mix(pal().accent, white, 0.15)), DT_CENTER);
         } else {
-            let ic = ICONS.with_borrow_mut(|m| {
-                *m.entry(app.path.clone()).or_insert_with(|| {
-                    let t = lnk_target(&app.path);
-                    lnk_icon(&app.path, &t)
-                })
-            });
+            let ic = app_icon(&app.path, sc(48)); // cache only: see the favourites above
             if !ic.is_null() {
                 crate::mac::draw_icon(dc, ic, icon.left as f32, icon.top as f32, sc(24) as f32, 0.0);
             }

@@ -501,6 +501,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 }),
                 choice(t!("Значки", "Icons", ja: "アイコン", pt: "Ícones", zh: "图标", es: "Iconos", de: "Symbole", fr: "Icônes", tr: "Simgeler", tw: "圖示", ko: "아이콘"), &icons, st::icon_size(), |v| {
                     st::set_icon_size(v);
+                    relook(false); // place first, synchronous icon reload after (see LOOK_SETTLE_TIMER)
                     reload_icons();
                     relook(false);
                 }),
@@ -510,6 +511,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 }),
                 choice(t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标"), &app_icons, crate::opt(Opt::AppIconPx), |v| {
                     crate::set_opt(Opt::AppIconPx, v);
+                    relook(false); // place first, synchronous icon reload after (see LOOK_SETTLE_TIMER)
                     reload_icons(); // loaded again at exactly the new size: a stretched icon blurs
                     refresh_buttons();
                     second::invalidate();

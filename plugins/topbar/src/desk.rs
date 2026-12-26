@@ -1837,7 +1837,14 @@ unsafe fn paint_card(dc: HDC, hwnd: HWND, kind: DeskWidget, cr: RECT) {
         DeskWidget::Aquarium => paint_aquarium(dc, body, acc),
         DeskWidget::Rocket => paint_rocket(dc, body, &t, acc),
         DeskWidget::LivingWeather => paint_living_weather(dc, body, acc),
-        DeskWidget::Pet => paint_pet(dc, hwnd, body, acc),
+        DeskWidget::Pet => {
+            // attribution + duty: span it, and remember the cost so
+            // pet_timer can stretch instead of burning a core share
+            let _perf = crate::perf::span(winrust_common::perf::Surface::Pet);
+            let t0 = crate::quick::wall_ms();
+            paint_pet(dc, hwnd, body, acc);
+            PET_PAINT_MS.with(|v| v.set(crate::quick::wall_ms().saturating_sub(t0) as u32));
+        }
     }
 }
 
@@ -2609,6 +2616,7 @@ thread_local! {
     static PET_STATE: RefCell<Option<PetState>> = const { RefCell::new(None) };
     static PET_REACT: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) }; // eat, petted, play until (wall ms)
     static PET_SAVED_MS: Cell<u64> = const { Cell::new(0) };
+    static PET_PAINT_MS: Cell<u32> = const { Cell::new(0) }; // last pet paint cost, feeds the duty stretch
     static PET_WATCH: RefCell<winrust_common::pet::FocusWatch> = RefCell::new(winrust_common::pet::FocusWatch::default());
     static PET_BUBBLE: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // text, until wall ms
     static PET_LAST_FG_MS: Cell<u64> = const { Cell::new(0) };
@@ -3023,7 +3031,15 @@ unsafe fn pet_timer(hwnd: HWND) {
         GetWindowRect(hwnd, &mut wr);
         pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom
     };
-    pet_set_interval(hwnd, pet_interval(false, pet_moving(act, hover)));
+    // duty stretch: a paint costing over an eighth of the interval
+    // doubles it (to x4); 18 ms at 50 ms was 36% of a core undegraded
+    let base = pet_interval(false, pet_moving(act, hover));
+    let cost = PET_PAINT_MS.with(|v| v.get());
+    let mut interval = base;
+    while cost * 8 > interval && interval < base * 4 {
+        interval *= 2;
+    }
+    pet_set_interval(hwnd, interval);
     PET_SNAP.with_borrow_mut(|s| *s = Some((now, cfg, st)));
     let body = pet_body_of(hwnd, &desk_st); // also sets the paint scale s() reads
     let dirty = pet_dirty_rect(body, (body.top - s(52)).max(0), pet_buttons(body)[0].top + s(4));

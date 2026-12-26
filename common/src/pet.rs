@@ -136,6 +136,10 @@ pub struct PetConfig {
     pub dock: bool,
     /// The pet walks along the bottom edge of the desktop (`pet-roam`).
     pub roam: bool,
+    /// Opt-in: the roaming pet chases the original pointer along the
+    /// floor (`pet-chase-cursor`). Off by default; no hook, no extra
+    /// timer — the existing roam frame reads the pointer once.
+    pub chase_cursor: bool,
     /// A drawn house/basket corner the pet returns to (`pet-home`).
     pub home: bool,
     /// Snow/rain particles over the desktop (`pet-weather`).
@@ -153,6 +157,7 @@ impl Default for PetConfig {
             eyes_follow: true,
             dock: false,
             roam: false,
+            chase_cursor: false,
             home: false,
             weather: WeatherFx::Off,
         }
@@ -163,7 +168,7 @@ impl PetConfig {
     /// The roaming window exists only while the pet is on and either walks
     /// or has a home corner to sit in; off means no window, no timer.
     pub fn roam_window(&self) -> bool {
-        self.enabled && (self.roam || self.home)
+        self.enabled && (self.roam || self.chase_cursor || self.home)
     }
     /// The particle window exists only while the pet is on and weather is
     /// not off (auto with a clear sky still hides it; see
@@ -173,7 +178,7 @@ impl PetConfig {
     }
     /// Any surface at all beyond the desktop card.
     pub fn any_surface(&self) -> bool {
-        self.enabled && (self.dock || self.roam || self.home || self.weather != WeatherFx::Off)
+        self.enabled && (self.dock || self.roam || self.chase_cursor || self.home || self.weather != WeatherFx::Off)
     }
 }
 
@@ -247,6 +252,7 @@ impl PetConfig {
                 "pet-eyes-follow" => c.eyes_follow = v.trim() != "0",
                 "pet-dock" => c.dock = v.trim() == "1",
                 "pet-roam" => c.roam = v.trim() == "1",
+                "pet-chase-cursor" => c.chase_cursor = v.trim() == "1",
                 "pet-home" => c.home = v.trim() == "1",
                 "pet-weather" => {
                     if let Some(w) = WeatherFx::parse(v) {
@@ -271,6 +277,7 @@ impl PetConfig {
             ("pet-eyes-follow", if self.eyes_follow { "1".into() } else { "0".into() }),
             ("pet-dock", if self.dock { "1".into() } else { "0".into() }),
             ("pet-roam", if self.roam { "1".into() } else { "0".into() }),
+            ("pet-chase-cursor", if self.chase_cursor { "1".into() } else { "0".into() }),
             ("pet-home", if self.home { "1".into() } else { "0".into() }),
             ("pet-weather", self.weather.as_str().into()),
         ]
@@ -1133,6 +1140,8 @@ impl RoamBounds {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RoamMode {
     Walk,
+    /// Chasing the user's pointer along the floor (opt-in).
+    ChaseCursor,
     Sit,
     Stretch,
     Sleep,
@@ -1167,7 +1176,7 @@ pub enum RoamMode {
 impl RoamMode {
     /// Moving across the ground (full frame rate, gait cycle running).
     pub fn locomoting(self) -> bool {
-        matches!(self, RoamMode::Walk | RoamMode::ReturnHome | RoamMode::Pounce | RoamMode::ChaseTail)
+        matches!(self, RoamMode::Walk | RoamMode::ChaseCursor | RoamMode::ReturnHome | RoamMode::Pounce | RoamMode::ChaseTail)
     }
     /// A performed act with an eased in/out envelope.
     pub fn acting(self) -> bool {
@@ -1200,6 +1209,16 @@ pub fn envelope(p: f32, edge: f32) -> f32 {
 /// The pet accelerates and brakes toward these, never steps to them.
 pub const ROAM_SPEED: f32 = 52.0;
 pub const ROAM_HOME_SPEED: f32 = 84.0;
+/// Pointer chase: brisk enough to feel playful, capped so it never
+/// teleports after a flicked mouse; it stops this far short of the
+/// pointer so the pet never sits on top of the cursor it chases.
+pub const ROAM_CHASE_SPEED: f32 = 168.0;
+pub const ROAM_CHASE_STOP_PX: f32 = 54.0;
+/// The pointer must have moved this recently, and be no higher than
+/// this above the floor, before the pet bothers: a parked cursor or
+/// one up in a window is ignored, so chase costs nothing at rest.
+pub const ROAM_CHASE_FRESH_MS: u64 = 2_500;
+pub const ROAM_CHASE_MAX_HEIGHT_PX: f32 = 420.0;
 /// Gravity for a dropped pet, px/s^2, and the drop height under which
 /// putting it down is just a Land, not a fall.
 pub const ROAM_GRAVITY: f32 = 2_600.0;
@@ -1255,6 +1274,10 @@ pub struct Roam {
     land_impact: f32,
     /// Since when it has been awake and far from home, if it is.
     away_since_ms: Option<u64>,
+    /// Last pointer sample for chase: position and when it last moved
+    /// enough to count. No sample yet = never chase a parked cursor.
+    cursor_seen: Option<(f32, f32)>,
+    cursor_moved_ms: u64,
 }
 
 impl Roam {
@@ -1280,6 +1303,8 @@ impl Roam {
             fall_vy: 0.0,
             land_impact: 0.0,
             away_since_ms: None,
+            cursor_seen: None,
+            cursor_moved_ms: 0,
         }
     }
 
@@ -1477,7 +1502,7 @@ impl Roam {
             Reaction::Petted | Reaction::Fed => {
                 self.petted_until_ms = now_ms + 1_600;
                 self.away_since_ms = None; // a click postpones the walk home a full minute
-                if matches!(self.mode, RoamMode::Walk | RoamMode::ReturnHome) {
+                if matches!(self.mode, RoamMode::Walk | RoamMode::ChaseCursor | RoamMode::ReturnHome) {
                     // brake where it stands; arrival logic sits it down
                     self.target_x = self.x + self.vel * self.vel.abs() / (2.0 * ROAM_BRAKE);
                     self.mode = RoamMode::Walk;
@@ -1549,6 +1574,46 @@ impl Roam {
         self.act_start_ms = self.act_start_ms.min(self.until_ms);
     }
 
+    /// One pointer sample from the caller's existing frame (no hook,
+    /// no extra timer). Engages ChaseCursor only while the pointer is
+    /// freshly moving near the floor; the target stops short of the
+    /// pointer. Returns whether the pet is chasing after the sample.
+    pub fn observe_cursor(&mut self, now_ms: u64, cursor_x: f32, cursor_y: f32, bounds: RoamBounds, tired: bool) -> bool {
+        if !cursor_x.is_finite() || !cursor_y.is_finite() {
+            return false;
+        }
+        let moved = match self.cursor_seen {
+            Some((lx, ly)) => (cursor_x - lx).abs() > 6.0 || (cursor_y - ly).abs() > 6.0,
+            None => false,
+        };
+        if moved {
+            self.cursor_moved_ms = now_ms;
+        }
+        self.cursor_seen = Some((cursor_x, cursor_y));
+        let near_floor = cursor_y <= bounds.ground_y + 80.0 && cursor_y >= bounds.ground_y - ROAM_CHASE_MAX_HEIGHT_PX;
+        let fresh = moved || (self.cursor_moved_ms > 0 && now_ms.saturating_sub(self.cursor_moved_ms) <= ROAM_CHASE_FRESH_MS);
+        let dx = cursor_x - self.x;
+        let blocked = tired || matches!(self.mode, RoamMode::Dragged | RoamMode::Fall | RoamMode::Sleep);
+        if blocked || !near_floor || !fresh {
+            if self.mode == RoamMode::ChaseCursor {
+                self.start(RoamMode::Sit, now_ms, bounds);
+            }
+            return false;
+        }
+        if dx.abs() <= ROAM_CHASE_STOP_PX + 8.0 && self.mode != RoamMode::ChaseCursor {
+            return false; // already beside it: watch, do not crowd it
+        }
+        self.target_x = bounds.clamp_x(cursor_x - dx.signum() * ROAM_CHASE_STOP_PX);
+        self.away_since_ms = None;
+        if self.mode != RoamMode::ChaseCursor {
+            self.mode = RoamMode::ChaseCursor;
+            self.act_start_ms = now_ms;
+            self.start_x = self.x;
+            self.until_ms = u64::MAX / 2;
+        }
+        true
+    }
+
     /// Advance one frame. `tired` is the needs model's word (asleep or
     /// nearly): a tired pet goes home when it has one, sleeps there (or
     /// where it stands without one), and stretches awake when rested.
@@ -1584,7 +1649,7 @@ impl Roam {
         // awake, far from home, for a full minute: walk home. Near
         // home, tired (handled below), asleep or home-less resets it;
         // a click already reset it in react().
-        if !tired && self.mode != RoamMode::Sleep && self.mode != RoamMode::ReturnHome {
+        if !tired && self.mode != RoamMode::Sleep && self.mode != RoamMode::ReturnHome && self.mode != RoamMode::ChaseCursor {
             match home_x {
                 Some(hx) if (bounds.clamp_x(hx) - self.x).abs() > ROAM_AWAY_FAR_PX => {
                     let since = *self.away_since_ms.get_or_insert(now_ms);
@@ -1620,8 +1685,12 @@ impl Roam {
                     self.queued = Some(RoamMode::Yawn);
                 }
             }
-            RoamMode::Walk | RoamMode::ReturnHome => {
-                let top = if self.mode == RoamMode::ReturnHome { ROAM_HOME_SPEED } else { ROAM_SPEED };
+            RoamMode::Walk | RoamMode::ChaseCursor | RoamMode::ReturnHome => {
+                let top = match self.mode {
+                    RoamMode::ReturnHome => ROAM_HOME_SPEED,
+                    RoamMode::ChaseCursor => ROAM_CHASE_SPEED,
+                    _ => ROAM_SPEED,
+                };
                 let dx = self.target_x - self.x;
                 if dx.abs() > 1.0 {
                     self.facing = if dx > 0.0 { 1 } else { -1 };
@@ -1636,7 +1705,8 @@ impl Roam {
                 };
                 let dv = (want_vel - self.vel).clamp(-rate * dt, rate * dt);
                 self.vel += dv;
-                self.x = bounds.clamp_x(self.x + self.vel * dt);
+                let next = self.x + self.vel * dt;
+                self.x = bounds.clamp_x(if (self.target_x - self.x) * (self.target_x - next) < 0.0 { self.target_x } else { next });
                 self.gait += self.vel.abs() * dt / 34.0 * std::f32::consts::TAU;
                 if dx.abs() <= 2.0 && self.vel.abs() < 14.0 {
                     self.x = bounds.clamp_x(self.target_x);
@@ -2047,6 +2117,7 @@ mod tests {
             eyes_follow: false,
             dock: true,
             roam: true,
+            chase_cursor: true,
             home: true,
             weather: WeatherFx::Auto,
         };
@@ -2262,7 +2333,7 @@ mod tests {
     #[test]
     fn presence_keys_default_off_and_round_trip() {
         let c = PetConfig::default();
-        assert!(!c.dock && !c.roam && !c.home && c.weather == WeatherFx::Off);
+        assert!(!c.dock && !c.roam && !c.chase_cursor && !c.home && c.weather == WeatherFx::Off);
         assert!(!c.roam_window() && !c.weather_window() && !c.any_surface());
         // surfaces need the master switch: a stray pet-roam=1 alone is inert
         let stray = PetConfig::from_personal_text("pet-roam=1\npet-dock=1\npet-weather=snow\n");
@@ -2273,6 +2344,35 @@ mod tests {
         // junk weather keeps off; home alone still earns the window
         let home = PetConfig::from_personal_text("pet-enabled=1\npet-home=1\npet-weather=storm\n");
         assert!(home.roam_window() && home.weather == WeatherFx::Off && !home.weather_window());
+        // chase is opt-in alone: it earns the roaming window by itself
+        let chase = PetConfig::from_personal_text("pet-enabled=1\npet-chase-cursor=1\n");
+        assert!(chase.chase_cursor && chase.roam_window() && chase.any_surface());
+        assert_eq!(PetConfig::from_personal_text(&chase.key()), chase);
+    }
+
+    #[test]
+    fn chase_cursor_engages_only_for_a_fresh_pointer_near_the_floor() {
+        let bounds = RoamBounds { min_x: 100.0, max_x: 900.0, ground_y: 1000.0 };
+        let mut r = Roam::new(500.0, 7);
+        // first sample is only a baseline: a parked cursor is ignored
+        assert!(!r.observe_cursor(1_000, 800.0, 940.0, bounds, false));
+        assert_ne!(r.mode, RoamMode::ChaseCursor);
+        // it moves near the floor: chase, stopping short of the pointer
+        assert!(r.observe_cursor(1_100, 820.0, 940.0, bounds, false));
+        assert_eq!(r.mode, RoamMode::ChaseCursor);
+        for i in 0..40 {
+            r.step(1_150 + i * 50, 50, bounds, false, None);
+            assert!(r.x <= 820.0 - ROAM_CHASE_STOP_PX + 2.0, "pet sat on the cursor: {}", r.x);
+        }
+        assert!((r.x - (820.0 - ROAM_CHASE_STOP_PX)).abs() <= 2.0, "arrived beside it: {}", r.x);
+        // pointer jumps high into a window: disengage and sit
+        assert!(!r.observe_cursor(6_000, 300.0, 200.0, bounds, false));
+        assert_eq!(r.mode, RoamMode::Sit);
+        // tired never chases
+        let mut t = Roam::new(500.0, 7);
+        t.observe_cursor(1_000, 800.0, 940.0, bounds, true);
+        assert!(!t.observe_cursor(1_100, 830.0, 940.0, bounds, true));
+        assert_ne!(t.mode, RoamMode::ChaseCursor);
     }
 
     #[test]

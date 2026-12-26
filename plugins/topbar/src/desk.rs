@@ -3286,21 +3286,29 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
 
     let breath = winrust_common::pet::breath(now, st.asleep);
     let sway = winrust_common::pet::tail_sway(now, cfg.species, st.needs.happiness, st.asleep);
-    // play: the ball arcs across and the pet hops after it
+    // play (widget card only): the ball rolls on the ground and the
+    // pet leans after it, one paw batting — no hop, no flying ball
     let (mut hop, mut shift) = (0i32, 0i32);
+    let mut play_t = 0.0f32;
     if pose == Pose::Play {
         // reaction play counts down its window; cycle play uses progress
         let t = if now < reactions.play_until_ms { 1.0 - (reactions.play_until_ms.saturating_sub(now) as f32 / 3_200.0).clamp(0.0, 1.0) } else { act_progress };
-        shift = ((t * std::f32::consts::TAU).sin() * s(34) as f32) as i32;
-        hop = -((t * std::f32::consts::TAU * 2.0).sin().abs() * s(20) as f32) as i32;
-        let bx = cx + ((t * std::f32::consts::TAU).cos() * s(78) as f32) as i32;
-        let by = ground - s(16) - ((t * std::f32::consts::PI * 4.0).sin().abs() * s(42) as f32) as i32;
+        play_t = t;
+        let (ball_dx, body_dx, _reach) = play_ball(t);
+        shift = (body_dx * ink.k) as i32;
+        hop = 0;
+        let bx = cx + (ball_dx * ink.k) as i32;
+        let by = ground - s(11);
+        // ground shadow first, so the ball sits on the rug, not over it
+        oval(dc, RECT { left: bx - s(13), right: bx + s(13), top: ground - s(4), bottom: ground + s(3) }, mix(p.bg, p.text, 0.20));
         disc(dc, bx, by, s(11), acc);
         arc(dc, bx, by, s(11), s(11), 200.0, 140.0, on_color(acc), s(3).max(2));
+        arc(dc, bx, by, s(7), s(11), 20.0, 160.0, on_color(acc), s(2).max(2));
         if cfg.species == Species::Cat {
-            // a yarn tail trailing the ball
-            seg(dc, bx - s(10), by + s(6), bx - s(30), by + s(16), acc, s(3).max(2));
-            seg(dc, bx - s(30), by + s(16), bx - s(44), by + s(8), acc, s(3).max(2));
+            // yarn tail trailing behind the roll direction, on the ground
+            let dir = if ball_dx >= 0.0 { 1 } else { -1 };
+            seg(dc, bx - dir * s(10), by + s(7), bx - dir * s(28), ground - s(2), acc, s(3).max(2));
+            seg(dc, bx - dir * s(28), ground - s(2), bx - dir * s(42), ground - s(6), acc, s(3).max(2));
         }
     }
     let shake = if pose == Pose::Angry {
@@ -3347,7 +3355,7 @@ unsafe fn paint_pet(dc: HDC, hwnd: HWND, body: RECT, acc: u32) {
                 winrust_common::pet::blink_amount(now), breath, sway,
                 winrust_common::pet::head_tilt(now), winrust_common::pet::ear_twitch(now),
                 (look_x, look_y), st.needs.cleanliness < 35.0, cfg.accessory, now,
-                winrust_common::pet::emotion(&st, pose == Pose::Angry, pose == Pose::Petted),
+                winrust_common::pet::emotion(&st, pose == Pose::Angry, pose == Pose::Petted), play_t,
             );
             let (hx, hy) = (px as i32, py as i32 - s(104));
             if pose == Pose::Eat {
@@ -3555,9 +3563,21 @@ impl PetInk {
     }
 }
 
+/// Widget play geometry, pure: the ball rolls on the ground in front
+/// of the card pet (never arcs over it), the body leans a little after
+/// it, and only the paw on the ball's side reaches out to bat it while
+/// the other front paw and both hind feet stay planted. Returns
+/// (ball dx, body dx, bat reach 0..1) in design units from card centre.
+/// The old drawing hopped the whole pet with both front paws lifted
+/// while the ball flew elsewhere — legs and ball read as unrelated.
+fn play_ball(t: f32) -> (f32, f32, f32) {
+    let swing = (t.clamp(0.0, 1.0) * std::f32::consts::TAU).sin();
+    (54.0 * swing, 16.0 * swing, swing.abs().powf(1.5))
+}
+
 /// The sitting pet from the front (idle and its reactions).
 #[allow(clippy::too_many_arguments)]
-unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, pose: Pose, act: winrust_common::pet::Act, amount: f32, mood: Mood, blink: f32, breath: f32, sway: f32, tilt: f32, twitch: f32, look: (f32, f32), dirty: bool, accessory: Accessory, now: u64, emotion: Emotion) {
+unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, pose: Pose, act: winrust_common::pet::Act, amount: f32, mood: Mood, blink: f32, breath: f32, sway: f32, tilt: f32, twitch: f32, look: (f32, f32), dirty: bool, accessory: Accessory, now: u64, emotion: Emotion, play_t: f32) {
     let k = ink.k;
     let x = |v: f32| px + v * k;
     let y = |v: f32| py - v * k; // v = height above the ground
@@ -3662,7 +3682,8 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
     // front legs: two columns ending in toed paws; hind paws are small
     // fur-coloured feet at the sides, toes forward — big pale soles
     // facing the viewer read as hands holding something.
-    // Playing lifts the front paws off the ground, batting at the ball.
+    // Playing reaches one front paw to the ball on the ground; the
+    // other front paw and both hind feet stay planted.
     for side in [-1.0f32, 1.0] {
         if act == Act::Roll {
             // on its back, all four legs up: each leg two outlined
@@ -3694,10 +3715,13 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
         for dx in [-4.0f32, 0.0, 4.0] {
             tube(dc, &[p(side * 43.0 + dx, 9.0), p(side * 43.0 + dx, 4.5)], ink.line, ink.w(1.4));
         }
-        // play bats with both paws; groom raises the right paw to the
-        // cheek; beg lifts both paws to the chest
-        let (paw_up, paw_x) = if pose == Pose::Play {
-            (20.0, side * 17.0)
+        // play bats with ONE paw — the one on the ball's side, reaching
+        // to the ball on the ground — while the other paw stays planted;
+        // groom raises the right paw to the cheek; beg lifts both paws
+        let (ball_dx, _body_dx, reach) = play_ball(play_t);
+        let batting = pose == Pose::Play && side == ball_dx.signum().max(1.0) && reach > 0.08;
+        let (paw_up, paw_x) = if batting {
+            (6.0 + reach * 13.0, side * (11.0 + reach * 15.0))
         } else if act == Act::Groom && side > 0.0 {
             (6.0 + amount * 62.0, side * (11.0 + amount * 13.0))
         } else if act == Act::Beg {
@@ -3705,9 +3729,14 @@ unsafe fn pet_front(dc: HDC, ink: &PetInk, species: Species, px: f32, py: f32, p
         } else {
             (6.0, side * 11.0)
         };
-        tube(dc, &[p(side * 11.0, 50.0), p(paw_x, paw_up + 4.0)], ink.fur, ink.w(15.0));
-        tube(dc, &[p(paw_x - 7.5, paw_up + 26.0), p(paw_x - 7.5, paw_up + 6.0)], ink.line, ink.w(1.8));
-        tube(dc, &[p(paw_x + 7.5, paw_up + 26.0), p(paw_x + 7.5, paw_up + 6.0)], ink.line, ink.w(1.8));
+        // two outlined segments (shoulder, elbow, paw) so the leg reads
+        // as a leg at any angle — the old single tube with vertical side
+        // lines turned into sticks whenever a paw lifted
+        let elbow = (side * 13.0 + (paw_x - side * 11.0) * 0.45, 30.0 + (paw_up - 6.0) * 0.35);
+        for (from, to, thick) in [((side * 11.0, 50.0), elbow, 15.0f32), (elbow, (paw_x, paw_up + 4.0), 12.5)] {
+            tube(dc, &[p(from.0, from.1), p(to.0, to.1)], ink.line, ink.w(thick + 2.6));
+            tube(dc, &[p(from.0, from.1), p(to.0, to.1)], ink.fur, ink.w(thick));
+        }
         ell_o(dc, x(paw_x), y(paw_up), 11.0 * k, 6.5 * k, ink.light, ink.line, ink.w(1.6));
         for dx in [-3.5f32, 3.5] {
             tube(dc, &[p(paw_x + dx, paw_up + 5.0), p(paw_x + dx, paw_up)], ink.line, ink.w(1.6));
@@ -4172,6 +4201,21 @@ mod drag_tests {
         assert!(!pet_moving(Act::Idle, false)); // breath and blink at the idle rate
         assert!(!pet_moving(Act::Sleep, false));
         assert!(pet_moving(Act::Idle, true)); // pupils follow the hovering pointer
+    }
+
+    #[test]
+    fn play_ball_rolls_on_the_ground_and_one_paw_reaches_it() {
+        // centre: ball in front, no reach, both paws planted
+        let (ball, body, reach) = play_ball(0.0);
+        assert_eq!((ball, body, reach), (0.0, 0.0, 0.0));
+        // quarter cycle: ball fully to one side, body leans after it,
+        // reach is full and the batting paw (11+15=26 from centre,
+        // body shifted 16) overlaps the ball edge (54-11=43)
+        let (ball, body, reach) = play_ball(0.25);
+        assert!((ball - 54.0).abs() < 0.01 && (body - 16.0).abs() < 0.01 && (reach - 1.0).abs() < 0.01);
+        assert!(body + 26.0 + 11.0 >= ball - 11.0, "paw must touch the ball");
+        let (ball, body, _) = play_ball(0.75);
+        assert!(ball < -53.0 && body < -15.0, "and mirrors to the other side");
     }
 
     #[test]

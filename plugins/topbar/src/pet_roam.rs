@@ -975,10 +975,6 @@ impl Ink {
             rain: rgb(150, 190, 235),
         }
     }
-    fn mask() -> Ink {
-        let w = rgb(255, 255, 255);
-        Ink { fur: w, dark: w, light: w, belly: w, line: w, ink: w, pink: w, acc: w, bg: w, dim: w, iris: w, nose: w, red: w, gold: w, food: w, white: w, glass: w, dirt: w, acc_dark: w, acc_light: w, door: w, snow: w, rain: w }
-    }
 }
 
 
@@ -1017,20 +1013,45 @@ unsafe fn with_gfx(dc: HDC, f: impl FnOnce(*mut GpGraphics)) {
         gfx_end();
     }
 }
+thread_local! {
+    /// Brushes/pens by colour (and width): creating+deleting one per
+    /// shape was a per-frame allocation storm (~100 shapes a frame).
+    /// Cached for the thread's life, capped; callers must NOT delete.
+    static BRUSHES: std::cell::RefCell<Vec<(u32, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENS: std::cell::RefCell<Vec<((u32, u32), usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 unsafe fn brush(c: u32) -> *mut GpSolidFill {
-    let mut br: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(argb(c), &mut br);
-    br
+    BRUSHES.with_borrow_mut(|v| {
+        if let Some(&(_, p)) = v.iter().find(|&&(k, _)| k == c) {
+            return p as *mut GpSolidFill;
+        }
+        let mut br: *mut GpSolidFill = null_mut();
+        GdipCreateSolidFill(argb(c), &mut br);
+        if !br.is_null() && v.len() < 64 {
+            v.push((c, br as usize));
+        }
+        br
+    })
 }
 unsafe fn pen(c: u32, w: f32) -> *mut GpPen {
-    let mut pen: *mut GpPen = null_mut();
-    if GdipCreatePen1(argb(c), w.max(1.0), UnitPixel, &mut pen) == 0 && !pen.is_null() {
-        GdipSetPenStartCap(pen, LineCapRound);
-        GdipSetPenEndCap(pen, LineCapRound);
-        pen
-    } else {
-        null_mut()
-    }
+    let key = (c, (w.max(1.0) * 4.0) as u32);
+    PENS.with_borrow_mut(|v| {
+        if let Some(&(_, p)) = v.iter().find(|&&(k, _)| k == key) {
+            return p as *mut GpPen;
+        }
+        let mut pen: *mut GpPen = null_mut();
+        if GdipCreatePen1(argb(c), key.1 as f32 / 4.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            if v.len() < 96 {
+                v.push((key, pen as usize));
+            }
+            pen
+        } else {
+            null_mut()
+        }
+    })
 }
 
 unsafe fn oval(dc: HDC, r: RECT, c: u32) {
@@ -1038,7 +1059,6 @@ unsafe fn oval(dc: HDC, r: RECT, c: u32) {
         let br = brush(c);
         if !br.is_null() {
             GdipFillEllipse(g, br as *mut GpBrush, r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
-            GdipDeleteBrush(br as *mut GpBrush);
         }
     });
 }
@@ -1054,7 +1074,6 @@ unsafe fn seg(dc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, c: u32, w: i32) {
         let pen = pen(c, w as f32);
         if !pen.is_null() {
             GdipDrawLine(g, pen, x1 as f32, y1 as f32, x2 as f32, y2 as f32);
-            GdipDeletePen(pen);
         }
     });
 }
@@ -1067,23 +1086,15 @@ unsafe fn arc(dc: HDC, cx: i32, cy: i32, rx: i32, ry: i32, from: f32, sweep: f32
         let pen = pen(c, w as f32);
         if !pen.is_null() {
             GdipDrawArc(g, pen, (cx - rx) as f32, (cy - ry) as f32, (rx * 2) as f32, (ry * 2) as f32, from, sweep);
-            GdipDeletePen(pen);
         }
     });
 }
 
 unsafe fn poly(dc: HDC, pts: &[(i32, i32)], c: u32) {
-    let mut buf = [POINT { x: 0, y: 0 }; 8];
-    let n = pts.len().min(buf.len());
-    for (dst, &(x, y)) in buf.iter_mut().zip(pts) {
-        *dst = POINT { x, y };
-    }
-    let b = CreateSolidBrush(c);
-    let (ob, op) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(NULL_PEN)));
-    Polygon(dc, buf.as_ptr(), n as i32);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(b);
+    // GDI+ fill, not GDI Polygon: the single colour pass relies on the
+    // alpha channel GDI+ writes, and GDI writes alpha 0 (invisible pet)
+    let f: Vec<Pt> = pts.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
+    shape(dc, &f, c);
 }
 
 unsafe fn heart(dc: HDC, x: i32, y: i32, r: i32, c: u32) {
@@ -1162,7 +1173,6 @@ unsafe fn shape(dc: HDC, pts: &[Pt], c: u32) {
         let br = brush(c);
         if !br.is_null() {
             windows_sys::Win32::Graphics::GdiPlus::GdipFillPolygon(g, br as *mut GpBrush, buf.as_ptr(), n as i32, FillModeAlternate);
-            GdipDeleteBrush(br as *mut GpBrush);
         }
     });
 }
@@ -1188,7 +1198,6 @@ unsafe fn tube(dc: HDC, pts: &[Pt], c: u32, w: f32) {
         } else {
             GdipDrawLines(g, pen, buf.as_ptr(), n as i32);
         }
-        GdipDeletePen(pen);
     });
 }
 
@@ -1902,7 +1911,7 @@ struct Surf {
     bits: *mut u32,
     w: i32,
     h: i32,
-    mask: Vec<u8>,
+    dirty: (i32, i32, i32, i32), // last weather bbox painted, cleared next frame instead of the whole sheet
 }
 
 thread_local! {
@@ -1994,7 +2003,7 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
                 return;
             }
             let old = SelectObject(dc, bmp);
-            *slot = Some(Surf { dc, bmp, old, bits: bits as *mut u32, w, h, mask: vec![0; (w * h) as usize] });
+            *slot = Some(Surf { dc, bmp, old, bits: bits as *mut u32, w, h, dirty: (0, 0, 0, 0) });
         }
         let s = slot.as_mut().unwrap();
         let px = std::slice::from_raw_parts_mut(s.bits, (w * h) as usize);
@@ -2003,7 +2012,11 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
             // and alpha from the ink itself — the mask pass plus two
             // full-screen pixel loops at 30 fps was the pet system's
             // biggest CPU line (poin 10), for a sheet of snow.
-            px.fill(0);
+            // clear only last frame's particle bbox, not 2M pixels
+            let (pl, pt, pr, pb) = s.dirty;
+            for yy in pt.clamp(0, h)..pb.clamp(0, h) {
+                px[(yy * w + pl.clamp(0, w)) as usize..(yy * w + pr.clamp(0, w)) as usize].fill(0);
+            }
             gfx_begin(s.dc);
             draw(s.dc, Ink::of(c));
             gfx_end();
@@ -2025,6 +2038,7 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
                     (l.clamp(0, w), t.clamp(0, h), r.clamp(0, w), b.clamp(0, h))
                 })
             });
+            s.dirty = dirty.unwrap_or((0, 0, 0, 0));
             if let Some((l, t, r, b)) = dirty {
                 for yy in t..b {
                     for p in &mut px[(yy * w + l) as usize..(yy * w + r) as usize] {
@@ -2035,23 +2049,24 @@ unsafe fn present(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, which: u8, c: &Pet
                 }
             }
         } else {
-            // mask pass: white shapes on black, green channel is the coverage
-            px.fill(0);
-            gfx_begin(s.dc);
-            draw(s.dc, Ink::mask());
-            gfx_end();
-            for (dst, p) in s.mask.iter_mut().zip(px.iter()) {
-                *dst = (p >> 8 & 0xFF) as u8;
-            }
-            // colour pass, then coverage becomes premultiplied alpha
+            // one colour pass: GDI+ antialiasing writes coverage into
+            // the alpha channel over the cleared DIB, so the old mask
+            // pass (the whole pet drawn twice per frame) is gone; the
+            // loop only premultiplies rgb by that alpha for ULW. A
+            // pixel GDI+ left opaque-but-uncovered cannot occur: every
+            // primitive is GDI+ now (poly included).
             px.fill(0);
             gfx_begin(s.dc);
             draw(s.dc, Ink::of(c));
             gfx_end();
-            for (p, &cov) in px.iter_mut().zip(s.mask.iter()) {
-                let a = cov as u32;
-                let (r, g, b) = (((*p >> 16) & 255) * a / 255, ((*p >> 8) & 255) * a / 255, (*p & 255) * a / 255);
-                *p = a << 24 | r << 16 | g << 8 | b;
+            for p in px.iter_mut() {
+                let a = *p >> 24;
+                if a == 0 {
+                    *p = 0;
+                } else if a < 255 {
+                    let (r, g, b) = (((*p >> 16) & 255) * a / 255, ((*p >> 8) & 255) * a / 255, (*p & 255) * a / 255);
+                    *p = a << 24 | r << 16 | g << 8 | b;
+                }
             }
         }
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };

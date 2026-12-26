@@ -1816,13 +1816,19 @@ pub const FRAME_BUDGET_MS: u32 = 12;
 impl AdaptiveTimer {
     /// Feed the last frame's measured work; returns the interval to arm
     /// for a base cadence of `base_ms`, and whether the level changed
-    /// (the caller's cue to log once).
+    /// (the caller's cue to log once). Duty-based, not budget-based:
+    /// the old rule degraded only past 12 ms + base/2, so an 18 ms
+    /// frame at a 50 ms cadence (36% of one core, measured run173/186)
+    /// never degraded at all. Now a frame costing over an eighth of
+    /// its interval steps the cadence down (x2 per level, to x8), and
+    /// a run of frames under a sixteenth recovers it.
     pub fn interval(&mut self, base_ms: u32, frame_cost_ms: u32) -> (u32, bool) {
         let before = self.level;
-        if frame_cost_ms > FRAME_BUDGET_MS + base_ms / 2 && self.level < 2 {
+        let cur = base_ms << self.level;
+        if frame_cost_ms * 8 > cur && self.level < 3 {
             self.level += 1;
             self.good_streak = 0;
-        } else if frame_cost_ms <= FRAME_BUDGET_MS {
+        } else if frame_cost_ms * 16 <= cur {
             self.good_streak += 1;
             if self.good_streak >= 45 && self.level > 0 {
                 self.level -= 1;
@@ -1831,7 +1837,7 @@ impl AdaptiveTimer {
         } else {
             self.good_streak = 0;
         }
-        (base_ms * (self.level as u32 + 1), self.level != before)
+        (base_ms << self.level, self.level != before)
     }
 }
 
@@ -2546,15 +2552,21 @@ mod tests {
     #[test]
     fn adaptive_timer_degrades_under_budget_pressure_and_recovers() {
         let mut a = AdaptiveTimer::default();
-        assert_eq!(a.interval(16, 4), (16, false));
+        assert_eq!(a.interval(16, 1), (16, false));
         // sustained overruns step the cadence up, once per level
         assert_eq!(a.interval(16, 40), (32, true));
-        assert_eq!(a.interval(16, 40), (48, true));
-        assert_eq!(a.interval(16, 40), (48, false), "capped at third rate");
+        assert_eq!(a.interval(16, 40), (64, true));
+        assert_eq!(a.interval(16, 40), (128, true));
+        assert_eq!(a.interval(16, 40), (128, false), "capped at eighth rate");
+        // the run186 case: 18 ms at 50 ms is 36% of a core and must degrade
+        let mut b = AdaptiveTimer::default();
+        assert_eq!(b.interval(50, 18), (100, true));
+        assert_eq!(b.interval(50, 18), (200, true), "18 ms in 200 ms is under an eighth");
+        assert_eq!(b.interval(50, 6), (200, false), "cheap frame, no instant recovery");
         // cheap frames recover it, slowly
         let mut last = (0, false);
-        for _ in 0..100 {
-            last = a.interval(16, 3);
+        for _ in 0..200 {
+            last = a.interval(16, 1);
         }
         assert_eq!(last.0, 16, "recovered to full rate");
     }

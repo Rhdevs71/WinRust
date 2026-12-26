@@ -247,9 +247,9 @@ fn personal_on(kind: DeskWidget) -> bool {
         DeskWidget::Aquarium => cfg.widget_aquarium,
         DeskWidget::Rocket => cfg.widget_rocket,
         DeskWidget::LivingWeather => cfg.widget_living_weather,
-        // the pet's switch is its own pet-* keys in the same file; the
-        // PersonalConfig model does not carry them, desk reads them itself
-        DeskWidget::Pet => pet_cfg().enabled,
+        // the desktop Pet card is removed; pet-* keys now drive only the
+        // taskbar/roam pet and its house, never a desk card
+        DeskWidget::Pet => false,
     }
 }
 
@@ -444,7 +444,7 @@ pub(crate) unsafe fn sync() {
     thread_local! {
         static LAST_ON: Cell<Option<[bool; 21]>> = const { Cell::new(None) };
     }
-    let on: [bool; 21] = std::array::from_fn(|i| c.desk[i].on || personal_on(DESK_ALL[i]));
+    let on: [bool; 21] = std::array::from_fn(|i| DESK_ALL[i] != DeskWidget::Pet && (c.desk[i].on || personal_on(DESK_ALL[i])));
     let last = LAST_ON.with(|v| v.replace(Some(on)));
     if last != Some(on) {
         // cards already shown keep their place; newly shown ones step aside
@@ -465,7 +465,7 @@ pub(crate) unsafe fn sync() {
     for kind in DESK_ALL {
         let st = *c.desk(kind);
         let at = CARDS.with_borrow(|v| v.iter().position(|k| k.kind == kind));
-        match (st.on || personal_on(kind), at) {
+        match (kind != DeskWidget::Pet && (st.on || personal_on(kind)), at) {
             (true, Some(i)) if IsWindow(CARDS.with_borrow(|v| v[i].hwnd)) == 0 => {
                 // the window died under us (Explorer restart takes the
                 // WorkerW layer and every locked card parented into it):

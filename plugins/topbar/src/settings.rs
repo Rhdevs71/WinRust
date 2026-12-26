@@ -780,7 +780,7 @@ unsafe fn widget_rows() -> Vec<Row> {
         ));
     }
     v.push(head(t!("Виджеты на рабочем столе", "Desktop widgets")));
-    for kind in DESK_ALL {
+    for kind in DESK_ALL.into_iter().filter(|kind| *kind != DeskWidget::Pet) {
         let label = match kind {
             DeskWidget::Clock => t!("Часы", "Clock"),
             DeskWidget::Calendar => t!("Календарь", "Calendar"),

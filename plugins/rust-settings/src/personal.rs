@@ -583,7 +583,7 @@ fn toggle_inner(id: u8) {
         free_toggle(id);
         return;
     }
-    if matches!(id, 130 | 135 | 140 | 144 | 146 | 147 | 148) {
+    if matches!(id, 130 | 135 | 136 | 140 | 144 | 146 | 147 | 148) {
         pet_toggle(id);
         return;
     }
@@ -1443,6 +1443,17 @@ fn pet_toggle(id: u8) {
         135 => {
             let mut cfg = pet_cfg();
             cfg.eyes_follow = !cfg.eyes_follow;
+            write_pet(&cfg);
+        }
+        136 => {
+            // opt-in pointer chase along the floor; the cursor itself
+            // stays the original one, the pet does the chasing
+            let mut cfg = pet_cfg();
+            cfg.chase_cursor = !cfg.chase_cursor;
+            if cfg.chase_cursor {
+                cfg.enabled = true;
+                cfg.roam = true;
+            }
             write_pet(&cfg);
         }
         140 => {
@@ -2574,6 +2585,11 @@ fn pet_rows() -> Vec<Row> {
             t!("Гуляет по рабочему столу", "Roams the desktop", ja: "デスクトップを歩く", pt: "Passeia pela área de trabalho", zh: "在桌面上漫步", cs: "Prochází se po ploše", es: "Pasea por el escritorio", de: "Streift über den Desktop", fr: "Se promène sur le bureau", tr: "Masaüstünde dolaşır", tw: "在桌面上漫步", ko: "바탕 화면을 돌아다님").into(),
             Some(cfg.roam),
             Op::Personal(147),
+        ),
+        Row::Switch(
+            t!("Гоняется за курсором", "Chases the pointer", ja: "ポインターを追いかける", pt: "Persegue o ponteiro", zh: "追逐指针", cs: "Honí ukazatel", es: "Persigue el puntero", de: "Jagt den Zeiger", fr: "Court après le pointeur", tr: "İmleci kovalar", tw: "追逐指標", ko: "포인터를 쫓음", id: "Mengejar kursor").into(),
+            Some(cfg.chase_cursor),
+            Op::Personal(136),
         ),
         Row::Switch(
             t!("Домик в углу", "A home in the corner", ja: "隅のおうち", pt: "Uma casinha no canto", zh: "角落里的小窝", cs: "Domeček v rohu", es: "Una casita en la esquina", de: "Ein Zuhause in der Ecke", fr: "Une maison dans le coin", tr: "Köşede bir yuva", tw: "角落裡的小窩", ko: "구석의 집").into(),

@@ -14,7 +14,7 @@
 
 use super::*;
 use winrust_common::pet::{
-    Accessory, AdaptiveTimer, BreakWatch, DockAction, DockMood, DockSignals, Emotion, FocusConfig, ParticleField, ParticleKind, PetConfig, PetState, Reaction, Roam, RoamBounds, RoamMode, Species,
+    Accessory, AdaptiveTimer, BreakWatch, DockAction, DockMood, DockSignals, Emotion, FocusConfig, ParticleField, ParticleKind, PetConfig, PetState, Reaction, Roam, RoamBounds, RoamMode, Species, schedule_wants_sleep,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{GdipDrawLines, GdipSetPenLineJoin, LineJoinRound, PointF};
 use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
@@ -43,6 +43,7 @@ struct RoamWin {
     interval: u32,
     hidden_fs: bool,
     drag: Option<(i32, i32, bool)>, // grab offset in the window, moved enough to be a drag
+    home_drag: Option<(i32, bool)>, // house grab offset x, moved enough to be a drag
     eat_until_ms: u64,
     saved_ms: u64,
     home_sig: u64,
@@ -257,10 +258,51 @@ fn home_signature(r: RECT, fur: u32, acc: u32, bg: u32, species: Species) -> u64
         ^ (species as u64) << 49
 }
 
-/// The home corner: bottom-left of the work area, clear of the edge.
-fn home_rect(work: RECT) -> RECT {
+/// The home corner: bottom-left of the work area, clear of the edge,
+/// unless the user dragged the house along the floor — then its saved
+/// left edge, clamped inside the work area so a monitor change or a
+/// smaller screen can never strand it off-screen.
+fn home_rect_at(work: RECT, home_x: Option<i32>) -> RECT {
     let (w, h) = (sc(HOME_W), sc(HOME_H));
-    RECT { left: work.left + sc(10), top: work.bottom - h, right: work.left + sc(10) + w, bottom: work.bottom }
+    let left = home_x
+        .unwrap_or(work.left + sc(10))
+        .clamp(work.left, (work.right - w).max(work.left));
+    RECT { left, top: work.bottom - h, right: left + w, bottom: work.bottom }
+}
+
+/// Persist the dragged house position: one key replaced in
+/// personal.txt, every other line left exactly as it was (the same
+/// contract Settings and the desk card write with).
+fn persist_home_x(x: i32) {
+    use std::io::Write;
+    let Some(path) = winrust_common::style::data_file("personal.txt") else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut done = false;
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.split_once('=').map(|(k, _)| k.trim().eq_ignore_ascii_case("pet-home-x")).unwrap_or(false) {
+            if !done {
+                out.push(format!("pet-home-x={x}"));
+                done = true;
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !done {
+        out.push(format!("pet-home-x={x}"));
+    }
+    let body = out.join("\n") + "\n";
+    if std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path).and_then(|mut f| {
+        f.write_all(body.as_bytes())?;
+        f.sync_all()
+    }).is_ok() {
+        CFG.with_borrow_mut(|slot| *slot = None);
+        winrust_common::style::broadcast();
+    }
 }
 
 /// Base frame interval by what the pet is doing, before the adaptive
@@ -363,6 +405,7 @@ pub(crate) unsafe fn sync() {
                 interval: 0,
                 hidden_fs: false,
                 drag: None,
+                home_drag: None,
                 eat_until_ms: 0,
                 saved_ms: 0,
                 home_sig: 0,
@@ -379,7 +422,7 @@ pub(crate) unsafe fn sync() {
         let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED;
         for (want, slot_h, ex) in [
             (want_pet, &mut w.pet, base),
-            (want_home, &mut w.home, base | WS_EX_TRANSPARENT),
+            (want_home, &mut w.home, base), // clickable: the house drags along the floor
             (want_weather, &mut w.weather, base | WS_EX_TRANSPARENT),
         ] {
             if want && slot_h.is_null() {
@@ -657,7 +700,14 @@ unsafe fn frame(force: bool) {
         return;
     }
     let st = state();
-    let tired = st.asleep || st.needs.energy < 30.0;
+    // the local clock moves the tired threshold: asleep through the
+    // night, a nap window after lunch, up and about in the day.
+    // Exhaustion (energy < 30) and a hand-set sleep still win in
+    // every phase; a click/food/play wakes it for a grace window
+    // inside the roam brain.
+    let mut lt: SYSTEMTIME = zeroed();
+    GetLocalTime(&mut lt);
+    let tired = st.asleep || st.needs.energy < 30.0 || schedule_wants_sleep(lt.wHour * 60 + lt.wMinute, st.needs.energy);
     let mut paint: [(HWND, i32, i32, i32, i32, u8); 3] = [(null_mut(), 0, 0, 0, 0, 0); 3];
     let mut paint_n = 0usize;
     WIN.with_borrow_mut(|slot| {
@@ -679,7 +729,7 @@ unsafe fn frame(force: bool) {
         let floor = RECT { bottom: floor_y(work.bottom, bar_h(), dock_gap(), reserve_strip(bar_h()), w.has_bar, !vert() && !at_top()), ..work };
         let work = floor;
         let bounds = bounds_of(work);
-        let home_r = home_rect(work);
+        let home_r = home_rect_at(work, c.home_x);
         // target the doorway centre (design x 64 of 176), not the house
         // centre: the pet slept 24 units right of its own door, half
         // behind the wall/window side
@@ -709,7 +759,7 @@ unsafe fn frame(force: bool) {
         // falling asleep at home is written back; waking is the decay's
         // job. Weather-only has no pet on screen: a stale Sleep mode
         // from an earlier roam must not write the pet asleep.
-        if (c.roam || c.chase_cursor || c.home) && w.roam.mode == RoamMode::Sleep && !st.asleep && now.saturating_sub(w.saved_ms) > 5_000 {
+        if (c.roam || c.chase_cursor || c.home) && w.roam.mode == RoamMode::Sleep && !st.asleep && st.needs.energy < 30.0 && now.saturating_sub(w.saved_ms) > 5_000 {
             w.saved_ms = now;
             care(|s| s.asleep = true);
         }
@@ -769,7 +819,7 @@ unsafe fn frame(force: bool) {
             let ink = Ink::of(&c);
             home_signature(home_r, ink.fur, ink.acc, ink.bg, c.species)
         };
-        if !w.home.is_null() && (force || home_sig != w.home_sig) {
+        if !w.home.is_null() && w.home_drag.is_none() && (force || home_sig != w.home_sig) {
             w.home_sig = home_sig;
             paint[paint_n] = (w.home, home_r.left, home_r.top, home_r.right - home_r.left, home_r.bottom - home_r.top, 1);
             paint_n += 1;
@@ -819,6 +869,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some(w) = slot.as_mut() {
                     if w.pet == hwnd {
                         w.drag = Some((x, y, false));
+                    } else if w.home == hwnd {
+                        w.home_drag = Some((x, false));
                     }
                 }
             });
@@ -829,9 +881,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut pt: POINT = zeroed();
             GetCursorPos(&mut pt);
             let mut moved = false;
+            let mut home_moved = false;
             WIN.with_borrow_mut(|slot| {
                 if let Some(w) = slot.as_mut() {
-                    if w.pet == hwnd {
+                    if w.home == hwnd {
+                        if let Some((gx, was)) = w.home_drag {
+                            let mut wr: RECT = zeroed();
+                            GetWindowRect(hwnd, &mut wr);
+                            // along the floor only: the house slides, it
+                            // never floats; clamped inside this monitor
+                            let work = work_area_at(pt);
+                            let floor = floor_y(work.bottom, bar_h(), dock_gap(), reserve_strip(bar_h()), monitor_has_bar(POINT { x: pt.x, y: work.bottom - 1 }), !vert() && !at_top());
+                            let nx = (pt.x - gx).clamp(work.left, (work.right - sc(HOME_W)).max(work.left));
+                            if was || (nx - wr.left).abs() > sc(6) {
+                                w.home_drag = Some((gx, true));
+                                home_moved = true;
+                                SetWindowPos(hwnd, null_mut(), nx, floor - sc(HOME_H), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+                            }
+                        }
+                    } else if w.pet == hwnd {
                         if let Some((gx, gy, was)) = w.drag {
                             let mut wr: RECT = zeroed();
                             GetWindowRect(hwnd, &mut wr);
@@ -850,17 +918,42 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
             });
-            if moved {
+            if moved || home_moved {
                 let c = cfg();
                 let mut wr: RECT = zeroed();
                 GetWindowRect(hwnd, &mut wr);
-                present(hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, 0, &c, &state(), crate::quick::wall_ms());
+                present(hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, if home_moved { 1 } else { 0 }, &c, &state(), crate::quick::wall_ms());
             }
             0
         }
         WM_LBUTTONUP => {
             ReleaseCapture();
             let now = crate::quick::wall_ms();
+            // house dropped: remember where it stands; a plain click on
+            // the house does nothing (it is not the pet)
+            let home_drop = WIN.with_borrow_mut(|slot| {
+                let mut drop = None;
+                if let Some(w) = slot.as_mut() {
+                    if w.home == hwnd {
+                        if let Some((_, true)) = w.home_drag.take() {
+                            let mut wr: RECT = zeroed();
+                            GetWindowRect(hwnd, &mut wr);
+                            drop = Some(wr.left);
+                        } else {
+                            w.home_drag = None;
+                        }
+                    }
+                }
+                drop
+            });
+            if let Some(x) = home_drop {
+                persist_home_x(x);
+                frame(true);
+                return 0;
+            }
+            if WIN.with_borrow(|slot| slot.as_ref().map(|w| w.home == hwnd).unwrap_or(false)) {
+                return 0;
+            }
             let was_drag = WIN.with_borrow_mut(|slot| {
                 let mut was = false;
                 if let Some(w) = slot.as_mut() {
@@ -898,6 +991,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_RBUTTONUP => {
+            if WIN.with_borrow(|slot| slot.as_ref().map(|w| w.home == hwnd).unwrap_or(false)) {
+                return 0; // the house is furniture, not the pet
+            }
             // right-click feeds the first dish of its own menu
             let c = cfg();
             let food = winrust_common::pet::food_menu(c.species)[0];
@@ -1036,7 +1132,14 @@ unsafe fn brush(c: u32) -> *mut GpSolidFill {
         }
         let mut br: *mut GpSolidFill = null_mut();
         GdipCreateSolidFill(argb(c), &mut br);
-        if !br.is_null() && v.len() < 64 {
+        if !br.is_null() {
+            // evict the oldest at the cap: an uncached brush the caller
+            // must not delete leaked one GDI+ object per new colour
+            // per frame once theme colours filled the cache
+            if v.len() >= 64 {
+                let (_, old) = v.remove(0);
+                GdipDeleteBrush(old as *mut GpBrush);
+            }
             v.push((c, br as usize));
         }
         br
@@ -1053,9 +1156,11 @@ unsafe fn pen(c: u32, w: f32) -> *mut GpPen {
             GdipSetPenStartCap(pen, LineCapRound);
             GdipSetPenEndCap(pen, LineCapRound);
             GdipSetPenLineJoin(pen, LineJoinRound);
-            if v.len() < 96 {
-                v.push((key, pen as usize));
+            if v.len() >= 96 {
+                let (_, old) = v.remove(0);
+                GdipDeletePen(old as *mut GpPen);
             }
+            v.push((key, pen as usize));
             pen
         } else {
             null_mut()
@@ -1300,7 +1405,7 @@ unsafe fn head_side(dc: HDC, fr: &Frame, ink: Ink, species: Species, hx: f32, hy
         if ear_drop < 12.0 {
             shape(dc, &[fr.p(hx - 7.0, hy + 17.0 - tw - ear_drop * 0.4), fr.p(hx + 2.0, hy + 19.0 - tw - ear_drop * 0.4), fr.p(hx - 4.0 - ear_drop * 0.8, hy + 33.0 - tw - ear_drop)], ink.pink);
         }
-        for (i, dx) in [6.0f32, 13.0].into_iter().enumerate() {
+        for (i, dx) in [-1.0f32, 6.0, 13.0].into_iter().enumerate() {
             tube(dc, &[fr.p(hx + dx, hy + 17.0 - i as f32 * 2.0), fr.p(hx + dx + 1.0, hy + 11.0 - i as f32 * 2.0)], ink.dark, fr.w(3.2));
         }
         // small muzzle wedge, pink nose, whiskers fanning forward
@@ -1448,7 +1553,7 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
     let blink = winrust_common::pet::blink_amount(now);
     let twitch = winrust_common::pet::ear_twitch(now);
     let tilt = winrust_common::pet::head_tilt(now);
-    let walking = mode == RoamMode::Walk || mode == RoamMode::ReturnHome;
+    let walking = matches!(mode, RoamMode::Walk | RoamMode::ReturnHome | RoamMode::ChaseCursor);
     // gait phase comes from distance travelled, so legs never skate or
     // step when the timer jitters; act amount/progress are the eased
     // envelope the brain computed, so poses grow and settle
@@ -1463,6 +1568,8 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
         // scales it), so a hard drop flattens deeper than a put-down
         RoamMode::Land => a * 9.0,
         RoamMode::ChaseTail => (tsec * 10.0).sin().abs() * 3.0 * a,
+        // chasing: low hunting crouch, ready to bat
+        RoamMode::ChaseCursor => 3.5 + (tsec * 11.0).sin().abs() * 1.5,
         _ => 0.0,
     };
     let shake_x = if mode == RoamMode::Shake {
@@ -1472,7 +1579,7 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
     } else {
         0.0
     };
-    let wiggle_x = if matches!(mode, RoamMode::Play | RoamMode::Pounce) { (tsec * 13.0).sin() * 2.0 * a } else { 0.0 };
+    let wiggle_x = if matches!(mode, RoamMode::Play | RoamMode::Pounce) { (tsec * 13.0).sin() * 2.0 * a } else if mode == RoamMode::ChaseCursor { (tsec * 15.0).sin() * 1.6 } else { 0.0 };
     let bob = if walking { phase.sin().abs() * 2.5 } else if eating { (tsec * 6.0).sin().abs() * 2.0 } else { 0.0 };
     // eased turn: the body squashes through the flip instead of mirroring
     let f = if turn.abs() < 0.35 { 0.35 * facing as f32 } else { turn };
@@ -1498,9 +1605,12 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             let rise = breath * 2.0;
             ell_o(dc, fr.x(0.0), fr.y(27.0 + rise * 0.4), 63.0 * k, (30.0 + rise * 0.4) * k, ink.fur, ink.line, fr.w(1.6));
             if cat {
-                for i in 0..3 {
-                    let dx = 6.0 - i as f32 * 24.0;
-                    tube(dc, &bez2(fr.p(dx, 54.0 - i as f32 * 3.0 + rise), fr.p(dx - 5.0, 44.0), fr.p(dx - 3.0, 36.0)), ink.dark, fr.w(4.5));
+                // the same tabby bars the walking pose wears, all the
+                // way round the curl — three sparse bars read as fur
+                // missing from the rest of the body
+                for i in 0..5 {
+                    let dx = 26.0 - i as f32 * 20.0;
+                    tube(dc, &bez2(fr.p(dx, 55.0 - i as f32 * 2.0 + rise), fr.p(dx - 5.0, 44.0), fr.p(dx - 3.0, 35.0)), ink.dark, fr.w(4.5));
                 }
             } else {
                 ell(dc, fr.x(-26.0), fr.y(40.0), 15.0 * k, 12.0 * k, ink.dark);
@@ -1519,6 +1629,12 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 }
             }
             ell_o(dc, fr.x(22.0), fr.y(8.0), 20.0 * k, 7.0 * k, ink.light, ink.line, fr.w(1.6));
+            if cat {
+                // bands on the tucked front paw, like the tail rings
+                for dx in [12.0f32, 24.0] {
+                    tube(dc, &[fr.p(dx, 14.0), fr.p(dx + 2.0, 3.0)], ink.dark, fr.w(3.6));
+                }
+            }
             let (hx, hy) = (40.0, 30.0 + rise * 0.5);
             if cat {
                 shape_o(dc, &[fr.p(hx - 6.0, hy + 18.0), fr.p(hx - 20.0, hy + 14.0), fr.p(hx - 14.0, hy + 32.0)], ink.dark, ink.line, fr.w(1.6));
@@ -1527,6 +1643,11 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
             }
             ell_o(dc, fr.x(hx), fr.y(hy), 27.0 * k, 22.0 * k, ink.fur, ink.line, fr.w(1.6));
             if cat {
+                // forehead bars: the sleeping head wore none, so it
+                // read as a different, plainer animal than the walker
+                for dx in [-8.0f32, 0.0, 8.0] {
+                    tube(dc, &[fr.p(hx + dx, hy + 20.0), fr.p(hx + dx + 1.0, hy + 12.0)], ink.dark, fr.w(3.4));
+                }
                 ell(dc, fr.x(hx + 20.0), fr.y(hy - 8.0), 9.0 * k, 6.5 * k, ink.belly);
                 shape(dc, &[fr.p(hx + 27.0, hy - 4.0), fr.p(hx + 19.0, hy - 4.0), fr.p(hx + 23.0, hy - 10.0)], ink.nose);
                 for dy in [-3.0f32, 1.0] {
@@ -1567,13 +1688,25 @@ unsafe fn draw_pet_side(dc: HDC, c: &PetConfig, st: &PetState, mode: RoamMode, f
                 bez3(fr.p(-48.0, 48.0), fr.p(-52.0, 56.0), fr.p(-52.0, 62.0), fr.p(-50.0, 66.0)),
             ]);
             shape_o(dc, &body, ink.fur, ink.line, fr.w(1.6));
-            if !cat {
+            if cat {
+                // tabby bars down the sloped back, following the
+                // stretch: this pose wore none at all, so the fur
+                // looked shaved off between tail and head
+                for (dx, top) in [(-38.0f32, 74.0f32), (-18.0, 72.0), (2.0, 64.0), (20.0, 54.0)] {
+                    tube(dc, &bez2(fr.p(dx, top), fr.p(dx - 3.0, top - 8.0), fr.p(dx - 1.0, top - 15.0)), ink.dark, fr.w(4.2));
+                }
+            } else {
                 ell(dc, fr.x(-24.0), fr.y(56.0), 14.0 * k, 11.0 * k, ink.dark);
             }
             leg(dc, &fr, ink, (-40.0, 40.0), 0.0, 0.0, 13.0, ink.fur);
             for (dy, col) in [(7.0f32, ink.dark), (0.0, ink.fur)] {
                 tube(dc, &[fr.p(30.0, 30.0 - dy), fr.p(62.0, 9.0 - dy * 0.4)], col, fr.w(11.0));
                 ell_o(dc, fr.x(68.0), fr.y(6.0 - dy * 0.4), 10.0 * k, 5.0 * k, ink.light, ink.line, fr.w(1.2));
+            }
+            if cat {
+                // bands on the reaching front leg and the planted hind
+                tube(dc, &[fr.p(44.0, 24.0), fr.p(48.0, 13.0)], ink.dark, fr.w(3.8));
+                tube(dc, &[fr.p(-46.0, 24.0), fr.p(-35.0, 22.0)], ink.dark, fr.w(3.8));
             }
             head_side(dc, &fr, ink, c.species, 48.0, 48.0, blink, true, look, twitch, emotion);
             accessory_side(dc, &fr, ink, c.accessory, 48.0, 48.0);
@@ -2305,8 +2438,13 @@ mod tests {
         assert!(b.min_x >= 1920.0 && b.max_x <= 3840.0 && b.ground_y == 1040.0);
         assert_eq!(b.clamp_x(0.0), b.min_x);
         assert_eq!(b.clamp_x(9999.0), b.max_x);
-        let home = home_rect(work);
+        let home = home_rect_at(work, None);
         assert!(home.left >= work.left && home.right <= work.right && home.bottom == work.bottom);
+        // a dragged house stands where it was dropped, clamped inside
+        assert_eq!(home_rect_at(work, Some(2600)).left, 2600);
+        assert_eq!(home_rect_at(work, Some(-500)).left, work.left);
+        let far = home_rect_at(work, Some(99999));
+        assert!(far.right <= work.right && far.bottom == work.bottom);
     }
 
     #[test]

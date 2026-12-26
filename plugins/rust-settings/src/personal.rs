@@ -1104,6 +1104,10 @@ pub(super) fn choices(id: u8) -> Option<(Vec<String>, Option<usize>)> {
             t!("На месте — соседи стоят", "In place — neighbours stay", ja: "その場 — 隣は止まる", pt: "No lugar — vizinhos ficam", zh: "原地 — 邻居不动", cs: "Na místě — sousedé stojí", es: "En el sitio — los vecinos quedan", de: "An Ort — Nachbarn bleiben", fr: "Sur place — les voisins restent", tr: "Yerinde — komşular durur", tw: "原地 — 鄰居不動", ko: "제자리 — 이웃은 그대로", id: "Di tempat — tetangga diam").into(),
         ], Some(usize::from(cfg.dock_magnification_inplace))),
         129 => (taskbar_type_names().iter().map(|s| s.to_string()).collect(), TaskbarType::ALL.iter().position(|t| *t == cfg.taskbar_type)),
+        137 => (
+            winrust_common::cursor::BASE_SIZES.iter().map(|v| format!("{v} px")).collect(),
+            winrust_common::cursor::BASE_SIZES.iter().position(|v| *v == winrust_common::cursor::snap_base_size(cfg.assets.cursor_size as u32)),
+        ),
         _ => return None,
     })
 }
@@ -1269,6 +1273,13 @@ fn choose_inner(id: u8, i: usize) {
         }
         123 => {
             write_personal(&[("dock-magnification-mode", if i == 1 { "inplace".into() } else { "wave".into() })]);
+        }
+        137 => {
+            if let Some(v) = winrust_common::cursor::BASE_SIZES.get(i) {
+                write_personal(&[("cursor-size", v.to_string())]);
+                // live at once, over the original arrow or the paw
+                let _ = winrust_common::cursor::apply_size(*v);
+            }
         }
         129 => {
             if let Some(pairs) = taskbar_type_pairs(i) {
@@ -1453,6 +1464,8 @@ fn pet_toggle(id: u8) {
             if cfg.chase_cursor {
                 cfg.enabled = true;
                 cfg.roam = true;
+                // it watches the pointer it chases, like the reference
+                cfg.eyes_follow = true;
             }
             write_pet(&cfg);
         }
@@ -2591,8 +2604,13 @@ fn pet_rows() -> Vec<Row> {
             Some(cfg.chase_cursor),
             Op::Personal(136),
         ),
+        Row::Cycle(
+            t!("Размер курсора", "Cursor size", ja: "カーソルの大きさ", pt: "Tamanho do cursor", zh: "光标大小", cs: "Velikost kurzoru", es: "Tamaño del cursor", de: "Cursorgröße", fr: "Taille du curseur", tr: "İmleç boyutu", tw: "游標大小", ko: "커서 크기", id: "Ukuran kursor").into(),
+            value(137),
+            Op::Personal(137),
+        ),
         Row::Switch(
-            t!("Домик в углу", "A home in the corner", ja: "隅のおうち", pt: "Uma casinha no canto", zh: "角落里的小窝", cs: "Domeček v rohu", es: "Una casita en la esquina", de: "Ein Zuhause in der Ecke", fr: "Une maison dans le coin", tr: "Köşede bir yuva", tw: "角落裡的小窩", ko: "구석의 집").into(),
+            t!("Домик в углу", "A home in the corner", ja: "隅のおうち", pt: "Uma casinha no canto", zh: "角落里的小窝", cs: "Domeček v rohu", es: "Una casita en la esquina", de: "Ein Zuhause in der Ecke", fr: "Une maison dans le coin", tr: "Köşede bir yuva", tw: "角落裡的小窩", ko: "구석의 집", id: "Rumah pet (seret untuk pindah)").into(),
             Some(cfg.home),
             Op::Personal(148),
         ),

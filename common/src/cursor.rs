@@ -23,6 +23,26 @@ const CURSORS_KEY: &str = r"HKCU\Control Panel\Cursors";
 const SCHEMES_KEY: &str = r"HKCU\Control Panel\Cursors\Schemes";
 /// Sizes baked into every `.cur`, so Windows picks a crisp one per DPI.
 const SIZES: [u32; 3] = [32, 48, 64];
+/// The sizes Settings offers for the pointer itself, px. Windows
+/// reads `CursorBaseSize` and scales whatever scheme is in force —
+/// the original arrow or the paw — so size is the user's own choice,
+/// independent of theme, and never part of the scheme snapshot.
+pub const BASE_SIZES: [u32; 6] = [32, 48, 64, 80, 96, 128];
+
+/// Nearest offered size; junk clamps to the ends.
+pub fn snap_base_size(px: u32) -> u32 {
+    *BASE_SIZES.iter().min_by_key(|v| v.abs_diff(px)).unwrap_or(&32)
+}
+
+/// Set the pointer size now and reload cursors so it shows at once.
+/// Works over any scheme; 32 is the Windows default.
+pub fn apply_size(px: u32) -> bool {
+    let ok = crate::reg::set_dword(CURSORS_KEY, "CursorBaseSize", snap_base_size(px));
+    if ok {
+        reload_cursors();
+    }
+    ok
+}
 
 fn role_file(role: &str) -> String {
     format!("{}.cur", role.to_ascii_lowercase())
@@ -360,6 +380,9 @@ fn snapshot(scheme: &str) -> Snapshot {
     let cursors = crate::reg::values(CURSORS_KEY);
     let mut seen: Vec<String> = Vec::new();
     for (name, ty, bytes) in cursors {
+        if name == "CursorBaseSize" {
+            continue; // the user's size choice outlives any scheme
+        }
         seen.push(name.clone());
         v.push((CURSORS_KEY.into(), name, Some((ty, bytes))));
     }
@@ -547,6 +570,16 @@ mod tests {
             let o = rgba(cat().pal.text, 255);
             assert!(px.chunks(4).any(|p| p[..3] == o[..3] && p[3] > 200), "{role}: outline drawn");
         }
+    }
+
+    #[test]
+    fn base_size_snaps_to_offered_sizes() {
+        assert_eq!(snap_base_size(0), 32);
+        assert_eq!(snap_base_size(32), 32);
+        assert_eq!(snap_base_size(40), 32);
+        assert_eq!(snap_base_size(41), 48);
+        assert_eq!(snap_base_size(64), 64);
+        assert_eq!(snap_base_size(200), 128);
     }
 
     #[test]

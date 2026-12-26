@@ -142,6 +142,11 @@ pub struct PetConfig {
     pub chase_cursor: bool,
     /// A drawn house/basket corner the pet returns to (`pet-home`).
     pub home: bool,
+    /// Where the user dragged the house along the floor (`pet-home-x`,
+    /// absolute screen x of its left edge); None = the default corner.
+    /// Clamped into the work area wherever it is drawn, so a monitor
+    /// change can never strand it off-screen.
+    pub home_x: Option<i32>,
     /// Snow/rain particles over the desktop (`pet-weather`).
     pub weather: WeatherFx,
 }
@@ -159,6 +164,7 @@ impl Default for PetConfig {
             roam: false,
             chase_cursor: false,
             home: false,
+            home_x: None,
             weather: WeatherFx::Off,
         }
     }
@@ -254,6 +260,7 @@ impl PetConfig {
                 "pet-roam" => c.roam = v.trim() == "1",
                 "pet-chase-cursor" => c.chase_cursor = v.trim() == "1",
                 "pet-home" => c.home = v.trim() == "1",
+                "pet-home-x" => c.home_x = v.trim().parse::<i32>().ok(),
                 "pet-weather" => {
                     if let Some(w) = WeatherFx::parse(v) {
                         c.weather = w;
@@ -279,6 +286,7 @@ impl PetConfig {
             ("pet-roam", if self.roam { "1".into() } else { "0".into() }),
             ("pet-chase-cursor", if self.chase_cursor { "1".into() } else { "0".into() }),
             ("pet-home", if self.home { "1".into() } else { "0".into() }),
+            ("pet-home-x", self.home_x.map(|x| x.to_string()).unwrap_or_default()),
             ("pet-weather", self.weather.as_str().into()),
         ]
     }
@@ -337,6 +345,43 @@ pub enum Mood {
 /// ear flat and a flat mouth; Sulky (merajuk) is happiness run low, head
 /// turned away, ears and tail drooping. Priority is fixed so the face
 /// never flickers between two stories.
+/// The pet's day, by the user's local clock: it sleeps through the
+/// night, may nap after lunch, and is up and about the rest of the
+/// day. Energy still matters inside each phase, so a rested pet at
+/// 23:00 stays up a while and an exhausted one naps at noon; the
+/// schedule only moves the tired threshold, it never locks the pet
+/// asleep (a click, food or play wakes it for a grace window).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SleepPhase {
+    /// 23:00-05:59 local: wants sleep unless well rested.
+    Night,
+    /// 13:00-15:59 local: a cat-nap window, only when already low.
+    Nap,
+    /// The rest of the day: up, unless truly exhausted.
+    Active,
+}
+
+pub fn sleep_phase(local_minutes: u16) -> SleepPhase {
+    match local_minutes % (24 * 60) {
+        1380..=1439 | 0..=359 => SleepPhase::Night,
+        780..=959 => SleepPhase::Nap,
+        _ => SleepPhase::Active,
+    }
+}
+
+/// Whether the schedule itself wants the pet asleep at this local
+/// time with this much energy (0..=100). Night lowers the bar to
+/// "not well rested", the nap window only catches a low pet, and
+/// daytime never asks: exhaustion (energy < 30) is the caller's own
+/// tired rule in every phase.
+pub fn schedule_wants_sleep(local_minutes: u16, energy: f32) -> bool {
+    match sleep_phase(local_minutes) {
+        SleepPhase::Night => energy < 85.0,
+        SleepPhase::Nap => energy < 45.0,
+        SleepPhase::Active => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Emotion {
     Angry,
@@ -1278,6 +1323,9 @@ pub struct Roam {
     /// enough to count. No sample yet = never chase a parked cursor.
     cursor_seen: Option<(f32, f32)>,
     cursor_moved_ms: u64,
+    /// Woken by hand (click, food, play): the schedule may not put
+    /// the pet straight back to sleep until this passes.
+    awake_until_ms: u64,
 }
 
 impl Roam {
@@ -1305,6 +1353,7 @@ impl Roam {
             away_since_ms: None,
             cursor_seen: None,
             cursor_moved_ms: 0,
+            awake_until_ms: 0,
         }
     }
 
@@ -1498,6 +1547,8 @@ impl Roam {
         self.react(Reaction::Petted, now_ms);
     }
     pub fn react(&mut self, what: Reaction, now_ms: u64) {
+        // being woken by hand buys a real awake spell, even at night
+        self.awake_until_ms = now_ms + 90_000;
         match what {
             Reaction::Petted | Reaction::Fed => {
                 self.petted_until_ms = now_ms + 1_600;
@@ -1593,7 +1644,7 @@ impl Roam {
         let near_floor = cursor_y <= bounds.ground_y + 80.0 && cursor_y >= bounds.ground_y - ROAM_CHASE_MAX_HEIGHT_PX;
         let fresh = moved || (self.cursor_moved_ms > 0 && now_ms.saturating_sub(self.cursor_moved_ms) <= ROAM_CHASE_FRESH_MS);
         let dx = cursor_x - self.x;
-        let blocked = tired || matches!(self.mode, RoamMode::Dragged | RoamMode::Fall | RoamMode::Sleep);
+        let blocked = (tired && now_ms >= self.awake_until_ms) || matches!(self.mode, RoamMode::Dragged | RoamMode::Fall | RoamMode::Sleep);
         if blocked || !near_floor || !fresh {
             if self.mode == RoamMode::ChaseCursor {
                 self.start(RoamMode::Sit, now_ms, bounds);
@@ -1620,6 +1671,9 @@ impl Roam {
     /// Motion is integrated from `dt_ms` with accel/brake, so any timer
     /// cadence (16 ms busy, 100 ms asleep) walks the same walk.
     pub fn step(&mut self, now_ms: u64, dt_ms: u64, bounds: RoamBounds, tired: bool, home_x: Option<f32>) -> RoamMode {
+        // a hand-woken pet stays up for its grace window; the tired
+        // word (schedule or exhaustion) only lands after it
+        let tired = tired && now_ms >= self.awake_until_ms;
         self.x = bounds.clamp_x(self.x);
         let dt = dt_ms.min(250) as f32 / 1000.0;
         // eased turn toward facing, ~180 ms through the squash
@@ -1714,6 +1768,11 @@ impl Roam {
                     // here was a one-frame velocity step
                     if self.mode == RoamMode::ReturnHome && tired {
                         self.mode = RoamMode::Sleep;
+                    } else if self.mode == RoamMode::ChaseCursor {
+                        // caught up with the pointer: bat at it, the
+                        // way the reference cat does, instead of
+                        // sitting down next to it like furniture
+                        self.start(RoamMode::Play, now_ms, bounds);
                     } else if let Some(q) = self.queued.take() {
                         self.start(q, now_ms, bounds);
                     } else {
@@ -2118,6 +2177,7 @@ mod tests {
             dock: true,
             roam: true,
             chase_cursor: true,
+            home_x: Some(640),
             home: true,
             weather: WeatherFx::Auto,
         };
@@ -2365,9 +2425,11 @@ mod tests {
             assert!(r.x <= 820.0 - ROAM_CHASE_STOP_PX + 2.0, "pet sat on the cursor: {}", r.x);
         }
         assert!((r.x - (820.0 - ROAM_CHASE_STOP_PX)).abs() <= 2.0, "arrived beside it: {}", r.x);
-        // pointer jumps high into a window: disengage and sit
+        // caught up: it bats at the pointer instead of sitting down
+        assert_eq!(r.mode, RoamMode::Play);
+        // pointer jumps high into a window: no more chasing
         assert!(!r.observe_cursor(6_000, 300.0, 200.0, bounds, false));
-        assert_eq!(r.mode, RoamMode::Sit);
+        assert_ne!(r.mode, RoamMode::ChaseCursor);
         // tired never chases
         let mut t = Roam::new(500.0, 7);
         t.observe_cursor(1_000, 800.0, 940.0, bounds, true);
@@ -2723,4 +2785,41 @@ mod tests {
         assert_eq!(dock_mood(&st, cross), DockMood::Sleep);
         assert_eq!(dock_click_action(&st), DockAction::Wake);
     }
+    #[test]
+    fn sleep_schedule_follows_the_local_clock() {
+        use super::{schedule_wants_sleep, sleep_phase, SleepPhase};
+        assert_eq!(sleep_phase(2 * 60 + 25), SleepPhase::Night);
+        assert_eq!(sleep_phase(23 * 60), SleepPhase::Night);
+        assert_eq!(sleep_phase(5 * 60 + 59), SleepPhase::Night);
+        assert_eq!(sleep_phase(6 * 60), SleepPhase::Active);
+        assert_eq!(sleep_phase(10 * 60), SleepPhase::Active);
+        assert_eq!(sleep_phase(14 * 60), SleepPhase::Nap);
+        assert_eq!(sleep_phase(16 * 60), SleepPhase::Active);
+        assert_eq!(sleep_phase(22 * 60 + 59), SleepPhase::Active);
+        // night: asleep unless well rested; nap: only when low;
+        // day: the schedule never asks
+        assert!(schedule_wants_sleep(2 * 60, 60.0));
+        assert!(!schedule_wants_sleep(2 * 60, 95.0));
+        assert!(schedule_wants_sleep(14 * 60, 40.0));
+        assert!(!schedule_wants_sleep(14 * 60, 70.0));
+        assert!(!schedule_wants_sleep(10 * 60, 35.0));
+    }
+
+    #[test]
+    fn hand_woken_pet_stays_up_through_its_grace_window() {
+        let bounds = RoamBounds { min_x: 100.0, max_x: 900.0, ground_y: 1000.0 };
+        let mut r = Roam::new(500.0, 7);
+        r.step(1_000, 50, bounds, true, None);
+        assert_eq!(r.mode, RoamMode::Sleep);
+        r.react(Reaction::Petted, 2_000);
+        // tired word still true (night), but the grace window holds
+        for i in 0..20 {
+            r.step(2_050 + i * 50, 50, bounds, true, None);
+            assert_ne!(r.mode, RoamMode::Sleep, "put straight back to sleep at step {i}");
+        }
+        // after the grace window the schedule lands again
+        r.step(2_000 + 90_001, 50, bounds, true, None);
+        assert_eq!(r.mode, RoamMode::Sleep);
+    }
+
 }

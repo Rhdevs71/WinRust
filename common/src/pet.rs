@@ -1705,7 +1705,8 @@ impl Roam {
                 };
                 let dv = (want_vel - self.vel).clamp(-rate * dt, rate * dt);
                 self.vel += dv;
-                self.x = bounds.clamp_x(self.x + self.vel * dt);
+                let next = self.x + self.vel * dt;
+                self.x = bounds.clamp_x(if (self.target_x - self.x) * (self.target_x - next) < 0.0 { self.target_x } else { next });
                 self.gait += self.vel.abs() * dt / 34.0 * std::f32::consts::TAU;
                 if dx.abs() <= 2.0 && self.vel.abs() < 14.0 {
                     self.x = bounds.clamp_x(self.target_x);

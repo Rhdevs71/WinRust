@@ -2249,6 +2249,7 @@ mod opacity_tests {
             assert!(!w.is_null());
             ShowWindow(w, SW_SHOWNOACTIVATE);
             for per_pixel in [true, false, true] {
+                InvalidateRect(w, null(), 0);
                 layer(w, per_pixel);
                 assert_ne!(GetUpdateRect(w, null_mut(), 0), 0, "nothing to paint");
                 let wdc = GetDC(w);

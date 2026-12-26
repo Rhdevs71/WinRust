@@ -569,7 +569,7 @@ pub(super) fn toggle(id: u8) {
         ]);
         return;
     }
-    if matches!(id, 217..=224 | 230..=234) {
+    if matches!(id, 230..=234) {
         toggle_inner(id);
         return;
     }
@@ -600,10 +600,6 @@ fn toggle_inner(id: u8) {
     }
     if matches!(id, 170 | 175 | 179 | 184) {
         dock_widget_toggle(id);
-        return;
-    }
-    if matches!(id, 217..=224) {
-        pick_pet_wallpaper((id - 217) as usize);
         return;
     }
     if matches!(id, 230..=234) {
@@ -4785,13 +4781,13 @@ pub(super) fn template_rows() -> Vec<Row> {
 // variant (or any other picture) by hand pins them user-owned.
 
 /// (theme, variant) picker entries in mockup order: cat 4, dog 4.
-fn pet_wallpaper_entries() -> Vec<(&'static st::CartoonTheme, &'static winrust_common::cartoon_wallpaper::Variant)> {
+pub(super) fn pet_wallpaper_cards() -> Vec<(&'static st::CartoonTheme, &'static winrust_common::cartoon_wallpaper::Variant)> {
     st::CARTOON_THEMES.iter().flat_map(|t| winrust_common::cartoon_wallpaper::variants(t).into_iter().map(move |v| (t, v))).collect()
 }
 
-/// Row ids 217..=224, clear of free widgets (210-216), moods (230-234),
-/// morph tiles (240-249).
-const PET_WALLPAPER_IDS: [u8; 8] = [217, 218, 219, 220, 221, 222, 223, 224];
+pub(super) fn pet_wallpaper_count() -> usize {
+    pet_wallpaper_cards().len()
+}
 
 fn wallpaper_now() -> String {
     winrust_common::wallpaper::stamp().0.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
@@ -4811,11 +4807,11 @@ pub(super) fn note_manual_wallpaper() {
     let _ = winrust_common::cartoon_wallpaper::note_manual_pick(Some(&path));
 }
 
-/// A picker click: apply the rich variant as a manual pick and pin
+/// A gallery-card click: apply the rich variant as a manual pick and pin
 /// `@wallpaper` + pack/variant user-owned in the settings ledger.
-fn pick_pet_wallpaper(index: usize) {
-    let entries = pet_wallpaper_entries();
-    let Some((theme, variant)) = entries.get(index) else { return };
+pub(super) fn pick_pet_wallpaper(index: usize) -> bool {
+    let entries = pet_wallpaper_cards();
+    let Some((theme, variant)) = entries.get(index) else { return false };
     match winrust_common::cartoon_wallpaper::apply_manual(theme, variant.id) {
         Ok(path) => {
             let mut sh = winrust_common::live_wallpaper::Slideshow::load();
@@ -4833,38 +4829,14 @@ fn pick_pet_wallpaper(index: usize) {
             let _ = ledger_save(&ledger);
             look::refresh_snapshot();
             st::broadcast();
+            true
         }
-        Err(_) => look::write_denied_note(),
+        Err(_) => {
+            look::write_denied_note();
+            false
+        }
     }
 }
-
-/// The picker on the Wallpaper page: both species' variants with their
-/// honest state — on only when that exact picture is on the desktop.
-pub(super) fn pet_wallpaper_rows() -> Vec<Row> {
-    let now = wallpaper_now();
-    let entries = pet_wallpaper_entries();
-    let active = entries.iter().position(|(t, v)| {
-        winrust_common::cartoon_wallpaper::variant_path(t, v).is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&now))
-    });
-    let mut rows = vec![
-        Row::Header(t!("Обои с питомцем", "Pet wallpapers", ja: "ペットの壁紙", pt: "Papéis de parede do animal", zh: "宠物壁纸", cs: "Tapety s mazlíčkem", es: "Fondos con mascota", de: "Haustier-Hintergründe", fr: "Fonds avec animal", tr: "Evcil hayvan duvar kağıtları", tw: "寵物桌布", ko: "반려동물 배경화면", id: "Wallpaper peliharaan").into()),
-        Row::Note(t!("Тема Senja Oren / Gerimis Cokelat приносит обои своего питомца. Выбор вручную остаётся вашим: тема и профиль его не перезапишут.", "The Senja Oren / Gerimis Cokelat themes bring their pet's wallpaper. A wallpaper you pick by hand stays yours: no theme or profile will overwrite it.", ja: "Senja Oren / Gerimis Cokelat テーマはペットの壁紙を持ってきます。手動で選んだ壁紙はあなたのもので、テーマやプロファイルに上書きされません。", pt: "Os temas Senja Oren / Gerimis Cokelat trazem o papel de parede do seu animal. Um papel de parede escolhido à mão continua seu: nenhum tema ou perfil o sobrescreve.", zh: "Senja Oren / Gerimis Cokelat 主题会带来其宠物的壁纸。手动选择的壁纸属于你，主题或模式不会覆盖它。", cs: "Témata Senja Oren / Gerimis Cokelat přinášejí tapetu svého mazlíčka. Ručně vybraná tapeta zůstává vaše: žádné téma ani profil ji nepřepíše.", es: "Los temas Senja Oren / Gerimis Cokelat traen el fondo de su mascota. Un fondo elegido a mano sigue siendo tuyo: ningún tema o perfil lo sobrescribirá.", de: "Die Themen Senja Oren / Gerimis Cokelat bringen den Hintergrund ihres Haustiers mit. Ein von Hand gewählter Hintergrund bleibt Ihrer: Kein Thema oder Profil überschreibt ihn.", fr: "Les thèmes Senja Oren / Gerimis Cokelat apportent le fond de leur animal. Un fond choisi à la main reste le vôtre : aucun thème ni profil ne l'écrasera.", tr: "Senja Oren / Gerimis Cokelat temaları evcil hayvanının duvar kağıdını getirir. Elle seçtiğiniz duvar kağıdı sizin kalır: hiçbir tema veya profil üzerine yazmaz.", tw: "Senja Oren / Gerimis Cokelat 主題會帶來其寵物的桌布。手動選擇的桌布屬於你，主題或模式不會覆蓋它。", ko: "Senja Oren / Gerimis Cokelat 테마는 반려동물의 배경화면을 가져옵니다. 직접 고른 배경화면은 당신의 것으로, 테마나 프로필이 덮어쓰지 않습니다.", id: "Tema Senja Oren / Gerimis Cokelat membawa wallpaper peliharaannya. Wallpaper pilihan manual tetap milikmu: tema dan profil tidak akan menimpanya.").into()),
-    ];
-    for (i, (_, v)) in entries.iter().enumerate() {
-        rows.push(Row::Switch(v.title.into(), Some(active == Some(i)), Op::Personal(PET_WALLPAPER_IDS[i])));
-    }
-    let current = match active {
-        Some(i) => entries[i].1.title.to_string(),
-        None if ledger_load().is_user_owned("@wallpaper") => t!("Своя картинка — выбор вручную", "Your own picture — chosen by hand", ja: "自分の画像 — 手動で選択", pt: "Sua própria imagem — escolhida à mão", zh: "自己的图片 — 手动选择", cs: "Váš vlastní obrázek — vybráno ručně", es: "Tu propia imagen — elegida a mano", de: "Ihr eigenes Bild — von Hand gewählt", fr: "Votre propre image — choisie à la main", tr: "Kendi resminiz — elle seçildi", tw: "自己的圖片 — 手動選擇", ko: "내 그림 — 직접 선택", id: "Gambar sendiri — pilihan manual").into(),
-        None => t!("Другая картинка", "Another picture", ja: "別の画像", pt: "Outra imagem", zh: "其他图片", cs: "Jiný obrázek", es: "Otra imagen", de: "Ein anderes Bild", fr: "Une autre image", tr: "Başka bir resim", tw: "其他圖片", ko: "다른 그림", id: "Gambar lain").into(),
-    };
-    rows.push(Row::Info(
-        t!("Текущие обои", "Current wallpaper", ja: "現在の壁紙", pt: "Papel de parede atual", zh: "当前壁纸", cs: "Aktuální tapeta", es: "Fondo actual", de: "Aktueller Hintergrund", fr: "Fond actuel", tr: "Geçerli duvar kağıdı", tw: "目前桌布", ko: "현재 배경화면", id: "Wallpaper saat ini").into(),
-        current,
-    ));
-    rows
-}
-
 
 // ---------------------------------------------------------------- Tepi surfaces
 // City picker / guide / compress / reminders / sleep / agent / QR receive /
@@ -6844,11 +6816,11 @@ mod tests {
     #[test]
     fn pet_wallpaper_variants_per_species_and_manual_pin_survives_theme() {
         use winrust_common::ownership::{apply_changes, Owner};
-        let entries = pet_wallpaper_entries();
+        let entries = pet_wallpaper_cards();
         assert_eq!(entries.len(), 8);
         let titles: Vec<&str> = entries.iter().map(|(_, v)| v.title).collect();
         assert_eq!(titles, ["Senja di Bukit", "Sakura Sore", "Pagi Cerah", "Ungu Senja", "Gerimis di Teras", "Sore Cokelat", "Taman Basah", "Senja Kelabu"]);
-        assert!(PET_WALLPAPER_IDS.iter().all(|id| !(210..=216).contains(id) && !(230..=234).contains(id) && !(240..=249).contains(id)));
+        assert_eq!(pet_wallpaper_count(), 8);
         let all = builtin_templates();
         for (tpl, first) in [(&all[7], "senja-bukit"), (&all[8], "gerimis-teras")] {
             let values = tpl_values(tpl);

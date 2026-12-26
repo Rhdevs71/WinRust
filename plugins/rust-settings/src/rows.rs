@@ -786,7 +786,6 @@ fn look_pages() -> (Vec<Row>, Vec<Row>, Vec<Row>, Vec<Row>) {
     wallpaper.extend((0..4).map(Row::Preview));
     wallpaper.push(Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", cs: "Vybrat obrázek…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), String::new(), Cmd::Wallpaper));
     wallpaper.extend(gallery::rows());
-    wallpaper.extend(personal::pet_wallpaper_rows());
     wallpaper.extend(look::wallpaper_rows());
     let taskbar = personal_taskbar;
     (taskbar, theme, wallpaper, widgets)

@@ -2629,8 +2629,8 @@ fn desk_preview_sample(name: &str) -> (&'static str, &'static str) {
     winrust_common::widgetfree::desk_preview_sample(name)
 }
 
-/// The widget preview on the Widgets page: every desk card (and the pet)
-/// and every free-widget kind with its sample content, so Calendar,
+/// The widget preview on the Widgets page: every desk card and every
+/// free-widget kind with its sample content, so Calendar,
 /// Weather, Network and the rest read nicely before live data exists.
 /// The live card replaces the sample the moment real data is there.
 fn widget_preview_rows() -> Vec<Row> {
@@ -2642,11 +2642,6 @@ fn widget_preview_rows() -> Vec<Row> {
         let (head, sub) = desk_preview_sample(name);
         rows.push(Row::Info(switch_label(DESK_SWITCH_IDS[i]).into(), format!("{head} \u{00B7} {sub}")));
     }
-    let (head, sub) = desk_preview_sample("pet");
-    rows.push(Row::Info(
-        t!("Питомец", "Pet", ja: "ペット", pt: "Animal", zh: "宠物", cs: "Mazlíček", es: "Mascota", de: "Haustier", fr: "Animal", tr: "Evcil hayvan", tw: "寵物", ko: "반려동물", id: "Peliharaan").into(),
-        format!("{head} \u{00B7} {sub}"),
-    ));
     for kind in FREE_KINDS {
         let (head, sub) = winrust_common::widgetfree::preview_sample(kind);
         rows.push(Row::Info(free_kind_name(kind).into(), format!("{head} \u{00B7} {sub}")));
@@ -6880,8 +6875,8 @@ mod tests {
 
     #[test]
     fn widget_preview_samples_cover_every_card_and_kind() {
-        // 21 desk cards (twenty plus the pet), none blank
-        for name in DESK_NAMES.iter().copied().chain(["pet"]) {
+        // 20 desk cards (the Pet card is removed), none blank
+        for name in DESK_NAMES.iter().copied() {
             let (head, sub) = desk_preview_sample(name);
             assert!(!head.is_empty() && !sub.is_empty(), "{name}");
         }
@@ -6894,9 +6889,9 @@ mod tests {
             let (head, sub) = winrust_common::widgetfree::preview_sample(kind);
             assert!(!head.is_empty() && !sub.is_empty(), "{kind:?}");
         }
-        // the rows themselves: header, note, 21 desk, 12 free
+        // the rows themselves: header, note, 20 desk, 12 free
         let rows = widget_preview_rows();
-        assert_eq!(rows.len(), 2 + 21 + 12);
+        assert_eq!(rows.len(), 2 + 20 + 12);
         assert!(rows.iter().all(|r| !matches!(r, Row::Info(_, v) if v.trim().is_empty() || v.trim() == "\u{00B7}")));
     }
 

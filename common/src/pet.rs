@@ -1706,7 +1706,7 @@ impl Roam {
                 let dv = (want_vel - self.vel).clamp(-rate * dt, rate * dt);
                 self.vel += dv;
                 let next = self.x + self.vel * dt;
-                if (self.target_x - self.x) * (self.target_x - next) < 0.0 { self.x = bounds.clamp_x(self.target_x); } else { self.x = bounds.clamp_x(next); }
+                if (self.target_x - self.x) * (self.target_x - next) < 0.0 { self.x = bounds.clamp_x(self.target_x); if self.mode == RoamMode::ChaseCursor { self.vel *= 0.2; } } else { self.x = bounds.clamp_x(next); }
                 self.gait += self.vel.abs() * dt / 34.0 * std::f32::consts::TAU;
                 if dx.abs() <= 2.0 && self.vel.abs() < 14.0 {
                     self.x = bounds.clamp_x(self.target_x);

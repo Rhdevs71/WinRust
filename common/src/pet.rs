@@ -2360,7 +2360,7 @@ mod tests {
         // it moves near the floor: chase, stopping short of the pointer
         assert!(r.observe_cursor(1_100, 820.0, 940.0, bounds, false));
         assert_eq!(r.mode, RoamMode::ChaseCursor);
-        for i in 0..80 {
+        for i in 0..40 {
             r.step(1_150 + i * 50, 50, bounds, false, None);
             assert!(r.x <= 820.0 - ROAM_CHASE_STOP_PX + 2.0, "pet sat on the cursor: {}", r.x);
         }

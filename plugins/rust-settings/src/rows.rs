@@ -210,7 +210,7 @@ pub(super) fn sound_rows() -> Vec<Row> {
             t!("сейчас нет", "none right now", ja: "現在なし", pt: "nenhum no momento", zh: "当前没有", cs: "teď žádné", es: "ninguna por ahora", de: "derzeit keine", fr: "aucune pour le moment", tr: "şu anda yok", tw: "目前無項目", ko: "지금은 없음").into(),
         ));
     }
-    let mut routed: Vec<u32> = vec![];
+    let mut routed: Vec<String> = vec![]; // one output picker per app, not per device row
     for a in &st.apps {
         // One row per app on each output it plays on, plus one row per
         // remembered app that is silent right now. An app with its own
@@ -226,8 +226,8 @@ pub(super) fn sound_rows() -> Vec<Row> {
             Some((t!("Недоступно", "Unavailable", ja: "利用不可", pt: "Indisponível", zh: "不可用", cs: "Nedostupné", es: "No disponible", de: "Nicht verfügbar", fr: "Indisponible", tr: "Kullanılamıyor", tw: "無法使用", ko: "사용 불가").into(), Op::SoundRetry))
         } else if a.pid == 0 {
             Some((t!("Откройте приложение", "Open the app first", ja: "先にアプリを開く", pt: "Abra o app primeiro", zh: "请先打开应用", cs: "Nejprve otevřete aplikaci", es: "Abre primero la app", de: "App zuerst öffnen", fr: "Ouvrez d’abord l’app", tr: "Önce uygulamayı açın", tw: "請先開啟應用程式", ko: "먼저 앱을 여세요").into(), Op::SoundRetry))
-        } else if !routed.contains(&a.pid) {
-            routed.push(a.pid);
+        } else if !routed.contains(&if a.exe.is_empty() { a.pid.to_string() } else { a.exe.to_lowercase() }) {
+            routed.push(if a.exe.is_empty() { a.pid.to_string() } else { a.exe.to_lowercase() });
             let cur = st.routed.iter().find(|(pid, _)| *pid == a.pid).and_then(|(_, id)| id.as_ref());
             let value = cur
                 .and_then(|id| st.outputs.iter().find(|d| &d.0 == id))
@@ -258,13 +258,19 @@ pub(super) fn sound_rows() -> Vec<Row> {
     if st.known && !st.routing {
         rows.push(Row::Info(
             t!("Вывод для каждого приложения", "Output per app", ja: "アプリごとの出力", pt: "Saída por app", zh: "每个应用的输出", cs: "Výstup pro každou aplikaci", es: "Salida por aplicación", de: "Ausgabe pro App", fr: "Sortie par application", tr: "Uygulama başına çıkış", tw: "每個應用程式的輸出", ko: "앱별 출력").into(),
-            // the reason, not a shrug: each code is a different Windows answer
-            match st.routing_reason.as_str() {
+            // the reason, not a shrug: each code is a different Windows
+            // answer, and the HRESULT diagnostics after the code are shown
+            // verbatim so a failure can be reported exactly as it happened
+            {
+                let (code, diag) = st.routing_reason.split_once(':').unwrap_or((st.routing_reason.as_str(), ""));
+                let text = match code {
                 "unknown-guid" => t!("эта сборка Windows отвечает незнакомым интерфейсом маршрутизации", "this Windows build answers with an unknown routing interface", ja: "この Windows ビルドは未知のルーティング インターフェイスで応答します", pt: "esta build do Windows responde com uma interface de roteamento desconhecida", zh: "此 Windows 版本返回了未知的路由接口", cs: "tato verze Windows odpovídá neznámým rozhraním směrování", es: "esta compilación de Windows responde con una interfaz de enrutamiento desconocida", de: "diese Windows-Version antwortet mit einer unbekannten Routing-Schnittstelle", fr: "cette version de Windows répond avec une interface de routage inconnue", tr: "bu Windows sürümü bilinmeyen bir yönlendirme arabirimiyle yanıt veriyor", tw: "此 Windows 版本傳回未知的路由介面", ko: "이 Windows 빌드는 알 수 없는 라우팅 인터페이스로 응답합니다"),
                 "helper-dead" => t!("служба маршрутизации Windows не ответила", "the Windows routing service did not answer", ja: "Windows のルーティング サービスが応答しませんでした", pt: "o serviço de roteamento do Windows não respondeu", zh: "Windows 路由服务没有响应", cs: "služba směrování Windows neodpověděla", es: "el servicio de enrutamiento de Windows no respondió", de: "der Windows-Routingdienst hat nicht geantwortet", fr: "le service de routage Windows n’a pas répondu", tr: "Windows yönlendirme hizmeti yanıt vermedi", tw: "Windows 路由服務沒有回應", ko: "Windows 라우팅 서비스가 응답하지 않았습니다"),
+                "helper-empty" => t!("служба маршрутизации Windows ответила пустым ответом", "the Windows routing helper answered with nothing", ja: "Windows のルーティング ヘルパーが空の応答を返しました", pt: "o auxiliar de roteamento do Windows respondeu vazio", zh: "Windows 路由助手返回了空响应", cs: "pomocník směrování Windows odpověděl prázdně", es: "el asistente de enrutamiento de Windows respondió vacío", de: "der Windows-Routing-Helfer antwortete leer", fr: "l’assistant de routage Windows a répondu vide", tr: "Windows yönlendirme yardımcısı boş yanıt verdi", tw: "Windows 路由助手回傳了空回應", ko: "Windows 라우팅 도우미가 빈 응답을 반환했습니다"),
                 _ => t!("Windows не предоставляет маршрутизацию по приложениям на этом компьютере", "Windows does not offer per-app routing on this PC", ja: "この PC では Windows がアプリごとのルーティングを提供していません", pt: "o Windows não oferece roteamento por app neste PC", zh: "此电脑上的 Windows 不提供按应用路由", cs: "Windows na tomto počítači nenabízí směrování podle aplikací", es: "Windows no ofrece enrutamiento por aplicación en este PC", de: "Windows bietet auf diesem PC kein Routing pro App an", fr: "Windows ne propose pas le routage par application sur ce PC", tr: "Windows bu bilgisayarda uygulama başına yönlendirme sunmuyor", tw: "此電腦上的 Windows 不提供依應用程式路由", ko: "이 PC의 Windows는 앱별 라우팅을 제공하지 않습니다"),
-            }
-            .into(),
+                };
+                if diag.is_empty() { text.into() } else { format!("{text} [{diag}]") }
+            },
         ));
         // the way back: probe again now, not only on the next page open
         rows.push(Row::Cycle(
@@ -300,7 +306,7 @@ pub(super) fn sound_rows() -> Vec<Row> {
             t!("приложения, использующие микрофон, появятся здесь", "apps that use a microphone will appear here", ja: "マイクを使うアプリがここに表示されます", pt: "apps que usam microfone aparecerão aqui", zh: "使用麦克风的应用会出现在这里", cs: "aplikace používající mikrofon se objeví zde", es: "las aplicaciones que usen micrófono aparecerán aquí", de: "Apps, die ein Mikrofon nutzen, erscheinen hier", fr: "les applications qui utilisent un microphone apparaîtront ici", tr: "mikrofon kullanan uygulamalar burada görünecek", tw: "使用麥克風的應用程式會出現在這裡", ko: "마이크를 사용하는 앱이 여기에 표시됩니다").into(),
         ));
     } else {
-        for (pid, name) in &st.mic_apps {
+        for (pid, name, _) in &st.mic_apps {
             let cur = st.routed_mic.iter().find(|(p, _)| p == pid).and_then(|(_, id)| id.as_ref());
             let value = cur
                 .and_then(|id| st.inputs.iter().find(|d| &d.0 == id))

@@ -9,8 +9,9 @@
 //! (Discord) keep it; apps without one (a browser) are routed from here. Routing uses the same undocumented
 //! Windows.Media.Internal.AudioPolicyConfig factory Windows' own volume mixer and EarTrumpet use: there is no
 //! documented API to move another app's stream, and its interface GUID changed between Windows builds, so the
-//! factory is only called when its GUID is one of the known ones below (19041's pre-21H2 GUID included,
-//! asked for directly: asking for IInspectable is refused there); on an unknown build routing reports
+//! factory is only called when its GUID is one of the known ones below (19041's pre-21H2 GUID included;
+//! AudioSes.dll's own activation is asked first on every build, since the WinRT activation lookup is
+//! what refuses there); on an unknown build routing reports
 //! unavailable with the reason instead of calling into a vtable that may have moved. That factory is only ever called in a
 //! helper copy of this exe (`--audio-route`, killed on a timeout), so even a fault in its vtable costs the
 //! helper, never this window. Reading (the meter poll, the session enumeration, the device lists, the
@@ -41,6 +42,20 @@ pub fn init() {
         // RPC_E_CHANGED_MODE): the calls below then run in that apartment.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+    }
+}
+
+/// The routing helper's apartment: multithreaded, the way SoundSwitch and
+/// EarTrumpet activate AudioPolicyConfig. Safe here and only here: the
+/// helper is a fresh process whose main thread owns no window and pumps
+/// no messages, so nothing needs an STA; the window itself keeps `init`.
+/// If an apartment is already set (the unit tests call the helper entry
+/// in-process) the calls refuse with RPC_E_CHANGED_MODE and that existing
+/// apartment is used instead of failing.
+fn init_helper() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
 }
 
@@ -166,7 +181,13 @@ fn exe_stem(exe: &str) -> &str {
 /// `pid` 0 means it is not even running, so nothing can be preset yet).
 #[derive(Clone, PartialEq)]
 pub struct AppSess {
+    /// Representative pid (the lowest of `pids`); rows, sliders and pickers
+    /// key on it, the merged group behind it is `pids`.
     pub pid: u32,
+    /// Every pid merged into this row: one exe can hold sessions from many
+    /// processes (a browser), and they are one app on one device, not one
+    /// row per process. Volume, mute and routing act on all of them.
+    pub pids: Vec<u32>,
     pub dev: u64,
     pub name: String,
     /// Image file name ("chrome.exe"); "" for system sounds or an app whose
@@ -198,10 +219,11 @@ pub struct SoundState {
     pub routed: Vec<(u32, Option<String>)>,
     /// The persisted microphone per app pid (None: follows the default).
     pub routed_mic: Vec<(u32, Option<String>)>,
-    /// Apps seen using a microphone (pid, name), live or remembered and
+    /// Apps seen using a microphone (representative pid, name, every merged
+    /// pid of that exe), live or remembered and
     /// running: the per-app microphone rows. A closed app is absent: the
     /// persisted-endpoint call needs a live pid, like the output preset.
-    pub mic_apps: Vec<(u32, String)>,
+    pub mic_apps: Vec<(u32, String, Vec<u32>)>,
     pub out_name: String,
     pub in_name: String,
     /// The default output's mix format as text, "" when Windows would not say.
@@ -227,7 +249,7 @@ fn apps_inner() -> Vec<AppSess> {
             let system = unsafe { s.IsSystemSoundsSession() }.0 == 0; // S_OK: it is the system sounds session
             let pid = if system { 0 } else { pid };
             if out.iter().any(|o| o.pid == pid && o.dev == dev) {
-                continue;
+                continue; // same process, second session on this device
             }
             let exe = if pid == 0 { String::new() } else { proc_exe(pid).unwrap_or_default() };
             let name = if pid == 0 {
@@ -238,10 +260,41 @@ fn apps_inner() -> Vec<AppSess> {
                 exe_stem(&exe).to_string()
             };
             let muted = s.cast::<ISimpleAudioVolume>().ok().and_then(|v| unsafe { v.GetMute() }.ok()).map(|m| m.as_bool());
-            out.push(AppSess { pid, dev, name, exe, device: device.clone(), muted, live: state == Some(AudioSessionStateActive), session: true });
+            out.push(AppSess { pid, pids: vec![pid], dev, name, exe, device: device.clone(), muted, live: state == Some(AudioSessionStateActive), session: true });
         }
     }
+    let mut out = group_apps(out);
     out.sort_by(|a, b| a.device.to_lowercase().cmp(&b.device.to_lowercase()).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out
+}
+
+/// Merges duplicate rows of one app on one device: same exe (any case) and
+/// same device hash become one row carrying every pid, so a browser with a
+/// session per tab process is one mixer row whose slider, mute and output
+/// choice move all of them. Rows with no exe identity (system sounds aside,
+/// pid 0) are never merged: two unknown apps are not one app. The merged
+/// row is live when any session is, and muted only when every session that
+/// answered is muted (a mixed group reads as on, and muting it mutes all).
+fn group_apps(rows: Vec<AppSess>) -> Vec<AppSess> {
+    let mut out: Vec<AppSess> = vec![];
+    for row in rows {
+        let key = (!row.exe.is_empty() || row.pid == 0).then(|| (row.exe.to_lowercase(), row.dev));
+        match key.and_then(|k| out.iter_mut().find(|o| o.dev == k.1 && o.exe.to_lowercase() == k.0)) {
+            Some(group) => {
+                group.pids.extend(row.pids);
+                group.pids.sort_unstable();
+                group.pids.dedup();
+                group.pid = group.pids.iter().copied().filter(|&pid| pid != 0).min().unwrap_or(0);
+                group.live |= row.live;
+                group.muted = match (group.muted, row.muted) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    _ => None,
+                };
+            }
+            None => out.push(row),
+        }
+    }
     out
 }
 
@@ -446,6 +499,7 @@ fn silent_rows(known: &[KnownApp], live_exes: &[String], running: &[(String, u32
         .filter(|k| !live_exes.contains(&k.exe))
         .map(|k| AppSess {
             pid: running.iter().find(|(x, _)| *x == k.exe).map_or(0, |&(_, pid)| pid),
+            pids: running.iter().find(|(x, _)| *x == k.exe).map_or_else(Vec::new, |&(_, pid)| vec![pid]),
             dev: 0,
             name: k.name.clone(),
             exe: k.exe.clone(),
@@ -459,14 +513,26 @@ fn silent_rows(known: &[KnownApp], live_exes: &[String], running: &[(String, u32
     rows
 }
 
+/// Every pid behind one mixer row (its merged group), or just the pid
+/// itself when the row is gone from the last read.
+fn group_pids(pid: u32, dev: u64) -> Vec<u32> {
+    state()
+        .apps
+        .iter()
+        .find(|a| a.dev == dev && (a.pid == pid || a.pids.contains(&pid)))
+        .map(|a| if a.pids.is_empty() { vec![a.pid] } else { a.pids.clone() })
+        .unwrap_or_else(|| vec![pid])
+}
+
 fn app_sessions(pid: u32, dev: u64) -> Vec<IAudioSessionControl2> {
+    let pids = group_pids(pid, dev);
     render_devices_raw()
         .into_iter()
         .filter(|(h, _)| *h == dev)
         .flat_map(|(_, d)| sessions_on(&d))
         .filter(|s| {
             let sys = unsafe { s.IsSystemSoundsSession() }.0 == 0;
-            if pid == 0 { sys } else { !sys && unsafe { s.GetProcessId() }.ok() == Some(pid) }
+            if pid == 0 { sys } else { !sys && unsafe { s.GetProcessId() }.ok().is_some_and(|p| pids.contains(&p)) }
         })
         .collect()
 }
@@ -693,12 +759,30 @@ fn read_all(force: bool) -> (Snap, SoundState) {
         let running = running_pids(&wanted);
         apps.extend(silent_rows(&known, &live_exes, &running));
         // microphone rows: using one now, or remembered for it and running
-        let mut mic_apps: Vec<(u32, String)> = mic_live.iter().map(|(pid, _, name)| (*pid, name.clone())).collect();
+        // one microphone row per exe, every pid of it merged (routing a
+        // browser's microphone must move all its processes, not one tab)
+        let mut mic_by_exe: Vec<(String, u32, String, Vec<u32>)> = vec![];
+        for (pid, exe, name) in &mic_live {
+            let key = exe.to_lowercase();
+            match mic_by_exe.iter_mut().find(|(k, _, _, _)| *k == key) {
+                Some((_, rep, _, pids)) => {
+                    if !pids.contains(pid) {
+                        pids.push(*pid);
+                        pids.sort_unstable();
+                    }
+                    *rep = (*rep).min(*pid);
+                }
+                None => mic_by_exe.push((key, *pid, name.clone(), vec![*pid])),
+            }
+        }
+        let mut mic_apps: Vec<(u32, String, Vec<u32>)> = mic_by_exe.into_iter().map(|(_, pid, name, pids)| (pid, name, pids)).collect();
         for k in known.iter().filter(|k| k.mic && !mic_exes.contains(&k.exe)) {
             let pid = running.iter().find(|(x, _)| *x == k.exe).map(|&(_, pid)| pid).or_else(|| apps.iter().find(|a| a.exe.to_lowercase() == k.exe && a.pid != 0).map(|a| a.pid));
             if let Some(pid) = pid {
-                if !mic_apps.iter().any(|(p, _)| *p == pid) {
-                    mic_apps.push((pid, k.name.clone()));
+                if !mic_apps.iter().any(|(p, _, pids)| *p == pid || pids.contains(&pid)) {
+                    // a remembered app playing sound now carries its whole group
+                    let pids = apps.iter().find(|a| a.exe.to_lowercase() == k.exe).map_or_else(|| vec![pid], |a| a.pids.clone());
+                    mic_apps.push((pid, k.name.clone(), pids));
                 }
             }
         }
@@ -712,7 +796,7 @@ fn read_all(force: bool) -> (Snap, SoundState) {
         state.format = mix_format();
         (state.routing, state.routing_reason) = routing_probe(force);
         (state.routed, state.routed_mic) = if state.routing {
-            let mut pids: Vec<u32> = apps.iter().map(|a| a.pid).chain(state.mic_apps.iter().map(|(pid, _)| *pid)).filter(|&pid| pid != 0).collect();
+            let mut pids: Vec<u32> = apps.iter().map(|a| a.pid).chain(state.mic_apps.iter().map(|(pid, _, _)| *pid)).filter(|&pid| pid != 0).collect();
             pids.sort_unstable();
             pids.dedup();
             // one helper per app answers both flows ("output\nmicrophone")
@@ -748,7 +832,11 @@ pub fn peak_src(src: Src) -> f32 {
     match src {
         Src::Out => s.out_peak,
         Src::Mic => s.mic_peak,
-        Src::App(pid, dev) => s.apps.iter().find(|(k, _, _)| *k == (pid, dev)).map_or(0.0, |&(_, _, p)| p),
+        // a merged row peaks at its loudest process
+        Src::App(pid, dev) => {
+            let pids = group_pids(pid, dev);
+            s.apps.iter().filter(|(k, _, _)| k.1 == dev && pids.contains(&k.0)).map(|&(_, _, p)| p).fold(0.0, f32::max)
+        }
     }
 }
 
@@ -761,7 +849,10 @@ pub fn volume(src: Src) -> Option<f32> {
     match src {
         Src::Out => s.out,
         Src::Mic => s.mic,
-        Src::App(pid, dev) => s.apps.iter().find(|(k, _, _)| *k == (pid, dev)).and_then(|&(_, v, _)| v),
+        Src::App(pid, dev) => {
+            let pids = group_pids(pid, dev);
+            s.apps.iter().filter(|(k, _, _)| k.1 == dev && pids.contains(&k.0)).find_map(|&(_, v, _)| v)
+        }
     }
 }
 
@@ -773,7 +864,8 @@ pub fn set_volume(src: Src, v: f32) {
         Src::Out => s.out = Some(v),
         Src::Mic => s.mic = Some(v),
         Src::App(pid, dev) => {
-            if let Some((_, vol, _)) = s.apps.iter_mut().find(|(k, _, _)| *k == (pid, dev)) {
+            let pids = group_pids(pid, dev);
+            for (_, vol, _) in s.apps.iter_mut().filter(|(k, _, _)| k.1 == dev && pids.contains(&k.0)) {
                 *vol = Some(v);
             }
         }
@@ -840,10 +932,22 @@ unsafe fn release(this: *mut c_void) {
     unsafe { f(this) };
 }
 
-/// Why routing cannot be called, as a short code the page turns into words.
+/// Why routing cannot be called: a short code the page turns into words,
+/// then the HRESULT each activation path answered, so a failure on a real
+/// PC is diagnosable from the row itself instead of a shrug. Shape:
+/// "factory-missing:audioses=0x80040154;roget-ab3d4648=0x80040154;...".
 /// "unknown-guid": the factory answered but with an interface we do not
 /// know; "factory-missing": no activation path produced the factory at all.
-type RouteErr = &'static str;
+type RouteErr = String;
+
+fn hr_text(hr: HRESULT) -> String {
+    format!("0x{:08X}", hr.0 as u32)
+}
+
+unsafe fn add_ref(this: *mut c_void) {
+    let f: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { slot(this, 1) };
+    unsafe { f(this) };
+}
 
 /// RoGetActivationFactory from combase.dll (System32 only), loaded at run
 /// time like AudioSes below: a `#[link(name = "combase")]` import needs
@@ -862,107 +966,150 @@ unsafe fn ro_get_activation_factory(class: &HSTRING, iid: &GUID, factory: &mut *
             return HRESULT::from_win32(127); // ERROR_PROC_NOT_FOUND
         };
         let get: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(proc);
+        // HSTRING audit: the class name is an input handle the callee
+        // borrows, never consumes; `class` stays owned by the caller and
+        // is freed by its drop, so copying the handle bits is exact.
         get(std::mem::transmute_copy(class), iid, factory)
     }
 }
 
-/// QueryInterface on a factory pointer for one known GUID.
-unsafe fn qi_known(this: *mut c_void, guid: &GUID) -> Option<*mut c_void> {
+/// QueryInterface on a factory pointer for one known GUID; the HRESULT is
+/// kept for the probe diagnostics instead of being flattened to None.
+unsafe fn qi_known(this: *mut c_void, guid: &GUID) -> Result<*mut c_void, HRESULT> {
     unsafe {
         let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = slot(this, 0);
         let mut out = std::ptr::null_mut();
-        (qi(this, guid, &mut out).is_ok() && !out.is_null()).then_some(out)
+        let hr = qi(this, guid, &mut out);
+        if hr.is_ok() && !out.is_null() { Ok(out) } else if hr.is_ok() { Err(HRESULT(0x8000_4003u32 as i32)) } else { Err(hr) } // E_POINTER: success with no pointer is not success
     }
 }
 
-/// The known GUIDs an IInspectable factory reports, if it reports any.
+/// The known GUID an IInspectable factory reports, if any, with the
+/// GetIids HRESULT and reported count for diagnostics.
 /// IInspectable::GetIids is vtable slot 3 of the IInspectable vtable;
 /// asking through an IUnknown pointer instead would call through whatever
 /// follows its three slots.
-unsafe fn reported_known(this: *mut c_void) -> Option<GUID> {
+unsafe fn reported_known(this: *mut c_void) -> (Option<GUID>, HRESULT, u32) {
     unsafe {
         let get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT = slot(this, 3);
         let (mut count, mut iids) = (0u32, std::ptr::null_mut::<GUID>());
-        let ok = get_iids(this, &mut count, &mut iids).is_ok() && !iids.is_null() && count <= 64;
+        let hr = get_iids(this, &mut count, &mut iids);
+        let ok = hr.is_ok() && !iids.is_null() && count <= 64;
         let found = ok.then(|| (0..count as usize).map(|i| *iids.add(i)).find(|g| POLICY_GUIDS.contains(g))).flatten();
         if !iids.is_null() {
             windows::Win32::System::Com::CoTaskMemFree(Some(iids.cast()));
         }
-        found
+        (found, hr, count)
+    }
+}
+
+/// Validates an IInspectable factory pointer (borrowed; the caller keeps
+/// its own reference and the returned pointer carries a new one).
+/// GetIids must name a known GUID. When it does but QueryInterface for
+/// that very GUID is refused (the pre-21H2 behaviour this page kept
+/// hitting), the pointer itself is used and slots 25/26 are called
+/// directly: the object has already proved which interface it is, the
+/// vtable layout for the known GUIDs is the same, the call runs only in
+/// the helper, and a set is read back before it counts as success.
+/// When GetIids names nothing known, QueryInterface for each known GUID
+/// is still tried before giving up: it is safe, and a success there is
+/// the same proof.
+unsafe fn validated_factory(this: *mut c_void, source: &str, notes: &mut Vec<String>, unknown: &mut bool) -> Option<*mut c_void> {
+    unsafe {
+        let (known, hr, count) = reported_known(this);
+        notes.push(format!("{source}-getiids={}({count})", hr_text(hr)));
+        if let Some(guid) = known {
+            return match qi_known(this, &guid) {
+                Ok(out) => Some(out),
+                Err(hr) => {
+                    notes.push(format!("{source}-qi-{:08x}={} direct-slot", guid.data1, hr_text(hr)));
+                    add_ref(this);
+                    Some(this)
+                }
+            };
+        }
+        if hr.is_ok() && count > 0 {
+            *unknown = true; // it answered, with an interface we do not know
+        }
+        for guid in &POLICY_GUIDS {
+            match qi_known(this, guid) {
+                Ok(out) => return Some(out),
+                Err(hr) => notes.push(format!("{source}-qi-{:08x}={}", guid.data1, hr_text(hr))),
+            }
+        }
+        None
     }
 }
 
 /// The validated AudioPolicyConfig factory (caller releases).
 ///
 /// Three activation paths, in order, all inside the helper process:
-/// 1. RoGetActivationFactory asking for each known factory IID directly.
-///    This is the path EarTrumpet/SoundSwitch use, and the one that works
-///    on build 19041: asking for IInspectable instead (the old code) is
-///    refused there, which read as "not available on this PC" even though
-///    the 19041 GUID (2a59116d, pre-21H2) was already in the known list.
-/// 2. AudioSes.dll's own DllGetActivationFactory, bypassing the WinRT
-///    activation lookup, then GetIids validation + QueryInterface.
+/// 1. AudioSes.dll's own DllGetActivationFactory, bypassing the WinRT
+///    activation lookup, then GetIids validation + QueryInterface (or the
+///    direct-slot fallback above). First on every build, pre-21H2
+///    included: it is the DLL that implements the class, so it cannot be
+///    refused by the activation lookup the way RoGetActivationFactory is
+///    on build 19041, and asking it first costs nothing where RoGet works.
+/// 2. RoGetActivationFactory asking for each known factory IID directly
+///    (the EarTrumpet/SoundSwitch path).
 /// 3. RoGetActivationFactory as IInspectable, GetIids validation + QI.
-/// Only a factory that proves a known GUID is ever called through.
+/// Only a factory that proves a known GUID is ever called through, and
+/// every refusal's HRESULT rides along in the error for the probe row.
 fn policy_factory() -> Result<*mut c_void, RouteErr> {
     let name = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
-    let mut unknown = false;
+    let (mut unknown, mut notes) = (false, Vec::new());
     unsafe {
-        // 1. each known IID directly
+        // 1. AudioSes.dll DllGetActivationFactory
+        match audioses_factory(&name) {
+            Ok(factory) => {
+                let out = validated_factory(factory, "audioses", &mut notes, &mut unknown);
+                release(factory);
+                if let Some(out) = out {
+                    return Ok(out);
+                }
+            }
+            Err(hr) => notes.push(format!("audioses={}", hr_text(hr))),
+        }
+        // 2. each known IID directly
         for guid in &POLICY_GUIDS {
             let mut out = std::ptr::null_mut();
             let hr = ro_get_activation_factory(&name, guid, &mut out);
             if hr.is_ok() && !out.is_null() {
                 return Ok(out);
             }
-        }
-        // 2. AudioSes.dll DllGetActivationFactory
-        if let Some(factory) = audioses_factory(&name) {
-            match reported_known(factory) {
-                Some(guid) => {
-                    let out = qi_known(factory, &guid);
-                    release(factory);
-                    if let Some(out) = out {
-                        return Ok(out);
-                    }
-                }
-                None => {
-                    unknown = true;
-                    release(factory);
-                }
-            }
+            notes.push(format!("roget-{:08x}={}", guid.data1, hr_text(hr)));
         }
         // 3. activation as IInspectable
-        if let Ok(factory) = windows::Win32::System::WinRT::RoGetActivationFactory::<IInspectable>(&name) {
-            let this = factory.as_raw();
-            match reported_known(this) {
-                Some(guid) => {
-                    if let Some(out) = qi_known(this, &guid) {
-                        return Ok(out); // `factory` drops here; `out` holds its own reference
-                    }
+        match windows::Win32::System::WinRT::RoGetActivationFactory::<IInspectable>(&name) {
+            Ok(factory) => {
+                if let Some(out) = validated_factory(factory.as_raw(), "roget-inspectable", &mut notes, &mut unknown) {
+                    return Ok(out); // `factory` drops here; `out` holds its own reference
                 }
-                None => unknown = true,
             }
+            Err(e) => notes.push(format!("roget-inspectable={}", hr_text(e.code()))),
         }
     }
-    Err(if unknown { "unknown-guid" } else { "factory-missing" })
+    Err(format!("{}:{}", if unknown { "unknown-guid" } else { "factory-missing" }, notes.join(";")))
 }
 
 /// The factory from AudioSes.dll itself (System32 only), as a raw
-/// IInspectable pointer the caller releases, or None when the DLL or its
-/// export is absent.
-unsafe fn audioses_factory(name: &HSTRING) -> Option<*mut c_void> {
+/// IInspectable pointer the caller releases, or the HRESULT that refused.
+unsafe fn audioses_factory(name: &HSTRING) -> Result<*mut c_void, HRESULT> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     unsafe {
         let dll: Vec<u16> = "AudioSes.dll\0".encode_utf16().collect();
         let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
-            return None;
+            return Err(HRESULT::from_win32(126)); // ERROR_MOD_NOT_FOUND
         }
-        let proc = GetProcAddress(module, c"DllGetActivationFactory".as_ptr() as *const u8)?;
+        let Some(proc) = GetProcAddress(module, c"DllGetActivationFactory".as_ptr() as *const u8) else {
+            return Err(HRESULT::from_win32(127)); // ERROR_PROC_NOT_FOUND
+        };
         let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT = std::mem::transmute(proc);
+        // same borrowed-HSTRING contract as RoGetActivationFactory above
         let mut out = std::ptr::null_mut();
-        (get(std::mem::transmute_copy(name), &mut out).is_ok() && !out.is_null()).then_some(out)
+        let hr = get(std::mem::transmute_copy(name), &mut out);
+        if hr.is_ok() && !out.is_null() { Ok(out) } else if hr.is_ok() { Err(HRESULT(0x8000_4003u32 as i32)) } else { Err(hr) }
     }
 }
 
@@ -1045,6 +1192,8 @@ fn set_app_endpoint(pid: u32, device_id: &str, mic: bool) -> bool {
     let ok = unsafe {
         // SetPersistedDefaultAudioEndpoint: vtable slot 25 (pid, flow, role, HSTRING device id)
         let set: unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut c_void) -> HRESULT = slot(f, 25);
+        // borrowed by each role call (the factory copies what it persists);
+        // `hs` drops once, after all three, freeing the one handle
         let hs = HSTRING::from(wrap_device(device_id, mic));
         ROUTE_ROLES.iter().all(|&role| set(f, pid, mic as i32, role, std::mem::transmute_copy(&hs)).is_ok())
     };
@@ -1107,11 +1256,18 @@ fn routing_probe(force: bool) -> (bool, String) {
             }
         }
     }
-    // a helper that never answers (fault/hang in the undocumented factory)
-    // is its own honest reason, not the same as an unknown GUID
+    // Each way the helper can fail is its own honest reason: never
+    // answering (fault/hang in the undocumented factory), answering with
+    // nothing at all, and answering something unrecognisable are three
+    // different Windows behaviours and must not collapse into one code.
     let answer = match route_helper(&["probe"]).as_deref() {
         Some("ok") => (true, String::new()),
-        Some(other) => (false, other.strip_prefix("no:").unwrap_or("factory-missing").to_string()),
+        Some("") => (false, "helper-empty".to_string()),
+        Some(other) => match other.strip_prefix("no:") {
+            Some("") => (false, "helper-empty".to_string()),
+            Some(code) => (false, code.to_string()),
+            None => (false, format!("helper-bad:{}", other.chars().take(80).collect::<String>())),
+        },
         None => (false, "helper-dead".to_string()),
     };
     if let Ok(mut c) = ROUTING_CACHE.lock() {
@@ -1126,8 +1282,26 @@ fn routing_probe(force: bool) -> (bool, String) {
 /// helper does the undocumented call in the background, the outcome is
 /// reported honestly, and the page re-reads.
 pub fn set_app_route_async(pid: u32, device_id: String, mic: bool) {
+    // a merged row routes every process of the app, not only the
+    // representative pid the picker carries
+    let st = state();
+    // every device row of the same exe too: its processes may differ per device
+    let exe = st.apps.iter().find(|a| a.pid == pid || a.pids.contains(&pid)).map(|a| a.exe.to_lowercase()).filter(|e| !e.is_empty());
+    let mut pids: Vec<u32> = st
+        .apps
+        .iter()
+        .filter(|a| a.pid == pid || a.pids.contains(&pid) || exe.as_deref().is_some_and(|e| a.exe.to_lowercase() == e))
+        .flat_map(|a| a.pids.clone())
+        .collect();
+    pids.extend(st.mic_apps.iter().filter(|(rep, _, group)| *rep == pid || group.contains(&pid)).flat_map(|(_, _, group)| group.clone()));
+    if pids.is_empty() {
+        pids.push(pid);
+    }
+    pids.sort_unstable();
+    pids.dedup();
     std::thread::spawn(move || {
-        let ok = route_helper(&[if mic { "set-mic" } else { "set" }, &pid.to_string(), &device_id]).is_some_and(|answer| answer == "ok");
+        // every pid is attempted even when one refuses; success needs all
+        let ok = pids.iter().fold(true, |ok, pid| route_helper(&[if mic { "set-mic" } else { "set" }, &pid.to_string(), &device_id]).is_some_and(|answer| answer == "ok") && ok);
         if !ok {
             crate::note(if mic {
                 t!("Не удалось изменить микрофон этого приложения: Windows не сохранила выбор. Включите в нём микрофон и попробуйте ещё раз.", "Could not change this app's microphone: Windows did not keep the choice. Start using the microphone in it, then try again.", ja: "このアプリのマイクを変更できませんでした。Windows が選択を保持しませんでした。アプリでマイクを使い始めてから、もう一度お試しください。", pt: "Não foi possível mudar o microfone deste app: o Windows não manteve a escolha. Comece a usar o microfone nele e tente de novo.", zh: "无法更改此应用的麦克风：Windows 没有保留该选择。请先在应用中使用麦克风，然后重试。", es: "No se pudo cambiar el micrófono de esta app: Windows no conservó la elección. Empieza a usar el micrófono en ella y vuelve a intentarlo.", de: "Das Mikrofon dieser App konnte nicht geändert werden: Windows hat die Auswahl nicht behalten. Nutzen Sie darin das Mikrofon und versuchen Sie es erneut.", fr: "Impossible de changer le microphone de cette app : Windows n’a pas gardé le choix. Utilisez le microphone dedans, puis réessayez.", tr: "Bu uygulamanın mikrofonu değiştirilemedi: Windows seçimi korumadı. Uygulamada mikrofonu kullanmaya başlayıp yeniden deneyin.", tw: "無法變更此應用程式的麥克風：Windows 沒有保留該選擇。請先在其中使用麥克風，再試一次。", cs: "Nepodařilo se změnit mikrofon této aplikace: Windows volbu neuchovaly. Začněte v ní mikrofon používat a zkuste to znovu.", ko: "이 앱의 마이크를 바꾸지 못했습니다. Windows가 선택을 유지하지 않았습니다. 앱에서 마이크를 사용한 뒤 다시 시도하세요.").to_string()
@@ -1144,7 +1318,7 @@ pub fn set_app_route_async(pid: u32, device_id: String, mic: bool) {
 /// lines, the persisted output then the persisted microphone (either may
 /// be empty: the app follows the default there).
 pub fn run_route_helper(args: &[String]) -> i32 {
-    init();
+    init_helper();
     match args {
         [cmd] if cmd == "probe" => {
             match routing_available() {
@@ -1233,6 +1407,41 @@ mod tests {
         assert!(!spotify.session && !spotify.live && spotify.muted.is_none());
         let discord = rows.iter().find(|r| r.exe == "discord.exe").unwrap();
         assert_eq!(discord.pid, 0); // not running: the row says to open it first
+    }
+
+    #[test]
+    fn duplicate_app_rows_group_by_exe_and_device() {
+        let row = |pid: u32, exe: &str, dev: u64, muted: Option<bool>, live: bool| AppSess {
+            pid,
+            pids: vec![pid],
+            dev,
+            name: exe_stem(exe).to_string(),
+            exe: exe.to_string(),
+            device: String::new(),
+            muted,
+            live,
+            session: true,
+        };
+        let grouped = group_apps(vec![
+            row(30, "chrome.exe", 7, Some(true), false),
+            row(10, "Chrome.exe", 7, Some(false), true),
+            row(20, "chrome.exe", 8, Some(true), false), // other device: own row
+            row(40, "spotify.exe", 7, Some(true), false),
+            row(50, "", 7, None, false), // no identity: never merged
+            row(60, "", 7, None, false),
+        ]);
+        assert_eq!(grouped.len(), 5);
+        let chrome = grouped.iter().find(|a| a.exe == "chrome.exe" && a.dev == 7).unwrap();
+        assert_eq!(chrome.pid, 10); // lowest pid represents the group
+        assert_eq!(chrome.pids, [10, 30]);
+        assert!(chrome.live); // any live session makes the row live
+        assert_eq!(chrome.muted, Some(false)); // mixed reads as on
+    }
+
+    #[test]
+    fn hresult_diagnostics_are_exact_hex() {
+        assert_eq!(hr_text(HRESULT(0x8004_0154u32 as i32)), "0x80040154");
+        assert_eq!(hr_text(HRESULT(0)), "0x00000000");
     }
 
     #[test]

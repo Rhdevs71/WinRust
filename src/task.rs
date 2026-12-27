@@ -104,6 +104,44 @@ pub fn set_enabled(name: &str, on: bool) -> Result<(), String> {
     unsafe { root()?.GetTask(&BSTR::from(name)).and_then(|t| t.SetEnabled(if on { VARIANT_TRUE } else { VARIANT_FALSE })) }.map_err(|e| format!("task {name}: {e}"))
 }
 
+/// Stops a task's running instance (the update watcher mid-check, say);
+/// a missing task, or one that is not running, is already the wanted
+/// state. Disabling a task alone does not stop the instance already
+/// running, so disable/remove paths call this too.
+pub fn stop(name: &str) -> Result<(), String> {
+    let task = match unsafe { root()?.GetTask(&BSTR::from(name)) } {
+        Ok(task) => task,
+        Err(e) if e.code().0 as u32 == 0x8007_0002 => return Ok(()), // absent
+        Err(e) => return Err(format!("task {name}: {e}")),
+    };
+    match unsafe { task.Stop(0) } {
+        Ok(()) => Ok(()),
+        Err(e) if e.code().0 as u32 == 0x8004_130B => Ok(()), // SCHED_E_TASK_NOT_RUNNING
+        Err(e) => Err(format!("task {name}: {e}")),
+    }
+}
+
+/// Whether a registered task is enabled: `None` when no such task exists.
+/// Any other Task Scheduler failure is an error, never read as "missing":
+/// a caller deciding whether the user disabled a task by hand must not
+/// guess past a failure and re-enable it.
+pub fn enabled(name: &str) -> Result<Option<bool>, String> {
+    let task = match unsafe { root()?.GetTask(&BSTR::from(name)) } {
+        Ok(task) => task,
+        // ERROR_FILE_NOT_FOUND as an HRESULT: the one answer that means absent
+        Err(e) if e.code().0 as u32 == 0x8007_0002 => return Ok(None),
+        Err(e) => return Err(format!("task {name}: {e}")),
+    };
+    unsafe { task.Enabled() }.map(|on| Some(on.as_bool())).map_err(|e| format!("task {name}: {e}"))
+}
+
+/// A task the user disabled by hand in Task Scheduler stays disabled when
+/// an install/update merely syncs state; only an explicit "turn it on"
+/// overrides that choice.
+pub fn respect_manual_disable(explicit_on: bool, enabled: Option<bool>) -> bool {
+    !explicit_on && enabled == Some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +159,13 @@ mod tests {
         assert!(u.contains("<RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>") && !u.contains("<Arguments>"));
         let d = Task { name: "d", exe: Path::new(r"C:\d.exe"), args: "", user: Some("S-1-5-21-1"), highest: true, when: When::OnDemand }.xml();
         assert!(d.contains("<Triggers></Triggers>") && d.contains("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>"));
+    }
+
+    #[test]
+    fn manual_disable_is_respected_only_without_explicit_on() {
+        assert!(respect_manual_disable(false, Some(false))); // sync path: hands off
+        assert!(!respect_manual_disable(true, Some(false))); // explicit on wins
+        assert!(!respect_manual_disable(false, Some(true)));
+        assert!(!respect_manual_disable(false, None)); // no task yet: registering is fine
     }
 }

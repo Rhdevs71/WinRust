@@ -20,6 +20,8 @@ pub(crate) struct ReleaseConfig<'a> {
     pub work: &'a Path,
     pub home: &'a Path,
     pub running_own: Option<&'a [u64]>,
+    /// This build's own version: the no-downgrade floor even outside Program Files.
+    pub own_floor: Option<&'a [u64]>,
     pub key: &'a str,
 }
 
@@ -77,7 +79,7 @@ pub(crate) fn check_release(
     let new_v = ver(&m.version).ok_or("manifest version is not like v1.2.3")?;
     let vfile = cfg.home.join("version.txt");
     let recorded = fs::read_to_string(&vfile).ok().and_then(|s| ver(s.trim()));
-    match version_action(&new_v, recorded.as_deref(), cfg.running_own) {
+    match version_action(&new_v, recorded.as_deref(), cfg.running_own, cfg.own_floor) {
         VersionAction::Rollback => {
             return Err(tf!("{}: релиз старше установленного, отказ", "{}: older than the installed release, refused", ja: "{}: インストール済みのリリースより古いため拒否しました", pt: "{}: mais antiga que a versão instalada, recusada", zh: "{}：比已安装的版本旧，已拒绝", es: "{}: es anterior a la versión instalada, rechazada", de: "{}: Version älter als die installierte, abgelehnt", fr: "{} : version antérieure à celle installée, mise à jour refusée", tr: "{}: kurulu sürümden eski; reddedildi", tw: "{}：版本舊於目前已安裝的發行版本，已拒絕", m.version));
         }

@@ -41,10 +41,13 @@ pub(crate) enum VersionAction {
 /// `running_own` is the installed `WinRust.exe`'s own version when running from Program Files.
 ///
 /// Rollbacks are checked against the highest known version so a fresh install or newer `WinRust.exe`
-/// never downgrades (#429). Up-to-date skips trust `recorded` when present so a partial update that
-/// replaced `WinRust.exe` before another file failed still retries the remaining files (#648).
-pub(crate) fn version_action(new_v: &[u64], recorded: Option<&[u64]>, running_own: Option<&[u64]>) -> VersionAction {
-    if recorded.max(running_own).is_some_and(|floor| new_v < floor) {
+/// never downgrades (#429). `own_floor` is this build's own version even when it runs from outside
+/// Program Files (a downloaded newer installer must not replace installed files with an older
+/// release just because `version.txt` is missing). Up-to-date skips trust `recorded` when present
+/// so a partial update that replaced `WinRust.exe` before another file failed still retries the
+/// remaining files (#648).
+pub(crate) fn version_action(new_v: &[u64], recorded: Option<&[u64]>, running_own: Option<&[u64]>, own_floor: Option<&[u64]>) -> VersionAction {
+    if recorded.max(running_own).max(own_floor).is_some_and(|floor| new_v < floor) {
         return VersionAction::Rollback;
     }
     if recorded.or(running_own).is_some_and(|done| new_v == done) {
@@ -164,11 +167,11 @@ mod tests {
         let v4 = ver("v0.8.4").unwrap();
         let v5 = ver("v0.8.5").unwrap();
         // WinRust.exe updated to v0.8.4, another plugin failed so version.txt stayed at v0.8.3 (#648)
-        assert_eq!(version_action(&v4, Some(&v3), Some(&v4)), VersionAction::Proceed);
+        assert_eq!(version_action(&v4, Some(&v3), Some(&v4), None), VersionAction::Proceed);
         // Rollback below the already-updated WinRust.exe is still refused (#429)
-        assert_eq!(version_action(&v3, Some(&v3), Some(&v4)), VersionAction::Rollback);
+        assert_eq!(version_action(&v3, Some(&v3), Some(&v4), None), VersionAction::Rollback);
         // A still-newer release also proceeds
-        assert_eq!(version_action(&v5, Some(&v3), Some(&v4)), VersionAction::Proceed);
+        assert_eq!(version_action(&v5, Some(&v3), Some(&v4), None), VersionAction::Proceed);
     }
 
     #[test]
@@ -177,15 +180,19 @@ mod tests {
         let v4 = ver("v0.8.4").unwrap();
         let v5 = ver("v0.8.5").unwrap();
         // Fresh install before version.txt exists (#429)
-        assert_eq!(version_action(&v3, None, Some(&v4)), VersionAction::Rollback);
-        assert_eq!(version_action(&v4, None, Some(&v4)), VersionAction::UpToDate);
-        assert_eq!(version_action(&v5, None, Some(&v4)), VersionAction::Proceed);
+        assert_eq!(version_action(&v3, None, Some(&v4), None), VersionAction::Rollback);
+        assert_eq!(version_action(&v4, None, Some(&v4), None), VersionAction::UpToDate);
+        assert_eq!(version_action(&v5, None, Some(&v4), None), VersionAction::Proceed);
         // Complete install with matching version.txt
-        assert_eq!(version_action(&v3, Some(&v4), Some(&v4)), VersionAction::Rollback);
-        assert_eq!(version_action(&v4, Some(&v4), Some(&v4)), VersionAction::UpToDate);
-        assert_eq!(version_action(&v5, Some(&v4), Some(&v4)), VersionAction::Proceed);
+        assert_eq!(version_action(&v3, Some(&v4), Some(&v4), None), VersionAction::Rollback);
+        assert_eq!(version_action(&v4, Some(&v4), Some(&v4), None), VersionAction::UpToDate);
+        assert_eq!(version_action(&v5, Some(&v4), Some(&v4), None), VersionAction::Proceed);
         // Running from outside Program Files (running_own is None)
-        assert_eq!(version_action(&v4, Some(&v4), None), VersionAction::UpToDate);
-        assert_eq!(version_action(&v4, None, None), VersionAction::Proceed);
+        assert_eq!(version_action(&v4, Some(&v4), None, None), VersionAction::UpToDate);
+        assert_eq!(version_action(&v4, None, None, None), VersionAction::Proceed);
+        // A downloaded newer build with no version.txt still never downgrades
+        assert_eq!(version_action(&v3, None, None, Some(&v4)), VersionAction::Rollback);
+        assert_eq!(version_action(&v4, None, None, Some(&v4)), VersionAction::Proceed);
+        assert_eq!(version_action(&v5, None, None, Some(&v4)), VersionAction::Proceed);
     }
 }

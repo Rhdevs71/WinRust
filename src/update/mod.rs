@@ -15,7 +15,11 @@ use manifest::{marker_outdated, sha256_hex, ver};
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
 const KEY: &str = include_str!("../../update-key.pub");
-pub(crate) const BASE: &str = "https://github.com/Lemxy/WinRust/releases";
+/// This fork's own releases, never upstream's: an upstream release must
+/// neither replace this build nor raise the update banner in it (the
+/// signed-manifest check then simply finds nothing it can verify here
+/// until the fork publishes signed releases of its own, and fails closed).
+pub(crate) const BASE: &str = "https://github.com/Rhdevs71/WinRust/releases";
 const TASK: &str = "WinRust-update";
 
 /// Where a released file lives once installed (debloat.exe in two places). Names are the ones in payload.txt.
@@ -63,12 +67,62 @@ fn sweep() {
     }
 }
 
+/// One update run at a time, across the SYSTEM task, a person pressing
+/// check-for-updates and the respawned copy: two runs swapping the same
+/// files (and deleting each other's work folder) is how an install gets
+/// half-replaced. A named mutex, so a crashed run releases it by itself;
+/// Global because the task runs as SYSTEM in session 0 while a manual
+/// check runs in the user's session. Access denied opening it means an
+/// elevated/SYSTEM run already holds it: that reads as busy, not as free.
+struct UpdateLock(windows_sys::Win32::Foundation::HANDLE);
+
+impl UpdateLock {
+    /// `Ok(None)`: another run holds the lock. `Err`: the lock itself failed.
+    fn acquire() -> Result<Option<Self>, String> {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{CreateMutexW, WaitForSingleObject},
+        };
+        let name: Vec<u16> = "Global\\WinRust-autoupdate-lock\0".encode_utf16().collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return if err == ERROR_ACCESS_DENIED { Ok(None) } else { Err(format!("update lock: {err}")) };
+        }
+        match unsafe { WaitForSingleObject(handle, 0) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self(handle))),
+            WAIT_TIMEOUT => {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+                Ok(None)
+            }
+            other => {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+                Err(format!("update lock: wait {other}"))
+            }
+        }
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 /// `autoupdate`: one check. Each file is on its own: a failed download leaves the others updated and itself as it was.
 /// `now`: a person asked, so the switch that turns the daily check off does not apply.
 pub(crate) fn autoupdate(now: bool) -> Result<String, String> {
     if !now && !autoupdate_enabled() {
         return Ok(t!("автообновление отключено", "autoupdate: disabled", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用").into());
     }
+    let Some(lock) = UpdateLock::acquire()? else {
+        let msg = t!("автообновление уже выполняется", "autoupdate: already running", ja: "自動更新は実行中です", pt: "autoupdate: já em execução", zh: "自动更新已在运行").to_string();
+        log(&msg);
+        return Ok(msg);
+    };
     sweep();
     // an older release left WinRust Disk in the real WizTree's folder (#410): move it to its own before anything else
     if wz_old_install() {
@@ -90,9 +144,17 @@ pub(crate) fn autoupdate(now: bool) -> Result<String, String> {
             Err(e) => log(&tf!("autoupdate: ОШИБКА {e}", "autoupdate: ERROR {e}", ja: "自動更新: エラー {e}", pt: "autoupdate: ERRO {e}", zh: "autoupdate: 错误 {e}", es: "actualización automática: ERROR {e}", de: "autoupdate: FEHLER {e}", fr: "mise à jour automatique : ERREUR {e}", tr: "autoupdate: HATA {e}", tw: "autoupdate：錯誤 {e}")),
         }
     }
-    // a new WinRust.exe was swapped in: it brings its plugins now (from_self), not at the next daily run
+    // a new WinRust.exe was swapped in: it brings its plugins now (from_self), not at the next daily run.
+    // The respawn keeps `now`: a person who asked for a check while automatic
+    // updates are off must not have the new copy refuse the second half.
+    drop(lock); // the respawned copy must be able to take the lock itself
     if r.as_ref().is_ok_and(|m| m.contains("WinRust.exe")) {
-        let _ = std::process::Command::new(self_exe()).arg("autoupdate").spawn();
+        let mut cmd = std::process::Command::new(self_exe());
+        cmd.arg("autoupdate");
+        if now {
+            cmd.arg("now");
+        }
+        let _ = cmd.spawn();
     }
     r.and(own)
 }
@@ -137,6 +199,13 @@ pub(crate) fn current() -> &'static str {
 
 /// Asks GitHub for the latest signed manifest (only to compare versions, nothing is installed); remembers a newer one in `NEWER`.
 pub(crate) fn look_for_update() -> Option<String> {
+    // The installer window's background check is an automatic check too:
+    // with automatic updates off it must not ask GitHub at all (a person
+    // asking explicitly goes through `autoupdate now`, not this path).
+    if !autoupdate_enabled() {
+        *NEWER.lock().unwrap() = None;
+        return None;
+    }
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let work = env::temp_dir().join(format!("winrust-vercheck-{}-{nonce}", std::process::id()));
     fs::create_dir(&work).ok()?;
@@ -149,42 +218,87 @@ pub(crate) fn look_for_update() -> Option<String> {
 fn check(work: &Path) -> Result<String, String> {
     let running = env::current_exe().ok().and_then(|p| p.canonicalize().ok()).zip(self_exe().canonicalize().ok());
     let running_own = running.is_some_and(|(running, own)| running == own).then(|| ver(current())).flatten();
-    let cfg = ReleaseConfig { base: BASE, work, home: &home(), running_own: running_own.as_deref(), key: KEY };
+    let own = ver(current());
+    let cfg = ReleaseConfig { base: BASE, work, home: &home(), running_own: running_own.as_deref(), own_floor: own.as_deref(), key: KEY };
     check_release(&cfg, &CurlTransport, &targets, &put)
 }
 
 /// After install / uninstall: the task and the installer copy exist exactly while at least one plugin is installed.
 pub(crate) fn updater_sync() {
     if PLUGINS.iter().any(|p| (p.installed)()) {
-        soft(t!("автообновление не включено", "automatic updates were not enabled", ja: "自動更新は有効になりませんでした", pt: "as atualizações automáticas não foram ativadas", zh: "未启用自动更新", es: "no se activaron las actualizaciones automáticas", de: "automatische Updates wurden nicht aktiviert", fr: "les mises à jour automatiques n’étaient pas activées", tr: "otomatik güncellemeler etkinleştirilmedi", tw: "未啟用自動更新"), enable());
+        soft(t!("автообновление не включено", "automatic updates were not enabled", ja: "自動更新は有効になりませんでした", pt: "as atualizações automáticas não foram ativadas", zh: "未启用自动更新", es: "no se activaron las actualizaciones automáticas", de: "automatische Updates wurden nicht aktiviert", fr: "les mises à jour automatiques n’étaient pas activées", tr: "otomatik güncellemeler etkinleştirilmedi", tw: "未啟用自動更新"), enable(false));
     } else {
-        let _ = crate::task::delete(TASK);
-        let _ = run("reg", &["delete", ARP, "/f"]);
-        let _ = fs::remove_dir_all(home()); // fails harmlessly if this very copy is running
+        soft(t!("автообновление не удалено", "automatic updates were not removed", ja: "自動更新を削除できませんでした", pt: "as atualizações automáticas não foram removidas", zh: "未移除自动更新", es: "no se eliminaron las actualizaciones automáticas", de: "automatische Updates wurden nicht entfernt", fr: "les mises à jour automatiques n’ont pas été supprimées", tr: "otomatik güncellemeler kaldırılamadı", tw: "未移除自動更新"), remove_updater());
     }
+}
+
+/// No plugin left: stop the watcher instance already running, remove its
+/// task and the installer copy, and clear the Installed-apps entry value
+/// by value. `AutoUpdate` itself is never deleted: deleting an explicit
+/// `AutoUpdate=0` (or the whole key) is exactly what lets a later
+/// upstream installer read "missing" as enabled and turn updates back on.
+/// A missing value is persisted as 0 for the same reason.
+fn remove_updater() -> Result<(), String> {
+    crate::task::stop(TASK)?;
+    if crate::task::enabled(TASK)?.is_some() {
+        crate::task::delete(TASK)?;
+    }
+    for name in ["DisplayName", "DisplayVersion", "Publisher", "DisplayIcon", "UninstallString", "NoModify", "NoRepair"] {
+        let _ = run("reg", &["delete", ARP, "/v", name, "/f"]); // a missing value is already gone
+    }
+    if i18n::reg::get_dword(ARP, "AutoUpdate").is_none() {
+        run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", "0", "/f"])?;
+    }
+    let _ = fs::remove_dir_all(home()); // fails harmlessly if this very copy is running
+    Ok(())
 }
 
 /// Turns automatic updates on or off: persists `AutoUpdate` in HKLM and enables or disables the scheduled task.
 pub(crate) fn set_autoupdate(on: bool) -> Result<String, String> {
     run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", if on { "1" } else { "0" }, "/f"])?;
     if on {
-        let _ = enable();
+        // explicit on: also overrides a task disabled by hand. On failure the
+        // registry goes back to 0, so the switch never claims on while the
+        // task behind it was not actually enabled.
+        if let Err(e) = enable(true) {
+            let _ = run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", "0", "/f"]);
+            return Err(e);
+        }
         let msg = t!("автообновление включено", "automatic updates enabled", ja: "自動更新を有効にしました", pt: "atualizações automáticas ativadas", zh: "已启用自动更新").to_string();
         log(&format!("autoupdate: {msg}"));
         Ok(msg)
     } else {
-        let _ = crate::task::set_enabled(TASK, false);
+        disable_task()?;
         let msg = t!("автообновление отключено", "automatic updates disabled", ja: "自動更新を無効にしました", pt: "atualizações automáticas desativadas", zh: "已禁用自动更新").to_string();
         log(&format!("autoupdate: {msg}"));
         Ok(msg)
     }
 }
 
-fn enable() -> Result<(), String> {
+/// Disables the update task when one exists; a missing task is already the
+/// wanted state, any other failure is reported, never swallowed.
+fn disable_task() -> Result<(), String> {
+    match crate::task::enabled(TASK)? {
+        Some(_) => {
+            crate::task::set_enabled(TASK, false)?;
+            crate::task::stop(TASK) // disabling alone leaves the running watcher going
+        }
+        None => Ok(()),
+    }
+}
+
+/// `explicit_on`: a person just turned automatic updates on, so a task they
+/// had disabled by hand is re-enabled. The install/update sync path passes
+/// false and respects that manual disable instead (see below).
+fn enable(explicit_on: bool) -> Result<(), String> {
     let me = env::current_exe().map_err(|e| e.to_string())?;
     fs::create_dir_all(home()).map_err(|e| e.to_string())?;
     let same = me.canonicalize().ok().zip(self_exe().canonicalize().ok()).is_some_and(|(a, b)| a == b);
-    if !same {
+    // No downgrade: an older downloaded installer syncing state must not
+    // replace a newer installed WinRust.exe (or its recorded version).
+    let recorded = fs::read_to_string(version_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let recorded_newer = recorded.as_deref().is_some_and(|r| ver(r).zip(ver(current())).is_some_and(|(r, own)| r > own));
+    if !same && !recorded_newer {
         put(&me, &self_exe())?;
         // installed by hand over an older release: the old marker kept About on it (#836); from_self now brings the other plugins
         let marker = version_file();
@@ -194,7 +308,8 @@ fn enable() -> Result<(), String> {
     }
     let exe = self_exe().display().to_string();
     let uninstall = format!("\"{exe}\" rollback --yes");
-    let vals = [("DisplayName", "REG_SZ", "WinRust"), ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")), ("Publisher", "REG_SZ", "Lemxy"), ("DisplayIcon", "REG_SZ", &exe), ("UninstallString", "REG_SZ", &uninstall), ("NoModify", "REG_DWORD", "1"), ("NoRepair", "REG_DWORD", "1")];
+    let display_version = if recorded_newer { recorded.as_deref().unwrap_or(current()).trim_start_matches('v') } else { env!("CARGO_PKG_VERSION") };
+    let vals = [("DisplayName", "REG_SZ", "WinRust"), ("DisplayVersion", "REG_SZ", display_version), ("Publisher", "REG_SZ", "Lemxy"), ("DisplayIcon", "REG_SZ", &exe), ("UninstallString", "REG_SZ", &uninstall), ("NoModify", "REG_DWORD", "1"), ("NoRepair", "REG_DWORD", "1")];
     for (name, kind, data) in vals {
         soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”", es: "no hay entrada en Aplicaciones instaladas", de: "kein Eintrag unter „Installierte Apps“", fr: "aucune entrée dans les applications installées", tr: "Yüklü uygulamalar listesinde kayıt yok", tw: "「已安裝的應用程式」中沒有項目"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
     }
@@ -203,12 +318,28 @@ fn enable() -> Result<(), String> {
     // An explicit non-zero opt-in is respected; otherwise no task is
     // registered here and any task left by an upstream install is disabled.
     if i18n::reg::get_dword(ARP, "AutoUpdate").is_none() {
-        soft("AutoUpdate", run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", "0", "/f"]));
+        // Not soft(): if this write fails, a missing value is exactly what an
+        // upstream installer reads as enabled, so the failure must surface.
+        run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", "0", "/f"])?;
     }
     if !autoupdate_enabled() {
-        let _ = crate::task::set_enabled(TASK, false);
+        disable_task()?;
+        return Ok(());
+    }
+    if crate::task::respect_manual_disable(explicit_on, crate::task::enabled(TASK)?) {
+        // Opted in once, then disabled WinRust-update by hand in Task
+        // Scheduler: an install/update sync must not silently re-register
+        // (and thereby re-enable) it. Sync the registry to that choice so
+        // Settings, the background check and the task all agree; turning
+        // automatic updates on explicitly still re-enables everything.
+        run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", "0", "/f"])?;
+        log("autoupdate: WinRust-update task disabled by hand, AutoUpdate synced to 0");
         return Ok(());
     }
     // SYSTEM: writes Program Files without asking. At boot (after 5 min: the network is up) and daily at a random time.
-    crate::task::Task { name: TASK, exe: &self_exe(), args: "autoupdate", user: None, highest: true, when: crate::task::When::BootAndDaily }.register()
+    crate::task::Task { name: TASK, exe: &self_exe(), args: "autoupdate", user: None, highest: true, when: crate::task::When::BootAndDaily }.register()?;
+    // Registering over a disabled task does not by itself prove it is back
+    // on; say so explicitly (the manual-disable case returned above, so
+    // this can never override it on the sync path).
+    crate::task::set_enabled(TASK, true)
 }
